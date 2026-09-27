@@ -61,6 +61,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"tl").expect("tl atom"),
+                1,
+            )
+            .is_some(),
+        "selected tl proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"tuple_size").expect("tuple_size atom"),
                 1,
             )
@@ -421,6 +431,57 @@ fn expected_hd_rows() -> EtfTerm {
         hd_compound_head(),
         etf_atom("not_hd"),
         etf_atom("not_hd"),
+    ])
+}
+
+fn tl_compound_tail() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("compound_tail"),
+        etf_list(vec![
+            etf_atom("nested"),
+            EtfTerm::Tuple(vec![etf_atom("deep"), etf_integer(42)]),
+        ]),
+        etf_power_of_two(100, false),
+    ])
+}
+
+fn tl_improper(tail: EtfTerm) -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![EtfTerm::Tuple(vec![
+            etf_atom("head"),
+            etf_list(vec![etf_atom("payload")]),
+        ])],
+        tail: Box::new(tail),
+    }
+}
+
+fn expected_tl_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("tl"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_tl_rows() -> EtfTerm {
+    let compound_tail = tl_compound_tail();
+    let noncons = compound_non_integer();
+    etf_list(vec![
+        etf_ok(etf_list(vec![etf_atom("second"), etf_atom("third")])),
+        etf_ok(EtfTerm::Nil),
+        etf_ok(etf_atom("tail_atom")),
+        etf_ok(compound_tail.clone()),
+        etf_ok(etf_power_of_two(100, false)),
+        expected_tl_badarg(EtfTerm::Nil),
+        expected_tl_badarg(noncons),
+        compound_tail,
+        etf_atom("not_tl"),
+        etf_atom("not_tl"),
     ])
 }
 
@@ -2045,6 +2106,49 @@ fn run_hd_pinned_otp() -> Option<EtfTerm> {
     Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP hd oracle emits one ETF list"))
 }
 
+fn run_tl_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P100 = 1 bsl 100, Head = {{head,[payload]}}, \
+         CompoundTail = {{compound_tail,[nested,{{deep,42}}],P100}}, \
+         ScalarImproper = [Head|tail_atom], \
+         CompoundImproper = [Head|CompoundTail], \
+         BignumImproper = [Head|P100], \
+         Noncons = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:tl_result([first,second,third]), \
+                   map_ops_test:tl_result([only]), \
+                   map_ops_test:tl_result(ScalarImproper), \
+                   map_ops_test:tl_result(CompoundImproper), \
+                   map_ops_test:tl_result(BignumImproper), \
+                   map_ops_test:tl_result([]), \
+                   map_ops_test:tl_result(Noncons), \
+                   map_ops_test:tl_guard(CompoundImproper,CompoundTail), \
+                   map_ops_test:tl_guard([],missing), \
+                   map_ops_test:tl_guard(Noncons,missing)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP tl oracle");
+    assert!(
+        output.status.success(),
+        "OTP tl oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP tl oracle emits one ETF list"))
+}
+
 fn run_tuple_size_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3482,6 +3586,80 @@ fn default_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_hd_pinned_otp() else {
         eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("tl argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default tl result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let compound_tail = tl_compound_tail();
+    let compound_improper = tl_improper(compound_tail.clone());
+    let noncons = compound_non_integer();
+    let actual = etf_list(vec![
+        run(
+            &mut harness,
+            "tl_result",
+            &[etf_list(vec![
+                etf_atom("first"),
+                etf_atom("second"),
+                etf_atom("third"),
+            ])],
+        ),
+        run(
+            &mut harness,
+            "tl_result",
+            &[etf_list(vec![etf_atom("only")])],
+        ),
+        run(
+            &mut harness,
+            "tl_result",
+            &[tl_improper(etf_atom("tail_atom"))],
+        ),
+        run(
+            &mut harness,
+            "tl_result",
+            std::slice::from_ref(&compound_improper),
+        ),
+        run(
+            &mut harness,
+            "tl_result",
+            &[tl_improper(etf_power_of_two(100, false))],
+        ),
+        run(&mut harness, "tl_result", &[EtfTerm::Nil]),
+        run(&mut harness, "tl_result", std::slice::from_ref(&noncons)),
+        run(
+            &mut harness,
+            "tl_guard",
+            &[compound_improper, compound_tail],
+        ),
+        run(
+            &mut harness,
+            "tl_guard",
+            &[EtfTerm::Nil, etf_atom("missing")],
+        ),
+        run(&mut harness, "tl_guard", &[noncons, etf_atom("missing")]),
+    ]);
+
+    let expected = expected_tl_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_tl_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; tl oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
@@ -5041,6 +5219,9 @@ impl Scenario {
         let hd = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("hd"), 1)
             .expect("selected hd/1 provider");
+        let tl = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("tl"), 1)
+            .expect("selected tl/1 provider");
         let tuple_size = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("tuple_size"), 1)
             .expect("selected tuple_size/1 provider");
@@ -5113,6 +5294,26 @@ impl Scenario {
                             if *bif == hd && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "hd_guard/2 must retain its Bif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "tl_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == tl && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "tl_result/1 must retain its fixed Bif1 exception route",
+            );
+            assert!(
+                function_body(&module, "tl_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == tl && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "tl_guard/2 must retain its Bif1 fail-label route",
             );
             assert!(
                 function_body(&module, "tuple_size_result", 1)
@@ -5866,6 +6067,42 @@ fn selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_hd_pinned_otp() else {
         eprintln!("pinned OTP unavailable; hd oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_tl_matches_pinned_otp_for_proper_improper_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let compound_tail = tl_compound_tail();
+    let compound_improper = tl_improper(compound_tail.clone());
+    let noncons = compound_non_integer();
+    let actual = etf_list(vec![
+        scenario.run_etf(
+            "tl_result",
+            vec![etf_list(vec![
+                etf_atom("first"),
+                etf_atom("second"),
+                etf_atom("third"),
+            ])],
+        ),
+        scenario.run_etf("tl_result", vec![etf_list(vec![etf_atom("only")])]),
+        scenario.run_etf("tl_result", vec![tl_improper(etf_atom("tail_atom"))]),
+        scenario.run_etf("tl_result", vec![compound_improper.clone()]),
+        scenario.run_etf("tl_result", vec![tl_improper(etf_power_of_two(100, false))]),
+        scenario.run_etf("tl_result", vec![EtfTerm::Nil]),
+        scenario.run_etf("tl_result", vec![noncons.clone()]),
+        scenario.run_etf("tl_guard", vec![compound_improper, compound_tail]),
+        scenario.run_etf("tl_guard", vec![EtfTerm::Nil, etf_atom("missing")]),
+        scenario.run_etf("tl_guard", vec![noncons, etf_atom("missing")]),
+    ]);
+
+    let expected = expected_tl_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_tl_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; tl oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

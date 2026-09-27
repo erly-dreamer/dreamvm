@@ -15,6 +15,8 @@
     gc_requester/1,
     hd_result/1,
     hd_guard/2,
+    tl_result/1,
+    tl_guard/2,
     tuple_size_result/1,
     tuple_size_guard/2,
     map_size_result/1,
@@ -201,6 +203,31 @@ hd_result(Value) ->
 %% materializing the expression form's badarg terminal.
 hd_guard(Value, Expected) when hd(Value) =:= Expected -> Expected;
 hd_guard(_, _) -> not_hd.
+
+%% Keep tl/1's exact proper and improper list tails observable through a real
+%% fixed Bif1. Wrapping the returned tail proves the provider's child term is
+%% usable by the calling BEAM function after destination settlement.
+tl_result(Value) ->
+    try erlang:tl(Value) of
+        Tail -> {ok, Tail}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Empty lists and noncons terms follow the fail label without materializing
+%% the expression form's badarg terminal.
+tl_guard(Value, Expected) when tl(Value) =:= Expected -> Expected;
+tl_guard(_, _) -> not_tl.
 
 %% Keep tuple_size/1's direct tuple-header semantics observable through a real
 %% fixed non-GC Bif1. The exceptional path preserves the original argument and

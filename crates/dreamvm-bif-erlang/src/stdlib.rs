@@ -256,15 +256,85 @@ fn selected_hd_exception<'call>(
 
 /// `erlang:tl/1` -- return the tail of a list.
 ///
-/// Raises `error:badarg` if the argument is not a non-empty list.
+/// Raises `error:badarg` if the argument is not a cons cell.
 ///
-/// OTP source: `bif.c` `tl_1`.
+/// OTP source: `erts/emulator/beam/bif.c` `tl_1`: reject when
+/// `is_not_list(BIF_ARG_1)`, otherwise return `CDR(list_val(BIF_ARG_1))`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "tl", arity = 1, cost = 1)]
 pub fn bif_tl(list: Term) -> Result<Term, Exception> {
     match list.view() {
         ReprView::Cons(_cell_h, cell_t) => Ok(cell_t.clone()),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:tl/1` implementation.
+///
+/// The cons projection lends the exact tail under the argument owner, and the
+/// destination-owned return terminal roots that child without adapting an
+/// owning [`Term`]. The head word is validated with the cons cell, but its
+/// term class and value are unconstrained. The returned tail is likewise not
+/// required to be a list, matching OTP's acceptance of improper lists.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "tl", arity = 1, cost = 1)]
+pub fn bif_tl_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |list| {
+        list.with_cons(|_head, tail| call.return_term(tail))
+    });
+    match terminal {
+        Ok(Ok(Some(Ok(outcome)))) => outcome,
+        Ok(Ok(Some(Err(failure)))) => selected_tl_install_failure(call, failure),
+        Ok(Ok(None)) => selected_tl_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_tl_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TraversalControlMismatch
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. },
+        )) => selected_tl_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_tl_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_tl_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tl_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_tl_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tl_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected tl terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
