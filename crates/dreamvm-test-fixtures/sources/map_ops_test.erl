@@ -60,6 +60,8 @@
     abs_guard/2,
     floor_result/1,
     floor_guard/2,
+    trunc_result/1,
+    trunc_guard/2,
     round_result/1,
     round_guard/2,
     neg_result/1,
@@ -625,6 +627,30 @@ floor_result(Value) ->
 %% Invalid values follow the GcBif1 fail label without materializing Badarg.
 floor_guard(Value, Expected) when floor(Value) =:= Expected -> Expected;
 floor_guard(_, _) -> not_number.
+
+%% Keep the shipped beam_lib trunc/1 route observable as a real fixed GcBif1.
+%% Integers retain identity while finite floats become the exact integer toward
+%% zero, including values beyond the machine-integer range.
+trunc_result(Value) ->
+    try erlang:trunc(Value) of
+        Truncated -> {ok, Truncated}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid values follow the GcBif1 fail label without materializing Badarg.
+trunc_guard(Value, Expected) when trunc(Value) =:= Expected -> Expected;
+trunc_guard(_, _) -> not_number.
 
 %% Keep the shipped gen_udp_socket round/1 route observable as a real fixed
 %% GcBif1. Integer identity, float-to-integer construction, and the exact

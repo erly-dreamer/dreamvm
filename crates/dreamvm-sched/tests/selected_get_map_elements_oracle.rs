@@ -221,6 +221,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"trunc").expect("trunc atom"),
+                1,
+            )
+            .is_some(),
+        "selected trunc proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"round").expect("round atom"),
                 1,
             )
@@ -1365,6 +1375,88 @@ fn expected_floor_rows() -> EtfTerm {
 }
 
 fn expected_floor_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_max_bignum(false)),
+        etf_ok(etf_max_bignum(true)),
+    ])
+}
+
+fn expected_trunc_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("trunc"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn trunc_expression_cases() -> Vec<(EtfTerm, EtfTerm)> {
+    let two_pow_63 = 9_223_372_036_854_775_808.0_f64;
+    vec![
+        (etf_integer(0), etf_integer(0)),
+        (etf_integer(17), etf_integer(17)),
+        (etf_integer(-17), etf_integer(-17)),
+        (etf_power_of_two(59, false), etf_power_of_two(59, false)),
+        (etf_power_of_two(59, true), etf_power_of_two(59, true)),
+        (etf_power_of_two(100, false), etf_power_of_two(100, false)),
+        (etf_power_of_two(100, true), etf_power_of_two(100, true)),
+        (etf_float(0.0), etf_integer(0)),
+        (etf_float(-0.0), etf_integer(0)),
+        (etf_float(0.5), etf_integer(0)),
+        (etf_float(-0.5), etf_integer(0)),
+        (etf_float(1.5), etf_integer(1)),
+        (etf_float(-1.5), etf_integer(-1)),
+        (etf_float(0.999_999_999_999_999_9), etf_integer(0)),
+        (etf_float(1.000_000_000_000_000_2), etf_integer(1)),
+        (etf_float(-0.999_999_999_999_999_9), etf_integer(0)),
+        (etf_float(-1.000_000_000_000_000_2), etf_integer(-1)),
+        (
+            etf_float(two_pow_63),
+            etf_exact_large_integer_from_float(two_pow_63),
+        ),
+        (
+            etf_float(-two_pow_63),
+            etf_exact_large_integer_from_float(-two_pow_63),
+        ),
+        (
+            etf_float(1.0e30),
+            etf_exact_large_integer_from_float(1.0e30),
+        ),
+        (
+            etf_float(-1.0e30),
+            etf_exact_large_integer_from_float(-1.0e30),
+        ),
+        (
+            etf_float(f64::MAX),
+            etf_exact_large_integer_from_float(f64::MAX),
+        ),
+        (
+            etf_float(-f64::MAX),
+            etf_exact_large_integer_from_float(-f64::MAX),
+        ),
+    ]
+}
+
+fn expected_trunc_rows() -> EtfTerm {
+    let invalid = compound_non_integer();
+    let mut rows = trunc_expression_cases()
+        .into_iter()
+        .map(|(_, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_trunc_badarg(invalid));
+    rows.push(etf_integer(-1));
+    rows.push(etf_power_of_two(100, false));
+    rows.push(etf_integer(0));
+    rows.push(etf_atom("not_number"));
+    rows.push(etf_atom("not_number"));
+    etf_list(rows)
+}
+
+fn expected_trunc_max_rows() -> EtfTerm {
     etf_list(vec![
         etf_ok(etf_max_bignum(false)),
         etf_ok(etf_max_bignum(true)),
@@ -3618,6 +3710,102 @@ fn run_floor_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_trunc_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,beam_lib,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(beam_lib)), \
+         [ShippedInstructions] = \
+             [Instructions || {{function,scan_beam,5,_,Instructions}} \
+                              <- ShippedFunctions], \
+         [ok] = [ok || {{gc_bif,trunc,{{f,0}},_,_,_}} <- ShippedInstructions], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P100 = 1 bsl 100, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:trunc_result(0), \
+                   map_ops_test:trunc_result(17), \
+                   map_ops_test:trunc_result(-17), \
+                   map_ops_test:trunc_result(P59), \
+                   map_ops_test:trunc_result(-P59), \
+                   map_ops_test:trunc_result(P100), \
+                   map_ops_test:trunc_result(-P100), \
+                   map_ops_test:trunc_result(0.0), \
+                   map_ops_test:trunc_result(-0.0), \
+                   map_ops_test:trunc_result(0.5), \
+                   map_ops_test:trunc_result(-0.5), \
+                   map_ops_test:trunc_result(1.5), \
+                   map_ops_test:trunc_result(-1.5), \
+                   map_ops_test:trunc_result(0.9999999999999999), \
+                   map_ops_test:trunc_result(1.0000000000000002), \
+                   map_ops_test:trunc_result(-0.9999999999999999), \
+                   map_ops_test:trunc_result(-1.0000000000000002), \
+                   map_ops_test:trunc_result(9223372036854775808.0), \
+                   map_ops_test:trunc_result(-9223372036854775808.0), \
+                   map_ops_test:trunc_result(1.0e30), \
+                   map_ops_test:trunc_result(-1.0e30), \
+                   map_ops_test:trunc_result(1.7976931348623157e308), \
+                   map_ops_test:trunc_result(-1.7976931348623157e308), \
+                   map_ops_test:trunc_result(Invalid), \
+                   map_ops_test:trunc_guard(-1.5,-1), \
+                   map_ops_test:trunc_guard(P100,P100), \
+                   map_ops_test:trunc_guard(0.9999999999999999,0), \
+                   map_ops_test:trunc_guard(-1.5,-2), \
+                   map_ops_test:trunc_guard(Invalid,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP trunc oracle");
+    assert!(
+        output.status.success(),
+        "OTP trunc oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP trunc oracle emits one ETF list"))
+}
+
+fn run_trunc_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:trunc_result(Max), map_ops_test:trunc_result(-Max)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width trunc oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width trunc oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width trunc oracle emits one ETF list"),
+    )
+}
+
 fn run_round_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -5515,6 +5703,93 @@ fn default_floor_preserves_maximum_bignum_identity() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("trunc argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default trunc result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = trunc_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "trunc_result", &[argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "trunc_result",
+        std::slice::from_ref(&invalid),
+    ));
+    actual.push(run(
+        &mut harness,
+        "trunc_guard",
+        &[etf_float(-1.5), etf_integer(-1)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "trunc_guard",
+        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "trunc_guard",
+        &[etf_float(0.999_999_999_999_999_9), etf_integer(0)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "trunc_guard",
+        &[etf_float(-1.5), etf_integer(-2)],
+    ));
+    actual.push(run(&mut harness, "trunc_guard", &[invalid, etf_integer(0)]));
+
+    let expected = expected_trunc_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_trunc_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; trunc oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_trunc_preserves_maximum_bignum_identity() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum trunc argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, "trunc_result", &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum trunc result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(&mut harness, etf_max_bignum(false)),
+        run(&mut harness, etf_max_bignum(true)),
+    ]);
+    let expected = expected_trunc_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_trunc_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width trunc oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("round argument is a DREAM term")
@@ -6884,6 +7159,9 @@ impl Scenario {
         let floor = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("floor"), 1)
             .expect("selected floor/1 provider");
+        let trunc = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("trunc"), 1)
+            .expect("selected trunc/1 provider");
         let round = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("round"), 1)
             .expect("selected round/1 provider");
@@ -7215,6 +7493,26 @@ impl Scenario {
                             if *bif == floor && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "floor_guard/2 must retain its GcBif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "trunc_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == trunc && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "trunc_result/1 must retain beam_lib's fixed GcBif1 value route",
+            );
+            assert!(
+                function_body(&module, "trunc_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == trunc && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "trunc_guard/2 must retain its GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "round_result", 1)
@@ -8303,6 +8601,54 @@ fn selected_floor_preserves_maximum_bignum_identity() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_floor_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width floor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_trunc_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = trunc_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("trunc_result", vec![argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("trunc_result", vec![invalid.clone()]));
+    actual.push(scenario.run_etf("trunc_guard", vec![etf_float(-1.5), etf_integer(-1)]));
+    actual.push(scenario.run_etf(
+        "trunc_guard",
+        vec![etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(scenario.run_etf(
+        "trunc_guard",
+        vec![etf_float(0.999_999_999_999_999_9), etf_integer(0)],
+    ));
+    actual.push(scenario.run_etf("trunc_guard", vec![etf_float(-1.5), etf_integer(-2)]));
+    actual.push(scenario.run_etf("trunc_guard", vec![invalid, etf_integer(0)]));
+
+    let expected = expected_trunc_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_trunc_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; trunc oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_trunc_preserves_maximum_bignum_identity() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("trunc_result", vec![etf_max_bignum(false)]),
+        scenario.run_etf("trunc_result", vec![etf_max_bignum(true)]),
+    ]);
+    let expected = expected_trunc_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_trunc_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width trunc oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

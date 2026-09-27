@@ -1029,32 +1029,9 @@ enum SelectedRemOperands {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:trunc/1
+// erlang:abs/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:trunc/1` -- truncate a number toward zero, returning an integer.
-///
-/// Integers (both small and big) pass through unchanged. Floats are
-/// truncated: the fractional part is discarded, and the result is the
-/// integer representation of the remaining magnitude with the sign of
-/// the input. `trunc(3.7) -> 3`; `trunc(-3.7) -> -3`. Non-finite floats
-/// (`infinity`, `NaN`) -- which DREAM does not currently produce since
-/// the float arithmetic family raises `badarith` on non-finite results
-/// -- and any non-number argument raise `error:badarg`.
-///
-/// `trunc/1` is allowed in guard tests; the BEAM compiler emits it via
-/// `gc_bif1` (opcode 124) when used in a guard context, and as an
-/// external call (opcode 70 / 124) at the body level. Both surfaces
-/// reach the same `_inner` body through the BIF table.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_misc.c` `trunc_1` -- small int
-/// returns the arg, big int returns the arg, float is converted via
-/// `double_to_integer` (which itself truncates toward zero by feeding
-/// `f.fd` through `dsave_qd` then keeping the integer part), and any
-/// other type raises `BADARG`. The C path also folds in a bignum-overflow
-/// check; DREAM's `Term::bigint_or_int` plus `f64::trunc`-via-`as i64`
-/// avoids the explicit check by routing values past `i64::MAX` through
-/// the BigInt construction path.
 /// `erlang:abs/1` -- absolute value.
 ///
 /// Accepts integer (small or big) and float. Negative integers flip sign
@@ -1352,6 +1329,20 @@ pub fn bif_float(a: Term) -> Result<Term, Exception> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// erlang:trunc/1
+// ---------------------------------------------------------------------------
+
+/// `erlang:trunc/1` truncates a number toward zero.
+///
+/// Integer arguments retain their original identity. Finite floats discard
+/// their fractional part and return the exact canonical integer. Non-numbers
+/// raise `badarg`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::trunc_1` applies
+/// `floor()` to nonnegative floats and `ceil()` to negative floats before
+/// calling `double_to_integer()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
 pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -1372,6 +1363,75 @@ pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
             float_to_integer_term(f.trunc())
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Selected lexical `erlang:trunc/1` implementation.
+///
+/// Integer arguments retain their original identity without projecting or
+/// copying an arbitrary-precision value. Float arguments truncate toward zero
+/// and are rebuilt as an exact canonical integer in the destination.
+/// Non-numbers raise `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "trunc", arity = 1, cost = 2)]
+pub fn bif_trunc_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let class = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class,
+        Ok(Err(rejection)) => {
+            return selected_float_integer_exception(
+                call,
+                selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_float_integer_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match class {
+        LexicalTermClass::Integer => match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
+        },
+        LexicalTermClass::Float => {
+            let number = match args.with_term_ref(0, |value| value.as_number()) {
+                Ok(Ok(Some(TermNumber::Float(value)))) if value.is_finite() => value,
+                Ok(Ok(Some(TermNumber::Float(_)) | Some(TermNumber::Integer(_)) | None)) => {
+                    return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+                }
+                Ok(Err(rejection)) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_projection_exception(rejection),
+                    );
+                }
+                Err(rejection) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_access_exception(rejection),
+                    );
+                }
+            };
+            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.trunc())
+            else {
+                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+            };
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_float_integer_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+        _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
 }
 

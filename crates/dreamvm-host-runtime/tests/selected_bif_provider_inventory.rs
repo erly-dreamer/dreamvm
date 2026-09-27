@@ -49,6 +49,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-or", "erlang", "or", 2),
         ("erlang-rem", "erlang", "rem", 2),
         ("erlang-round", "erlang", "round", 1),
+        ("erlang-trunc", "erlang", "trunc", 1),
         ("erlang-tuple-size", "erlang", "tuple_size", 1),
         ("erlang-unary-minus", "erlang", "-", 1),
         ("erlang-type-tests", "erlang", "is_pid", 1),
@@ -129,6 +130,23 @@ fn selected_floor_is_public_stateless_cost_two_provider() {
     let entry = table
         .entry_view(BifRef::new(floor.index()))
         .expect("inspect selected erlang:floor/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(2));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_trunc_is_public_stateless_cost_two_provider() {
+    let table = dreamvm::build_bif_table();
+    let trunc = table
+        .lookup("erlang", "trunc", 1)
+        .expect("selected erlang:trunc/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("trunc"), 1),
+        Some(trunc),
+    );
+    let entry = table
+        .entry_view(BifRef::new(trunc.index()))
+        .expect("inspect selected erlang:trunc/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(2));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }
