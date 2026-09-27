@@ -8,11 +8,12 @@ use dreamvm_error::{
     YieldingBifStart,
 };
 use dreamvm_term::{
-    BuiltTerm, MagicPayload, OwnedBinaryBytes, Pid, Port, PreparedTermBuildPlan, Ref,
-    RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit, RegionSetNumber,
-    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
-    RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
+    BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
+    PreparedTermBuildPlan, Ref, RegionSetIntegerSignMagnitude, RegionSetListItem,
+    RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
+    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkEvent,
+    RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
@@ -411,6 +412,33 @@ impl TermRef<'_> {
                 RegionSetIntegerSignMagnitude::Float => TermIntegerSignMagnitude::Float,
                 RegionSetIntegerSignMagnitude::NotInteger => TermIntegerSignMagnitude::NotInteger,
             })
+    }
+
+    /// Classify one `is_function/2` arity operand without retaining it.
+    ///
+    /// The result distinguishes an exact callable arity from a nonnegative
+    /// integer that can never match and an invalid negative or noninteger
+    /// operand. It exposes no resident owner or storage coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn function_arity_argument(
+        self,
+    ) -> Result<LexicalFunctionArityArgument, RegionSetTermProjectionRejection> {
+        self.joined.function_arity_argument()
+    }
+
+    /// Project the callable arity of one function value.
+    ///
+    /// Nonfunction values return `Ok(None)`. The result exposes only scalar
+    /// arity metadata, never the function environment or resident owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn callable_arity(self) -> Result<Option<u32>, RegionSetTermProjectionRejection> {
+        self.joined.callable_arity()
     }
 
     /// Lend one canonical PID identity for this callback invocation.
@@ -3259,10 +3287,30 @@ mod tests {
             .nth(1)
             .and_then(|tail| tail.split("\n}").next())
             .expect("selected outcome declaration remains present");
-        for required in ["Return(", "Except(", "TrapFuture(", "YieldingBifStart("] {
-            assert!(outcome.contains(required));
-        }
-        for forbidden in ["ApplyFun", "Mailbox", "ExecutionWord", "TermRef"] {
+        let variants = outcome
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .filter(|line| !line.starts_with("///"))
+            .filter_map(|line| {
+                let name = line.split(['(', ',']).next()?;
+                name.chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+                    .then_some(name)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            variants,
+            [
+                "NotHandled",
+                "Return",
+                "Except",
+                "TrapFuture",
+                "YieldingBifStart",
+                "MailboxAwaitStart",
+                "ExitBuild",
+            ],
+        );
+        for forbidden in ["ApplyFun", "AwaitMailbox(", "ExecutionWord", "TermRef"] {
             assert!(
                 !outcome.contains(forbidden),
                 "selected outcome contains forbidden family {forbidden}"

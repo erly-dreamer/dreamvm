@@ -224,10 +224,15 @@ nonzero fallback for other term families. Cold cost metadata,
 visibility, declaration identity, trap recipes, yielding recipes, and
 resident exception vocabulary remain in `dreamvm-error`.
 
-The selected stateless outcome has exactly four arms: installed `Return`,
-installed `Except`, owned `TrapFuture`, and process-admitted
-`YieldingBifStart`. Apply-fun calls and mailbox awaits remain process-pole
-operations. They are not stateless outcome aliases or raw-term escape routes.
+The selected outcome is a closed protocol. `NotHandled` declines an optional
+provider before any effect is selected. Installed `Return` and `Except` carry
+only terminal proofs, `TrapFuture` owns its asynchronous recipe, and
+`YieldingBifStart` carries process-admitted yielding work. Rootless
+`MailboxAwaitStart` admits the selected native mailbox process pole without an
+owning term carrier. Purpose-bound `ExitBuild` constructs an exit from the
+exact lexical call roots. Apply-fun remains a separate process-pole operation;
+the legacy owning `AwaitMailbox` outcome is not an alias or raw-term escape
+route at this boundary.
 
 Process, environment, and dirty callbacks remain separate poles. A selected
 dirty stateless registration is rejected by macro expansion. Existing

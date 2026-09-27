@@ -151,6 +151,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_function").expect("is_function atom"),
+                2,
+            )
+            .is_some(),
+        "selected is_function/2 proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_integer").expect("is_integer atom"),
                 3,
             )
@@ -798,6 +808,57 @@ fn expected_is_integer_rows() -> EtfTerm {
         etf_atom("not_integer"),
     ]);
     etf_list(rows)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn expected_is_function_invalid_guard_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_atom("not_callable")),
+        etf_ok(etf_atom("not_callable")),
+    ])
+}
+
+fn expected_is_function_badarg(value: EtfTerm, arity: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_function"),
+            value,
+            arity,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_is_function_arity_rows() -> EtfTerm {
+    let compound = compound_non_integer();
+    let negative_inline_but_otp_boxed = etf_negative_power_of_two_plus_low(59, 1);
+    let negative_wide = etf_power_of_two(80, true);
+    let invalid_atom = etf_atom("not_an_arity");
+    etf_list(vec![
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("true")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        expected_is_function_badarg(compound.clone(), etf_integer(-1)),
+        expected_is_function_badarg(compound.clone(), negative_inline_but_otp_boxed),
+        expected_is_function_badarg(compound.clone(), negative_wide),
+        expected_is_function_badarg(compound.clone(), invalid_atom),
+        etf_atom("callable"),
+        etf_atom("not_callable"),
+        etf_atom("callable"),
+        etf_atom("not_callable"),
+        etf_ok(etf_atom("not_callable")),
+        etf_ok(etf_atom("not_callable")),
+        etf_atom("callable"),
+        etf_atom("not_callable"),
+    ])
 }
 
 fn is_integer_guard_cases() -> Vec<EtfTerm> {
@@ -3014,6 +3075,105 @@ fn run_is_integer_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn run_is_function_invalid_guard_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Compound = {{not_function,{{nested,42}}}}, P59 = 1 bsl 59, \
+         Result = [map_ops_test:is_function_arity_guard_probe(Compound,P59), \
+                   map_ops_test:is_function_arity_guard_probe(Compound,not_an_arity)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP invalid is_function/2 guard oracle");
+    assert!(
+        output.status.success(),
+        "OTP invalid is_function/2 guard oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP invalid is_function/2 guard oracle emits one ETF list"),
+    )
+}
+
+fn run_is_function_arity_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,argparse,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(argparse)), \
+         [ValueInstructions] = \
+             [Instructions || {{function,is_valid_option_help,1,_,Instructions}} \
+                              <- ShippedFunctions], \
+         [ok] = [ok || {{bif,is_function,{{f,0}},[_,{{integer,0}}],_}} \
+                         <- ValueInstructions], \
+         [GuardInstructions] = \
+             [Instructions || {{function,validate_command,2,_,Instructions}} \
+                              <- ShippedFunctions], \
+         [ok] = [ok || {{test,is_function2,{{f,Fail}},[_,{{integer,1}}]}} \
+                         <- GuardInstructions, Fail =/= 0], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Compound = {{not_integer,{{nested,42}}}}, \
+         P59 = 1 bsl 59, P80 = 1 bsl 80, \
+         N59Beyond = -P59 - 1, \
+         Result = [map_ops_test:is_function_local_result(1), \
+                   map_ops_test:is_function_local_result(0), \
+                   map_ops_test:is_function_external_result(1), \
+                   map_ops_test:is_function_external_result(0), \
+                   map_ops_test:is_function_local_result(256), \
+                   map_ops_test:is_function_external_result(P59), \
+                   map_ops_test:is_function_local_result(P80), \
+                   map_ops_test:is_function_arity_result(Compound,1), \
+                   map_ops_test:is_function_arity_result(Compound,-1), \
+                   map_ops_test:is_function_arity_result(Compound,N59Beyond), \
+                   map_ops_test:is_function_arity_result(Compound,-P80), \
+                   map_ops_test:is_function_arity_result(Compound,not_an_arity), \
+                   map_ops_test:is_function_local_guard(1), \
+                   map_ops_test:is_function_local_guard(0), \
+                   map_ops_test:is_function_external_guard(1), \
+                   map_ops_test:is_function_external_guard(0), \
+                   map_ops_test:is_function_arity_guard_probe(Compound,P59), \
+                   map_ops_test:is_function_arity_guard_probe(Compound,not_an_arity), \
+                   map_ops_test:is_function_local_fixed_guard(), \
+                   map_ops_test:is_function_arity_fixed_guard(Compound)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_function/2 oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_function/2 oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_function/2 oracle emits one ETF list"),
+    )
+}
+
 fn run_is_integer_range_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4772,6 +4932,146 @@ fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_function_arity_invalid_guards_match_pinned_otp_fail_labels() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value)
+            .expect("is_function/2 guard argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, arity: EtfTerm) -> EtfTerm {
+        let value = run_default(
+            harness,
+            FIXTURE,
+            "is_function_arity_guard_probe",
+            &[to_dream(&compound_non_integer()), to_dream(&arity)],
+        );
+        dreamvm_etf::dream_to_etf(&value)
+            .expect("default invalid is_function/2 guard result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(&mut harness, etf_power_of_two(59, false)),
+        run(&mut harness, etf_atom("not_an_arity")),
+    ]);
+    let expected = expected_is_function_invalid_guard_rows();
+    let pinned = run_is_function_invalid_guard_pinned_otp()
+        .expect("the pinned OTP is required for the is_function/2 red-first oracle");
+    assert_eq!(pinned, expected);
+    assert_eq!(actual, pinned);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_function/2 argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_function/2 result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let compound = compound_non_integer();
+    let actual = etf_list(vec![
+        run(&mut harness, "is_function_local_result", &[etf_integer(1)]),
+        run(&mut harness, "is_function_local_result", &[etf_integer(0)]),
+        run(
+            &mut harness,
+            "is_function_external_result",
+            &[etf_integer(1)],
+        ),
+        run(
+            &mut harness,
+            "is_function_external_result",
+            &[etf_integer(0)],
+        ),
+        run(
+            &mut harness,
+            "is_function_local_result",
+            &[etf_integer(256)],
+        ),
+        run(
+            &mut harness,
+            "is_function_external_result",
+            &[etf_power_of_two(59, false)],
+        ),
+        run(
+            &mut harness,
+            "is_function_local_result",
+            &[etf_power_of_two(80, false)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_result",
+            &[compound.clone(), etf_integer(1)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_result",
+            &[compound.clone(), etf_integer(-1)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_result",
+            &[compound.clone(), etf_negative_power_of_two_plus_low(59, 1)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_result",
+            &[compound.clone(), etf_power_of_two(80, true)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_result",
+            &[compound.clone(), etf_atom("not_an_arity")],
+        ),
+        run(&mut harness, "is_function_local_guard", &[etf_integer(1)]),
+        run(&mut harness, "is_function_local_guard", &[etf_integer(0)]),
+        run(
+            &mut harness,
+            "is_function_external_guard",
+            &[etf_integer(1)],
+        ),
+        run(
+            &mut harness,
+            "is_function_external_guard",
+            &[etf_integer(0)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_guard_probe",
+            &[compound.clone(), etf_power_of_two(59, false)],
+        ),
+        run(
+            &mut harness,
+            "is_function_arity_guard_probe",
+            &[compound.clone(), etf_atom("not_an_arity")],
+        ),
+        run(&mut harness, "is_function_local_fixed_guard", &[]),
+        run(&mut harness, "is_function_arity_fixed_guard", &[compound]),
+    ]);
+
+    let expected = expected_is_function_arity_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_is_function_arity_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_function/2 oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_integer_range_matches_pinned_otp_for_bounds_badarg_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer/3 argument is a DREAM term")
@@ -6415,6 +6715,9 @@ impl Scenario {
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
+        let is_function_arity = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_function"), 2)
+            .expect("selected is_function/2 provider");
         let is_integer_range = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 3)
             .expect("selected is_integer/3 provider");
@@ -6607,6 +6910,38 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_integer_guard/1 must retain its separate IsInteger fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_function_arity_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif2 { bif, fail, .. }
+                            if *bif == is_function_arity
+                                && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_function_arity_result/2 must retain argparse's fixed non-GC Bif2 value route",
+            );
+            assert!(
+                function_body(&module, "is_function_arity_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif2 { bif, fail, .. }
+                            if *bif == is_function_arity
+                                && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "dynamic is_function/2 guards must retain their Bif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_function_arity_fixed_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsFunction2 { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "fixed-arity is_function/2 guards must retain their IsFunction2 fail-label route",
             );
             assert!(
                 function_body(&module, "is_integer_range_result", 3)
@@ -7526,6 +7861,70 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_integer_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_function_arity_matches_pinned_otp_for_funs_validation_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let compound = compound_non_integer();
+    let actual = etf_list(vec![
+        scenario.run_etf("is_function_local_result", vec![etf_integer(1)]),
+        scenario.run_etf("is_function_local_result", vec![etf_integer(0)]),
+        scenario.run_etf("is_function_external_result", vec![etf_integer(1)]),
+        scenario.run_etf("is_function_external_result", vec![etf_integer(0)]),
+        scenario.run_etf("is_function_local_result", vec![etf_integer(256)]),
+        scenario.run_etf(
+            "is_function_external_result",
+            vec![etf_power_of_two(59, false)],
+        ),
+        scenario.run_etf(
+            "is_function_local_result",
+            vec![etf_power_of_two(80, false)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_result",
+            vec![compound.clone(), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_result",
+            vec![compound.clone(), etf_integer(-1)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_result",
+            vec![compound.clone(), etf_negative_power_of_two_plus_low(59, 1)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_result",
+            vec![compound.clone(), etf_power_of_two(80, true)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_result",
+            vec![compound.clone(), etf_atom("not_an_arity")],
+        ),
+        scenario.run_etf("is_function_local_guard", vec![etf_integer(1)]),
+        scenario.run_etf("is_function_local_guard", vec![etf_integer(0)]),
+        scenario.run_etf("is_function_external_guard", vec![etf_integer(1)]),
+        scenario.run_etf("is_function_external_guard", vec![etf_integer(0)]),
+        scenario.run_etf(
+            "is_function_arity_guard_probe",
+            vec![compound.clone(), etf_power_of_two(59, false)],
+        ),
+        scenario.run_etf(
+            "is_function_arity_guard_probe",
+            vec![compound.clone(), etf_atom("not_an_arity")],
+        ),
+        scenario.run_etf("is_function_local_fixed_guard", vec![]),
+        scenario.run_etf("is_function_arity_fixed_guard", vec![compound]),
+    ]);
+
+    let expected = expected_is_function_arity_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_is_function_arity_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_function/2 oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

@@ -36,6 +36,15 @@
     or_guard/3,
     is_integer_result/1,
     is_integer_guard/1,
+    is_function_arity_result/2,
+    is_function_arity_guard/2,
+    is_function_arity_fixed_guard/1,
+    is_function_arity_guard_probe/2,
+    is_function_local_result/1,
+    is_function_external_result/1,
+    is_function_local_guard/1,
+    is_function_external_guard/1,
+    is_function_local_fixed_guard/0,
     is_integer_range_result/3,
     is_integer_range_guard/3,
     is_atom_result/1,
@@ -436,6 +445,65 @@ is_integer_result(Value) ->
 
 is_integer_guard(Value) when is_integer(Value) -> integer;
 is_integer_guard(_) -> not_integer.
+
+%% Keep the value-producing is_function/2 form as a real fixed Bif2. Its arity
+%% operand is validated before the candidate function, including when the
+%% candidate is not callable.
+is_function_arity_result(Value, Arity) ->
+    try erlang:is_function(Value, Arity) of
+        Result -> {ok, Result}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [SeenValue, SeenArity], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        SeenValue,
+                        SeenArity,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% A dynamic arity remains a Bif2 behind a nonzero fail label. Invalid arities
+%% take that label rather than materializing the value form's Badarg exception.
+is_function_arity_guard(Value, Arity) when is_function(Value, Arity) -> callable;
+is_function_arity_guard(_, _) -> not_callable.
+
+%% A compiler-known valid arity uses the dedicated IsFunction2 test opcode.
+is_function_arity_fixed_guard(Value) when is_function(Value, 1) -> callable;
+is_function_arity_fixed_guard(_) -> not_callable.
+
+%% Preserve an unexpected exception as evidence instead of letting the test
+%% harness hide which dynamic guard input violated OTP's fail-label contract.
+is_function_arity_guard_probe(Value, Arity) ->
+    try is_function_arity_guard(Value, Arity) of
+        Result -> {ok, Result}
+    catch
+        Class:Reason:Stack -> {unexpected_exception, Class, Reason, Stack}
+    end.
+
+%% Create real local and external fun values inside the BEAM fixture. ETF does
+%% not need to synthesize opaque callable identities for the differential.
+is_function_local_result(Arity) ->
+    Captured = local_capture,
+    is_function_arity_result(fun(Value) -> {Captured, Value} end, Arity).
+
+is_function_external_result(Arity) ->
+    is_function_arity_result(fun ?MODULE:is_integer_result/1, Arity).
+
+is_function_local_guard(Arity) ->
+    Captured = local_capture,
+    is_function_arity_guard(fun(Value) -> {Captured, Value} end, Arity).
+
+is_function_external_guard(Arity) ->
+    is_function_arity_guard(fun ?MODULE:is_integer_result/1, Arity).
+
+is_function_local_fixed_guard() ->
+    Captured = local_capture,
+    is_function_arity_fixed_guard(fun(Value) -> {Captured, Value} end).
 
 %% OTP 29's range predicate is a real non-GC Bif3. Its bounds are validated
 %% before Value, so a noninteger Value still raises when either bound is bad.

@@ -1,16 +1,16 @@
 //! Type-test guard BIFs: the `is_<type>/1` family (plus `is_function/2`).
 //!
-//! Both BIFs return the atom `true` or `false` as a `Term`; they never raise
-//! an exception. This matches OTP's contract: guard BIFs that perform type
-//! tests always return a boolean and cannot raise.
+//! Unary type-test BIFs return the atom `true` or `false` and never raise.
+//! The arity and range forms validate their control operands before returning
+//! the same Boolean result.
 //!
 //! ## Single source of truth
 //!
-//! The predicate logic lives in `Term::is_*` helpers and the exact
-//! `Term::as_boolean` projection on `dreamvm-term`. These BIF bodies delegate
-//! to those helpers so the ETS match-spec evaluator (`eval_guard`) and these
-//! BIFs always agree. Adding a new `Repr` variant requires updating only the
-//! term-level helper, not both sites.
+//! Default owning-term bodies delegate to `Term::is_*` helpers and the exact
+//! `Term::as_boolean` projection in `dreamvm-term`. Migrated selected bodies
+//! use the corresponding borrow-only [`dreamvm_bif_traits::TermRef`] scalar
+//! projections, avoiding an owning compatibility conversion while preserving
+//! the same BEAM-visible classification as guard opcodes.
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -21,7 +21,8 @@ use dreamvm_error::Exception;
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    LexicalFunctionArityArgument, LexicalTermClass, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection,
 };
 
 // ---------------------------------------------------------------------------
@@ -289,10 +290,11 @@ pub fn bif_is_function(term: Term) -> Result<Term, Exception> {
 /// `false`, not `badarg`). Only a negative small integer or a negative
 /// bignum raises `badarg`.
 ///
-/// OTP source: `erl_bif_op.c::erl_is_function` (line 237):
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::erl_is_function`:
 /// `is_small(arg2)` with `signed_val < 0` -> badarg; a positive bignum is
 /// "OK, but can't possibly match" (`arity = -1`); everything else (incl.
 /// negative bignum) -> badarg.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
 pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
     use dreamvm_term::ReprView;
@@ -311,6 +313,116 @@ pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
         _ => false,
     };
     Ok(bool_term(matched))
+}
+
+/// Selected lexical `erlang:is_function/2` implementation.
+///
+/// OTP validates the arity operand before inspecting the candidate function.
+/// A nonnegative integer outside the callable range is valid but can never
+/// match, while a negative integer or noninteger raises `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
+pub fn bif_is_function_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let requested = match args.with_term_ref(1, |arity| arity.function_arity_argument()) {
+        Ok(Ok(requested)) => requested,
+        Ok(Err(rejection)) => {
+            return selected_is_function_2_exception(
+                call,
+                selected_is_function_2_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_is_function_2_exception(
+                call,
+                selected_is_function_2_access_exception(rejection),
+            );
+        }
+    };
+
+    let matched = match requested {
+        LexicalFunctionArityArgument::Invalid => {
+            return selected_is_function_2_exception(call, ExceptionSpec::Badarg);
+        }
+        LexicalFunctionArityArgument::NeverMatches => false,
+        LexicalFunctionArityArgument::Exact(requested) => {
+            match args.with_term_ref(0, |term| term.callable_arity()) {
+                Ok(Ok(callable)) => callable == Some(requested),
+                Ok(Err(rejection)) => {
+                    return selected_is_function_2_exception(
+                        call,
+                        selected_is_function_2_projection_exception(rejection),
+                    );
+                }
+                Err(rejection) => {
+                    return selected_is_function_2_exception(
+                        call,
+                        selected_is_function_2_access_exception(rejection),
+                    );
+                }
+            }
+        }
+    };
+
+    match call.return_bool(args, matched) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_function_2_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_function_2_projection_exception(
+    rejection: RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match rejection {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        RegionSetTermProjectionRejection::OwnerStorageMalformed
+        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+        | RegionSetTermProjectionRejection::TraversalControlMismatch => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_function_2_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
+    match rejection {
+        BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
+            ExceptionSpec::SystemLimit
+        }
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::Projection(_)
+        | BifArgAccessRejection::BackendInvariant => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_function_2_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_function_2_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_function_2_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_function/2 terminal leaves the exception terminal available")
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map", arity = 1, cost = 1)]
