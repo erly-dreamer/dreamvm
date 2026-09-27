@@ -33,6 +33,13 @@
     bit_size_tail_3/1,
     bit_size_tail_9/1,
     bit_size_guard/1,
+    erlang_binary_part_2_result/2,
+    erlang_binary_part_3_result/3,
+    erlang_binary_part_2_guard/3,
+    erlang_binary_part_3_guard/4,
+    binary_part_2_result/2,
+    binary_part_3_result/3,
+    binary_part_unaligned_thresholds/1,
     is_binary_result/1,
     is_binary_zero_sub_binary/1,
     is_binary_unaligned_sub_binary/1,
@@ -399,6 +406,66 @@ bit_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:bit_size(Tail).
 %% materializing the expression form's badarg terminal.
 bit_size_guard(Value) when bit_size(Value) =:= 9 -> nine_bits;
 bit_size_guard(_) -> not_bitstring.
+
+%% Keep all four public binary-part MFAs distinct. erlang:binary_part/{2,3}
+%% lower as fixed GcBif instructions and are guard-safe, while binary:part/{2,3}
+%% remain CallExt instructions. The normalized exception retains the exact
+%% original argument list and OTP error-info module for each public route.
+erlang_binary_part_2_result(Subject, PosLen) ->
+    try erlang:binary_part(Subject, PosLen) of
+        Part -> {ok, Part}
+    catch
+        error:Reason:Stack -> binary_part_error(Reason, Stack)
+    end.
+
+erlang_binary_part_3_result(Subject, Start, Length) ->
+    try erlang:binary_part(Subject, Start, Length) of
+        Part -> {ok, Part}
+    catch
+        error:Reason:Stack -> binary_part_error(Reason, Stack)
+    end.
+
+binary_part_2_result(Subject, PosLen) ->
+    try binary:part(Subject, PosLen) of
+        Part -> {ok, Part}
+    catch
+        error:Reason:Stack -> binary_part_error(Reason, Stack)
+    end.
+
+binary_part_3_result(Subject, Start, Length) ->
+    try binary:part(Subject, Start, Length) of
+        Part -> {ok, Part}
+    catch
+        error:Reason:Stack -> binary_part_error(Reason, Stack)
+    end.
+
+binary_part_error(Reason, [
+    {Module, Function, Arguments, [{error_info, #{module := ErrorModule}}]} | _
+]) ->
+    {error, Reason, {Module, Function, Arguments, ErrorModule}}.
+
+%% The guarded routes must branch through their nonzero GcBif fail labels and
+%% never materialize the expression form's badarg exception.
+erlang_binary_part_2_guard(Subject, PosLen, Expected)
+  when erlang:binary_part(Subject, PosLen) =:= Expected -> selected;
+erlang_binary_part_2_guard(_, _, _) -> not_part.
+
+erlang_binary_part_3_guard(Subject, Start, Length, Expected)
+  when erlang:binary_part(Subject, Start, Length) =:= Expected -> selected;
+erlang_binary_part_3_guard(_, _, _, _) -> not_part.
+
+%% The source window begins five bits into a larger root. All four results are
+%% whole-byte values, but the 64-byte rows copy and the 65-byte rows retain the
+%% original root under OTP's 512-bit ownership boundary. The selected term
+%% evidence proves that hidden ownership contract without adding a public
+%% referenced_byte_size shim to this runtime composition test.
+binary_part_unaligned_thresholds(<<_:5, Tail/binary>>) ->
+    {
+        erlang:binary_part(Tail, 0, 64),
+        erlang:binary_part(Tail, {1, 64}),
+        binary:part(Tail, 0, 65),
+        binary:part(Tail, {1, 65})
+    }.
 
 %% Keep argparse's value-producing is_binary/1 route as a real fixed Bif1.
 %% A binary is any bitstring whose exact length is divisible by eight; the

@@ -532,11 +532,19 @@ for the next unrelated flip, and purge does not flip or erase entries.
 ### Bitstring extraction ownership
 
 `erlang:binary_part/{2,3}` and its `binary:part/{2,3}` wrapper accept only
-whole-byte binaries and return a checked window through
-`Term::binary_subrange`. Results through 64 bytes own independent storage;
-larger results retain the source allocation. This matches OTP's
-`erts_build_sub_bitstring` boundary and is observable through
-`binary:referenced_byte_size/1`. Bounds, negative-length handling, and
+whole-byte binaries. The default providers return a checked window through
+`Term::binary_subrange`. The selected providers validate scalar ranges through
+borrowed term views, then pass one opaque call-branded range recipe to the
+destination builder. A live match context is addressed relative to its
+remaining window without exposing its cursor or backing owner. Results through
+64 bytes own independent storage; larger results retain the source allocation.
+This matches OTP's `erts_build_sub_bitstring` boundary and is observable
+through `binary:referenced_byte_size/1`.
+
+All four selected providers share the same range and ownership contract while
+preserving their public MFAs. `erlang:binary_part/{2,3}` errors carry
+`erl_erts_errors` metadata, and `binary:part/{2,3}` errors carry
+`erl_stdlib_errors` metadata. Bounds, negative-length handling, and
 partial-byte input rejection remain the ordinary OTP `badarg` contract.
 
 `erlang:split_binary/2` follows OTP's broader C BIF contract: its subject may

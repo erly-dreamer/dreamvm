@@ -159,10 +159,12 @@ original root and retained-byte charge. Prepared roots enter the same form,
 and a later unaligned repack copies the original root header rather than
 retaining an intermediate canonical buffer. Binary windows therefore remain
 byte-aligned, while collection relocation and final drop follow the existing
-lease record. This lower interpreter consumer does not by itself activate a
-selected public `binary_part/3` provider.
+lease record. The selected `erlang:binary_part/{2,3}` and
+`binary:part/{2,3}` providers consume this lower range through a call-branded
+opaque recipe and the ordinary destination build. They receive neither the
+source owner nor raw range coordinates.
 
-`binary:part` uses the checked byte subrange API.
+The default `binary:part` providers use the checked byte subrange API.
 `erlang:split_binary/2` uses the checked bit subrange API so its two results
 apply the threshold independently, and `binary:referenced_byte_size/1` exposes
 the result for both binary and partial-byte values. Pinned-OTP differentials

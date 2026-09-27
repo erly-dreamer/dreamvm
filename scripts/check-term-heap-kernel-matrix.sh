@@ -233,6 +233,34 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_binary_part_four_mfa_oracle \
+    selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_binary_part_four_mfa_inventory \
+    selected_binary_part_four_mfas_are_public_stateless_cost_one_providers \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+cargo test -p dreamvm-bif-erlang --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_binary_part_source_guard
+require_and_run_exact_test \
+    selected_binary_part_range_brand_boundary \
+    selected::tests::prepared_binary_part_range_is_bound_to_its_native_call \
+    cargo test -p dreamvm-bif-traits --no-default-features \
+    --features term-heap-kernel-migration \
+    --lib
+# The lexical provider's return-built recipe composes with the lower B5 proof:
+# copy through 512 bits, retain one canonical root above it, flatten nested
+# repacks, relocate/collect, retire the last edge, and roll allocation failure
+# back without publication.
+cargo test -p dreamvm-term --no-default-features \
+    --features term-heap-kernel-migration \
+    execution_word::region_set::storage::binary_match_range_evidence
+require_and_run_exact_test \
     selected_hd_oracle \
     selected_hd_matches_pinned_otp_for_proper_improper_badarg_and_guards \
     cargo test -p dreamvm-sched --no-default-features \

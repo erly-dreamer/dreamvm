@@ -1534,15 +1534,51 @@ impl YieldingBifContinuation for LongestCommonContinuation {
 // ---------------------------------------------------------------------------
 
 /// `binary:part(Subject, PosLen) -> binary()`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_binary_part_2`, delegating to `erts_binary_part`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 2, cost = 1)]
 pub fn bif_binary_part_mod_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
     crate::stdlib::bif_binary_part_2_inner(subject, pos_len)
 }
 
 /// `binary:part(Subject, Start, Length) -> binary()`.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
+/// `binary_binary_part_3`, delegating to `erts_binary_part`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 3, cost = 1)]
 pub fn bif_binary_part_mod_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
     crate::stdlib::bif_binary_part_3_inner(subject, start, length)
+}
+
+/// Selected lexical `binary:part/2` implementation.
+///
+/// This wrapper preserves the `binary` MFA for EEP-54 metadata while sharing
+/// the exact tuple gate and `erts_binary_part` validation path with
+/// `erlang:binary_part/2`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 2, cost = 1)]
+pub fn bif_binary_part_mod_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    crate::stdlib::selected_binary_part_2_body(call, args)
+}
+
+/// Selected lexical `binary:part/3` implementation.
+///
+/// This wrapper preserves the `binary` MFA for EEP-54 metadata while sharing
+/// the exact `erts_binary_part` validation and opaque range build with
+/// `erlang:binary_part/3`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "part", arity = 3, cost = 1)]
+pub fn bif_binary_part_mod_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    crate::stdlib::selected_binary_part_3_body(call, args)
 }
 
 // ---------------------------------------------------------------------------

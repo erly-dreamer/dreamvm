@@ -24,7 +24,8 @@ use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
-    NativeCallInstallRejection, NativePinned, TermRefListItem, TermRefListVisit,
+    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermRefListItem,
+    TermRefListVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -9706,8 +9707,10 @@ pub fn bif_os_set_signal_2(signal: Term, handler: Term) -> Result<Term, Exceptio
 /// `erts_build_sub_bitstring` ownership boundary. The distinction is observable
 /// through `binary:referenced_byte_size/1`.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `binary_part/3` (NIF stub);
-/// `erts/emulator/beam/erl_bif_binary.c::binary_part_3`.
+/// OTP source: `erts/preloaded/src/erlang.erl` `binary_part/3` (NIF stub),
+/// `erts/emulator/beam/erl_bif_guard.c::binary_part_3`, and
+/// `erts/emulator/beam/erl_bif_binary.c::erts_binary_part`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
 pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Term, Exception> {
     let byte_len = subject
@@ -9750,6 +9753,7 @@ pub fn bif_binary_part_3(subject: Term, start: Term, length: Term) -> Result<Ter
 
 /// `erlang:binary_part(Subject, {Start, Length})` -- the `{Start, Length}`
 /// tuple form. Delegates to the 3-arg path.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
 pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception> {
     let (start, length) = match pos_len.view() {
@@ -9757,6 +9761,273 @@ pub fn bif_binary_part_2(subject: Term, pos_len: Term) -> Result<Term, Exception
         _ => return Err(Exception::badarg_no_interner()),
     };
     bif_binary_part_3_inner(subject, start, length)
+}
+
+/// Selected lexical `erlang:binary_part/3` implementation.
+///
+/// Scalar validation follows `erts_binary_part`: classify the bitstring
+/// subject, convert the unsigned start and signed length, normalize a negative
+/// length, reject arithmetic overflow, reject a partial-byte subject, and
+/// finally check the byte range. Only then does the call prepare the opaque
+/// source recipe consumed by the destination build.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 3, cost = 1)]
+pub fn bif_binary_part_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_binary_part_3_body(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_binary_part_3_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let subject_bit_len = match selected_binary_part_access(
+        args.with_term_ref(0, |subject| subject.bitstring_bit_len()),
+    ) {
+        Ok(Some(bit_len)) => bit_len,
+        Ok(None) => return selected_binary_part_exception(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let start = match selected_binary_part_access(
+        args.with_term_ref(1, |start| start.integer_sign_magnitude()),
+    ) {
+        Ok(start) => start,
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let Some(start) = selected_binary_part_start(start) else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    let length = match selected_binary_part_access(
+        args.with_term_ref(2, |length| length.integer_sign_magnitude()),
+    ) {
+        Ok(length) => length,
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let Some((byte_start, byte_len)) = selected_binary_part_range(subject_bit_len, start, length)
+    else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    selected_binary_part_return(call, args, byte_start, byte_len)
+}
+
+/// Selected lexical `erlang:binary_part/2` implementation.
+///
+/// OTP validates the two-tuple wrapper before entering the common subject and
+/// scalar path. Tuple elements remain lexical loans and only their scalar
+/// integer classifications leave the callbacks.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_part", arity = 2, cost = 1)]
+pub fn bif_binary_part_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_binary_part_2_body(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_binary_part_2_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let tuple_arity =
+        match selected_binary_part_access(args.with_term_ref(1, |pos_len| pos_len.tuple_arity())) {
+            Ok(tuple_arity) => tuple_arity,
+            Err(exception) => return selected_binary_part_exception(call, exception),
+        };
+    if tuple_arity != Some(2) {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    }
+
+    let subject_bit_len = match selected_binary_part_access(
+        args.with_term_ref(0, |subject| subject.bitstring_bit_len()),
+    ) {
+        Ok(Some(bit_len)) => bit_len,
+        Ok(None) => return selected_binary_part_exception(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let start = match selected_binary_part_tuple_integer(args, 0) {
+        Ok(start) => start,
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let Some(start) = selected_binary_part_start(start) else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    let length = match selected_binary_part_tuple_integer(args, 1) {
+        Ok(length) => length,
+        Err(exception) => return selected_binary_part_exception(call, exception),
+    };
+    let Some((byte_start, byte_len)) = selected_binary_part_range(subject_bit_len, start, length)
+    else {
+        return selected_binary_part_exception(call, ExceptionSpec::Badarg);
+    };
+    selected_binary_part_return(call, args, byte_start, byte_len)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_access<T>(
+    result: Result<Result<T, RegionSetTermProjectionRejection>, BifArgAccessRejection>,
+) -> Result<T, ExceptionSpec> {
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(failure)) => Err(selected_binary_part_projection_failure(failure)),
+        Err(BifArgAccessRejection::Projection(failure)) => {
+            Err(selected_binary_part_projection_failure(failure))
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_tuple_integer(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<TermIntegerSignMagnitude, ExceptionSpec> {
+    match args.with_term_ref(1, |pos_len| {
+        pos_len.with_tuple_element(index, |value| value.integer_sign_magnitude())
+    }) {
+        Ok(Ok(Some(Ok(value)))) => Ok(value),
+        Ok(Ok(Some(Err(failure)))) | Ok(Err(failure)) => {
+            Err(selected_binary_part_projection_failure(failure))
+        }
+        Ok(Ok(None)) => Err(ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(failure)) => {
+            Err(selected_binary_part_projection_failure(failure))
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_projection_failure(
+    failure: RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match failure {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        RegionSetTermProjectionRejection::OwnerStorageMalformed
+        | RegionSetTermProjectionRejection::TraversalControlMismatch
+        | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. } => {
+            ExceptionSpec::RustPanic
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_range(
+    subject_bit_len: u64,
+    mut byte_start: u64,
+    length: TermIntegerSignMagnitude,
+) -> Option<(u64, u64)> {
+    let (byte_len, negative) = match length {
+        TermIntegerSignMagnitude::Nonnegative(value) if value <= i64::MAX as u64 => (value, false),
+        TermIntegerSignMagnitude::Negative(value) if value <= i64::MAX as u64 => (value, true),
+        TermIntegerSignMagnitude::Nonnegative(_)
+        | TermIntegerSignMagnitude::Negative(_)
+        | TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow
+        | TermIntegerSignMagnitude::Float
+        | TermIntegerSignMagnitude::NotInteger => return None,
+    };
+    if negative {
+        if byte_len > byte_start {
+            return None;
+        }
+        byte_start -= byte_len;
+    }
+    let byte_end = byte_start.checked_add(byte_len)?;
+    if !subject_bit_len.is_multiple_of(8) {
+        return None;
+    }
+    if byte_end > subject_bit_len / 8 {
+        return None;
+    }
+    Some((byte_start, byte_len))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_start(start: TermIntegerSignMagnitude) -> Option<u64> {
+    match start {
+        TermIntegerSignMagnitude::Nonnegative(value) => Some(value),
+        TermIntegerSignMagnitude::Negative(_)
+        | TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow
+        | TermIntegerSignMagnitude::Float
+        | TermIntegerSignMagnitude::NotInteger => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_return<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    byte_start: u64,
+    byte_len: u64,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |subject| {
+        match subject.prepare_binary_part_range(byte_start, byte_len) {
+            Ok(Some(range)) => match call.return_built(args, &[], move |builder| {
+                let binary = builder.binary_part_range(range)?;
+                builder.select(binary)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => selected_binary_part_install_failure(call, failure),
+            },
+            Ok(None) => selected_binary_part_exception(call, ExceptionSpec::Badarg),
+            Err(failure) => selected_binary_part_exception(
+                call,
+                selected_binary_part_projection_failure(failure),
+            ),
+        }
+    });
+    match terminal {
+        Ok(outcome) => outcome,
+        Err(BifArgAccessRejection::Projection(failure)) => {
+            selected_binary_part_exception(call, selected_binary_part_projection_failure(failure))
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_binary_part_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_binary_part_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_part_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected binary_part terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

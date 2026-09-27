@@ -117,6 +117,19 @@ fn fixture_bif_table() -> BifTable {
             .is_some(),
         "selected bit_size proof must use the production provider, not the fixture fallback",
     );
+    for (module, function, arity) in [
+        ("erlang", "binary_part", 2),
+        ("erlang", "binary_part", 3),
+        ("binary", "part", 2),
+        ("binary", "part", 3),
+    ] {
+        assert!(
+            table
+                .resolve_bif(&Atom::known(module), &Atom::known(function), arity)
+                .is_some(),
+            "selected {module}:{function}/{arity} proof must use the production provider, not the fixture fallback",
+        );
+    }
     assert!(
         table
             .resolve_bif(
@@ -878,6 +891,264 @@ fn expected_bit_size_rows() -> EtfTerm {
         expected_bit_size_badarg(compound_non_integer()),
         etf_atom("nine_bits"),
         etf_atom("not_bitstring"),
+    ])
+}
+
+fn binary_part_subject() -> EtfTerm {
+    EtfTerm::Binary(vec![0, 1, 2, 3, 4, 5])
+}
+
+fn binary_part_compound_nonbinary() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("not_a_binary"),
+        EtfTerm::Tuple(vec![etf_atom("nested"), etf_integer(42)]),
+    ])
+}
+
+fn expected_binary_part_badarg(
+    module: &str,
+    arguments: Vec<EtfTerm>,
+    error_module: &str,
+) -> EtfTerm {
+    let function = if module == "erlang" {
+        "binary_part"
+    } else {
+        "part"
+    };
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom(module),
+            etf_atom(function),
+            etf_list(arguments),
+            etf_atom(error_module),
+        ]),
+    ])
+}
+
+fn expected_binary_part_rows() -> EtfTerm {
+    let subject = binary_part_subject();
+    let compound = binary_part_compound_nonbinary();
+    let p59 = etf_power_of_two(59, false);
+    let p80 = etf_power_of_two(80, false);
+    let u64_max = etf_power_of_two_minus_one(64);
+    let n80 = etf_power_of_two(80, true);
+    let i64_min = etf_power_of_two(63, true);
+    let partial = is_binary_partial(3);
+    let erlang_badarg =
+        |arguments| expected_binary_part_badarg("erlang", arguments, "erl_erts_errors");
+    let binary_badarg =
+        |arguments| expected_binary_part_badarg("binary", arguments, "erl_stdlib_errors");
+    etf_list(vec![
+        etf_ok(EtfTerm::Binary(vec![1, 2, 3])),
+        etf_ok(EtfTerm::Binary(vec![])),
+        etf_ok(EtfTerm::Binary(vec![2, 3])),
+        etf_ok(EtfTerm::Binary(vec![1, 2, 3])),
+        etf_ok(EtfTerm::Binary(vec![2, 3])),
+        etf_ok(EtfTerm::Binary(vec![1, 2, 3])),
+        etf_ok(EtfTerm::Binary(vec![])),
+        etf_ok(EtfTerm::Binary(vec![2, 3])),
+        erlang_badarg(vec![compound.clone(), etf_integer(0), etf_integer(1)]),
+        erlang_badarg(vec![subject.clone(), etf_integer(-1), etf_integer(1)]),
+        erlang_badarg(vec![subject.clone(), p80.clone(), etf_integer(0)]),
+        erlang_badarg(vec![subject.clone(), u64_max.clone(), etf_integer(1)]),
+        erlang_badarg(vec![subject.clone(), etf_integer(0), n80]),
+        erlang_badarg(vec![subject.clone(), etf_integer(0), i64_min.clone()]),
+        erlang_badarg(vec![partial, etf_integer(0), etf_integer(0)]),
+        erlang_badarg(vec![subject.clone(), etf_atom("not_a_range")]),
+        erlang_badarg(vec![
+            subject.clone(),
+            EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+        ]),
+        erlang_badarg(vec![
+            subject.clone(),
+            EtfTerm::Tuple(vec![p59.clone(), etf_integer(0)]),
+        ]),
+        binary_badarg(vec![compound, etf_integer(0), etf_integer(1)]),
+        binary_badarg(vec![subject.clone(), p80, etf_integer(0)]),
+        binary_badarg(vec![subject.clone(), u64_max, etf_integer(1)]),
+        binary_badarg(vec![subject.clone(), etf_integer(0), i64_min]),
+        binary_badarg(vec![subject.clone(), etf_atom("not_a_range")]),
+        binary_badarg(vec![
+            subject.clone(),
+            EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+        ]),
+        binary_badarg(vec![subject, EtfTerm::Tuple(vec![p59, etf_integer(0)])]),
+        etf_atom("selected"),
+        etf_atom("not_part"),
+        etf_atom("selected"),
+        etf_atom("not_part"),
+    ])
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn binary_part_case_inputs() -> Vec<(&'static str, Vec<EtfTerm>)> {
+    let subject = binary_part_subject();
+    let compound = binary_part_compound_nonbinary();
+    let p59 = etf_power_of_two(59, false);
+    let p80 = etf_power_of_two(80, false);
+    let u64_max = etf_power_of_two_minus_one(64);
+    let n80 = etf_power_of_two(80, true);
+    let i64_min = etf_power_of_two(63, true);
+    vec![
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(1), etf_integer(3)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(6), etf_integer(0)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(4), etf_integer(-2)],
+        ),
+        (
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(3)]),
+            ],
+        ),
+        (
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+            ],
+        ),
+        (
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(1), etf_integer(3)],
+        ),
+        (
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(6), etf_integer(0)],
+        ),
+        (
+            "binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+            ],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![compound.clone(), etf_integer(0), etf_integer(1)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(-1), etf_integer(1)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), p80.clone(), etf_integer(0)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), u64_max.clone(), etf_integer(1)],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), n80],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), i64_min.clone()],
+        ),
+        (
+            "erlang_binary_part_3_result",
+            vec![is_binary_partial(3), etf_integer(0), etf_integer(0)],
+        ),
+        (
+            "erlang_binary_part_2_result",
+            vec![subject.clone(), etf_atom("not_a_range")],
+        ),
+        (
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+            ],
+        ),
+        (
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![p59.clone(), etf_integer(0)]),
+            ],
+        ),
+        (
+            "binary_part_3_result",
+            vec![compound, etf_integer(0), etf_integer(1)],
+        ),
+        (
+            "binary_part_3_result",
+            vec![subject.clone(), p80, etf_integer(0)],
+        ),
+        (
+            "binary_part_3_result",
+            vec![subject.clone(), u64_max, etf_integer(1)],
+        ),
+        (
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), i64_min],
+        ),
+        (
+            "binary_part_2_result",
+            vec![subject.clone(), etf_atom("not_a_range")],
+        ),
+        (
+            "binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+            ],
+        ),
+        (
+            "binary_part_2_result",
+            vec![subject.clone(), EtfTerm::Tuple(vec![p59, etf_integer(0)])],
+        ),
+        (
+            "erlang_binary_part_3_guard",
+            vec![
+                subject.clone(),
+                etf_integer(1),
+                etf_integer(2),
+                EtfTerm::Binary(vec![1, 2]),
+            ],
+        ),
+        (
+            "erlang_binary_part_3_guard",
+            vec![
+                subject.clone(),
+                etf_power_of_two(80, false),
+                etf_integer(0),
+                EtfTerm::Binary(vec![]),
+            ],
+        ),
+        (
+            "erlang_binary_part_2_guard",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+                EtfTerm::Binary(vec![2, 3]),
+            ],
+        ),
+        (
+            "erlang_binary_part_2_guard",
+            vec![subject, etf_atom("not_a_range"), EtfTerm::Binary(vec![])],
+        ),
+    ]
+}
+
+fn expected_binary_part_unaligned_thresholds() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::Binary(vec![u8::MAX; 64]),
+        EtfTerm::Binary(vec![u8::MAX; 64]),
+        EtfTerm::Binary(vec![u8::MAX; 65]),
+        EtfTerm::Binary(vec![u8::MAX; 65]),
     ])
 }
 
@@ -3128,6 +3399,103 @@ fn run_bit_size_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_binary_part_pinned_otp() -> Option<(EtfTerm, EtfTerm, EtfTerm)> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let bitstring_fixture = dreamvm_test_fixtures::fixture_path(BITSTRING_BADARG_FIXTURE);
+    let bitstring_fixture_stem = bitstring_fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         {{module,bitstring_badarg}} = code:load_abs(\"{}\"), \
+         {{beam_file,map_ops_test,_,_,_,Functions}} = \
+             beam_disasm:file(\"{}.beam\"), \
+         [Erlang2] = [Is || {{function,erlang_binary_part_2_result,2,_,Is}} \
+                            <- Functions], \
+         [ok] = [ok || {{gc_bif,binary_part,{{f,0}},_,Args,_}} <- Erlang2, \
+                       length(Args) =:= 2], \
+         [Erlang3] = [Is || {{function,erlang_binary_part_3_result,3,_,Is}} \
+                            <- Functions], \
+         [ok] = [ok || {{gc_bif,binary_part,{{f,0}},_,Args,_}} <- Erlang3, \
+                       length(Args) =:= 3], \
+         [Guard2] = [Is || {{function,erlang_binary_part_2_guard,3,_,Is}} \
+                           <- Functions], \
+         [ok] = [ok || {{gc_bif,binary_part,{{f,Fail}},_,Args,_}} <- Guard2, \
+                       Fail =/= 0, length(Args) =:= 2], \
+         [Guard3] = [Is || {{function,erlang_binary_part_3_guard,4,_,Is}} \
+                           <- Functions], \
+         [ok] = [ok || {{gc_bif,binary_part,{{f,Fail}},_,Args,_}} <- Guard3, \
+                       Fail =/= 0, length(Args) =:= 3], \
+         [Binary2] = [Is || {{function,binary_part_2_result,2,_,Is}} <- Functions], \
+         [ok] = [ok || {{call_ext,2,{{extfunc,binary,part,2}}}} <- Binary2], \
+         [Binary3] = [Is || {{function,binary_part_3_result,3,_,Is}} <- Functions], \
+         [ok] = [ok || {{call_ext,3,{{extfunc,binary,part,3}}}} <- Binary3], \
+         Subject = <<0,1,2,3,4,5>>, P59 = 1 bsl 59, P80 = 1 bsl 80, \
+         U64Max = (1 bsl 64) - 1, \
+         N80 = -P80, I64Min = -(1 bsl 63), \
+         Compound = {{not_a_binary,{{nested,42}}}}, Partial = <<7:3>>, \
+         Rows = [map_ops_test:erlang_binary_part_3_result(Subject,1,3), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,6,0), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,4,-2), \
+                 map_ops_test:erlang_binary_part_2_result(Subject,{{1,3}}), \
+                 map_ops_test:erlang_binary_part_2_result(Subject,{{4,-2}}), \
+                 map_ops_test:binary_part_3_result(Subject,1,3), \
+                 map_ops_test:binary_part_3_result(Subject,6,0), \
+                 map_ops_test:binary_part_2_result(Subject,{{4,-2}}), \
+                 map_ops_test:erlang_binary_part_3_result(Compound,0,1), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,-1,1), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,P80,0), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,U64Max,1), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,0,N80), \
+                 map_ops_test:erlang_binary_part_3_result(Subject,0,I64Min), \
+                 map_ops_test:erlang_binary_part_3_result(Partial,0,0), \
+                 map_ops_test:erlang_binary_part_2_result(Subject,not_a_range), \
+                 map_ops_test:erlang_binary_part_2_result(Subject,{{1,2,3}}), \
+                 map_ops_test:erlang_binary_part_2_result(Subject,{{P59,0}}), \
+                 map_ops_test:binary_part_3_result(Compound,0,1), \
+                 map_ops_test:binary_part_3_result(Subject,P80,0), \
+                 map_ops_test:binary_part_3_result(Subject,U64Max,1), \
+                 map_ops_test:binary_part_3_result(Subject,0,I64Min), \
+                 map_ops_test:binary_part_2_result(Subject,not_a_range), \
+                 map_ops_test:binary_part_2_result(Subject,{{1,2,3}}), \
+                 map_ops_test:binary_part_2_result(Subject,{{P59,0}}), \
+                 map_ops_test:erlang_binary_part_3_guard(Subject,1,2,<<1,2>>), \
+                 map_ops_test:erlang_binary_part_3_guard(Subject,P80,0,<<>>), \
+                 map_ops_test:erlang_binary_part_2_guard(Subject,{{4,-2}},<<2,3>>), \
+                 map_ops_test:erlang_binary_part_2_guard(Subject,not_a_range,<<>>)], \
+         Unaligned = <<31:5,(binary:copy(<<255>>,66))/binary>>, \
+         Thresholds = map_ops_test:binary_part_unaligned_thresholds(Unaligned), \
+         Live = bitstring_badarg:binary_part_live_match_context(<<8191:13>>), \
+         ok = file:write_file(\"/dev/stdout\", \
+                              term_to_binary({{Rows,Thresholds,Live}})), halt().",
+        fixture_stem.display(),
+        bitstring_fixture_stem.display(),
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP four-MFA binary_part oracle");
+    assert!(
+        output.status.success(),
+        "OTP four-MFA binary_part oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let oracle = erly_etf::decode_with_prefix(&output.stdout)
+        .expect("OTP four-MFA binary_part oracle emits one ETF tuple");
+    let EtfTerm::Tuple(fields) = &oracle else {
+        panic!("OTP four-MFA binary_part oracle must return a tuple")
+    };
+    assert_eq!(fields.len(), 3);
+    Some((fields[0].clone(), fields[1].clone(), fields[2].clone()))
+}
+
 fn run_is_binary_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -5007,6 +5375,59 @@ fn default_binary_part_live_match_context_matches_pinned_otp() {
     let actual = dreamvm_etf::dream_to_etf(&actual)
         .expect("default live match-context binary_part result is ETF-portable");
     assert_eq!(actual, pinned);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("binary_part argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, fixture: &str, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, fixture, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default binary_part result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    harness
+        .load_fixture(BITSTRING_BADARG_FIXTURE)
+        .expect("bitstring_badarg fixture must load");
+    let actual = etf_list(
+        binary_part_case_inputs()
+            .into_iter()
+            .map(|(function, args)| run(&mut harness, FIXTURE, function, &args))
+            .collect(),
+    );
+    let expected = expected_binary_part_rows();
+    assert_eq!(actual, expected);
+
+    let thresholds = run(
+        &mut harness,
+        FIXTURE,
+        "binary_part_unaligned_thresholds",
+        &[is_binary_partial(533)],
+    );
+    assert_eq!(thresholds, expected_binary_part_unaligned_thresholds());
+    let live = run(
+        &mut harness,
+        BITSTRING_BADARG_FIXTURE,
+        "binary_part_live_match_context",
+        &[is_binary_partial(13)],
+    );
+    assert_eq!(live, EtfTerm::Binary(vec![u8::MAX]));
+
+    let Some((pinned_rows, pinned_thresholds, pinned_live)) = run_binary_part_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; four-MFA binary_part oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned_rows, expected);
+    assert_eq!(pinned_thresholds, thresholds);
+    assert_eq!(pinned_live, live);
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -7431,6 +7852,18 @@ impl Scenario {
         let bit_size = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("bit_size"), 1)
             .expect("selected bit_size/1 provider");
+        let erlang_binary_part_2 = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("binary_part"), 2)
+            .expect("selected erlang:binary_part/2 provider");
+        let erlang_binary_part_3 = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("binary_part"), 3)
+            .expect("selected erlang:binary_part/3 provider");
+        let binary_part_2 = bif_table
+            .resolve_bif(&Atom::known("binary"), &Atom::known("part"), 2)
+            .expect("selected binary:part/2 provider");
+        let binary_part_3 = bif_table
+            .resolve_bif(&Atom::known("binary"), &Atom::known("part"), 3)
+            .expect("selected binary:part/3 provider");
         let is_binary = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_binary"), 1)
             .expect("selected is_binary/1 provider");
@@ -7663,6 +8096,69 @@ impl Scenario {
                                 if *bif == bit_size && *fail == dreamvm_ir::Label::NO_FAIL
                         )),
                     "{function}/1 must call bit_size/1 directly on its advanced match context",
+                );
+            }
+            assert!(
+                function_body(&module, "erlang_binary_part_2_result", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == erlang_binary_part_2
+                                && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "erlang:binary_part/2 must retain its fixed GcBif2 exception route",
+            );
+            assert!(
+                function_body(&module, "erlang_binary_part_3_result", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif3 { bif, fail, .. }
+                            if *bif == erlang_binary_part_3
+                                && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "erlang:binary_part/3 must retain its fixed GcBif3 exception route",
+            );
+            assert!(
+                function_body(&module, "erlang_binary_part_2_guard", 3)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif2 { bif, fail, .. }
+                            if *bif == erlang_binary_part_2
+                                && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "erlang:binary_part/2 guards must retain their GcBif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "erlang_binary_part_3_guard", 4)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif3 { bif, fail, .. }
+                            if *bif == erlang_binary_part_3
+                                && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "erlang:binary_part/3 guards must retain their GcBif3 fail-label route",
+            );
+            for (function, arity, expected_bif) in [
+                ("binary_part_2_result", 2, binary_part_2),
+                ("binary_part_3_result", 3, binary_part_3),
+            ] {
+                assert!(
+                    function_body(&module, function, arity)
+                        .iter()
+                        .any(|instruction| matches!(
+                            instruction,
+                            Instruction::CallExt { arity: call_arity, dest }
+                                if *call_arity == arity
+                                    && dest.arity == arity
+                                    && dest.bif_ref() == Some(expected_bif)
+                                    && module.atom(dest.module).is_some_and(|atom| atom.as_str() == "binary")
+                                    && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "part")
+                        )),
+                    "{function}/{arity} must retain binary:part/{arity}'s real CallExt route",
                 );
             }
             assert!(
@@ -8501,6 +8997,192 @@ fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard
         return;
     };
     assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_binary_part_four_mfas_match_pinned_otp_for_ranges_errors_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let subject = binary_part_subject();
+    let compound = binary_part_compound_nonbinary();
+    let p59 = etf_power_of_two(59, false);
+    let p80 = etf_power_of_two(80, false);
+    let u64_max = etf_power_of_two_minus_one(64);
+    let n80 = etf_power_of_two(80, true);
+    let i64_min = etf_power_of_two(63, true);
+    let actual = etf_list(vec![
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(1), etf_integer(3)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(6), etf_integer(0)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(4), etf_integer(-2)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(3)]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+            ],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(1), etf_integer(3)],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(6), etf_integer(0)],
+        ),
+        scenario.run_etf(
+            "binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![compound.clone(), etf_integer(0), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(-1), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), p80.clone(), etf_integer(0)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), u64_max.clone(), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), n80],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), i64_min.clone()],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_result",
+            vec![is_binary_partial(3), etf_integer(0), etf_integer(0)],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_result",
+            vec![subject.clone(), etf_atom("not_a_range")],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![p59.clone(), etf_integer(0)]),
+            ],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![compound, etf_integer(0), etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![subject.clone(), p80, etf_integer(0)],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![subject.clone(), u64_max, etf_integer(1)],
+        ),
+        scenario.run_etf(
+            "binary_part_3_result",
+            vec![subject.clone(), etf_integer(0), i64_min],
+        ),
+        scenario.run_etf(
+            "binary_part_2_result",
+            vec![subject.clone(), etf_atom("not_a_range")],
+        ),
+        scenario.run_etf(
+            "binary_part_2_result",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(1), etf_integer(2), etf_integer(3)]),
+            ],
+        ),
+        scenario.run_etf(
+            "binary_part_2_result",
+            vec![subject.clone(), EtfTerm::Tuple(vec![p59, etf_integer(0)])],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_guard",
+            vec![
+                subject.clone(),
+                etf_integer(1),
+                etf_integer(2),
+                EtfTerm::Binary(vec![1, 2]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_3_guard",
+            vec![
+                subject.clone(),
+                etf_power_of_two(80, false),
+                etf_integer(0),
+                EtfTerm::Binary(vec![]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_guard",
+            vec![
+                subject.clone(),
+                EtfTerm::Tuple(vec![etf_integer(4), etf_integer(-2)]),
+                EtfTerm::Binary(vec![2, 3]),
+            ],
+        ),
+        scenario.run_etf(
+            "erlang_binary_part_2_guard",
+            vec![subject, etf_atom("not_a_range"), EtfTerm::Binary(vec![])],
+        ),
+    ]);
+    let expected = expected_binary_part_rows();
+    assert_eq!(actual, expected);
+
+    let thresholds = scenario.run_etf(
+        "binary_part_unaligned_thresholds",
+        vec![is_binary_partial(533)],
+    );
+    assert_eq!(thresholds, expected_binary_part_unaligned_thresholds());
+
+    let mut live_scenario = Scenario::new(BITSTRING_BADARG_FIXTURE);
+    let live = live_scenario.run_etf(
+        "binary_part_live_match_context",
+        vec![is_binary_partial(13)],
+    );
+    assert_eq!(live, EtfTerm::Binary(vec![u8::MAX]));
+
+    let Some((pinned_rows, pinned_thresholds, pinned_live)) = run_binary_part_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; four-MFA binary_part oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned_rows, expected);
+    assert_eq!(pinned_thresholds, thresholds);
+    assert_eq!(pinned_live, live);
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

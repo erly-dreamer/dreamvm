@@ -9,11 +9,11 @@ use dreamvm_error::{
 };
 use dreamvm_term::{
     BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
-    PreparedTermBuildPlan, Ref, RegionSetIntegerSignMagnitude, RegionSetListItem,
-    RegionSetListVisit, RegionSetNumber, RegionSetPinnedTerm, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetTermRefRejection,
-    RegionSetTermWalkControl, RegionSetTermWalkEdge, RegionSetTermWalkEvent,
-    RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
+    PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
+    Ref, RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit, RegionSetNumber,
+    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResourceRef, TermBuildRootCohort, TermBuilder,
 };
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
@@ -141,6 +141,23 @@ impl<'call> TermScope<'call> {
 pub struct TermRef<'view> {
     brand: &'view NativeCallBrand,
     joined: &'view RegionSetTermRef<'view>,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// Move-only prepared range for one `binary_part` return build.
+///
+/// The lower source authority and source-relative coordinates remain private.
+/// The call brand prevents another native call from consuming the recipe,
+/// while the invariant and thread-bound markers keep it inside the lexical
+/// selected-call boundary.
+#[doc(hidden)]
+#[must_use = "a prepared binary-part range must be built or retired"]
+pub struct NativeBinaryPartRange<'view> {
+    brand: &'view NativeCallBrand,
+    source: PreparedResidentBinaryMatchSource,
+    bit_start: u64,
+    bit_len: u64,
+    _invariant: PhantomData<fn(&'view mut ()) -> &'view mut ()>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
@@ -336,7 +353,7 @@ pub enum TermRefWalkVisit {
     },
 }
 
-impl TermRef<'_> {
+impl<'view> TermRef<'view> {
     /// Project the BEAM-visible family without exposing resident storage.
     pub fn class(self) -> Result<dreamvm_term::LexicalTermClass, RegionSetTermProjectionRejection> {
         self.joined.class()
@@ -625,6 +642,67 @@ impl TermRef<'_> {
     /// Returns a projection rejection for malformed resident storage.
     pub fn bitstring_bit_len(self) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
         self.joined.bitstring_bit_len()
+    }
+
+    /// Prepare one checked whole-byte binary range for a destination build.
+    ///
+    /// The byte extent is validated before the lower match source is
+    /// prepared. A live match context addresses its remaining window, so the
+    /// recipe adds the current cursor without exposing it to the provider.
+    /// Partial bitstrings, non-bitstrings, and invalid ranges return
+    /// `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage or when
+    /// the lower source authority cannot be prepared.
+    pub fn prepare_binary_part_range(
+        self,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<Option<NativeBinaryPartRange<'view>>, RegionSetTermProjectionRejection> {
+        let Some(subject_bit_len) = self.joined.bitstring_bit_len()? else {
+            return Ok(None);
+        };
+        if !subject_bit_len.is_multiple_of(8) {
+            return Ok(None);
+        }
+        let Some(byte_end) = byte_start.checked_add(byte_len) else {
+            return Ok(None);
+        };
+        if byte_end > subject_bit_len / 8 {
+            return Ok(None);
+        }
+        let Some(relative_bit_start) = byte_start.checked_mul(8) else {
+            return Ok(None);
+        };
+        let Some(bit_len) = byte_len.checked_mul(8) else {
+            return Ok(None);
+        };
+        let Some(source) = self.joined.prepare_binary_match_source()? else {
+            return Ok(None);
+        };
+        if source.bits_remaining() != subject_bit_len {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let bit_start = source
+            .bit_position()
+            .checked_add(relative_bit_start)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let bit_end = bit_start
+            .checked_add(bit_len)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if bit_end > source.bit_end() {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok(Some(NativeBinaryPartRange {
+            brand: self.brand,
+            source,
+            bit_start,
+            bit_len,
+            _invariant: PhantomData,
+            _thread_bound: PhantomData,
+        }))
     }
 
     /// Whether this value is the empty list.
@@ -1070,6 +1148,7 @@ pub struct NativePinned<'call> {
 
 /// Destination-scoped semantic term builder for one synchronous return.
 pub struct NativeBuild<'borrow, 'build> {
+    brand: &'borrow NativeCallBrand,
     inner: &'borrow mut TermBuilder<'build>,
     roots: TermBuildRootCohort<'build>,
     argument_count: usize,
@@ -1267,6 +1346,33 @@ impl<'build> NativeBuild<'_, 'build> {
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
         self.inner
             .binary(OwnedBinaryBytes::from_vec(bytes))
+            .map(|inner| NativeBuilt { inner })
+    }
+
+    /// Stage one prepared whole-byte binary range from this exact call.
+    ///
+    /// The lower builder applies OTP's small-copy versus retained-root
+    /// boundary, including canonical repacking for an unaligned retained
+    /// range. The move-only recipe exposes neither its source owner nor its
+    /// bit coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for a foreign call brand, invalid range,
+    /// malformed owner state, or allocation failure.
+    pub fn binary_part_range(
+        &mut self,
+        range: NativeBinaryPartRange<'_>,
+    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+        if !core::ptr::eq(self.brand, range.brand) {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let value = PreparedResidentBinaryMatchValue::Binary {
+            bit_start: range.bit_start,
+            bit_len: range.bit_len,
+        };
+        self.inner
+            .binary_match_value(&range.source, &value)
             .map(|inner| NativeBuilt { inner })
     }
 
@@ -1711,6 +1817,7 @@ impl<'call> NativeCall<'call> {
             .ok_or(NativeCallInstallRejection::BackendInvariant)?;
         let plan = PreparedTermBuildPlan::build(local_root_count, |builder, roots| {
             build(&mut NativeBuild {
+                brand: self.brand,
                 inner: builder,
                 roots,
                 argument_count: arguments.len(),
@@ -2593,6 +2700,63 @@ mod tests {
         })
         .unwrap();
         assert_eq!(callbacks.get(), 2);
+    }
+
+    #[test]
+    fn prepared_binary_part_range_is_bound_to_its_native_call() {
+        let resident = resident_binary((0_u8..65).collect());
+        let source_brand = NativeCallBrand::new();
+        let source_args = BifArgs::from_scope(TermScope::from_backend(&source_brand, &resident));
+        let empty = EmptyArgs;
+        let destination_args = BifArgs::from_scope(TermScope::from_backend(&source_brand, &empty));
+        let mut recording = RecordingCall::default();
+        {
+            let mut call = NativeCall::from_backend(&source_brand, &mut recording);
+            let outcome = source_args
+                .with_term_ref(0, |binary| {
+                    let range = binary
+                        .prepare_binary_part_range(1, 2)
+                        .expect("the resident binary source remains valid")
+                        .expect("a whole-byte in-bounds range is accepted");
+                    call.return_built(destination_args, &[], move |builder| {
+                        let part = builder.binary_part_range(range)?;
+                        builder.select(part)
+                    })
+                })
+                .unwrap()
+                .expect("the originating call accepts its prepared range");
+            assert!(matches!(outcome, NativeOutcome::Return(_)));
+        }
+        assert!(recording.built);
+
+        let foreign_brand = NativeCallBrand::new();
+        let foreign_args = BifArgs::from_scope(TermScope::from_backend(&foreign_brand, &empty));
+        let mut foreign_recording = RecordingCall::default();
+        {
+            let mut foreign_call = NativeCall::from_backend(&foreign_brand, &mut foreign_recording);
+            let rejection = source_args
+                .with_term_ref(0, |binary| {
+                    let range = binary
+                        .prepare_binary_part_range(1, 2)
+                        .expect("the resident binary source remains valid")
+                        .expect("a whole-byte in-bounds range is accepted");
+                    foreign_call.return_built(foreign_args, &[], move |builder| {
+                        let part = builder.binary_part_range(range)?;
+                        builder.select(part)
+                    })
+                })
+                .unwrap();
+            assert!(matches!(
+                rejection,
+                Err(NativeCallInstallRejection::Build(
+                    RegionSetTermBuildRejection::InvalidBuiltTerm
+                ))
+            ));
+        }
+        assert!(!foreign_recording.built);
+        assert!(!foreign_recording.returned);
+        assert!(foreign_recording.returned_terms.is_empty());
+        assert!(foreign_recording.exception.is_none());
     }
 
     #[test]

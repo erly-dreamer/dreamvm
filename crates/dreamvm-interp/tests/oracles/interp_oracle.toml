@@ -4191,3 +4191,78 @@ fixture = "export_table_gate"
 function = "via_export"
 args = []
 expected_value = "52"
+
+# ---------------------------------------------------------------------------
+# map_ops_test fixture: all four public binary-part MFAs.
+#
+# The `erlang` pair lowers to fixed GcBif2/GcBif3 instructions, while the
+# `binary` pair retains real CallExt2/CallExt3 routes. The value rows keep both
+# range forms live. The error rows pin the public formatter split:
+# `erl_erts_errors` for `erlang:binary_part` and `erl_stdlib_errors` for
+# `binary:part`. The real-BEAM scheduler differential carries the fuller
+# boundary matrix and live match-context ownership proof.
+# ---------------------------------------------------------------------------
+
+[[entries]]
+name = "binary_part_erlang_two_value"
+fixture = "map_ops_test"
+function = "erlang_binary_part_2_result"
+args = ["<<0,1,2,3,4,5>>", "{1,3}"]
+scheduled = true
+expected_value = "{ok,<<1,2,3>>}"
+
+[[entries]]
+name = "binary_part_erlang_three_negative_length"
+fixture = "map_ops_test"
+function = "erlang_binary_part_3_result"
+args = ["<<0,1,2,3,4,5>>", "4", "-2"]
+scheduled = true
+expected_value = "{ok,<<2,3>>}"
+
+[[entries]]
+name = "binary_part_binary_two_value"
+fixture = "map_ops_test"
+function = "binary_part_2_result"
+args = ["<<0,1,2,3,4,5>>", "{4,-2}"]
+scheduled = true
+expected_value = "{ok,<<2,3>>}"
+
+[[entries]]
+name = "binary_part_binary_three_value"
+fixture = "map_ops_test"
+function = "binary_part_3_result"
+args = ["<<0,1,2,3,4,5>>", "1", "3"]
+scheduled = true
+expected_value = "{ok,<<1,2,3>>}"
+
+[[entries]]
+name = "binary_part_erlang_two_malformed_tuple"
+fixture = "map_ops_test"
+function = "erlang_binary_part_2_result"
+args = ["<<0,1,2,3,4,5>>", "{1,2,3}"]
+scheduled = true
+expected_value = "{error,badarg,{erlang,binary_part,[<<0,1,2,3,4,5>>,{1,2,3}],erl_erts_errors}}"
+
+[[entries]]
+name = "binary_part_erlang_three_range_overflow"
+fixture = "map_ops_test"
+function = "erlang_binary_part_3_result"
+args = ["<<0,1,2,3,4,5>>", "18446744073709551615", "1"]
+scheduled = true
+expected_value = "{error,badarg,{erlang,binary_part,[<<0,1,2,3,4,5>>,18446744073709551615,1],erl_erts_errors}}"
+
+[[entries]]
+name = "binary_part_binary_two_malformed_tuple"
+fixture = "map_ops_test"
+function = "binary_part_2_result"
+args = ["<<0,1,2,3,4,5>>", "{1,2,3}"]
+scheduled = true
+expected_value = "{error,badarg,{binary,part,[<<0,1,2,3,4,5>>,{1,2,3}],erl_stdlib_errors}}"
+
+[[entries]]
+name = "binary_part_binary_three_nonbinary"
+fixture = "map_ops_test"
+function = "binary_part_3_result"
+args = ["{not_a_binary,{nested,42}}", "0", "1"]
+scheduled = true
+expected_value = "{error,badarg,{binary,part,[{not_a_binary,{nested,42}},0,1],erl_stdlib_errors}}"

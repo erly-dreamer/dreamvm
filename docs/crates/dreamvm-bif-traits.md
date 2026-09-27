@@ -187,6 +187,14 @@ protocol invariants. `NativeCall` preserves that distinction as an
 `Allocation` installation rejection, so a selected BIF can raise catchable
 `system_limit` without misreporting a backend invariant as a Rust panic.
 
+`TermRef::prepare_binary_part_range` validates one whole-byte range against a
+binary or a live match context's remaining window before it prepares the lower
+source authority. The result is a move-only, call-branded recipe that exposes
+neither its owner nor its bit coordinates. `NativeBuild::binary_part_range`
+accepts that recipe only from the same call and consumes it through the
+ordinary `return_built` destination recipe. The lower builder remains the sole
+owner of the small-copy, retained-root, and unaligned-repack policy.
+
 The selected `return_atom` first offers the backend's optional
 `install_return_atom` terminal, whose default-false implementation preserves
 the ordinary `return_built` path. Direct process BIF settlement enables that

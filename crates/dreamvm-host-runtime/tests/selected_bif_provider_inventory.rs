@@ -31,6 +31,10 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-bsr", "erlang", "bsr", 2),
         ("erlang-bxor", "erlang", "bxor", 2),
         ("erlang-bit-size", "erlang", "bit_size", 1),
+        ("erlang-binary-part-2", "erlang", "binary_part", 2),
+        ("erlang-binary-part-3", "erlang", "binary_part", 3),
+        ("binary-part-2", "binary", "part", 2),
+        ("binary-part-3", "binary", "part", 3),
         ("erlang-byte-size", "erlang", "byte_size", 1),
         ("erlang-div", "erlang", "div", 2),
         ("erlang-element", "erlang", "element", 2),
@@ -311,6 +315,39 @@ fn selected_bit_size_is_public_stateless_cost_one_provider() {
         .expect("inspect selected erlang:bit_size/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_binary_part_four_mfas_are_public_stateless_cost_one_providers() {
+    let table = dreamvm::build_bif_table();
+    let mut providers = Vec::new();
+    for (module, function, arity) in [
+        ("erlang", "binary_part", 2),
+        ("erlang", "binary_part", 3),
+        ("binary", "part", 2),
+        ("binary", "part", 3),
+    ] {
+        let bif = table
+            .lookup(module, function, arity)
+            .unwrap_or_else(|| panic!("selected {module}:{function}/{arity} provider"));
+        assert_eq!(
+            table.resolve_bif(&atom(module), &atom(function), arity),
+            Some(bif),
+        );
+        let entry = table
+            .entry_view(BifRef::new(bif.index()))
+            .unwrap_or_else(|| panic!("inspect selected {module}:{function}/{arity} registration"));
+        assert_eq!(entry.cost_model.constant(), Some(1));
+        assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+        providers.push(bif);
+    }
+    providers.sort_unstable_by_key(|bif| bif.index());
+    providers.dedup();
+    assert_eq!(
+        providers.len(),
+        4,
+        "the four public MFAs must remain distinct"
+    );
 }
 
 #[test]
