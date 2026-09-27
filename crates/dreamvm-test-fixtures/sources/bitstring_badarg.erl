@@ -26,6 +26,7 @@
     binary_to_list_badarg/1,
     binary_to_atom_badarg/1,
     binary_part_badarg/1,
+    binary_part_live_match_context/1,
     binary_part_ownership_thresholds/0,
     binary_module_rejections/1,
     split_empty_prefix_tail_bits/1,
@@ -60,6 +61,13 @@ binary_to_atom_badarg(Bin) ->
 binary_part_badarg(Bin) ->
     try _ = binary_part(make_tail3(Bin), 0, 1), ok
     catch error:badarg -> badarg end.
+
+%% Keep the eight-bit tail on the live match-context path into the fixed
+%% gc_bif3 instruction. Materializing it through a standalone bs_get_tail
+%% before the call would hide the matchable operand shape.
+%% OTP 29.0.5: binary_part_live_match_context(<<16#1fff:13>>) = <<255>>
+binary_part_live_match_context(<<_:5, Tail/binary>>) ->
+    erlang:binary_part(Tail, 0, 1).
 
 %% binary_part uses OTP's extracted-bitstring storage boundary independently
 %% for each whole-byte result. Through 64 bytes the result owns only its value;

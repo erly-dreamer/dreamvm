@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_atom_table::AtomTable;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_erlang::BifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -15,16 +14,16 @@ use dreamvm_bif_traits::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::BifVisibility;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ir::{DreamModule, Instruction, lower};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::SpawnOpts;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::BifResolver;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{BifResolver, OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
+use dreamvm_term::{OwnedTerm, OwnedTermVisitEvent, OwnedTermVisitor};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_test_harness::Harness;
 use erly_etf::{BigInt as EtfBigInt, BitBinary as EtfBitBinary, Sign as EtfSign, Term as EtfTerm};
@@ -32,6 +31,7 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 
 const FIXTURE: &str = "map_ops_test";
 const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
+const BITSTRING_BADARG_FIXTURE: &str = "bitstring_badarg";
 const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
 #[cfg(feature = "term-heap-kernel-migration")]
 const DRIVE_BUDGET: usize = 100_000;
@@ -4895,6 +4895,121 @@ fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Ter
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+fn run_binary_part_live_match_context_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(BITSTRING_BADARG_FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,bitstring_badarg}} = code:load_abs(\"{}\"), \
+         Result = bitstring_badarg:binary_part_live_match_context(<<16#1fff:13>>), \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP live match-context binary_part oracle");
+    assert!(
+        output.status.success(),
+        "OTP live match-context binary_part oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP live match-context binary_part oracle emits one ETF binary"),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_binary_part_live_match_context_matches_pinned_otp() {
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        BITSTRING_BADARG_FIXTURE,
+    ))
+    .expect("parse bitstring_badarg fixture");
+    let bif_table = BifTable::new();
+    let binary_part = bif_table
+        .resolve_bif(&Atom::known("erlang"), &Atom::known("binary_part"), 3)
+        .expect("default erlang:binary_part/3 provider");
+    let module = lower(&repr, &bif_table).expect("lower bitstring_badarg fixture");
+    let body = function_body(&module, "binary_part_live_match_context", 1);
+    assert!(
+        body.iter()
+            .any(|instruction| matches!(instruction, Instruction::BsMatch { .. })),
+        "the fixture must advance one live binary match context",
+    );
+    let mut binary_part_sites =
+        body.iter()
+            .enumerate()
+            .filter_map(|(index, instruction)| match instruction {
+                Instruction::GcBif3 { bif, fail, a, .. }
+                    if *bif == binary_part && *fail == dreamvm_ir::Label::NO_FAIL =>
+                {
+                    Some((index, a))
+                }
+                _ => None,
+            });
+    let (binary_part_index, binary_part_subject) = binary_part_sites
+        .next()
+        .expect("the fixture must contain one exception-route binary_part/3 gc_bif3");
+    assert!(
+        binary_part_sites.next().is_none(),
+        "the fixture must contain exactly one binary_part/3 gc_bif3",
+    );
+    let matchable_tail = body[..binary_part_index]
+        .iter()
+        .rev()
+        .find_map(|instruction| match instruction {
+            Instruction::BsMatch { commands, .. } => {
+                commands.iter().rev().find_map(|command| match command {
+                    dreamvm_ir::BsMatchCommand::GetTail { dst, .. } => Some(*dst),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("the fixture must bind its matchable tail through bs_match get_tail");
+    assert_eq!(
+        binary_part_subject,
+        &dreamvm_ir::Operand::Register(matchable_tail),
+        "binary_part/3 must consume the matchable tail produced by bs_match",
+    );
+    assert!(
+        !body[..binary_part_index]
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::BsGetTail { .. })),
+        "the success path must not materialize the match-context tail before binary_part/3",
+    );
+
+    let expected = EtfTerm::Binary(vec![u8::MAX]);
+    let pinned = run_binary_part_live_match_context_pinned_otp()
+        .expect("the pinned OTP is required for the binary_part control");
+    assert_eq!(pinned, expected);
+
+    let input = dreamvm_etf::etf_to_dream_unindexed(&is_binary_partial(13))
+        .expect("the 13-bit input is a DREAM term");
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(BITSTRING_BADARG_FIXTURE)
+        .expect("bitstring_badarg fixture must load");
+    let actual = run_default(
+        &mut harness,
+        BITSTRING_BADARG_FIXTURE,
+        "binary_part_live_match_context",
+        &[input],
+    );
+    let actual = dreamvm_etf::dream_to_etf(&actual)
+        .expect("default live match-context binary_part result is ETF-portable");
+    assert_eq!(actual, pinned);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn default_get_map_elements_matches_pinned_otp() {
     let mut harness = Harness::new();
@@ -7265,7 +7380,6 @@ fn decode(value: OwnedTerm) -> Vec<Token> {
     visitor.0
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn function_body<'module>(
     module: &'module DreamModule,
     name: &str,
