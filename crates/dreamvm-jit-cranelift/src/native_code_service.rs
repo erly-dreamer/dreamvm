@@ -2316,6 +2316,7 @@ mod tests {
         let pending = pending(service.inner.admit(source(12), declaration(limits)));
 
         service.close();
+        await_closed(&service);
         assert_eq!(
             owned.resolution(),
             WaitResolution::Terminal(NativeTextTerminal::Owned)
