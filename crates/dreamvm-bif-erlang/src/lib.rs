@@ -253,6 +253,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         type_tests::bif_is_integer_3_selected_shim as *const (),
         type_tests::bif_is_integer_selected_shim as *const (),
         type_tests::bif_is_list_selected_shim as *const (),
+        type_tests::bif_is_number_selected_shim as *const (),
         type_tests::bif_is_pid_selected_shim as *const (),
         type_tests::bif_is_record_2_selected_shim as *const (),
         type_tests::bif_is_record_3_selected_shim as *const (),

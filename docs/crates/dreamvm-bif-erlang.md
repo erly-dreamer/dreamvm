@@ -144,6 +144,12 @@ OTP C BIF's effective signed 32-bit integer narrowing and wrapping. A
 non-small arity raises `badarg`; an absent, private, deleted, or non-current
 export returns `false`.
 
+Selected `erlang:is_number/1` classifies one borrowed lexical term without
+copying its value. Integer and float classes return `true`; every other class
+returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this
+stateless row, while guard lowering retains the interpreter's separate
+`IsNumber` test opcode.
+
 Selected `erlang:list_to_tuple/1` walks the lexical resident list once. It
 retains each element as a transaction-local pin in list order, then installs
 one destination tuple build under the existing stateless root inventory.

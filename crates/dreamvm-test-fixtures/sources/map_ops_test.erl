@@ -58,6 +58,8 @@
     is_record_3_result/3,
     is_integer_result/1,
     is_integer_guard/1,
+    is_number_result/1,
+    is_number_guard/1,
     is_function_arity_result/2,
     is_function_arity_guard/2,
     is_function_arity_fixed_guard/1,
@@ -664,6 +666,15 @@ is_integer_result(Value) ->
 
 is_integer_guard(Value) when is_integer(Value) -> integer;
 is_integer_guard(_) -> not_integer.
+
+%% Keep the value-producing is_number/1 form as the real fixed Bif1 used by
+%% erl_eval:is_constant_expr/1. The guarded clause must remain the separate
+%% IsNumber test opcode so integer and finite-float admission stays identical.
+is_number_result(Value) ->
+    erlang:is_number(Value).
+
+is_number_guard(Value) when is_number(Value) -> number;
+is_number_guard(_) -> not_number.
 
 %% Keep the value-producing is_function/2 form as a real fixed Bif2. Its arity
 %% operand is validated before the candidate function, including when the

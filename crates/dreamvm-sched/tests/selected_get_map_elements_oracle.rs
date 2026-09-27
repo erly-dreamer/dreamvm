@@ -208,6 +208,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_number").expect("is_number atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_number proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_function").expect("is_function atom"),
                 2,
             )
@@ -958,6 +968,64 @@ fn is_integer_expression_cases() -> Vec<(EtfTerm, bool)> {
     ]
 }
 
+fn is_number_expression_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (etf_integer(0), true),
+        (etf_integer(17), true),
+        (etf_integer(-17), true),
+        (etf_power_of_two(59, false), true),
+        (etf_negative_power_of_two_plus_low(59, 1), true),
+        (etf_power_of_two(80, false), true),
+        (etf_power_of_two(80, true), true),
+        (etf_float(1.5), true),
+        (etf_float(-0.0), true),
+        (etf_atom("ok"), false),
+        (etf_atom("true"), false),
+        (EtfTerm::Nil, false),
+        (etf_list(vec![etf_atom("item")]), false),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("tail")),
+            },
+            false,
+        ),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+        (EtfTerm::Binary(vec![1, 2, 3]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn is_number_guard_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (etf_power_of_two(80, false), true),
+        (etf_float(-0.0), true),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3)
+                    .expect("valid three-bit is_number guard fixture"),
+            ),
+            false,
+        ),
+    ]
+}
+
 fn is_list_expression_cases() -> Vec<(EtfTerm, bool)> {
     vec![
         (EtfTerm::Nil, true),
@@ -1057,6 +1125,19 @@ fn expected_is_integer_rows() -> EtfTerm {
         etf_atom("not_integer"),
         etf_atom("not_integer"),
     ]);
+    etf_list(rows)
+}
+
+fn expected_is_number_rows() -> EtfTerm {
+    let mut rows = is_number_expression_cases()
+        .into_iter()
+        .map(|(_, is_number)| etf_atom(if is_number { "true" } else { "false" }))
+        .collect::<Vec<_>>();
+    rows.extend(
+        is_number_guard_cases()
+            .into_iter()
+            .map(|(_, is_number)| etf_atom(if is_number { "number" } else { "not_number" })),
+    );
     etf_list(rows)
 }
 
@@ -4019,6 +4100,84 @@ fn run_is_integer_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn assert_pinned_erl_eval_is_number_routes(erl: &std::path::Path) {
+    let eval = "{beam_file,erl_eval,_,_,_,Functions} = beam_disasm:file(code:which(erl_eval)), \
+         {function,is_constant_expr,1,_,ValueCode} = \
+             lists:keyfind(is_constant_expr,2,Functions), \
+         true = lists:any(fun({bif,is_number,{f,0},[_],_}) -> true; \
+                             (_) -> false \
+                          end, ValueCode), \
+         {function,eval_expr,1,_,GuardCode} = lists:keyfind(eval_expr,2,Functions), \
+         true = lists:any(fun({test,is_number,{f,Fail},[_]}) when Fail =/= 0 -> true; \
+                             (_) -> false \
+                          end, GuardCode), \
+         halt().";
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", eval])
+        .output()
+        .expect("disassemble pinned erl_eval is_number routes");
+    assert!(
+        output.status.success(),
+        "pinned erl_eval lost its Bif1 value or IsNumber guard route: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn run_is_number_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    assert_pinned_erl_eval_is_number_routes(&erl);
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, N59M1 = -P59 - 1, P80 = 1 bsl 80, \
+         Improper = [head|tail], Tuple = {{tuple,42}}, Map = #{{key=>value}}, \
+         Result = [map_ops_test:is_number_result(0), \
+                   map_ops_test:is_number_result(17), \
+                   map_ops_test:is_number_result(-17), \
+                   map_ops_test:is_number_result(P59), \
+                   map_ops_test:is_number_result(N59M1), \
+                   map_ops_test:is_number_result(P80), \
+                   map_ops_test:is_number_result(-P80), \
+                   map_ops_test:is_number_result(1.5), \
+                   map_ops_test:is_number_result(-0.0), \
+                   map_ops_test:is_number_result(ok), \
+                   map_ops_test:is_number_result(true), \
+                   map_ops_test:is_number_result([]), \
+                   map_ops_test:is_number_result([item]), \
+                   map_ops_test:is_number_result(Improper), \
+                   map_ops_test:is_number_result(Tuple), \
+                   map_ops_test:is_number_result(Map), \
+                   map_ops_test:is_number_result(<<1,2,3>>), \
+                   map_ops_test:is_number_result(<<5:3>>), \
+                   map_ops_test:is_number_guard(P80), \
+                   map_ops_test:is_number_guard(-0.0), \
+                   map_ops_test:is_number_guard(Tuple), \
+                   map_ops_test:is_number_guard(<<5:3>>)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_number oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_number oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_number oracle emits one ETF list"),
+    )
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_is_function_invalid_guard_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -6329,6 +6488,41 @@ fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_number argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_number result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_number_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "is_number_result", argument))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_number_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| run(&mut harness, "is_number_guard", argument)),
+    );
+
+    let expected = expected_is_number_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_number_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_number oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_binary argument is a DREAM term")
@@ -8354,6 +8548,9 @@ impl Scenario {
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
+        let is_number = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_number"), 1)
+            .expect("selected is_number/1 provider");
         let bit_size = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("bit_size"), 1)
             .expect("selected bit_size/1 provider");
@@ -8591,6 +8788,26 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_integer_guard/1 must retain its separate IsInteger fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_number_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_number && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_number_result/1 must retain erl_eval's fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_number_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsNumber { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_number_guard/1 must retain erl_eval's separate IsNumber fail-label route",
             );
             assert!(
                 function_body(&module, "bit_size_result", 1)
@@ -9934,6 +10151,29 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_integer_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_number_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("is_number_result", vec![argument]))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_number_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| scenario.run_etf("is_number_guard", vec![argument])),
+    );
+
+    let expected = expected_is_number_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_number_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_number oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
