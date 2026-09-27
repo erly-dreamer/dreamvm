@@ -161,6 +161,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"round").expect("round atom"),
+                1,
+            )
+            .is_some(),
+        "selected round proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"-").expect("unary minus atom"),
                 1,
             )
@@ -815,6 +825,105 @@ fn expected_abs_rows() -> EtfTerm {
 fn expected_abs_max_rows() -> EtfTerm {
     let max = etf_max_bignum(false);
     etf_list(vec![etf_ok(max.clone()), etf_ok(max)])
+}
+
+fn etf_exact_large_integer_from_float(value: f64) -> EtfTerm {
+    assert!(value.is_finite());
+    assert_eq!(value.fract(), 0.0);
+    let bits = value.abs().to_bits();
+    let raw_exponent = ((bits >> 52) & 0x7ff) as i32;
+    let exponent = raw_exponent - 1023;
+    assert!(
+        exponent >= 52,
+        "the helper is only for exact large integers"
+    );
+    let significand = (1_u64 << 52) | (bits & ((1_u64 << 52) - 1));
+    let shift = usize::try_from(exponent - 52).expect("nonnegative binary shift");
+    let mut digits = vec![0; shift / 8];
+    let mut high = significand << (shift % 8);
+    while high != 0 {
+        digits.push(high as u8);
+        high >>= 8;
+    }
+    EtfTerm::BigInt(EtfBigInt {
+        sign: if value.is_sign_negative() {
+            EtfSign::Negative
+        } else {
+            EtfSign::Positive
+        },
+        digits,
+    })
+}
+
+fn expected_round_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("round"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn round_expression_cases() -> Vec<(EtfTerm, EtfTerm)> {
+    let two_pow_63 = 9_223_372_036_854_775_808.0_f64;
+    vec![
+        (etf_integer(0), etf_integer(0)),
+        (etf_integer(17), etf_integer(17)),
+        (etf_integer(-17), etf_integer(-17)),
+        (etf_power_of_two(59, false), etf_power_of_two(59, false)),
+        (etf_power_of_two(59, true), etf_power_of_two(59, true)),
+        (etf_power_of_two(100, false), etf_power_of_two(100, false)),
+        (etf_power_of_two(100, true), etf_power_of_two(100, true)),
+        (etf_float(-0.0), etf_integer(0)),
+        (etf_float(0.5), etf_integer(1)),
+        (etf_float(-0.5), etf_integer(-1)),
+        (etf_float(1.5), etf_integer(2)),
+        (etf_float(-1.5), etf_integer(-2)),
+        (etf_float(0.499_999_999_999_999_94), etf_integer(0)),
+        (etf_float(0.500_000_000_000_000_1), etf_integer(1)),
+        (etf_float(-0.499_999_999_999_999_94), etf_integer(0)),
+        (etf_float(-0.500_000_000_000_000_1), etf_integer(-1)),
+        (
+            etf_float(two_pow_63),
+            etf_exact_large_integer_from_float(two_pow_63),
+        ),
+        (
+            etf_float(-two_pow_63),
+            etf_exact_large_integer_from_float(-two_pow_63),
+        ),
+        (
+            etf_float(1.0e30),
+            etf_exact_large_integer_from_float(1.0e30),
+        ),
+        (
+            etf_float(f64::MAX),
+            etf_exact_large_integer_from_float(f64::MAX),
+        ),
+    ]
+}
+
+fn expected_round_rows() -> EtfTerm {
+    let invalid = compound_non_integer();
+    let mut rows = round_expression_cases()
+        .into_iter()
+        .map(|(_, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_round_badarg(invalid));
+    rows.push(etf_integer(-2));
+    rows.push(etf_power_of_two(100, false));
+    rows.push(etf_atom("not_number"));
+    etf_list(rows)
+}
+
+fn expected_round_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_max_bignum(false)),
+        etf_ok(etf_max_bignum(true)),
+    ])
 }
 
 fn expected_neg_badarith(argument: EtfTerm) -> EtfTerm {
@@ -2570,6 +2679,91 @@ fn run_abs_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_round_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P100 = 1 bsl 100, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:round_result(0), \
+                   map_ops_test:round_result(17), \
+                   map_ops_test:round_result(-17), \
+                   map_ops_test:round_result(P59), \
+                   map_ops_test:round_result(-P59), \
+                   map_ops_test:round_result(P100), \
+                   map_ops_test:round_result(-P100), \
+                   map_ops_test:round_result(-0.0), \
+                   map_ops_test:round_result(0.5), \
+                   map_ops_test:round_result(-0.5), \
+                   map_ops_test:round_result(1.5), \
+                   map_ops_test:round_result(-1.5), \
+                   map_ops_test:round_result(0.49999999999999994), \
+                   map_ops_test:round_result(0.5000000000000001), \
+                   map_ops_test:round_result(-0.49999999999999994), \
+                   map_ops_test:round_result(-0.5000000000000001), \
+                   map_ops_test:round_result(9223372036854775808.0), \
+                   map_ops_test:round_result(-9223372036854775808.0), \
+                   map_ops_test:round_result(1.0e30), \
+                   map_ops_test:round_result(1.7976931348623157e308), \
+                   map_ops_test:round_result(Invalid), \
+                   map_ops_test:round_guard(-1.5,-2), \
+                   map_ops_test:round_guard(P100,P100), \
+                   map_ops_test:round_guard(Invalid,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP round oracle");
+    assert!(
+        output.status.success(),
+        "OTP round oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP round oracle emits one ETF list"))
+}
+
+fn run_round_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:round_result(Max), map_ops_test:round_result(-Max)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width round oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width round oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width round oracle emits one ETF list"),
+    )
+}
+
 fn run_neg_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -3966,6 +4160,83 @@ fn default_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("round argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default round result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = round_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "round_result", &[argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "round_result",
+        std::slice::from_ref(&invalid),
+    ));
+    actual.push(run(
+        &mut harness,
+        "round_guard",
+        &[etf_float(-1.5), etf_integer(-2)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "round_guard",
+        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(run(&mut harness, "round_guard", &[invalid, etf_integer(0)]));
+
+    let expected = expected_round_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_round_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; round oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_round_preserves_maximum_bignum_identity() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum round argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, "round_result", &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum round result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(&mut harness, etf_max_bignum(false)),
+        run(&mut harness, etf_max_bignum(true)),
+    ]);
+    let expected = expected_round_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_round_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width round oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("unary minus argument is a DREAM term")
@@ -5240,6 +5511,9 @@ impl Scenario {
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
+        let round = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("round"), 1)
+            .expect("selected round/1 provider");
         let neg = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("-"), 1)
             .expect("selected unary minus/1 provider");
@@ -5434,6 +5708,26 @@ impl Scenario {
                             if *bif == abs && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "abs_guard/2 must retain its GcBif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "round_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == round && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "round_result/1 must retain its fixed GcBif1 exception route",
+            );
+            assert!(
+                function_body(&module, "round_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == round && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "round_guard/2 must retain its GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "neg_result", 1)
@@ -6280,6 +6574,49 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_abs_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = round_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("round_result", vec![argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("round_result", vec![invalid.clone()]));
+    actual.push(scenario.run_etf("round_guard", vec![etf_float(-1.5), etf_integer(-2)]));
+    actual.push(scenario.run_etf(
+        "round_guard",
+        vec![etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(scenario.run_etf("round_guard", vec![invalid, etf_integer(0)]));
+
+    let expected = expected_round_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_round_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; round oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_round_preserves_maximum_bignum_identity() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("round_result", vec![etf_max_bignum(false)]),
+        scenario.run_etf("round_result", vec![etf_max_bignum(true)]),
+    ]);
+    let expected = expected_round_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_round_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width round oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

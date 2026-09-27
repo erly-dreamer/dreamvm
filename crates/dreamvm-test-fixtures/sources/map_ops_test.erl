@@ -38,6 +38,8 @@
     is_atom_guard/1,
     abs_result/1,
     abs_guard/2,
+    round_result/1,
+    round_guard/2,
     neg_result/1,
     neg_guard/2,
     bnot_result/1,
@@ -432,6 +434,31 @@ abs_result(Value) ->
 %% expression form's badarg terminal.
 abs_guard(Value, Expected) when abs(Value) =:= Expected -> Expected;
 abs_guard(_, _) -> not_abs.
+
+%% Keep the shipped gen_udp_socket round/1 route observable as a real fixed
+%% GcBif1. Integer identity, float-to-integer construction, and the exact
+%% original-argument exception frame all pass through this function.
+round_result(Value) ->
+    try erlang:round(Value) of
+        Rounded -> {ok, Rounded}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% qlc_pt uses the same GcBif1 with a nonzero guard fail label. Invalid values
+%% follow that label without materializing the expression form's badarg.
+round_guard(Value, Expected) when round(Value) =:= Expected -> Expected;
+round_guard(_, _) -> not_number.
 
 %% Keep unary -/1's integer, bignum, float, and signed-zero semantics
 %% observable through a real fixed GcBif1. The exceptional path preserves the

@@ -28,7 +28,9 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
 
@@ -1307,23 +1309,21 @@ pub fn bif_trunc(a: Term) -> Result<Term, Exception> {
 // erlang:round/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:round/1` -- round to the nearest integer, ties away from zero.
+/// `erlang:round/1`: round to the nearest integer, ties away from zero.
 ///
 /// Same surface as `bif_trunc` but with rounding instead of truncation.
 /// Integers pass through; floats round via `f64::round` (which is
-/// round-half-away-from-zero -- matches OTP's `erts_double_to_integer`
-/// when called from `round_1` after the `rint` mode is set to "to
-/// nearest, ties away from zero" by `fd_rint`). Non-finite floats and
-/// non-numbers raise `badarg`.
+/// round-half-away-from-zero), then convert through the arbitrary-precision
+/// integer path. Non-finite floats and non-numbers raise `badarg`.
 ///
 /// Tie-breaking: `round(0.5) = 1`, `round(-0.5) = -1`, `round(1.5) = 2`
 /// (away from zero, NOT banker's rounding which would give 0/0/2).
 /// Rust's `f64::round` matches this convention (verified against
 /// `f64::round` IEEE 754 specification and the OTP test suite).
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_misc.c::round_1` -- routes
-/// to `double_to_integer(p, fd_rint(fp.fd))` where `fd_rint` sets the
-/// hardware rounding mode to FE_TOWARDZERO + the half-away adjustment.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::round_1` uses C
+/// `round()` and then `double_to_integer()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "round", arity = 1, cost = 2)]
 pub fn bif_round(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -1336,6 +1336,76 @@ pub fn bif_round(a: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:round/1` implementation.
+///
+/// Integer arguments retain their original identity without projecting or
+/// copying an arbitrary-precision value. Float arguments use Rust's C-compatible
+/// half-away-from-zero rounding and are rebuilt as an exact canonical integer
+/// in the destination. Non-numbers raise `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "round", arity = 1, cost = 2)]
+pub fn bif_round_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let class = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class,
+        Ok(Err(rejection)) => {
+            return selected_round_exception(call, selected_projection_exception(rejection));
+        }
+        Err(rejection) => {
+            return selected_round_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match class {
+        LexicalTermClass::Integer => match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => selected_round_exception(call, selected_install_exception(rejection)),
+        },
+        LexicalTermClass::Float => {
+            let number = match args.with_term_ref(0, |value| value.as_number()) {
+                Ok(Ok(Some(TermNumber::Float(value)))) if value.is_finite() => value,
+                Ok(Ok(Some(TermNumber::Float(_)) | Some(TermNumber::Integer(_)) | None)) => {
+                    return selected_round_exception(call, ExceptionSpec::RustPanic);
+                }
+                Ok(Err(rejection)) => {
+                    return selected_round_exception(
+                        call,
+                        selected_projection_exception(rejection),
+                    );
+                }
+                Err(rejection) => {
+                    return selected_round_exception(call, selected_access_exception(rejection));
+                }
+            };
+            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.round())
+            else {
+                return selected_round_exception(call, ExceptionSpec::RustPanic);
+            };
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_round_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+        _ => selected_round_exception(call, ExceptionSpec::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_round_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected round projection leaves the exception terminal available")
 }
 
 #[cfg(test)]
