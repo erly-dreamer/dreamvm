@@ -174,6 +174,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_list").expect("is_list atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_list proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_integer").expect("is_integer atom"),
                 1,
             )
@@ -836,6 +846,93 @@ fn is_integer_expression_cases() -> Vec<(EtfTerm, bool)> {
             false,
         ),
     ]
+}
+
+fn is_list_expression_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (EtfTerm::Nil, true),
+        (etf_list(vec![etf_atom("one"), etf_atom("two")]), true),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("scalar_tail")),
+            },
+            true,
+        ),
+        (
+            EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![
+                    etf_atom("compound_head"),
+                    etf_power_of_two(80, false),
+                ])],
+                tail: Box::new(EtfTerm::Tuple(vec![
+                    etf_atom("compound_tail"),
+                    etf_list(vec![etf_integer(1), etf_integer(2)]),
+                ])),
+            },
+            true,
+        ),
+        (etf_atom("ok"), false),
+        (etf_power_of_two(80, false), false),
+        (etf_float(1.5), false),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+        (EtfTerm::Binary(vec![1, 2, 3]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit is_list fixture"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn is_list_guard_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (EtfTerm::Nil, true),
+        (etf_list(vec![etf_atom("item")]), true),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("tail")),
+            },
+            true,
+        ),
+        (
+            EtfTerm::List {
+                elements: vec![EtfTerm::Tuple(vec![etf_atom("nested")])],
+                tail: Box::new(EtfTerm::Map(vec![(etf_atom("tail"), etf_integer(42))])),
+            },
+            true,
+        ),
+        (EtfTerm::Tuple(vec![etf_atom("not_list")]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3)
+                    .expect("valid three-bit is_list guard fixture"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn expected_is_list_rows() -> EtfTerm {
+    let mut rows = is_list_expression_cases()
+        .into_iter()
+        .map(|(_, is_list)| etf_atom(if is_list { "true" } else { "false" }))
+        .collect::<Vec<_>>();
+    rows.extend(
+        is_list_guard_cases()
+            .into_iter()
+            .map(|(_, is_list)| etf_atom(if is_list { "list" } else { "not_list" })),
+    );
+    etf_list(rows)
 }
 
 fn expected_is_integer_rows() -> EtfTerm {
@@ -3686,6 +3783,80 @@ fn run_or_pinned_otp() -> Option<EtfTerm> {
     Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP or oracle emits one ETF list"))
 }
 
+fn assert_pinned_erl_anno_is_list_routes(erl: &std::path::Path) {
+    let eval = "{beam_file,erl_anno,_,_,_,Functions} = beam_disasm:file(code:which(erl_anno)), \
+         {function,is_string,1,_,ValueCode} = lists:keyfind(is_string,2,Functions), \
+         true = lists:any(fun({bif,is_list,{f,0},[_],_}) -> true; (_) -> false end, \
+                          ValueCode), \
+         {function,set,3,_,GuardCode} = lists:keyfind(set,2,Functions), \
+         true = lists:any(fun({test,is_list,{f,Fail},[_]}) when Fail =/= 0 -> true; \
+                             (_) -> false \
+                          end, GuardCode), \
+         halt().";
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", eval])
+        .output()
+        .expect("disassemble pinned erl_anno is_list routes");
+    assert!(
+        output.status.success(),
+        "pinned erl_anno lost its Bif1 value or IsList guard route: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn run_is_list_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    assert_pinned_erl_anno_is_list_routes(&erl);
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P80 = 1 bsl 80, \
+         Proper = [one,two], \
+         ScalarImproper = [head|scalar_tail], \
+         CompoundImproper = [{{compound_head,P80}}|{{compound_tail,[1,2]}}], \
+         GuardCompoundImproper = [{{nested}}|#{{tail=>42}}], \
+         Result = [map_ops_test:is_list_result([]), \
+                   map_ops_test:is_list_result(Proper), \
+                   map_ops_test:is_list_result(ScalarImproper), \
+                   map_ops_test:is_list_result(CompoundImproper), \
+                   map_ops_test:is_list_result(ok), \
+                   map_ops_test:is_list_result(P80), \
+                   map_ops_test:is_list_result(1.5), \
+                   map_ops_test:is_list_result({{tuple,42}}), \
+                   map_ops_test:is_list_result(#{{key=>value}}), \
+                   map_ops_test:is_list_result(<<1,2,3>>), \
+                   map_ops_test:is_list_result(<<5:3>>), \
+                   map_ops_test:is_list_guard([]), \
+                   map_ops_test:is_list_guard([item]), \
+                   map_ops_test:is_list_guard([head|tail]), \
+                   map_ops_test:is_list_guard(GuardCompoundImproper), \
+                   map_ops_test:is_list_guard({{not_list}}), \
+                   map_ops_test:is_list_guard(<<5:3>>)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_list oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_list oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_list oracle emits one ETF list"),
+    )
+}
+
 fn run_is_integer_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -5824,6 +5995,41 @@ fn default_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_list argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_list result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_list_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "is_list_result", argument))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_list_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| run(&mut harness, "is_list_guard", argument)),
+    );
+
+    let expected = expected_is_list_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_list_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_list oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_integer argument is a DREAM term")
@@ -7846,6 +8052,9 @@ impl Scenario {
         let or_bif = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("or"), 2)
             .expect("selected or/2 provider");
+        let is_list = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_list"), 1)
+            .expect("selected is_list/1 provider");
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
@@ -8045,6 +8254,26 @@ impl Scenario {
                             if *bif == or_bif && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "or_guard/3 must retain its Bif2 fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_list_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_list && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_list_result/1 must retain erl_anno:is_string/1's fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_list_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsList { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_list_guard/1 must retain erl_anno's separate IsList fail-label route",
             );
             assert!(
                 function_body(&module, "is_integer_result", 1)
@@ -9350,6 +9579,29 @@ fn selected_or_matches_pinned_otp_for_strict_booleans_badarg_and_guards() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_or_pinned_otp() else {
         eprintln!("pinned OTP unavailable; or oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_list_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("is_list_result", vec![argument]))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_list_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| scenario.run_etf("is_list_guard", vec![argument])),
+    );
+
+    let expected = expected_is_list_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_list_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_list oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

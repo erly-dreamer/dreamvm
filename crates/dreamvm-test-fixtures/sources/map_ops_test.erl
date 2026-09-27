@@ -51,6 +51,8 @@
     and_guard/3,
     or_result/2,
     or_guard/3,
+    is_list_result/1,
+    is_list_guard/1,
     is_integer_result/1,
     is_integer_guard/1,
     is_function_arity_result/2,
@@ -568,6 +570,17 @@ or_result(Left, Right) ->
 or_guard(Left, Right, Expected)
   when (Left or Right) =:= Expected -> Expected;
 or_guard(_, _, _) -> not_boolean.
+
+%% OTP's is_list/1 test is deliberately shallow: nil and every cons cell pass,
+%% including improper lists whose tail is not another list. Keep the value form
+%% as the real fixed Bif1 used by erl_anno:is_string/1.
+is_list_result(Value) ->
+    erlang:is_list(Value).
+
+%% The guarded form must remain the dedicated IsList test with a nonzero fail
+%% label, while preserving the same nil-or-cons rule as the value-producing BIF.
+is_list_guard(Value) when is_list(Value) -> list;
+is_list_guard(_) -> not_list.
 
 %% Keep the value-producing is_integer/1 form as a real fixed Bif1. The
 %% separate guarded clause must remain the IsInteger test opcode so the two
