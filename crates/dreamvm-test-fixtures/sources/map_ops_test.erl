@@ -32,6 +32,8 @@
     and_guard/3,
     is_integer_result/1,
     is_integer_guard/1,
+    is_atom_result/1,
+    is_atom_guard/1,
     abs_result/1,
     abs_guard/2,
     neg_result/1,
@@ -369,6 +371,15 @@ is_integer_result(Value) ->
 
 is_integer_guard(Value) when is_integer(Value) -> integer;
 is_integer_guard(_) -> not_integer.
+
+%% Keep the value-producing is_atom/1 form as a real fixed Bif1. The
+%% separate guarded clause must remain the IsAtom test opcode. Both routes
+%% accept every atom and reject every other term class without raising.
+is_atom_result(Value) ->
+    erlang:is_atom(Value).
+
+is_atom_guard(Value) when is_atom(Value) -> atom;
+is_atom_guard(_) -> not_atom.
 
 %% Keep abs/1's integer, bignum, and float semantics observable through a
 %% real fixed GcBif1. The exceptional path preserves the original argument
