@@ -108,6 +108,12 @@ fn stdlib_ebin() -> PathBuf {
     otp_app_ebin("stdlib")
 }
 
+fn fixture_bif_table() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table
+}
+
 /// `erlc` from the pinned OTP installation.
 fn erlc_path() -> Option<PathBuf> {
     let erlc = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -159,7 +165,7 @@ fn drive(
     max_slots: usize,
 ) -> Result<Term, String> {
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let bif_table = fixture_bif_table();
     let mut sched = Scheduler::new(atom_table, bif_table);
 
     // Pre-seed the logger ETS table so proc_lib:crash_report ->
@@ -189,7 +195,7 @@ fn drive(
     let bytes =
         std::fs::read(&beam_path).unwrap_or_else(|e| panic!("read {}: {e}", beam_path.display()));
     let repr = parse_beam(&bytes).expect("parse smoke beam");
-    let module: DreamModule = lower(&repr, &BifTable::new()).expect("lower smoke beam");
+    let module: DreamModule = lower(&repr, &fixture_bif_table()).expect("lower smoke beam");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact smoke owner");
@@ -249,7 +255,7 @@ fn global_beam_loads_and_lowers_to_ir() {
     let bytes = std::fs::read(&global_beam).unwrap_or_else(|e| panic!("read global.beam: {e}"));
     let repr = parse_beam(&bytes).expect("global.beam must parse");
 
-    let bif_table = BifTable::new();
+    let bif_table = fixture_bif_table();
 
     let result = lower(&repr, &bif_table);
     assert!(

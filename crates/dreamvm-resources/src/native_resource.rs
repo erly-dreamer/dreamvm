@@ -777,7 +777,15 @@ mod tests {
             }
         }
 
-        fn is_test_fixture(path: &Path, source: &str, offset: usize) -> bool {
+        fn is_test_fixture(
+            path: &Path,
+            source: &str,
+            offset: usize,
+            binary_match_range_evidence: &Path,
+        ) -> bool {
+            if path == binary_match_range_evidence {
+                return true;
+            }
             if path
                 .components()
                 .any(|component| component.as_os_str() == "tests")
@@ -793,6 +801,19 @@ mod tests {
             .parent()
             .and_then(Path::parent)
             .expect("resources crate lives under workspace/crates");
+        let binary_match_range_evidence = workspace.join(
+            "crates/dreamvm-term/src/execution_word/region_set/storage/binary_match_range_evidence.rs",
+        );
+        let binary_match_range_parent = std::fs::read_to_string(
+            workspace.join("crates/dreamvm-term/src/execution_word/region_set/storage.rs"),
+        )
+        .expect("read B5 storage source");
+        assert!(
+            binary_match_range_parent.contains(
+                "#[cfg(test)]\n#[path = \"storage/binary_match_range_evidence.rs\"]\nmod binary_match_range_evidence;"
+            ),
+            "binary-match range evidence must remain an exact cfg(test) sibling"
+        );
         let mut sources = Vec::new();
         rust_sources(&workspace.join("crates"), &mut sources);
 
@@ -808,22 +829,22 @@ mod tests {
         for path in sources {
             let source = std::fs::read_to_string(&path).expect("read Rust source");
             for (offset, _) in source.match_indices(&implementation_needle) {
-                if !is_test_fixture(&path, &source, offset) {
+                if !is_test_fixture(&path, &source, offset, &binary_match_range_evidence) {
                     production_implementations.push(path.clone());
                 }
             }
             for (offset, _) in source.match_indices(&allocation_construction_needle) {
-                if !is_test_fixture(&path, &source, offset) {
+                if !is_test_fixture(&path, &source, offset, &binary_match_range_evidence) {
                     production_allocation_constructors.push(path.clone());
                 }
             }
             for (offset, _) in source.match_indices(&binary_construction_needle) {
-                if !is_test_fixture(&path, &source, offset) {
+                if !is_test_fixture(&path, &source, offset, &binary_match_range_evidence) {
                     production_binary_constructors.push(path.clone());
                 }
             }
             for (offset, _) in source.match_indices(&term_construction_needle) {
-                if !is_test_fixture(&path, &source, offset) {
+                if !is_test_fixture(&path, &source, offset, &binary_match_range_evidence) {
                     production_term_constructors.push(path.clone());
                 }
             }

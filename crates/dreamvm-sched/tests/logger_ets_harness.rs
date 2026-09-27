@@ -101,13 +101,19 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
+fn fixture_bif_table() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table
+}
+
 /// Load an OTP fixture into a scheduler by name (e.g. `"gen_server"`).
 fn load_otp(sched: &mut Scheduler, name: &str) {
     let bytes = dreamvm_test_fixtures::otp_fixture_bytes(name)
         .unwrap_or_else(|| panic!("otp/{name} fixture not found"));
     let repr = parse_beam(bytes).unwrap_or_else(|e| panic!("parse otp/{name}: {e}"));
     let module: DreamModule =
-        lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower otp/{name}: {e}"));
+        lower(&repr, &fixture_bif_table()).unwrap_or_else(|e| panic!("lower otp/{name}: {e}"));
     sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact OTP owner");
@@ -119,7 +125,7 @@ fn load_from(sched: &mut Scheduler, dir: &Path, name: &str) {
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     let repr = parse_beam(&bytes).unwrap_or_else(|e| panic!("parse {name}: {e}"));
     let module: DreamModule =
-        lower(&repr, &BifTable::new()).unwrap_or_else(|e| panic!("lower {name}: {e}"));
+        lower(&repr, &fixture_bif_table()).unwrap_or_else(|e| panic!("lower {name}: {e}"));
     sched
         .activate_portable_module(Arc::new(module))
         .expect("activate exact compiled owner");
@@ -159,7 +165,7 @@ fn load_gen_server_stack(sched: &mut Scheduler) {
 /// and the method returns early).
 #[test]
 fn init_otp_logger_ets_creates_logger_named_table() {
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
 
     // Table must NOT exist before the call.
     assert!(
@@ -261,7 +267,7 @@ fn proc_lib_crash_report_surfaces_real_reason() {
              Result.\n",
     );
 
-    let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+    let mut sched = Scheduler::new(AtomTable::default(), fixture_bif_table());
 
     // KEY CALL: seed the logger ETS table so proc_lib:crash_report does not
     // badarg on ets:lookup(undefined, ...) inside logger_config:get/2.

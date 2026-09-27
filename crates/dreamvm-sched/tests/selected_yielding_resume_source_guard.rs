@@ -83,8 +83,8 @@ fn selected_bif_opcodes_never_reach_the_legacy_yielding_terminal() {
     ));
     assert_eq!(
         interp.matches("self.bif_opcode_yielding_step(").count(),
-        6,
-        "every legacy caller remains in one of the default-only BIF opcode bodies"
+        7,
+        "all seven legacy callers remain in default-only BIF opcode bodies"
     );
 }
 

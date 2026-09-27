@@ -75,6 +75,12 @@ fn collect_otp_ebin_dirs(otp_root: &Path) -> Vec<PathBuf> {
     ebins
 }
 
+fn fixture_bif_table() -> BifTable {
+    let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    table
+}
+
 /// Build and run the `cfg_reload_driver:run/0` fixture against a scheduler
 /// that has the OTP ebin dirs on its code path (so `application.beam` and
 /// friends auto-load).
@@ -95,7 +101,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     );
 
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let bif_table = fixture_bif_table();
     let mut sched = Scheduler::new(atom_table, bif_table);
 
     for ebin in &ebins {
@@ -151,7 +157,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb");
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb.beam must parse");
     let cb_module: DreamModule =
-        lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb.beam must lower");
+        lower(&cb_repr, &fixture_bif_table()).expect("cfg_reload_cb.beam must lower");
     sched
         .activate_portable_module(Arc::new(cb_module))
         .expect("cfg_reload_cb activates");
@@ -159,7 +165,7 @@ fn run_cfg_reload_driver(otp_root: &Path) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver");
     let repr = parse_beam(bytes).expect("cfg_reload_driver.beam must parse");
     let module: DreamModule =
-        lower(&repr, &BifTable::new()).expect("cfg_reload_driver.beam must lower");
+        lower(&repr, &fixture_bif_table()).expect("cfg_reload_driver.beam must lower");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("cfg_reload_driver activates");
@@ -242,7 +248,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     );
 
     let atom_table = AtomTable::default();
-    let bif_table = BifTable::new();
+    let bif_table = fixture_bif_table();
     let mut sched = Scheduler::new(atom_table, bif_table);
 
     for ebin in &ebins {
@@ -282,7 +288,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     let cb_bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_cb_v2");
     let cb_repr = parse_beam(cb_bytes).expect("cfg_reload_cb_v2.beam must parse");
     let cb_module: DreamModule =
-        lower(&cb_repr, &BifTable::new()).expect("cfg_reload_cb_v2.beam must lower");
+        lower(&cb_repr, &fixture_bif_table()).expect("cfg_reload_cb_v2.beam must lower");
     sched
         .activate_portable_module(Arc::new(cb_module))
         .expect("cfg_reload_cb_v2 activates");
@@ -290,7 +296,7 @@ fn run_cfg_reload_driver_v2(otp_root: &Path) -> Term {
     let bytes = dreamvm_test_fixtures::fixture_bytes("cfg_reload_driver_v2");
     let repr = parse_beam(bytes).expect("cfg_reload_driver_v2.beam must parse");
     let module: DreamModule =
-        lower(&repr, &BifTable::new()).expect("cfg_reload_driver_v2.beam must lower");
+        lower(&repr, &fixture_bif_table()).expect("cfg_reload_driver_v2.beam must lower");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("cfg_reload_driver_v2 activates");

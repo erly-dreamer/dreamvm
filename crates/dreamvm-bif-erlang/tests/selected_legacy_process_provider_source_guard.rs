@@ -249,6 +249,7 @@ fn selected_lexical_replacement_manifest_is_exact() {
         "erlang:function_exported/3".to_owned(),
         "erlang:is_process_alive/1".to_owned(),
         "erlang:node/0".to_owned(),
+        "erlang:node/1".to_owned(),
         "erlang:process_flag/2".to_owned(),
         "erlang:process_info/1".to_owned(),
         "erlang:process_info/2".to_owned(),
