@@ -33,6 +33,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-byte-size", "erlang", "byte_size", 1),
         ("erlang-div", "erlang", "div", 2),
         ("erlang-element", "erlang", "element", 2),
+        ("erlang-floor", "erlang", "floor", 1),
         ("erlang-hd", "erlang", "hd", 1),
         ("erlang-tl", "erlang", "tl", 1),
         ("erlang-is-atom", "erlang", "is_atom", 1),
@@ -110,6 +111,23 @@ fn selected_abs_is_public_stateless_cost_one_provider() {
         .entry_view(BifRef::new(abs.index()))
         .expect("inspect selected erlang:abs/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_floor_is_public_stateless_cost_two_provider() {
+    let table = dreamvm::build_bif_table();
+    let floor = table
+        .lookup("erlang", "floor", 1)
+        .expect("selected erlang:floor/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("floor"), 1),
+        Some(floor),
+    );
+    let entry = table
+        .entry_view(BifRef::new(floor.index()))
+        .expect("inspect selected erlang:floor/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(2));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }
 

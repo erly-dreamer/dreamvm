@@ -209,6 +209,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         arith::bif_abs_selected_shim as *const (),
         arith::bif_add_selected_shim as *const (),
         arith::bif_div_selected_shim as *const (),
+        arith::bif_floor_selected_shim as *const (),
         arith::bif_neg_selected_shim as *const (),
         arith::bif_rem_selected_shim as *const (),
         arith::bif_round_selected_shim as *const (),

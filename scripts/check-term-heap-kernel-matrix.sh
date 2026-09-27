@@ -377,6 +377,24 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_floor_oracle \
+    selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_floor_max_boundary \
+    selected_floor_preserves_maximum_bignum_identity \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_floor_composed_inventory \
+    selected_floor_is_public_stateless_cost_two_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
     selected_unary_minus_oracle \
     selected_unary_minus_matches_pinned_otp_for_numeric_badarith_and_guards \
     cargo test -p dreamvm-sched --no-default-features \

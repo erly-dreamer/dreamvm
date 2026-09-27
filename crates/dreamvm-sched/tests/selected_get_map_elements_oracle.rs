@@ -191,6 +191,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"floor").expect("floor atom"),
+                1,
+            )
+            .is_some(),
+        "selected floor proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"round").expect("round atom"),
                 1,
             )
@@ -1179,6 +1189,88 @@ fn etf_exact_large_integer_from_float(value: f64) -> EtfTerm {
         },
         digits,
     })
+}
+
+fn expected_floor_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("floor"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn floor_expression_cases() -> Vec<(EtfTerm, EtfTerm)> {
+    let two_pow_63 = 9_223_372_036_854_775_808.0_f64;
+    vec![
+        (etf_integer(0), etf_integer(0)),
+        (etf_integer(17), etf_integer(17)),
+        (etf_integer(-17), etf_integer(-17)),
+        (etf_power_of_two(59, false), etf_power_of_two(59, false)),
+        (etf_power_of_two(59, true), etf_power_of_two(59, true)),
+        (etf_power_of_two(100, false), etf_power_of_two(100, false)),
+        (etf_power_of_two(100, true), etf_power_of_two(100, true)),
+        (etf_float(0.0), etf_integer(0)),
+        (etf_float(-0.0), etf_integer(0)),
+        (etf_float(0.5), etf_integer(0)),
+        (etf_float(-0.5), etf_integer(-1)),
+        (etf_float(1.5), etf_integer(1)),
+        (etf_float(-1.5), etf_integer(-2)),
+        (etf_float(-0.499_999_999_999_999_94), etf_integer(-1)),
+        (etf_float(-0.500_000_000_000_000_1), etf_integer(-1)),
+        (etf_float(-0.999_999_999_999_999_9), etf_integer(-1)),
+        (etf_float(-1.000_000_000_000_000_2), etf_integer(-2)),
+        (
+            etf_float(two_pow_63),
+            etf_exact_large_integer_from_float(two_pow_63),
+        ),
+        (
+            etf_float(-two_pow_63),
+            etf_exact_large_integer_from_float(-two_pow_63),
+        ),
+        (
+            etf_float(1.0e30),
+            etf_exact_large_integer_from_float(1.0e30),
+        ),
+        (
+            etf_float(-1.0e30),
+            etf_exact_large_integer_from_float(-1.0e30),
+        ),
+        (
+            etf_float(f64::MAX),
+            etf_exact_large_integer_from_float(f64::MAX),
+        ),
+        (
+            etf_float(-f64::MAX),
+            etf_exact_large_integer_from_float(-f64::MAX),
+        ),
+    ]
+}
+
+fn expected_floor_rows() -> EtfTerm {
+    let invalid = compound_non_integer();
+    let mut rows = floor_expression_cases()
+        .into_iter()
+        .map(|(_, expected)| etf_ok(expected))
+        .collect::<Vec<_>>();
+    rows.push(expected_floor_badarg(invalid));
+    rows.push(etf_integer(-2));
+    rows.push(etf_power_of_two(100, false));
+    rows.push(etf_integer(-1));
+    rows.push(etf_atom("not_number"));
+    rows.push(etf_atom("not_number"));
+    etf_list(rows)
+}
+
+fn expected_floor_max_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_max_bignum(false)),
+        etf_ok(etf_max_bignum(true)),
+    ])
 }
 
 fn expected_round_badarg(argument: EtfTerm) -> EtfTerm {
@@ -3181,6 +3273,102 @@ fn run_abs_max_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_floor_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,inet_dns,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(inet_dns)), \
+         [ShippedInstructions] = \
+             [Instructions || {{function,encode_loc_size,1,_,Instructions}} \
+                              <- ShippedFunctions], \
+         [ok] = [ok || {{gc_bif,floor,{{f,0}},1,_,_}} <- ShippedInstructions], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P100 = 1 bsl 100, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:floor_result(0), \
+                   map_ops_test:floor_result(17), \
+                   map_ops_test:floor_result(-17), \
+                   map_ops_test:floor_result(P59), \
+                   map_ops_test:floor_result(-P59), \
+                   map_ops_test:floor_result(P100), \
+                   map_ops_test:floor_result(-P100), \
+                   map_ops_test:floor_result(0.0), \
+                   map_ops_test:floor_result(-0.0), \
+                   map_ops_test:floor_result(0.5), \
+                   map_ops_test:floor_result(-0.5), \
+                   map_ops_test:floor_result(1.5), \
+                   map_ops_test:floor_result(-1.5), \
+                   map_ops_test:floor_result(-0.49999999999999994), \
+                   map_ops_test:floor_result(-0.5000000000000001), \
+                   map_ops_test:floor_result(-0.9999999999999999), \
+                   map_ops_test:floor_result(-1.0000000000000002), \
+                   map_ops_test:floor_result(9223372036854775808.0), \
+                   map_ops_test:floor_result(-9223372036854775808.0), \
+                   map_ops_test:floor_result(1.0e30), \
+                   map_ops_test:floor_result(-1.0e30), \
+                   map_ops_test:floor_result(1.7976931348623157e308), \
+                   map_ops_test:floor_result(-1.7976931348623157e308), \
+                   map_ops_test:floor_result(Invalid), \
+                   map_ops_test:floor_guard(-1.5,-2), \
+                   map_ops_test:floor_guard(P100,P100), \
+                   map_ops_test:floor_guard(-0.5000000000000001,-1), \
+                   map_ops_test:floor_guard(1.5,2), \
+                   map_ops_test:floor_guard(Invalid,0)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP floor oracle");
+    assert!(
+        output.status.success(),
+        "OTP floor oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(erly_etf::decode_with_prefix(&output.stdout).expect("OTP floor oracle emits one ETF list"))
+}
+
+fn run_floor_max_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Max = erlang:system_info(max_integer), \
+         Result = [map_ops_test:floor_result(Max), map_ops_test:floor_result(-Max)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP maximum-width floor oracle");
+    assert!(
+        output.status.success(),
+        "OTP maximum-width floor oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP maximum-width floor oracle emits one ETF list"),
+    )
+}
+
 fn run_round_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4792,6 +4980,93 @@ fn default_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("floor argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, args: &[EtfTerm]) -> EtfTerm {
+        let args = args.iter().map(to_dream).collect::<Vec<_>>();
+        let value = run_default(harness, FIXTURE, function, &args);
+        dreamvm_etf::dream_to_etf(&value).expect("default floor result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = floor_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "floor_result", &[argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(run(
+        &mut harness,
+        "floor_result",
+        std::slice::from_ref(&invalid),
+    ));
+    actual.push(run(
+        &mut harness,
+        "floor_guard",
+        &[etf_float(-1.5), etf_integer(-2)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "floor_guard",
+        &[etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "floor_guard",
+        &[etf_float(-0.500_000_000_000_000_1), etf_integer(-1)],
+    ));
+    actual.push(run(
+        &mut harness,
+        "floor_guard",
+        &[etf_float(1.5), etf_integer(2)],
+    ));
+    actual.push(run(&mut harness, "floor_guard", &[invalid, etf_integer(0)]));
+
+    let expected = expected_floor_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_floor_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; floor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_floor_preserves_maximum_bignum_identity() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("maximum floor argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, "floor_result", &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("maximum floor result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = etf_list(vec![
+        run(&mut harness, etf_max_bignum(false)),
+        run(&mut harness, etf_max_bignum(true)),
+    ]);
+    let expected = expected_floor_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_floor_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width floor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_round_matches_pinned_otp_for_numbers_badarg_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("round argument is a DREAM term")
@@ -6152,6 +6427,9 @@ impl Scenario {
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
+        let floor = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("floor"), 1)
+            .expect("selected floor/1 provider");
         let round = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("round"), 1)
             .expect("selected round/1 provider");
@@ -6411,6 +6689,26 @@ impl Scenario {
                             if *bif == abs && *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "abs_guard/2 must retain its GcBif1 fail-label route",
+            );
+            assert!(
+                function_body(&module, "floor_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == floor && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "floor_result/1 must retain inet_dns's fixed GcBif1 value route",
+            );
+            assert!(
+                function_body(&module, "floor_guard", 2)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == floor && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "floor_guard/2 must retain its GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "round_result", 1)
@@ -7357,6 +7655,54 @@ fn selected_abs_matches_pinned_otp_at_the_maximum_bignum_boundary() {
     assert_eq!(actual, expected);
     let Some(pinned) = run_abs_max_pinned_otp() else {
         eprintln!("pinned OTP unavailable; maximum-width abs oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_floor_matches_pinned_otp_for_numbers_badarg_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = floor_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("floor_result", vec![argument]))
+        .collect::<Vec<_>>();
+    let invalid = compound_non_integer();
+    actual.push(scenario.run_etf("floor_result", vec![invalid.clone()]));
+    actual.push(scenario.run_etf("floor_guard", vec![etf_float(-1.5), etf_integer(-2)]));
+    actual.push(scenario.run_etf(
+        "floor_guard",
+        vec![etf_power_of_two(100, false), etf_power_of_two(100, false)],
+    ));
+    actual.push(scenario.run_etf(
+        "floor_guard",
+        vec![etf_float(-0.500_000_000_000_000_1), etf_integer(-1)],
+    ));
+    actual.push(scenario.run_etf("floor_guard", vec![etf_float(1.5), etf_integer(2)]));
+    actual.push(scenario.run_etf("floor_guard", vec![invalid, etf_integer(0)]));
+
+    let expected = expected_floor_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_floor_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; floor oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_floor_preserves_maximum_bignum_identity() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let actual = etf_list(vec![
+        scenario.run_etf("floor_result", vec![etf_max_bignum(false)]),
+        scenario.run_etf("floor_result", vec![etf_max_bignum(true)]),
+    ]);
+    let expected = expected_floor_max_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_floor_max_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; maximum-width floor oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

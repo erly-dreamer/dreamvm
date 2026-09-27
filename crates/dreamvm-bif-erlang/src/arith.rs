@@ -1247,7 +1247,8 @@ pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
 /// Integers pass through; floats use `f64::floor`; non-finite floats and
 /// non-numbers raise badarg.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_misc.c::floor_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::floor_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "floor", arity = 1, cost = 2)]
 pub fn bif_floor(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -1259,6 +1260,75 @@ pub fn bif_floor(a: Term) -> Result<Term, Exception> {
             float_to_integer_term(f.floor())
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Selected lexical `erlang:floor/1` implementation.
+///
+/// Integer arguments retain their original identity without projecting or
+/// copying an arbitrary-precision value. Float arguments are rounded toward
+/// negative infinity and rebuilt as an exact canonical integer in the
+/// destination. Non-numbers raise `badarg`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "floor", arity = 1, cost = 2)]
+pub fn bif_floor_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let class = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class,
+        Ok(Err(rejection)) => {
+            return selected_float_integer_exception(
+                call,
+                selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_float_integer_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match class {
+        LexicalTermClass::Integer => match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
+        },
+        LexicalTermClass::Float => {
+            let number = match args.with_term_ref(0, |value| value.as_number()) {
+                Ok(Ok(Some(TermNumber::Float(value)))) if value.is_finite() => value,
+                Ok(Ok(Some(TermNumber::Float(_)) | Some(TermNumber::Integer(_)) | None)) => {
+                    return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+                }
+                Ok(Err(rejection)) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_projection_exception(rejection),
+                    );
+                }
+                Err(rejection) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_access_exception(rejection),
+                    );
+                }
+            };
+            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.floor())
+            else {
+                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+            };
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_float_integer_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+        _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
 }
 
@@ -1353,37 +1423,45 @@ pub fn bif_round_selected<'call>(
     let class = match args.with_term_ref(0, |value| value.class()) {
         Ok(Ok(class)) => class,
         Ok(Err(rejection)) => {
-            return selected_round_exception(call, selected_projection_exception(rejection));
+            return selected_float_integer_exception(
+                call,
+                selected_projection_exception(rejection),
+            );
         }
         Err(rejection) => {
-            return selected_round_exception(call, selected_access_exception(rejection));
+            return selected_float_integer_exception(call, selected_access_exception(rejection));
         }
     };
 
     match class {
         LexicalTermClass::Integer => match call.return_argument(args, 0) {
             Ok(outcome) => outcome,
-            Err(rejection) => selected_round_exception(call, selected_install_exception(rejection)),
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
         },
         LexicalTermClass::Float => {
             let number = match args.with_term_ref(0, |value| value.as_number()) {
                 Ok(Ok(Some(TermNumber::Float(value)))) if value.is_finite() => value,
                 Ok(Ok(Some(TermNumber::Float(_)) | Some(TermNumber::Integer(_)) | None)) => {
-                    return selected_round_exception(call, ExceptionSpec::RustPanic);
+                    return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
                 }
                 Ok(Err(rejection)) => {
-                    return selected_round_exception(
+                    return selected_float_integer_exception(
                         call,
                         selected_projection_exception(rejection),
                     );
                 }
                 Err(rejection) => {
-                    return selected_round_exception(call, selected_access_exception(rejection));
+                    return selected_float_integer_exception(
+                        call,
+                        selected_access_exception(rejection),
+                    );
                 }
             };
             let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.round())
             else {
-                return selected_round_exception(call, ExceptionSpec::RustPanic);
+                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
             };
             match call.return_built(args, &[], move |builder| {
                 let value = builder.bigint(result)?;
@@ -1391,21 +1469,21 @@ pub fn bif_round_selected<'call>(
             }) {
                 Ok(outcome) => outcome,
                 Err(rejection) => {
-                    selected_round_exception(call, selected_install_exception(rejection))
+                    selected_float_integer_exception(call, selected_install_exception(rejection))
                 }
             }
         }
-        _ => selected_round_exception(call, ExceptionSpec::Badarg),
+        _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_round_exception<'call>(
+fn selected_float_integer_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
 ) -> NativeOutcome<'call> {
     call.raise(exception)
-        .expect("a rejected round projection leaves the exception terminal available")
+        .expect("a rejected float-to-integer projection leaves the exception terminal available")
 }
 
 #[cfg(test)]

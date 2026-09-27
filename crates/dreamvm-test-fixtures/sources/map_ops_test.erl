@@ -44,6 +44,8 @@
     is_boolean_guard/1,
     abs_result/1,
     abs_guard/2,
+    floor_result/1,
+    floor_guard/2,
     round_result/1,
     round_guard/2,
     neg_result/1,
@@ -504,6 +506,30 @@ abs_result(Value) ->
 %% expression form's badarg terminal.
 abs_guard(Value, Expected) when abs(Value) =:= Expected -> Expected;
 abs_guard(_, _) -> not_abs.
+
+%% Keep the shipped inet_dns floor/1 route observable as a real fixed GcBif1.
+%% Integer identity, exact float-to-integer construction, and the original
+%% argument exception frame all pass through this function.
+floor_result(Value) ->
+    try erlang:floor(Value) of
+        Floored -> {ok, Floored}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invalid values follow the GcBif1 fail label without materializing Badarg.
+floor_guard(Value, Expected) when floor(Value) =:= Expected -> Expected;
+floor_guard(_, _) -> not_number.
 
 %% Keep the shipped gen_udp_socket round/1 route observable as a real fixed
 %% GcBif1. Integer identity, float-to-integer construction, and the exact
