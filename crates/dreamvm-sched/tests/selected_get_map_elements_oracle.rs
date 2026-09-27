@@ -111,6 +111,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"bit_size").expect("bit_size atom"),
+                1,
+            )
+            .is_some(),
+        "selected bit_size proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"is_binary").expect("is_binary atom"),
                 1,
             )
@@ -840,6 +850,35 @@ fn is_binary_partial(bit_len: u64) -> EtfTerm {
     EtfTerm::BitBinary(
         EtfBitBinary::new(bytes, bits_in_last).expect("partial is_binary fixture has valid bits"),
     )
+}
+
+fn expected_bit_size_badarg(argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("bit_size"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_bit_size_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_integer(0)),
+        etf_ok(etf_integer(24)),
+        etf_integer(0),
+        etf_integer(24),
+        etf_integer(3),
+        etf_integer(9),
+        etf_ok(etf_integer(3)),
+        etf_ok(etf_integer(9)),
+        expected_bit_size_badarg(compound_non_integer()),
+        etf_atom("nine_bits"),
+        etf_atom("not_bitstring"),
+    ])
 }
 
 fn expected_is_binary_rows() -> EtfTerm {
@@ -3012,6 +3051,81 @@ fn run_byte_size_pinned_otp() -> Option<String> {
         String::from_utf8_lossy(&output.stderr),
     );
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
+}
+
+fn run_bit_size_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,binary,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(binary)), \
+         [ok,ok] = [ok || {{function,encode_hex1,2,_,Instructions}} \
+                            <- ShippedFunctions, \
+                          {{gc_bif,bit_size,{{f,0}},_, \
+                                   [{{tr,_,{{t_bs_matchable,_}}}}],_}} \
+                            <- Instructions], \
+         [ok] = [ok || {{function,decode_hex1,1,_,Instructions}} \
+                         <- ShippedFunctions, \
+                       {{gc_bif,bit_size,{{f,0}},_, \
+                                [{{tr,_,{{t_bs_matchable,_}}}}],_}} \
+                         <- Instructions], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         {{beam_file,map_ops_test,_,_,_,FixtureFunctions}} = \
+             beam_disasm:file(\"{}.beam\"), \
+         [ResultInstructions] = \
+             [Instructions || {{function,bit_size_result,1,_,Instructions}} \
+                                <- FixtureFunctions], \
+         [ok] = [ok || {{gc_bif,bit_size,{{f,0}},_,_,_}} \
+                         <- ResultInstructions], \
+         [GuardInstructions] = \
+             [Instructions || {{function,bit_size_guard,1,_,Instructions}} \
+                                <- FixtureFunctions], \
+         [ok] = [ok || {{gc_bif,bit_size,{{f,Fail}},_,_,_}} \
+                         <- GuardInstructions, Fail =/= 0], \
+         [ok,ok] = [ok || {{function,Name,1,_,Instructions}} \
+                            <- FixtureFunctions, \
+                          (Name =:= bit_size_tail_3) orelse \
+                              (Name =:= bit_size_tail_9), \
+                          {{gc_bif,bit_size,{{f,0}},_, \
+                                   [{{tr,_,{{t_bs_matchable,_}}}}],_}} \
+                            <- Instructions], \
+         Partial3 = <<5:3>>, Partial9 = <<257:9>>, \
+         Invalid = {{not_integer,{{nested,42}}}}, \
+         Result = [map_ops_test:bit_size_result(<<>>), \
+                   map_ops_test:bit_size_result(<<1,2,3>>), \
+                   map_ops_test:bit_size_sub_binary(<<0>>), \
+                   map_ops_test:bit_size_sub_binary(<<0,1,2,3>>), \
+                   map_ops_test:bit_size_tail_3(<<160>>), \
+                   map_ops_test:bit_size_tail_9(<<200,255>>), \
+                   map_ops_test:bit_size_result(Partial3), \
+                   map_ops_test:bit_size_result(Partial9), \
+                   map_ops_test:bit_size_result(Invalid), \
+                   map_ops_test:bit_size_guard(Partial9), \
+                   map_ops_test:bit_size_guard(Invalid)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP bit_size oracle");
+    assert!(
+        output.status.success(),
+        "OTP bit_size oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP bit_size oracle emits one ETF list"),
+    )
 }
 
 fn run_is_binary_pinned_otp() -> Option<EtfTerm> {
@@ -5268,6 +5382,68 @@ fn default_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("bit_size argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default bit_size result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let invalid = compound_non_integer();
+    let partial3 = is_binary_partial(3);
+    let partial9 = is_binary_partial(9);
+    let actual = etf_list(vec![
+        run(&mut harness, "bit_size_result", EtfTerm::Binary(vec![])),
+        run(
+            &mut harness,
+            "bit_size_result",
+            EtfTerm::Binary(vec![1, 2, 3]),
+        ),
+        run(
+            &mut harness,
+            "bit_size_sub_binary",
+            EtfTerm::Binary(vec![0]),
+        ),
+        run(
+            &mut harness,
+            "bit_size_sub_binary",
+            EtfTerm::Binary(vec![0, 1, 2, 3]),
+        ),
+        run(
+            &mut harness,
+            "bit_size_tail_3",
+            EtfTerm::Binary(vec![0b1010_0000]),
+        ),
+        run(
+            &mut harness,
+            "bit_size_tail_9",
+            EtfTerm::Binary(vec![0b1100_1000, 0xff]),
+        ),
+        run(&mut harness, "bit_size_result", partial3),
+        run(&mut harness, "bit_size_result", partial9.clone()),
+        run(&mut harness, "bit_size_result", invalid.clone()),
+        run(&mut harness, "bit_size_guard", partial9),
+        run(&mut harness, "bit_size_guard", invalid),
+    ]);
+
+    let expected = expected_bit_size_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bit_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bit_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_function_arity_invalid_guards_match_pinned_otp_fail_labels() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value)
@@ -7138,6 +7314,9 @@ impl Scenario {
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
+        let bit_size = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("bit_size"), 1)
+            .expect("selected bit_size/1 provider");
         let is_binary = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_binary"), 1)
             .expect("selected is_binary/1 provider");
@@ -7340,6 +7519,38 @@ impl Scenario {
                     )),
                 "is_integer_guard/1 must retain its separate IsInteger fail-label route",
             );
+            assert!(
+                function_body(&module, "bit_size_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == bit_size && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bit_size_result/1 must retain binary:encode_hex1/2's GcBif1 value route",
+            );
+            assert!(
+                function_body(&module, "bit_size_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == bit_size && *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "bit_size_guard/1 must retain its GcBif1 fail-label route",
+            );
+            for function in ["bit_size_sub_binary", "bit_size_tail_3", "bit_size_tail_9"] {
+                assert!(
+                    function_body(&module, function, 1)
+                        .iter()
+                        .any(|instruction| matches!(
+                            instruction,
+                            Instruction::GcBif1 { bif, fail, .. }
+                                if *bif == bit_size && *fail == dreamvm_ir::Label::NO_FAIL
+                        )),
+                    "{function}/1 must call bit_size/1 directly on its advanced match context",
+                );
+            }
             assert!(
                 function_body(&module, "is_binary_result", 1)
                     .iter()
@@ -8140,6 +8351,42 @@ fn selected_byte_size_matches_pinned_otp_for_binary_bitstring_badarg_and_guard()
         output,
         "{ok,0}\n{ok,3}\n3\n1\n2\n{error,badarg,{erlang,byte_size,{not_a_bitstring,{nested,42}},erl_erts_errors}}\ntwo_bytes\nnot_bitstring\n",
     );
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_bit_size_matches_pinned_otp_for_bitstrings_contexts_badarg_and_guard() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let invalid = compound_non_integer();
+    let partial3 = is_binary_partial(3);
+    let partial9 = is_binary_partial(9);
+    let actual = etf_list(vec![
+        scenario.run_etf("bit_size_result", vec![EtfTerm::Binary(vec![])]),
+        scenario.run_etf("bit_size_result", vec![EtfTerm::Binary(vec![1, 2, 3])]),
+        scenario.run_etf("bit_size_sub_binary", vec![EtfTerm::Binary(vec![0])]),
+        scenario.run_etf(
+            "bit_size_sub_binary",
+            vec![EtfTerm::Binary(vec![0, 1, 2, 3])],
+        ),
+        scenario.run_etf("bit_size_tail_3", vec![EtfTerm::Binary(vec![0b1010_0000])]),
+        scenario.run_etf(
+            "bit_size_tail_9",
+            vec![EtfTerm::Binary(vec![0b1100_1000, 0xff])],
+        ),
+        scenario.run_etf("bit_size_result", vec![partial3]),
+        scenario.run_etf("bit_size_result", vec![partial9.clone()]),
+        scenario.run_etf("bit_size_result", vec![invalid.clone()]),
+        scenario.run_etf("bit_size_guard", vec![partial9]),
+        scenario.run_etf("bit_size_guard", vec![invalid]),
+    ]);
+
+    let expected = expected_bit_size_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_bit_size_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; bit_size oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

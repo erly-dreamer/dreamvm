@@ -4980,14 +4980,16 @@ fn selected_byte_size_exception<'call>(
 
 /// `erlang:bit_size/1` -- return the exact number of bits in a bitstring.
 ///
-/// Accepts any bitstring (byte-aligned binary or sub-byte bitstring).
-/// Returns the raw bit count; never raises for a bitstring.
-/// Raises `error:badarg` if the argument is not a bitstring.
+/// Accepts any bitstring (byte-aligned binary or sub-byte bitstring) and a
+/// legal live match context. Returns the raw bit count, or the context's
+/// remaining bit count; never raises for either accepted representation.
+/// Raises `error:badarg` for every other representation.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c` `bit_size_1`
 /// (`bitstring_size(BIF_ARG_1)` returns bits directly).
 /// Probed on OTP 29.0.5: `bit_size(<<5:3>>) = 3`, `bit_size(<<0:9>>) = 9`,
 /// `bit_size(<<255:8>>) = 8`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
 pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
     match binary.view() {
@@ -5000,6 +5002,74 @@ pub fn bif_bit_size(binary: Term) -> Result<Term, Exception> {
         ReprView::MatchContext(ctx) => Ok(Term::from(ctx.bits_remaining() as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:bit_size/1` implementation.
+///
+/// The resident projection validates binaries, bitstrings, and live match
+/// contexts without copying their payload. Every admitted backing source is
+/// capped below the small-integer limit, so an out-of-range bit count is an
+/// internal invariant failure rather than a user-visible size policy.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "bit_size", arity = 1, cost = 1)]
+pub fn bif_bit_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(0, |binary| match binary.bitstring_bit_len() {
+        Ok(Some(bit_len)) => match i64::try_from(bit_len) {
+            Ok(bits) => call.return_small(args, bits),
+            Err(_) => call.raise(ExceptionSpec::RustPanic),
+        },
+        Ok(None) => call.raise(ExceptionSpec::Badarg),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        ) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_bit_size_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_bit_size_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => selected_bit_size_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bit_size_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_bit_size_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bit_size_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected bit_size terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------

@@ -28,6 +28,11 @@
     byte_size_tail_3/1,
     byte_size_tail_9/1,
     byte_size_guard/1,
+    bit_size_result/1,
+    bit_size_sub_binary/1,
+    bit_size_tail_3/1,
+    bit_size_tail_9/1,
+    bit_size_guard/1,
     is_binary_result/1,
     is_binary_zero_sub_binary/1,
     is_binary_unaligned_sub_binary/1,
@@ -363,6 +368,37 @@ byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 %% the expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
+
+%% Keep binary:encode_hex1/2's bit_size/1 route observable through a real
+%% fixed GcBif1. The error row preserves the original argument and exact
+%% public BIF frame.
+bit_size_result(Value) ->
+    try erlang:bit_size(Value) of
+        Size -> {ok, Size}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Invoke bit_size/1 directly on advanced live match contexts. These windows
+%% prove that the BIF observes the remaining bits, not the backing extent.
+bit_size_sub_binary(<<_:8, Tail/binary>>) -> erlang:bit_size(Tail).
+bit_size_tail_3(<<_:5, Tail/bitstring>>) -> erlang:bit_size(Tail).
+bit_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:bit_size(Tail).
+
+%% A rejected bit_size/1 guard follows its GcBif1 fail label without
+%% materializing the expression form's badarg terminal.
+bit_size_guard(Value) when bit_size(Value) =:= 9 -> nine_bits;
+bit_size_guard(_) -> not_bitstring.
 
 %% Keep argparse's value-producing is_binary/1 route as a real fixed Bif1.
 %% A binary is any bitstring whose exact length is divisible by eight; the
