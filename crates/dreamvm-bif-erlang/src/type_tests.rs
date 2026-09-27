@@ -939,6 +939,14 @@ fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
 // erlang:is_record/1  (OTP 29.0+)
 // ---------------------------------------------------------------------------
 
+/// OTP's signed-small bounds on a 64-bit emulator.
+///
+/// DREAM's immediate integer representation is wider, so BIFs whose contract
+/// tests OTP's `is_small` predicate must apply these numeric bounds rather
+/// than relying on [`dreamvm_term::ReprView::Int`] alone.
+const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
+const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
+
 /// `erlang:is_record(Term) -> boolean()`
 ///
 /// Returns `true` if `Term` is a native record (OTP 29 records concept);
@@ -1044,7 +1052,9 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
             };
             Ok(bool_term(is_match))
         }
-        ReprView::Int(size) => Ok(bool_term(term.is_tuple_record_with_arity(&tag, size))),
+        ReprView::Int(size) if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&size) => {
+            Ok(bool_term(term.is_tuple_record_with_arity(&tag, size)))
+        }
         // OTP's `is_small` rejects bignums (and everything else) with badarg.
         _ => Err(Exception::badarg_no_interner()),
     }

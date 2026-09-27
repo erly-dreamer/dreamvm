@@ -32,6 +32,8 @@ use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
 const FIXTURE: &str = "map_ops_test";
 const SEQUENTIAL_FIXTURE: &str = "get_map_elements_sequential";
 const BITSTRING_BADARG_FIXTURE: &str = "bitstring_badarg";
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+const NATIVE_RECORD_FIXTURE: &str = "native_records";
 const OTP_MAX_BIGNUM_BITS: usize = 65_535 * 64;
 #[cfg(feature = "term-heap-kernel-migration")]
 const DRIVE_BUDGET: usize = 100_000;
@@ -476,6 +478,31 @@ fn etf_max_bignum_minus_one() -> EtfTerm {
     };
     big.digits[0] -= 1;
     value
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn expected_is_record_small_boundary_badarg(size: EtfTerm) -> EtfTerm {
+    let subject = EtfTerm::Tuple(vec![etf_atom("selected_record")]);
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom("badarg"),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("is_record"),
+            etf_list(vec![subject, etf_atom("selected_record"), size]),
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn expected_is_record_small_boundary_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_ok(etf_atom("false")),
+        etf_ok(etf_atom("false")),
+        expected_is_record_small_boundary_badarg(etf_power_of_two(59, false)),
+        expected_is_record_small_boundary_badarg(etf_negative_power_of_two_plus_low(59, 1)),
+    ])
 }
 
 fn compound_non_integer() -> EtfTerm {
@@ -5431,6 +5458,83 @@ fn run_default(harness: &mut Harness, fixture: &str, function: &str, args: &[Ter
         .run_scheduled(fixture, function, args)
         .result
         .unwrap_or_else(|error| panic!("{function} raised: {error:?}"))
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn run_is_record_small_boundaries_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(NATIVE_RECORD_FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,native_records}} = code:load_abs(\"{}\"), \
+         Result = native_records:is_record_small_boundaries(), \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_record/3 small-boundary oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_record/3 small-boundary oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_record/3 small-boundary oracle emits one ETF list"),
+    )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
+fn default_is_record_three_rejects_dream_inline_values_outside_otp_small_range() {
+    let repr =
+        dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(NATIVE_RECORD_FIXTURE))
+            .expect("parse native_records fixture");
+    let bif_table = BifTable::new();
+    let is_record = bif_table
+        .resolve_bif(&Atom::known("erlang"), &Atom::known("is_record"), 3)
+        .expect("default erlang:is_record/3 provider");
+    let module = lower(&repr, &bif_table).expect("lower native_records fixture");
+    assert!(
+        function_body(&module, "capture_is_record_size", 1)
+            .iter()
+            .any(|instruction| matches!(
+                instruction,
+                Instruction::CallExt { arity: 3, dest }
+                    if dest.arity == 3
+                        && dest.bif_ref() == Some(is_record)
+                        && module.atom(dest.module).is_some_and(|atom| atom.as_str() == "erlang")
+                        && module.atom(dest.function).is_some_and(|atom| atom.as_str() == "is_record")
+            )),
+        "the real fixture must retain its dynamic erlang:is_record/3 CallExt route",
+    );
+
+    let expected = expected_is_record_small_boundary_rows();
+    let pinned = run_is_record_small_boundaries_pinned_otp()
+        .expect("the pinned OTP is required for the is_record/3 boundary control");
+    assert_eq!(pinned, expected);
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(NATIVE_RECORD_FIXTURE)
+        .expect("native_records fixture must load");
+    let actual = run_default(
+        &mut harness,
+        NATIVE_RECORD_FIXTURE,
+        "is_record_small_boundaries",
+        &[],
+    );
+    let actual = dreamvm_etf::dream_to_etf(&actual)
+        .expect("default is_record/3 boundary result is ETF-portable");
+    assert_eq!(actual, pinned);
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]

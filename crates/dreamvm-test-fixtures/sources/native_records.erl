@@ -13,6 +13,7 @@
 -module(native_records).
 -export([mk_get/2, defaults/0, update/2, rname/1,
          isrec1/1, isrec2/2, isrec3/3,
+         is_record_small_boundaries/0,
          ext_mk_get/2, accessible/1,
          err_novalue/0, err_badfield_create/0, err_badfield_update/1,
          err_badfield_read/0, err_badrecord_read/1, err_badrecord_update/1,
@@ -60,6 +61,28 @@ nm(_) -> other.
 isrec1(Sel) -> is_record(pick(Sel)).
 isrec2(Sel, Name) -> is_record(pick(Sel), id(Name)).
 isrec3(Sel, Mod, Name) -> is_record(pick(Sel), id(Mod), id(Name)).
+
+%% OTP's `is_record/3` accepts only an OTP small integer as the tuple arity.
+%% Keep these values dynamic so the real CallExt3 survives compilation. The
+%% last two values fit DREAM's physical i61 immediate but are OTP bignums.
+is_record_small_boundaries() ->
+    [capture_is_record_size((1 bsl 59) - 1),
+     capture_is_record_size(-(1 bsl 59)),
+     capture_is_record_size(1 bsl 59),
+     capture_is_record_size(-(1 bsl 59) - 1)].
+
+capture_is_record_size(Size) ->
+    Term = {selected_record},
+    Tag = selected_record,
+    try erlang:is_record(Term, Tag, id(Size)) of
+        Value -> {ok, Value}
+    catch
+        Class:Reason:Stacktrace ->
+            [{Module, Function, Arguments,
+              [{error_info, #{module := ErrorModule}}]} | _] = Stacktrace,
+            {Class, Reason,
+             {Module, Function, Arguments, ErrorModule}}
+    end.
 
 pick(point) -> #point{x=1, y=2};
 pick(pt3) -> #pt3{};
