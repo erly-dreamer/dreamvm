@@ -330,11 +330,79 @@ pub fn bif_is_float(term: Term) -> Result<Term, Exception> {
 
 /// `erlang:is_boolean/1` -- `true` iff `term` is the atom `true` or `false`.
 ///
-/// OTP source: `erl_bif_op.c::is_boolean_1` (line 335). Exact boolean-atom
-/// identity check; never raises.
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_boolean_1`. Exact
+/// boolean-atom identity check; never raises.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
 pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.as_boolean().is_some()))
+}
+
+/// Selected lexical `erlang:is_boolean/1` implementation.
+///
+/// Atom classification alone is insufficient because every ordinary atom is
+/// a non-Boolean value. The identity projection admits only the canonical
+/// atoms `true` and `false`; every other atom and term class returns `false`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
+pub fn bif_is_boolean_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_boolean = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => matches!(atom.as_str(), "true" | "false"),
+        Ok(Ok(None)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_boolean_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_boolean_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_boolean_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_boolean_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_boolean) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_boolean_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_boolean_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_boolean_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_boolean_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_boolean terminal leaves the exception terminal available")
 }
 
 /// `erlang:is_bitstring/1` -- `true` for any bitstring (byte-aligned binary or

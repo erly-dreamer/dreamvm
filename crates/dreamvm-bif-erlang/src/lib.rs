@@ -240,6 +240,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
         trace::bif_trace_delivered_selected_shim as *const (),
         type_tests::bif_is_atom_selected_shim as *const (),
+        type_tests::bif_is_boolean_selected_shim as *const (),
         type_tests::bif_is_integer_selected_shim as *const (),
         type_tests::bif_is_pid_selected_shim as *const (),
     ];

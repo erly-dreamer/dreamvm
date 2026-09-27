@@ -38,6 +38,8 @@
     is_integer_guard/1,
     is_atom_result/1,
     is_atom_guard/1,
+    is_boolean_result/1,
+    is_boolean_guard/1,
     abs_result/1,
     abs_guard/2,
     round_result/1,
@@ -439,6 +441,15 @@ is_atom_result(Value) ->
 
 is_atom_guard(Value) when is_atom(Value) -> atom;
 is_atom_guard(_) -> not_atom.
+
+%% Keep the value-producing is_boolean/1 form as the real fixed Bif1 used by
+%% inet_db. The separate guarded clause must remain the IsBoolean test opcode.
+%% Both routes accept only the exact atoms true and false and never raise.
+is_boolean_result(Value) ->
+    erlang:is_boolean(Value).
+
+is_boolean_guard(Value) when is_boolean(Value) -> boolean;
+is_boolean_guard(_) -> not_boolean.
 
 %% Keep abs/1's integer, bignum, and float semantics observable through a
 %% real fixed GcBif1. The exceptional path preserves the original argument

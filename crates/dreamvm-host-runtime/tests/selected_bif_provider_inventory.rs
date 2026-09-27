@@ -36,6 +36,7 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         ("erlang-hd", "erlang", "hd", 1),
         ("erlang-tl", "erlang", "tl", 1),
         ("erlang-is-atom", "erlang", "is_atom", 1),
+        ("erlang-is-boolean", "erlang", "is_boolean", 1),
         ("erlang-is-integer", "erlang", "is_integer", 1),
         ("erlang-is-map-key", "erlang", "is_map_key", 2),
         ("erlang-map-get", "erlang", "map_get", 2),
@@ -251,6 +252,23 @@ fn selected_is_atom_is_public_stateless_cost_one_provider() {
     let entry = table
         .entry_view(BifRef::new(is_atom.index()))
         .expect("inspect selected erlang:is_atom/1 registration");
+    assert_eq!(entry.cost_model.constant(), Some(1));
+    assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
+}
+
+#[test]
+fn selected_is_boolean_is_public_stateless_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    let is_boolean = table
+        .lookup("erlang", "is_boolean", 1)
+        .expect("selected erlang:is_boolean/1 provider");
+    assert_eq!(
+        table.resolve_bif(&atom("erlang"), &atom("is_boolean"), 1),
+        Some(is_boolean),
+    );
+    let entry = table
+        .entry_view(BifRef::new(is_boolean.index()))
+        .expect("inspect selected erlang:is_boolean/1 registration");
     assert_eq!(entry.cost_model.constant(), Some(1));
     assert_eq!(entry.visibility, dreamvm_error::BifVisibility::Public);
 }

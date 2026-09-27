@@ -161,6 +161,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_boolean").expect("is_boolean atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_boolean proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"abs").expect("abs atom"),
                 1,
             )
@@ -862,6 +872,88 @@ fn expected_is_atom_rows() -> EtfTerm {
         is_atom_guard_cases()
             .into_iter()
             .map(|(_, is_atom)| etf_atom(if is_atom { "atom" } else { "not_atom" })),
+    );
+    etf_list(rows)
+}
+
+fn is_boolean_expression_cases() -> Vec<(EtfTerm, bool)> {
+    let identity_node = Atom::known("identity@fixture");
+    vec![
+        (etf_atom("true"), true),
+        (etf_atom("false"), true),
+        (etf_atom("ok"), false),
+        (etf_atom("undefined"), false),
+        (etf_atom("TRUE"), false),
+        (etf_atom(""), false),
+        (etf_integer(0), false),
+        (etf_power_of_two(59, false), false),
+        (etf_power_of_two(80, false), false),
+        (etf_float(1.5), false),
+        (EtfTerm::Nil, false),
+        (etf_list(vec![etf_atom("item")]), false),
+        (
+            EtfTerm::List {
+                elements: vec![etf_atom("head")],
+                tail: Box::new(etf_atom("tail")),
+            },
+            false,
+        ),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::Map(vec![(etf_atom("key"), etf_atom("value"))]),
+            false,
+        ),
+        (EtfTerm::Binary(vec![1, 2, 3]), false),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
+            ),
+            false,
+        ),
+        (
+            EtfTerm::Pid(ErlPid::new(identity_node.clone(), 1, 2, 3)),
+            false,
+        ),
+        (
+            EtfTerm::Reference(
+                ErlRef::new(identity_node, 4, &[5, 6, 7]).expect("valid fixture reference"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn is_boolean_guard_cases() -> Vec<(EtfTerm, bool)> {
+    vec![
+        (etf_atom("true"), true),
+        (etf_atom("false"), true),
+        (etf_atom("ok"), false),
+        (etf_atom("TRUE"), false),
+        (
+            EtfTerm::Tuple(vec![etf_atom("tuple"), etf_integer(42)]),
+            false,
+        ),
+        (
+            EtfTerm::BitBinary(
+                EtfBitBinary::new(vec![0b1010_0000], 3).expect("valid three-bit bitstring"),
+            ),
+            false,
+        ),
+    ]
+}
+
+fn expected_is_boolean_rows() -> EtfTerm {
+    let mut rows = is_boolean_expression_cases()
+        .into_iter()
+        .map(|(_, is_boolean)| etf_atom(if is_boolean { "true" } else { "false" }))
+        .collect::<Vec<_>>();
+    rows.extend(
+        is_boolean_guard_cases()
+            .into_iter()
+            .map(|(_, is_boolean)| etf_atom(if is_boolean { "boolean" } else { "not_boolean" })),
     );
     etf_list(rows)
 }
@@ -2744,6 +2836,71 @@ fn run_is_atom_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn run_is_boolean_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,inet_db,_,_,_,ShippedFunctions}} = \
+             beam_disasm:file(code:which(inet_db)), \
+         [ValueInstructions] = \
+             [Instructions || {{function,res_check_option,2,_,Instructions}} <- ShippedFunctions], \
+         [ok] = [ok || {{bif,is_boolean,{{f,0}},_,_}} <- ValueInstructions], \
+         [GuardInstructions] = \
+             [Instructions || {{function,crypto_rand_range,1,_,Instructions}} <- ShippedFunctions], \
+         [ok] = [ok || {{test,is_boolean,{{f,Fail}},_}} <- GuardInstructions, Fail =/= 0], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         P59 = 1 bsl 59, P80 = 1 bsl 80, \
+         Improper = [head|tail], Tuple = {{tuple,42}}, Map = #{{key=>value}}, \
+         Result = [map_ops_test:is_boolean_result(true), \
+                   map_ops_test:is_boolean_result(false), \
+                   map_ops_test:is_boolean_result(ok), \
+                   map_ops_test:is_boolean_result(undefined), \
+                   map_ops_test:is_boolean_result('TRUE'), \
+                   map_ops_test:is_boolean_result(''), \
+                   map_ops_test:is_boolean_result(0), \
+                   map_ops_test:is_boolean_result(P59), \
+                   map_ops_test:is_boolean_result(P80), \
+                   map_ops_test:is_boolean_result(1.5), \
+                   map_ops_test:is_boolean_result([]), \
+                   map_ops_test:is_boolean_result([item]), \
+                   map_ops_test:is_boolean_result(Improper), \
+                   map_ops_test:is_boolean_result(Tuple), \
+                   map_ops_test:is_boolean_result(Map), \
+                   map_ops_test:is_boolean_result(<<1,2,3>>), \
+                   map_ops_test:is_boolean_result(<<5:3>>), \
+                   map_ops_test:is_boolean_result(self()), \
+                   map_ops_test:is_boolean_result(make_ref()), \
+                   map_ops_test:is_boolean_guard(true), \
+                   map_ops_test:is_boolean_guard(false), \
+                   map_ops_test:is_boolean_guard(ok), \
+                   map_ops_test:is_boolean_guard('TRUE'), \
+                   map_ops_test:is_boolean_guard(Tuple), \
+                   map_ops_test:is_boolean_guard(<<5:3>>)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_boolean oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_boolean oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_boolean oracle emits one ETF list"),
+    )
+}
+
 fn run_abs_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4258,6 +4415,41 @@ fn default_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_boolean argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_boolean result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let mut actual = is_boolean_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| run(&mut harness, "is_boolean_result", argument))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_boolean_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| run(&mut harness, "is_boolean_guard", argument)),
+    );
+
+    let expected = expected_is_boolean_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_boolean_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_boolean oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_abs_matches_pinned_otp_for_numeric_badarg_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("abs argument is a DREAM term")
@@ -5688,6 +5880,9 @@ impl Scenario {
         let is_atom = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_atom"), 1)
             .expect("selected is_atom/1 provider");
+        let is_boolean = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_boolean"), 1)
+            .expect("selected is_boolean/1 provider");
         let abs = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("abs"), 1)
             .expect("selected abs/1 provider");
@@ -5888,6 +6083,26 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_atom_guard/1 must retain its separate IsAtom fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_boolean_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_boolean && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_boolean_result/1 must retain inet_db's fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_boolean_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsBoolean { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_boolean_guard/1 must retain inet_db's separate IsBoolean fail-label route",
             );
             assert!(
                 function_body(&module, "abs_result", 1)
@@ -6748,6 +6963,29 @@ fn selected_is_atom_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_atom_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_atom oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_boolean_matches_pinned_otp_for_value_and_guard_routes() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let mut actual = is_boolean_expression_cases()
+        .into_iter()
+        .map(|(argument, _)| scenario.run_etf("is_boolean_result", vec![argument]))
+        .collect::<Vec<_>>();
+    actual.extend(
+        is_boolean_guard_cases()
+            .into_iter()
+            .map(|(argument, _)| scenario.run_etf("is_boolean_guard", vec![argument])),
+    );
+
+    let expected = expected_is_boolean_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_is_boolean_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_boolean oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);
