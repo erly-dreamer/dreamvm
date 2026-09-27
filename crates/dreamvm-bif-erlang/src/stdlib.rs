@@ -39,7 +39,7 @@ use dreamvm_error::{
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::ProcessBifContext;
+use dreamvm_process::{ProcessBifContext, process_bif::SelectedAtomInternRejection};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -5106,21 +5106,14 @@ pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 //
 // These need the node-global atom table (DREAM's `erts_atom_table` analogue)
-// to intern into / read-back -- the prerequisite for `list_to_existing_atom`
-// raising `badarg` on an absent atom. A pure `#[bif]` body cannot reach
-// `ProcessBifCtx::atom_table`, so the real work lives in the interp dispatch
-// (`dreamvm-interp::dispatch::runtime_atom`), served at every call site
-// (`op_bif1`, `CallExt`/`call_fun`, and the dynamic-apply sites). The
-// registrations below are kept as misroute STUBS for the same two reasons the
-// pdict BIFs keep theirs (see `atom_misroute` / the pdict section): the BEAM
-// compiler emits a `bif1`/`bif2` opcode for these (they are BIFs in OTP's
-// `bif.tab`), and the IR lowerer resolves that opcode to a `BifRef` at load
-// time -- without a registration, every module that calls `list_to_atom`
-// (e.g. `erl_scan`) fails to load with `UnknownBif`. The stub also keeps
-// `erlang:is_builtin/3` + `function_exported/3` BEAM-correct. If a stub body
-// is ever reached it is a dispatch bug; it raises `error:dream_atom_misroute`,
-// loud and greppable, never the throwaway-table mint that masked the original
-// `*_existing_atom` divergence.
+// to intern into / read back. Default dispatch reaches that table through the
+// interpreter runtime-atom intercept. Selected `list_to_atom/1` instead uses
+// the lexical process table and its closed canonical-atom capability; no raw
+// table or packed atom index crosses into this crate. The remaining default
+// and existing-atom registrations stay as misroute stubs for lowering and
+// builtin-query compatibility. Reaching one is a dispatch bug, so it raises
+// `error:dream_atom_misroute`, loud and greppable, rather than minting through
+// a throwaway table.
 
 /// The typed error an atom-conversion BIF stub raises when a dispatch path
 /// misroutes the call into the BIF table instead of the interp intercept that
@@ -5148,13 +5141,186 @@ fn atom_misroute(mfa: &str) -> Exception {
 /// `erlang:list_to_atom/1` -- misroute stub; served by
 /// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
 // #[interp_override_ok]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_atom", arity = 1, cost = 1)]
 pub fn bif_list_to_atom(_list: Term) -> Result<Term, Exception> {
     Err(atom_misroute("erlang:list_to_atom/1"))
 }
 
-/// `erlang:list_to_existing_atom/1` -- misroute stub; served by
-/// `dreamvm-interp::dispatch::runtime_atom`. See the section comment.
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_ATOM_MAX_CHARS: usize = 255;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const SELECTED_ATOM_MAX_UTF8_BYTES: usize = SELECTED_ATOM_MAX_CHARS * 4;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedAtomNamePush {
+    Accepted,
+    Invalid,
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedAtomName {
+    bytes: [u8; SELECTED_ATOM_MAX_UTF8_BYTES],
+    len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedAtomName {
+    fn new() -> Self {
+        Self {
+            bytes: [0; SELECTED_ATOM_MAX_UTF8_BYTES],
+            len: 0,
+        }
+    }
+
+    fn push_small(&mut self, value: Option<i64>) -> SelectedAtomNamePush {
+        let Some(value) = value.and_then(|value| u32::try_from(value).ok()) else {
+            return SelectedAtomNamePush::Invalid;
+        };
+        let Some(character) = char::from_u32(value) else {
+            return SelectedAtomNamePush::Invalid;
+        };
+        let mut encoded = [0; 4];
+        let encoded = character.encode_utf8(&mut encoded).as_bytes();
+        let Some(end) = self.len.checked_add(encoded.len()) else {
+            return SelectedAtomNamePush::Invariant;
+        };
+        let Some(destination) = self.bytes.get_mut(self.len..end) else {
+            return SelectedAtomNamePush::Invariant;
+        };
+        destination.copy_from_slice(encoded);
+        self.len = end;
+        SelectedAtomNamePush::Accepted
+    }
+
+    fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.bytes[..self.len])
+    }
+}
+
+/// Selected lexical `erlang:list_to_atom/1` implementation.
+///
+/// OTP 29 `erts/emulator/beam/bif.c::list_to_atom_1` delegates to
+/// `erts/emulator/beam/utils.c::erts_unicode_list_to_buf`, which accepts at
+/// most 255 Unicode scalar values. It checks the list shape and limit before
+/// inspecting the next cons head, so an improper tail after 255 elements is
+/// `badarg`, while any 256th cons is `system_limit`. The complete name is
+/// validated before this body invokes the process-scoped canonical atom-table
+/// capability.
+#[cfg(feature = "term-heap-kernel-migration")]
+// #[interp_override_ok]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "list_to_atom",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
+pub fn bif_list_to_atom_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mut name = SelectedAtomName::new();
+    let mut stopped_by = None;
+    let visit = args.with_term_ref(0, |list| {
+        list.visit_list(SELECTED_ATOM_MAX_CHARS, |item| match item {
+            TermRefListItem::Element(element) => match name.push_small(element.as_small()) {
+                SelectedAtomNamePush::Accepted => true,
+                SelectedAtomNamePush::Invalid => {
+                    stopped_by = Some(ExceptionSpec::Badarg);
+                    false
+                }
+                SelectedAtomNamePush::Invariant => {
+                    stopped_by = Some(ExceptionSpec::RustPanic);
+                    false
+                }
+            },
+            TermRefListItem::ImproperTail(_) => true,
+        })
+    });
+    let list_visit = match visit {
+        Ok(Ok(visit)) => visit,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if let Some(exception) = stopped_by {
+        return if matches!(list_visit, TermRefListVisit::Stopped { .. }) {
+            selected_list_to_atom_exception(call, exception)
+        } else {
+            selected_list_to_atom_exception(call, ExceptionSpec::RustPanic)
+        };
+    }
+    match list_visit {
+        TermRefListVisit::Proper { .. } => {}
+        TermRefListVisit::Improper { .. } => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::Badarg);
+        }
+        TermRefListVisit::Limit { .. } => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+        }
+        TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. } => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic);
+        }
+    }
+
+    let name = match name.as_str() {
+        Ok(name) => name,
+        Err(_) => return selected_list_to_atom_exception(call, ExceptionSpec::RustPanic),
+    };
+    let atom = match process.intern_atom_name(name) {
+        Ok(atom) => atom,
+        Err(SelectedAtomInternRejection::SystemLimit) => {
+            return selected_list_to_atom_exception(call, ExceptionSpec::SystemLimit);
+        }
+    };
+    match call.return_atom(args, atom) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_list_to_atom_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_list_to_atom_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_list_to_atom_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_list_to_atom_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected list_to_atom terminal leaves the exception terminal available")
+}
+
+/// Misroute stub for `erlang:list_to_existing_atom/1`.
+///
+/// Default dispatch serves this BIF through
+/// `dreamvm-interp::dispatch::runtime_atom`. The selected compatibility route
+/// is not active yet and must not reach this body. See the section comment.
 // #[interp_override_ok]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "list_to_existing_atom", arity = 1, cost = 1)]
 pub fn bif_list_to_existing_atom(_list: Term) -> Result<Term, Exception> {

@@ -107,6 +107,19 @@ fn final_selected_table_resolves_every_explicitly_anchored_provider_family() {
         table.process_bif_index(node_one).is_some(),
         "the node/1 Bif1 sentinel must name a real selected process-table slot",
     );
+
+    assert_eq!(
+        table.lookup("erlang", "list_to_atom", 1),
+        None,
+        "process-qualified list_to_atom/1 must not publish a stateless dispatch row",
+    );
+    let list_to_atom = table
+        .resolve_bif(&atom("erlang"), &atom("list_to_atom"), 1)
+        .expect("GcBif1 lowering resolves the selected list_to_atom/1 sentinel");
+    assert!(
+        table.process_bif_index(list_to_atom).is_some(),
+        "the list_to_atom/1 sentinel must name a real selected process-table slot",
+    );
 }
 
 #[test]
@@ -693,6 +706,34 @@ fn selected_node_one_is_process_qualified_bif1_provider() {
             .is_some(),
         "the selected process registry owns erlang:node/1",
     );
+}
+
+#[test]
+fn selected_list_to_atom_is_public_process_qualified_cost_one_provider() {
+    let table = dreamvm::build_bif_table();
+    assert_eq!(table.lookup("erlang", "list_to_atom", 1), None);
+
+    let sentinel = table
+        .resolve_bif(&atom("erlang"), &atom("list_to_atom"), 1)
+        .expect("GcBif1 lowering resolves erlang:list_to_atom/1");
+    let slot = table
+        .process_bif_index(sentinel)
+        .expect("selected list_to_atom/1 names a process slot");
+    assert_eq!(
+        table.resolve_process_bif_index(&atom("erlang"), &atom("list_to_atom"), 1),
+        Some(u32::try_from(slot).expect("process slot fits the resolver index")),
+    );
+
+    let process_table = dreamvm_bif_erlang::ProcessBifTable::new();
+    let entry = process_table
+        .entry_view(slot)
+        .expect("inspect selected list_to_atom/1 process registration");
+    assert_eq!(
+        (entry.module, entry.function, entry.arity),
+        ("erlang", "list_to_atom", 1)
+    );
+    assert_eq!(entry.selected_cost_model.constant(), Some(1));
+    assert_eq!(entry.pole, dreamvm_error::BifCostPole::Process);
 }
 
 #[test]

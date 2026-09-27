@@ -377,6 +377,21 @@ carry. Their calls are intercepted here and delegated to the owning subsystem.
 Keep these intercepts narrow and route reusable behavior downward rather than
 growing an alternative runtime inside the dispatcher.
 
+The node atom table remains the single authority for atom admission. The
+default interpreter reaches it through the runtime atom intercepts. Selected
+`erlang:list_to_atom/1` instead resolves through the process-BIF table, where
+the process capability performs admission and returns the canonical atom.
+External and dynamic calls use the ordinary selected process route. The fixed
+`GcBif1` form records its compiler-supplied live bound first, then materializes
+the argument in the existing rooted inline holder while retaining its exact
+destination and failure label. The five existing-atom and binary-conversion
+handlers and registrations remain unchanged; this cut neither activates nor
+moves their selected authority. In particular, the retained selected
+`GcBif1` route for `list_to_existing_atom/1` still falls through resident
+stateless argument materialization and raises `badarg` before reaching the
+runtime-atom handler or table lookup. That sibling requires its own complete
+producer and consumer cut.
+
 `file:copy/2,3` illustrates that boundary. The interpreter decides whether both
 arguments are bare filenames; if they are, `dreamvm-bif-file` owns path
 decoding and one dirty-I/O trap covering open, transfer, and close. Handle and
@@ -1228,14 +1243,19 @@ reinstalling literals or invoking the callback. The fixed `ok` result for
 installs that terminal proof before the validated atomic mutation, after which
 the scheduler copies the prevalidated word without fallible construction.
 
-Other selected process BIFs do not enter that stateless holder or replay path.
-`Bif0`, direct and tail external calls, and a process sentinel reached through
-`nif_start` invoke the selected process table at the lexical instruction over
-the existing X prefix and the slot's one `ProcessTermContext`. Cost and body
-run once. The interpreter then hands the scheduler a purpose-neutral private
-terminal and an optional validated effect package; it never re-enters the BIF
-body at the same instruction pointer. Direct fixed-atom returns use an
-owner-local immediate terminal rather than opening another root inventory.
+Most other selected process BIFs do not enter that stateless holder or replay
+path. `Bif0`, direct and tail external calls, and a process sentinel reached
+through `nif_start` invoke the selected process table at the lexical
+instruction over the existing X prefix and the slot's one
+`ProcessTermContext`. The exact fixed-opcode routes for `node/1`,
+`process_flag/2`, and `list_to_atom/1` first materialize their named operands
+in the same rooted inline holder. That holder carries the exact `Bif` or
+`GcBif` site, destination, failure label, argument cohort, and executable
+owner into the direct process call. Cost and body run once. The interpreter
+then hands the scheduler a purpose-neutral private terminal and an optional
+validated effect package; it never re-enters the BIF body at the same
+instruction pointer. Direct fixed-atom returns use an owner-local immediate
+terminal rather than opening another root inventory.
 
 When a direct ProcessBIF returns an asynchronous trap, the interpreter arms one
 private move-only parked continuation before the future becomes visible. It

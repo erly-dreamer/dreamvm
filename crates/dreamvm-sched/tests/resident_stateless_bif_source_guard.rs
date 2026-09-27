@@ -8,6 +8,10 @@ fn section<'source>(source: &'source str, start: &str, end: &str) -> &'source st
         .expect("the guarded production section remains present")
 }
 
+fn squashed(source: &str) -> String {
+    source.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[test]
 fn request_holder_and_inventory_keep_one_exact_rooted_cohort() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
@@ -225,12 +229,26 @@ fn lexical_argument_pins_join_live_beam_producers_to_scheduler_terminals() {
 #[test]
 fn inline_process_bif_holder_is_generation_and_live_owner_qualified() {
     let interp = include_str!("../../dreamvm-interp/src/lib.rs");
+    let prepare = section(
+        interp,
+        "fn prepare_resident_inline_process_bif_operands(",
+        "fn prepare_resident_process_dictionary_operands(",
+    );
+    assert!(prepare.contains("ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif"));
+    assert!(squashed(prepare).contains(
+        "self.prepare_resident_stateless_operands( ResidentBifTarget::InlineProcessBif(bif), site,"
+    ));
+
     let materialized = section(
         interp,
         "fn materialized_inline_process_bif_call(",
         "fn prepare_direct_port_call(",
     );
+    assert!(
+        materialized.contains("ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif")
+    );
     assert!(materialized.contains("holder.target != ResidentBifTarget::InlineProcessBif(bif)"));
+    assert!(materialized.contains("holder.site != expected_site"));
     assert!(materialized.contains("generation: holder.generation"));
 
     let state = section(
@@ -240,6 +258,8 @@ fn inline_process_bif_holder_is_generation_and_live_owner_qualified() {
     );
     assert!(state.contains("holder.generation == target.generation"));
     assert!(state.contains("holder.target == ResidentBifTarget::InlineProcessBif(call.bif)"));
+    assert!(state.contains("holder.site == call.site"));
+    assert!(state.contains("ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif"));
     assert!(state.contains("holder.owner.same_dispatch_owner(&call.owner)"));
 
     let invocation = section(
@@ -282,13 +302,71 @@ fn inline_process_bif_holder_is_generation_and_live_owner_qualified() {
     assert!(bif2.contains("entry.module == \"erlang\""));
     assert!(bif2.contains("entry.function == \"process_flag\""));
     assert!(bif2.contains("entry.arity == 2"));
-    assert!(bif2.contains("materialized_inline_process_bif_call(process_index, 2)"));
+    assert!(bif2.contains("materialized_inline_process_bif_call("));
+    assert!(squashed(bif2).contains(
+        "materialized_inline_process_bif_call( process_index, ResidentStatelessBifSite::Bif, 2,"
+    ));
 
     let bif1 = section(interp, "fn op_bif1(\n", "fn op_bif3(\n");
     assert!(bif1.contains("entry.module == \"erlang\""));
     assert!(bif1.contains("entry.function == \"node\""));
     assert!(bif1.contains("entry.arity == 1"));
-    assert!(bif1.contains("materialized_inline_process_bif_call(process_index, 1)"));
+    assert!(bif1.contains("prepare_resident_inline_process_bif_operands("));
+    assert!(bif1.contains("ResidentStatelessBifSite::Bif"));
+    assert!(bif1.contains("materialized_inline_process_bif_call("));
+    assert!(squashed(bif1).contains(
+        "materialized_inline_process_bif_call( process_index, ResidentStatelessBifSite::Bif, 1,"
+    ));
+
+    let gc_bif1 = section(interp, "fn op_gc_bif1(\n", "fn op_gc_bif3(\n");
+    assert!(gc_bif1.contains("self.process.record_gc_live(*live)"));
+    assert!(gc_bif1.contains("entry.module == \"erlang\""));
+    assert!(gc_bif1.contains("entry.function == \"list_to_atom\""));
+    assert!(gc_bif1.contains("entry.arity == 1"));
+    assert!(gc_bif1.contains("prepare_resident_inline_process_bif_operands("));
+    assert!(gc_bif1.contains("ResidentStatelessBifSite::GcBif"));
+    assert!(squashed(gc_bif1).contains("*dst, *fail,"));
+    assert!(gc_bif1.contains("self.cur_module.owner().dispatch_borrow()"));
+    assert!(gc_bif1.contains("&[a.clone()]"));
+    assert!(gc_bif1.contains("materialized_inline_process_bif_call("));
+    assert!(squashed(gc_bif1).contains(
+        "materialized_inline_process_bif_call( process_index, ResidentStatelessBifSite::GcBif, 1,"
+    ));
+    assert!(gc_bif1.contains("return self.dispatch_direct_process_bif(call)"));
+
+    let runtime_gate = section(
+        interp,
+        "fn runtime_bif_may_intercept(",
+        "enum SelectedTracePatternSourceKind",
+    );
+    assert!(squashed(runtime_gate).contains(
+        "if (func_name, arity) == (\"list_to_atom\", 1) { return cfg!(not(feature = \"term-heap-kernel-migration\")); }"
+    ));
+
+    let runtime_dispatch = section(
+        interp,
+        "fn dispatch_erlang_runtime_bif_complete(",
+        "struct ErtsInternalApplyBifEnv",
+    );
+    assert!(squashed(runtime_dispatch).contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))] (\"list_to_atom\", 1) => Some(dispatch::runtime_atom::dispatch_list_to_atom("
+    ));
+
+    let atom_bif1 = section(interp, "fn try_atom_bif_1(", "fn try_atom_bif_2(");
+    assert!(squashed(atom_bif1).contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))] \"list_to_atom\" => Some(dispatch::runtime_atom::dispatch_list_to_atom("
+    ));
+
+    let runtime_atom = include_str!("../../dreamvm-interp/src/dispatch/runtime_atom.rs");
+    let list_to_atom = section(
+        runtime_atom,
+        "pub(crate) fn dispatch_list_to_atom(",
+        "pub(crate) fn dispatch_binary_to_atom_2(",
+    );
+    assert!(squashed(runtime_atom).contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))] pub(crate) fn dispatch_list_to_atom("
+    ));
+    assert!(list_to_atom.contains(".intern(&name)"));
 }
 
 #[test]

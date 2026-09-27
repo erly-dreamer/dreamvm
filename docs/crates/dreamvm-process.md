@@ -1640,7 +1640,10 @@ exposes only typed identity observation and effects; it cannot recover `Term`,
 a raw heap, or owning off-heap storage. Its registered-name observation returns
 only an owned canonical PID or port identity, and its current-export
 observation returns one boolean without exposing the module owner, registry,
-or export table. `ProcessBifIndex` identifies the
+or export table. Its atom-intern capability accepts only a validated name and
+returns canonical atom identity or a closed `system_limit` rejection. It
+exposes neither the VM atom table nor the shared immediate-atom registry and
+cannot return their packed indices. `ProcessBifIndex` identifies the
 validated table slot and is consumed to dispatch the body at the lexical
 invocation. `ResidentProcessBifCall` retains that index only as a scalar table
 coordinate for exact settlement and exception MFA metadata. The direct call

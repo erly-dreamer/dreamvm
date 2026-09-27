@@ -49,6 +49,18 @@ fn fixture_bif_table() -> BifTable {
     }
 
     let mut table = BifTable::new();
+    table.extend_process_bif_resolver();
+    let list_to_atom = table
+        .resolve_bif(
+            &Atom::from_utf8(b"erlang").expect("erlang atom"),
+            &Atom::from_utf8(b"list_to_atom").expect("list_to_atom atom"),
+            1,
+        )
+        .expect("selected list_to_atom/1 process provider");
+    assert!(
+        table.process_bif_index(list_to_atom).is_some(),
+        "selected list_to_atom proof must use the process-qualified production provider",
+    );
     assert!(
         table
             .resolve_bif(
@@ -1022,6 +1034,121 @@ fn is_number_guard_cases() -> Vec<(EtfTerm, bool)> {
                     .expect("valid three-bit is_number guard fixture"),
             ),
             false,
+        ),
+    ]
+}
+
+const LIST_TO_ATOM_ASCII_NAME: &str = "selected_atom_ascii_47";
+const LIST_TO_ATOM_REPEAT_NAME: &str = "selected_dynamic_atom_6d22b7";
+
+fn etf_dynamic_atom(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("valid dynamic fixture atom"))
+}
+
+fn etf_charlist(codepoints: &[i32]) -> EtfTerm {
+    etf_list(codepoints.iter().copied().map(etf_integer).collect())
+}
+
+fn etf_ascii_charlist(name: &str) -> EtfTerm {
+    etf_charlist(&name.bytes().map(i32::from).collect::<Vec<_>>())
+}
+
+fn list_to_atom_max_multibyte_chars() -> EtfTerm {
+    etf_charlist(&vec![0x1f642; 255])
+}
+
+fn list_to_atom_overlong_chars() -> EtfTerm {
+    etf_charlist(&vec![0x1f642; 256])
+}
+
+fn list_to_atom_malformed_256th() -> EtfTerm {
+    let mut elements = vec![etf_integer(i32::from(b'a')); 255];
+    elements.push(etf_atom("malformed_256th"));
+    etf_list(elements)
+}
+
+fn list_to_atom_improper_chars() -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![etf_integer(i32::from(b'a'))],
+        tail: Box::new(etf_atom("improper_tail")),
+    }
+}
+
+fn list_to_atom_improper_after_max_chars() -> EtfTerm {
+    EtfTerm::List {
+        elements: vec![etf_integer(i32::from(b'a')); 255],
+        tail: Box::new(etf_atom("improper_tail")),
+    }
+}
+
+fn list_to_atom_nonlist() -> EtfTerm {
+    EtfTerm::Tuple(vec![etf_atom("not_a_charlist"), etf_integer(42)])
+}
+
+fn expected_list_to_atom_error(reason: &str, argument: EtfTerm) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        etf_atom("error"),
+        etf_atom(reason),
+        EtfTerm::Tuple(vec![
+            etf_atom("erlang"),
+            etf_atom("list_to_atom"),
+            argument,
+            etf_atom("erl_erts_errors"),
+        ]),
+    ])
+}
+
+fn expected_list_to_atom_rows() -> EtfTerm {
+    let unicode_name = "λ🙂";
+    let max_name = "🙂".repeat(255);
+    let repeated = etf_dynamic_atom(LIST_TO_ATOM_REPEAT_NAME);
+    etf_list(vec![
+        etf_ok(etf_dynamic_atom("")),
+        etf_ok(etf_dynamic_atom(LIST_TO_ATOM_ASCII_NAME)),
+        etf_ok(etf_dynamic_atom("\0")),
+        etf_ok(etf_dynamic_atom(unicode_name)),
+        etf_ok(etf_dynamic_atom(&max_name)),
+        expected_list_to_atom_error("system_limit", list_to_atom_overlong_chars()),
+        expected_list_to_atom_error("system_limit", list_to_atom_malformed_256th()),
+        expected_list_to_atom_error("badarg", list_to_atom_improper_after_max_chars()),
+        expected_list_to_atom_error("badarg", etf_charlist(&[0x11_0000])),
+        expected_list_to_atom_error("badarg", etf_charlist(&[-1])),
+        expected_list_to_atom_error("badarg", etf_charlist(&[0xd800])),
+        expected_list_to_atom_error("badarg", etf_list(vec![etf_power_of_two(80, false)])),
+        expected_list_to_atom_error("badarg", list_to_atom_improper_chars()),
+        expected_list_to_atom_error("badarg", list_to_atom_nonlist()),
+        EtfTerm::Tuple(vec![repeated.clone(), repeated]),
+    ])
+}
+
+fn list_to_atom_invocations() -> Vec<(&'static str, EtfTerm)> {
+    vec![
+        ("list_to_atom_gc_bif", EtfTerm::Nil),
+        (
+            "list_to_atom_result",
+            etf_ascii_charlist(LIST_TO_ATOM_ASCII_NAME),
+        ),
+        ("list_to_atom_gc_bif", etf_charlist(&[0])),
+        ("list_to_atom_gc_bif", etf_charlist(&[0x03bb, 0x1f642])),
+        ("list_to_atom_gc_bif", list_to_atom_max_multibyte_chars()),
+        ("list_to_atom_gc_bif", list_to_atom_overlong_chars()),
+        ("list_to_atom_gc_bif", list_to_atom_malformed_256th()),
+        (
+            "list_to_atom_result",
+            list_to_atom_improper_after_max_chars(),
+        ),
+        ("list_to_atom_gc_bif", etf_charlist(&[0x11_0000])),
+        ("list_to_atom_gc_bif", etf_charlist(&[-1])),
+        ("list_to_atom_gc_bif", etf_charlist(&[0xd800])),
+        (
+            "list_to_atom_gc_bif",
+            etf_list(vec![etf_power_of_two(80, false)]),
+        ),
+        ("list_to_atom_result", list_to_atom_improper_chars()),
+        ("list_to_atom_gc_bif", list_to_atom_nonlist()),
+        (
+            "list_to_atom_repeat",
+            etf_ascii_charlist(LIST_TO_ATOM_REPEAT_NAME),
         ),
     ]
 }
@@ -4178,6 +4305,92 @@ fn run_is_number_pinned_otp() -> Option<EtfTerm> {
     )
 }
 
+fn assert_pinned_erl_scan_list_to_atom_routes(erl: &std::path::Path) {
+    let eval = "{beam_file,erl_scan,_,_,_,Functions} = beam_disasm:file(code:which(erl_scan)), \
+         {value,{function,scan_qatom,6,_,CallExtCode}} = \
+             lists:search(fun({function,scan_qatom,6,_,_}) -> true; \
+                             (_) -> false \
+                          end, Functions), \
+         true = lists:any(fun({call_ext,1,{extfunc,erlang,list_to_atom,1}}) -> true; \
+                             (_) -> false \
+                          end, CallExtCode), \
+         {value,{function,scan_sigil_prefix,6,_,GcBifCode}} = \
+             lists:search(fun({function,scan_sigil_prefix,6,_,_}) -> true; \
+                             (_) -> false \
+                          end, Functions), \
+         true = lists:any(fun({gc_bif,list_to_atom,{f,Fail},1,[_],_}) \
+                                when Fail =/= 0 -> true; \
+                             (_) -> false \
+                          end, GcBifCode), \
+         halt().";
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval", eval])
+        .output()
+        .expect("disassemble pinned erl_scan list_to_atom routes");
+    assert!(
+        output.status.success(),
+        "pinned erl_scan lost its CallExt1 or GcBif1 fail-label list_to_atom route: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn run_list_to_atom_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    assert_pinned_erl_scan_list_to_atom_routes(&erl);
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Ascii = \"{}\", Nul = [0], Unicode = [16#03bb,16#1f642], \
+         Max = lists:duplicate(255,16#1f642), \
+         Overlong = lists:duplicate(256,16#1f642), \
+         Malformed = lists:duplicate(255,$a) ++ [malformed_256th], \
+         Improper255 = lists:duplicate(255,$a) ++ improper_tail, \
+         BadCodepoint = [16#110000], Negative = [-1], Surrogate = [16#d800], \
+         NonSmall = [1 bsl 80], Improper = [$a|improper_tail], \
+         NonList = {{not_a_charlist,42}}, \
+         Repeat = \"{}\", \
+         Result = [map_ops_test:list_to_atom_gc_bif([]), \
+                   map_ops_test:list_to_atom_result(Ascii), \
+                   map_ops_test:list_to_atom_gc_bif(Nul), \
+                   map_ops_test:list_to_atom_gc_bif(Unicode), \
+                   map_ops_test:list_to_atom_gc_bif(Max), \
+                   map_ops_test:list_to_atom_gc_bif(Overlong), \
+                   map_ops_test:list_to_atom_gc_bif(Malformed), \
+                   map_ops_test:list_to_atom_result(Improper255), \
+                   map_ops_test:list_to_atom_gc_bif(BadCodepoint), \
+                   map_ops_test:list_to_atom_gc_bif(Negative), \
+                   map_ops_test:list_to_atom_gc_bif(Surrogate), \
+                   map_ops_test:list_to_atom_gc_bif(NonSmall), \
+                   map_ops_test:list_to_atom_result(Improper), \
+                   map_ops_test:list_to_atom_gc_bif(NonList), \
+                   map_ops_test:list_to_atom_repeat(Repeat)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+        LIST_TO_ATOM_ASCII_NAME,
+        LIST_TO_ATOM_REPEAT_NAME,
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP list_to_atom oracle");
+    assert!(
+        output.status.success(),
+        "OTP list_to_atom oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP list_to_atom oracle emits one ETF list"),
+    )
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_is_function_invalid_guard_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
@@ -6523,6 +6736,34 @@ fn default_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_repeat_create() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("list_to_atom argument is a DREAM term")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let actual = list_to_atom_invocations()
+        .into_iter()
+        .map(|(function, argument)| {
+            let value = run_default(&mut harness, FIXTURE, function, &[to_dream(&argument)]);
+            dreamvm_etf::dream_to_etf(&value).expect("default list_to_atom result is ETF-portable")
+        })
+        .collect::<Vec<_>>();
+
+    let expected = expected_list_to_atom_rows();
+    assert_eq!(etf_list(actual), expected);
+    let Some(pinned) = run_list_to_atom_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; list_to_atom oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value).expect("is_binary argument is a DREAM term")
@@ -8551,6 +8792,15 @@ impl Scenario {
         let is_number = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_number"), 1)
             .expect("selected is_number/1 provider");
+        let list_to_atom = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("list_to_atom"), 1)
+            .expect("selected list_to_atom/1 process provider");
+        let list_to_atom_process = u32::try_from(
+            bif_table
+                .process_bif_index(list_to_atom)
+                .expect("selected list_to_atom/1 process slot"),
+        )
+        .expect("selected process slot fits the lowered IR");
         let bit_size = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("bit_size"), 1)
             .expect("selected bit_size/1 provider");
@@ -8808,6 +9058,32 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_number_guard/1 must retain erl_eval's separate IsNumber fail-label route",
+            );
+            assert!(
+                function_body(&module, "list_to_atom_result", 1).iter().any(
+                    |instruction| matches!(
+                        instruction,
+                        Instruction::CallExt { arity: 1, dest }
+                            if dest.process_bif_index() == Some(list_to_atom_process)
+                                && module
+                                    .atom(dest.module)
+                                    .is_some_and(|atom| atom.as_str() == "erlang")
+                                && module
+                                    .atom(dest.function)
+                                    .is_some_and(|atom| atom.as_str() == "list_to_atom")
+                    )
+                ),
+                "list_to_atom_result/1 must retain erl_scan's CallExt1 route",
+            );
+            assert!(
+                function_body(&module, "list_to_atom_gc_bif", 1).iter().any(
+                    |instruction| matches!(
+                        instruction,
+                        Instruction::GcBif1 { bif, fail, .. }
+                            if *bif == list_to_atom && *fail != dreamvm_ir::Label::NO_FAIL
+                    )
+                ),
+                "list_to_atom_gc_bif/1 must retain erl_scan's GcBif1 fail-label route",
             );
             assert!(
                 function_body(&module, "bit_size_result", 1)
@@ -10176,6 +10452,39 @@ fn selected_is_number_matches_pinned_otp_for_integer_float_and_guard_routes() {
         eprintln!("pinned OTP unavailable; is_number oracle excluded precisely");
         return;
     };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table() {
+    let mut scenario = Scenario::new(FIXTURE);
+    assert!(
+        scenario
+            .scheduler
+            .atom_table()
+            .existing(LIST_TO_ATOM_REPEAT_NAME)
+            .is_none(),
+        "the repeated dynamic atom must not be preloaded before either create route",
+    );
+    let actual = list_to_atom_invocations()
+        .into_iter()
+        .map(|(function, argument)| scenario.run_etf(function, vec![argument]))
+        .collect::<Vec<_>>();
+
+    let repeated = Atom::from_utf8(LIST_TO_ATOM_REPEAT_NAME.as_bytes())
+        .expect("valid repeated dynamic atom name");
+    let published = scenario
+        .scheduler
+        .atom_table()
+        .existing(LIST_TO_ATOM_REPEAT_NAME)
+        .expect("the selected create route publishes into the scheduler's canonical table");
+    assert_eq!(published.atom(), &repeated);
+
+    let expected = expected_list_to_atom_rows();
+    assert_eq!(etf_list(actual), expected);
+    let pinned = run_list_to_atom_pinned_otp()
+        .expect("the pinned OTP is required for the selected list_to_atom oracle");
     assert_eq!(pinned, expected);
 }
 

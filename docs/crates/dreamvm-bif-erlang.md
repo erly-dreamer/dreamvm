@@ -144,6 +144,15 @@ OTP C BIF's effective signed 32-bit integer narrowing and wrapping. A
 non-small arity raises `badarg`; an absent, private, deleted, or non-current
 export returns `false`.
 
+Selected `erlang:list_to_atom/1` validates the resident character list before
+using the process capability to publish its name in the VM atom table. The
+lexical walk accepts at most OTP's 255 Unicode scalar values and allocates no
+owning term. Improper lists and invalid scalars raise `badarg`; a 256th cons,
+visitor storage exhaustion, or atom-table admission failure raises
+`system_limit`. The provider interns only after validation completes and then
+immediately installs the canonical atom terminal. Its process-BIF row is the
+only selected provider for this MFA; it is absent from the stateless table.
+
 Selected `erlang:is_number/1` classifies one borrowed lexical term without
 copying its value. Integer and float classes return `true`; every other class
 returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this

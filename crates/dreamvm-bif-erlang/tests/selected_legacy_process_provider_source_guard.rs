@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_ONLY: &str = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
 const SELECTED_ONLY: &str = "#[cfg(feature = \"term-heap-kernel-migration\")]";
+const INTERP_OVERRIDE_MARKER: &str = "// #[interp_override_ok]";
 
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -100,6 +101,20 @@ fn attribute_u32(attribute: &str, key: &str) -> u32 {
         .expect("numeric BIF attribute value parses")
 }
 
+fn process_provider_selector<'line>(lines: &[&'line str], start: usize) -> Option<&'line str> {
+    let mut candidates = lines[..start]
+        .iter()
+        .rev()
+        .map(|candidate| candidate.trim())
+        .filter(|candidate| !candidate.is_empty());
+    let candidate = candidates.next()?;
+    if candidate == INTERP_OVERRIDE_MARKER {
+        candidates.next()
+    } else {
+        Some(candidate)
+    }
+}
+
 fn process_provider_mfas(selector: &str) -> BTreeSet<String> {
     let root = workspace().join("crates/dreamvm-bif-erlang/src");
     let mut mfas = BTreeSet::new();
@@ -131,11 +146,7 @@ fn process_provider_mfas(selector: &str) -> BTreeSet<String> {
             }
             if attribute.contains("wants_process = true") || attribute.contains("wants_env = true")
             {
-                let provider = lines[..start]
-                    .iter()
-                    .rev()
-                    .find(|candidate| !candidate.trim().is_empty())
-                    .map(|candidate| candidate.trim());
+                let provider = process_provider_selector(&lines, start);
                 if provider == Some(selector) {
                     let module = attribute_string(&attribute, "module");
                     let function = attribute_string(&attribute, "name");
@@ -183,11 +194,7 @@ fn every_process_or_environment_registration_has_one_explicit_provider() {
             }
             if attribute.contains("wants_process = true") || attribute.contains("wants_env = true")
             {
-                let selector = lines[..start]
-                    .iter()
-                    .rev()
-                    .find(|candidate| !candidate.trim().is_empty())
-                    .map(|candidate| candidate.trim());
+                let selector = process_provider_selector(&lines, start);
                 assert!(
                     matches!(selector, Some(DEFAULT_ONLY | SELECTED_ONLY)),
                     "process-context BIF lacks an explicit provider selector in {path:?}: {attribute}"
@@ -248,6 +255,7 @@ fn selected_lexical_replacement_manifest_is_exact() {
         "dreamvm_native:get_state/2".to_owned(),
         "erlang:function_exported/3".to_owned(),
         "erlang:is_process_alive/1".to_owned(),
+        "erlang:list_to_atom/1".to_owned(),
         "erlang:node/0".to_owned(),
         "erlang:node/1".to_owned(),
         "erlang:process_flag/2".to_owned(),
@@ -270,14 +278,20 @@ fn selected_lexical_replacement_manifest_is_exact() {
         .difference(&default)
         .cloned()
         .collect::<BTreeSet<_>>();
-    assert_eq!(selected_only, BTreeSet::from(["erlang:yield/0".to_owned()]));
+    assert_eq!(
+        selected_only,
+        BTreeSet::from([
+            "erlang:list_to_atom/1".to_owned(),
+            "erlang:yield/0".to_owned(),
+        ])
+    );
     let default_replacements = selected
         .difference(&selected_only)
         .cloned()
         .collect::<BTreeSet<_>>();
     assert!(
         default_replacements.is_subset(&default),
-        "every selected lexical row except yield/0 replaces an explicit default provider row"
+        "selected rows other than list_to_atom/1 and yield/0 replace explicit default providers"
     );
 
     let stdlib = read("crates/dreamvm-bif-erlang/src/stdlib.rs");

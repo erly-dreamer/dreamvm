@@ -30,7 +30,7 @@ current_debt_loci = 0
 
 [[category]]
 name = "owning-term"
-current_debt_loci = 5637
+current_debt_loci = 5633
 
 [[debt]]
 profile = "selected-beam"
@@ -14765,22 +14765,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
 owner = "dreamvm_bif_erlang::stdlib::fn bif_iolist_to_iovec[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_list_to_atom[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-bif-erlang/src/stdlib.rs"
-owner = "dreamvm_bif_erlang::stdlib::fn bif_list_to_atom[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 
@@ -40469,22 +40453,6 @@ profile = "selected-beam"
 category = "owning-term"
 path = "crates/dreamvm-interp/src/dispatch/runtime_atom.rs"
 owner = "dreamvm_interp::dispatch::runtime_atom::fn dispatch_binary_to_existing_atom_2[0]"
-ast_path = "body/owning-term[1]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-interp/src/dispatch/runtime_atom.rs"
-owner = "dreamvm_interp::dispatch::runtime_atom::fn dispatch_list_to_atom[0]"
-ast_path = "body/owning-term[0]"
-construct = "Term"
-
-[[debt]]
-profile = "selected-beam"
-category = "owning-term"
-path = "crates/dreamvm-interp/src/dispatch/runtime_atom.rs"
-owner = "dreamvm_interp::dispatch::runtime_atom::fn dispatch_list_to_atom[0]"
 ast_path = "body/owning-term[1]"
 construct = "Term"
 

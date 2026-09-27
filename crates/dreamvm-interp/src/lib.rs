@@ -7087,7 +7087,7 @@ pub enum ResidentBifTarget {
     /// Stateless lexical inventory row.
     Stateless(BifRef),
     /// One explicitly admitted selected process BIF reached through an inline
-    /// Bif opcode with arbitrary X, Y, or literal operands.
+    /// `Bif` or `GcBif` opcode with arbitrary X, Y, or literal operands.
     InlineProcessBif(dreamvm_process::ProcessBifIndex),
     /// Process-owned dictionary semantics selected by one registered BIF row.
     ProcessDictionary {
@@ -8462,8 +8462,12 @@ impl ResidentPortSettlementRequest {
 /// Immutable lexical coordinates for one completed selected process BIF.
 ///
 /// The call retains module dispatch ownership while the scheduler settles its
-/// private terminal. Its arguments remain in the existing X-register prefix;
-/// no stateless holder, copied word cohort, or same-IP replay is involved.
+/// private terminal. External-call arguments remain in the existing X-register
+/// prefix. An admitted inline `Bif` or `GcBif` instead names the resident
+/// stateless holder that materialized its exact operand cohort on same-IP
+/// replay; those holder words remain roots through direct settlement. The call
+/// itself owns only the validated holder coordinate, never a second word
+/// cohort.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResidentProcessBifCall {
@@ -20399,36 +20403,40 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 | ("ets_raw_next", 2)
                 | ("notify_breakpoint_hit", 3)
         ),
-        "erlang" => matches!(
-            (func_name, arity),
-            ("trace", 3)
-                | ("trace_pattern", 2)
-                | ("trace_pattern", 3)
-                | ("module_loaded", 1)
-                | ("loaded", 0)
-                | ("get_module_info", 1)
-                | ("get_module_info", 2)
-                | ("finish_loading", 1)
-                | ("finish_after_on_load", 2)
-                | ("load_nif", 2)
-                | ("check_old_code", 1)
-                | ("delete_module", 1)
-                | ("call_on_load_function", 1)
-                | ("list_to_atom", 1)
-                | ("list_to_existing_atom", 1)
-                | ("binary_to_atom", 1)
-                | ("binary_to_atom", 2)
-                | ("binary_to_existing_atom", 1)
-                | ("binary_to_existing_atom", 2)
-                | ("system_info", 1)
-                | ("memory", 0)
-                | ("memory", 1)
-                | ("statistics", 1)
-                | ("match_spec_test", 3)
-                | ("halt", 0)
-                | ("halt", 1)
-                | ("halt", 2)
-        ),
+        "erlang" => {
+            if (func_name, arity) == ("list_to_atom", 1) {
+                return cfg!(not(feature = "term-heap-kernel-migration"));
+            }
+            matches!(
+                (func_name, arity),
+                ("trace", 3)
+                    | ("trace_pattern", 2)
+                    | ("trace_pattern", 3)
+                    | ("module_loaded", 1)
+                    | ("loaded", 0)
+                    | ("get_module_info", 1)
+                    | ("get_module_info", 2)
+                    | ("finish_loading", 1)
+                    | ("finish_after_on_load", 2)
+                    | ("load_nif", 2)
+                    | ("check_old_code", 1)
+                    | ("delete_module", 1)
+                    | ("call_on_load_function", 1)
+                    | ("list_to_existing_atom", 1)
+                    | ("binary_to_atom", 1)
+                    | ("binary_to_atom", 2)
+                    | ("binary_to_existing_atom", 1)
+                    | ("binary_to_existing_atom", 2)
+                    | ("system_info", 1)
+                    | ("memory", 0)
+                    | ("memory", 1)
+                    | ("statistics", 1)
+                    | ("match_spec_test", 3)
+                    | ("halt", 0)
+                    | ("halt", 1)
+                    | ("halt", 2)
+            )
+        }
         // `dreamvm:native_info/{0,1}` is homed here (layer 7) rather than in the
         // layer-6 `dreamvm_mod` where its siblings live, because it aggregates
         // two layer-7-reachable sources (the code server's observed NIF
@@ -21563,14 +21571,13 @@ fn dispatch_erlang_runtime_bif_complete(
 ) -> Option<Result<Term, Exception>> {
     // Remaining arms: atom conversion, system_info, memory, statistics.
     match (func_name, arity) {
-        // Atom create/exists conversions. Routed here -- not via the `#[bif]`
-        // surface -- because they must feed and observe the node-global atom
-        // table (`ctx.atom_table`, DREAM's `erts_atom_table` analogue), which a
-        // pure `#[bif]` body cannot reach. The `*_existing_atom` variants raise
-        // `badarg` for an absent atom by consulting that table's
-        // existence-predicate (`AtomTable::existing` = OTP `erts_atom_get`);
-        // the create variants intern into it (OTP `erts_atom_put`). See
-        // `dispatch::runtime_atom`.
+        // Default atom create/exists conversions. Routed here instead of the
+        // `#[bif]` surface because they must feed and observe the node-global
+        // atom table (`ctx.atom_table`, DREAM's `erts_atom_table` analogue).
+        // Selected `list_to_atom/1` instead reaches that authority through its
+        // process provider. The five sibling arms stay unchanged in this cut.
+        // See `dispatch::runtime_atom`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("list_to_atom", 1) => Some(dispatch::runtime_atom::dispatch_list_to_atom(
             args,
             ctx.atom_table,
@@ -28899,14 +28906,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn prepare_resident_inline_process_bif_operands(
         &mut self,
         bif: dreamvm_process::ProcessBifIndex,
+        site: ResidentStatelessBifSite,
         destination: Register,
         fail: Label,
         owner: ExecutionModuleDispatchBorrow,
         operands: &[Operand],
     ) -> Result<(), InterpError> {
+        if !matches!(
+            site,
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
+        ) {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
         self.prepare_resident_stateless_operands(
             ResidentBifTarget::InlineProcessBif(bif),
-            ResidentStatelessBifSite::Bif,
+            site,
             destination,
             fail,
             false,
@@ -29796,15 +29810,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn materialized_inline_process_bif_call(
         &mut self,
         bif: dreamvm_process::ProcessBifIndex,
+        expected_site: ResidentStatelessBifSite,
         expected_arguments: usize,
     ) -> Result<ResidentProcessBifCall, ResidentStatelessBifFailure> {
+        if !matches!(
+            expected_site,
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
+        ) {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         let holder = self
             .resident_stateless_bif
             .as_ref()
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         if holder.resume_ip != self.ip
             || holder.target != ResidentBifTarget::InlineProcessBif(bif)
-            || holder.site != ResidentStatelessBifSite::Bif
+            || holder.site != expected_site
             || holder.tail
             || !holder.literals_ready
             || holder.terminal.is_some()
@@ -38182,7 +38203,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
     /// Arguments are borrowed from either the existing X-register prefix or
-    /// the exact purpose-specific resident holder for an inline Bif2 site.
+    /// the exact purpose-specific resident holder for an inline `Bif` or
+    /// `GcBif` site.
     /// Both sources remain in the process root inventory through terminal
     /// publication. The returned package owns only terminal recipes, retained
     /// pins, and the validated post-call effect.
@@ -38295,8 +38317,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 holder.generation == target.generation
                     && holder.target == ResidentBifTarget::InlineProcessBif(call.bif)
                     && holder.resume_ip == call.resume_ip
-                    && holder.site == ResidentStatelessBifSite::Bif
-                    && call.site == ResidentStatelessBifSite::Bif
+                    && holder.site == call.site
+                    && matches!(
+                        call.site,
+                        ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
+                    )
                     && holder.destination == call.destination
                     && holder.fail == call.fail
                     && !holder.tail
@@ -73065,6 +73090,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
+        let process_index = self.bif_table.process_bif_index(*bif).and_then(|index| {
+            self.proc_ctx.as_deref().and_then(|ctx| {
+                ctx.process_bif_table
+                    .entry_view(index)
+                    .filter(|entry| {
+                        entry.module == "erlang"
+                            && entry.function == "list_to_atom"
+                            && entry.arity == 1
+                    })
+                    .and_then(|_| ctx.process_bif_table.selected_index(index))
+            })
+        });
+        if let Some(process_index) = process_index {
+            self.process.prepare_resident_inline_process_bif_operands(
+                process_index,
+                ResidentStatelessBifSite::GcBif,
+                *dst,
+                *fail,
+                self.cur_module.owner().dispatch_borrow(),
+                &[a.clone()],
+            )?;
+            let call = self.process.materialized_inline_process_bif_call(
+                process_index,
+                ResidentStatelessBifSite::GcBif,
+                1,
+            )?;
+            return self.dispatch_direct_process_bif(call);
+        }
         self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, true)
     }
 
@@ -73116,14 +73169,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(process_index) = process_index {
             self.process.prepare_resident_inline_process_bif_operands(
                 process_index,
+                ResidentStatelessBifSite::Bif,
                 *dst,
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 &[a.clone(), b.clone()],
             )?;
-            let call = self
-                .process
-                .materialized_inline_process_bif_call(process_index, 2)?;
+            let call = self.process.materialized_inline_process_bif_call(
+                process_index,
+                ResidentStatelessBifSite::Bif,
+                2,
+            )?;
             return self.dispatch_direct_process_bif(call);
         }
         self.dispatch_resident_stateless_opcode(*bif, &[a.clone(), b.clone()], *dst, *fail, false)
@@ -73151,14 +73207,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some(process_index) = process_index {
             self.process.prepare_resident_inline_process_bif_operands(
                 process_index,
+                ResidentStatelessBifSite::Bif,
                 *dst,
                 *fail,
                 self.cur_module.owner().dispatch_borrow(),
                 &[a.clone()],
             )?;
-            let call = self
-                .process
-                .materialized_inline_process_bif_call(process_index, 1)?;
+            let call = self.process.materialized_inline_process_bif_call(
+                process_index,
+                ResidentStatelessBifSite::Bif,
+                1,
+            )?;
             return self.dispatch_direct_process_bif(call);
         }
         self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, false)
@@ -73382,11 +73441,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "GcBif1 dispatched a non-1-arity BIF"
         );
         let av = eval_operand(a, self.process, self.cur_module.as_ref())?;
-        // Atom-conversion ubifs (`list_to_atom/1`, `list_to_existing_atom/1`,
-        // `binary_to_atom/1`, `binary_to_existing_atom/1`) allocate, so the
-        // compiler may emit `gc_bif1` for them in guard/heap-tracked context.
-        // Route them through the node atom table like the `op_bif1` path; the
-        // BifTable body is a misroute stub.
+        // Atom-conversion ubifs allocate, so the compiler may emit `gc_bif1`
+        // for them in guard or heap-tracked context. This default-only opcode
+        // body routes all four through the node atom-table intercept and leaves
+        // their BifTable bodies as misroute stubs. Selected `list_to_atom/1`
+        // uses the separate process-aware opcode body above.
         if let Some(result) = self.try_atom_bif_1(*bif, &av) {
             match result {
                 Ok(t) => {
@@ -73853,9 +73912,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
-    /// Route a 1-arg atom-conversion BIF (`list_to_atom/1`,
-    /// `list_to_existing_atom/1`, `binary_to_atom/1`,
-    /// `binary_to_existing_atom/1`) through the node atom table.
+    /// Route the default `list_to_atom/1` and the three remaining 1-arg atom
+    /// conversions through the node atom table.
     ///
     /// The BEAM compiler emits `bif1` for these, so `op_bif1` resolves a static
     /// `BifRef` and would otherwise dispatch the misroute STUB body. Like the
@@ -73873,6 +73931,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let atom_table = self.proc_ctx.as_deref()?.atom_table;
         let args = std::slice::from_ref(arg);
         match entry.function {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             "list_to_atom" => Some(dispatch::runtime_atom::dispatch_list_to_atom(
                 args, atom_table,
             )),
@@ -91737,6 +91796,24 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[test]
+    fn runtime_atom_intercept_keeps_default_list_to_atom_and_five_siblings() {
+        assert!(runtime_bif_may_intercept("erlang", "list_to_atom", 1));
+        for (function, arity) in [
+            ("list_to_existing_atom", 1),
+            ("binary_to_atom", 1),
+            ("binary_to_atom", 2),
+            ("binary_to_existing_atom", 1),
+            ("binary_to_existing_atom", 2),
+        ] {
+            assert!(
+                runtime_bif_may_intercept("erlang", function, arity),
+                "the {function}/{arity} sibling remains a runtime intercept",
+            );
+        }
     }
 
     #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]

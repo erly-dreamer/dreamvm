@@ -1,8 +1,12 @@
 //! Atom-creation / atom-existence BIF handlers routed through the node atom
 //! table.
 //!
-//! Covers `erlang:list_to_atom/1`, `erlang:list_to_existing_atom/1`,
-//! `erlang:binary_to_atom/{1,2}`, and `erlang:binary_to_existing_atom/{1,2}`.
+//! Contains the handlers for `erlang:list_to_existing_atom/1`,
+//! `erlang:binary_to_atom/{1,2}`, and
+//! `erlang:binary_to_existing_atom/{1,2}`. The default composition dispatches
+//! these handlers and `erlang:list_to_atom/1` here. Selected runtime routes
+//! only `list_to_atom/1` through its lexical process provider in this cut; the
+//! five sibling handlers and registrations remain unchanged.
 //!
 //! ## Why these live in the interp intercept, not the `#[bif]` surface
 //!
@@ -14,12 +18,13 @@
 //! authoritative "was this string ever seen as an atom?" registry, fed by the
 //! loader, dist receive, `register`/`whereis`, and now these BIFs.
 //!
-//! A pure `#[bif]` body has no handle to that table; it would have to mint via
-//! a throwaway `AtomTable::default()`, leaving the observed-set incomplete so
-//! `*_existing_atom` could never raise `badarg` for an absent atom (the bug
-//! this module fixes). Reaching `ProcessBifCtx::atom_table` requires the
-//! interp dispatch context, so the handlers live here -- intercept-only, the
-//! same pattern as `erlang:system_info/1` and `erlang:memory/0`.
+//! A pure stateless `#[bif]` body has no handle to that table; it would have to
+//! mint via a throwaway `AtomTable::default()`, leaving the observed-set
+//! incomplete so `*_existing_atom` could never raise `badarg` for an absent
+//! atom (the bug this module fixes). Reaching `ProcessBifCtx::atom_table`
+//! requires process state. The default intercept provides that authority,
+//! while selected `list_to_atom/1` reaches it through a closed process-BIF
+//! capability.
 //!
 //! ## Identity stays canonical
 //!
@@ -143,6 +148,7 @@ fn intern_error_to_exception(err: AtomTableError) -> Exception {
 ///
 /// OTP `bif.c::list_to_atom_1`: parse-error -> `badarg`, over-length ->
 /// `system_limit`, otherwise `erts_atom_put` (insert-or-return).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn dispatch_list_to_atom(
     args: &[Term],
     atom_table: &AtomTable,
@@ -365,6 +371,7 @@ mod tests {
         assert_eq!(reason(&err).as_deref(), Some("badarg"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_existing_atom_succeeds_after_intern_ordering() {
         // (c) X = list_to_atom("freshly_minted_xyz"),
@@ -406,8 +413,9 @@ mod tests {
         assert_eq!(table.len(), 0, "exists-check must be read-only");
     }
 
-    // ---- list_to_atom/1 (create path) ----
+    // list_to_atom/1 default create path.
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_interns_and_is_findable() {
         let table = AtomTable::default();
@@ -419,6 +427,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_over_255_is_system_limit() {
         // OTP `list_to_atom_1`: over-length -> SYSTEM_LIMIT (i == -2).
@@ -427,6 +436,7 @@ mod tests {
         assert_eq!(reason(&err).as_deref(), Some("system_limit"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_accepts_255_multibyte_codepoints() {
         let table = AtomTable::default();
@@ -437,6 +447,7 @@ mod tests {
         assert_eq!(atom_name(&atom).as_deref(), Some(name.as_str()));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_vm_cap_is_a_process_system_limit() {
         let table = AtomTable::new(1);
@@ -447,6 +458,7 @@ mod tests {
         assert!(table.existing("one_too_many").is_none());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_bad_element_is_badarg() {
         let table = AtomTable::default();
@@ -456,6 +468,7 @@ mod tests {
         assert_eq!(reason(&err).as_deref(), Some("badarg"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_checks_length_before_256th_element() {
         let table = AtomTable::default();
@@ -467,6 +480,7 @@ mod tests {
         assert_eq!(reason(&err).as_deref(), Some("system_limit"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn list_to_atom_checks_improper_tail_before_length_limit() {
         let table = AtomTable::default();

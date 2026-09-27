@@ -4,6 +4,7 @@
 %%   emit_i_get_map_elements (line 422): binary-search key lookup
 %%   put_map_assoc / put_map_exact: erts_maps_put / badkey error
 -module(map_ops_test).
+-compile([{nowarn_possibly_unsafe_function, {erlang, list_to_atom, 1}}]).
 -export([
     get_key/2,
     assoc_key/3,
@@ -60,6 +61,9 @@
     is_integer_guard/1,
     is_number_result/1,
     is_number_guard/1,
+    list_to_atom_result/1,
+    list_to_atom_gc_bif/1,
+    list_to_atom_repeat/1,
     is_function_arity_result/2,
     is_function_arity_guard/2,
     is_function_arity_fixed_guard/1,
@@ -675,6 +679,56 @@ is_number_result(Value) ->
 
 is_number_guard(Value) when is_number(Value) -> number;
 is_number_guard(_) -> not_number.
+
+%% Keep list_to_atom/1 on the real CallExt1 route used by erl_scan's quoted
+%% atom scanner. The exceptional path preserves the original charlist and
+%% exact public BIF frame.
+list_to_atom_result(Value) ->
+    try erlang:list_to_atom(Value) of
+        Atom -> {ok, Atom}
+    catch
+        error:Reason:Stack ->
+            case Stack of
+                [{Module, Function, [Argument], [{error_info, Info}]} | _]
+                  when Info =:= #{module => erl_erts_errors} ->
+                    {error, Reason, {
+                        Module,
+                        Function,
+                        Argument,
+                        erl_erts_errors
+                    }}
+            end
+    end.
+
+%% Type refinement keeps the same public semantics on the fixed GcBif1 form
+%% that erl_scan emits after proving its scanner accumulator is a proper list.
+list_to_atom_gc_bif(Value) when is_list(Value) ->
+    Chars = lists:reverse(lists:reverse(Value)),
+    try list_to_atom(Chars) of
+        Atom when is_atom(Atom) -> {ok, Atom}
+    catch _ : _ ->
+        list_to_atom_result(Chars)
+    end;
+list_to_atom_gc_bif(Value) ->
+    list_to_atom_result(Value).
+
+%% A dynamic name is deliberately absent from this module's atom literals.
+%% Both create calls must publish and return one canonical VM-local identity.
+%% The scheduler oracle observes the same table directly after this real BEAM
+%% route returns, without broadening this fixture into a sibling BIF cut.
+list_to_atom_repeat(Value) when is_list(Value) ->
+    Chars = lists:reverse(lists:reverse(Value)),
+    First = try list_to_atom(Chars) of
+        FirstAtom when is_atom(FirstAtom) -> FirstAtom
+    catch _ : _ ->
+        invalid_atom
+    end,
+    Second = try list_to_atom(Chars) of
+        SecondAtom when is_atom(SecondAtom) -> SecondAtom
+    catch _ : _ ->
+        invalid_atom
+    end,
+    {First, Second}.
 
 %% Keep the value-producing is_function/2 form as a real fixed Bif2. Its arity
 %% operand is validated before the candidate function, including when the

@@ -35,6 +35,18 @@ use std::{
 
 use crate::ResidentOps;
 
+/// Closed rejection from selected process-scoped atom interning.
+///
+/// Atom names are validated by the lexical BIF before this capability runs.
+/// Every remaining typed atom-table admission failure is therefore the same
+/// catchable resource bound that OTP reports as `system_limit`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedAtomInternRejection {
+    /// The configured VM cap or shared immediate-atom registry rejected admission.
+    SystemLimit,
+}
+
 /// Result of the purpose-specific selected process-liveness query.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub enum ProcessBifLiveness {
@@ -499,6 +511,10 @@ impl ProcessBifIndex {
 #[cfg(feature = "term-heap-kernel-migration")]
 trait SelectedProcessBifResidents {
     fn local_node(&self) -> erly_symbols::Atom;
+    fn intern_atom_name(
+        &self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection>;
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn mint_ref(&self) -> dreamvm_term::Ref;
@@ -517,6 +533,13 @@ trait SelectedProcessBifResidents {
 impl SelectedProcessBifResidents for ResidentOps<'_> {
     fn local_node(&self) -> erly_symbols::Atom {
         ResidentOps::local_node(self)
+    }
+
+    fn intern_atom_name(
+        &self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
+        selected_intern_atom_name(ResidentOps::atom_table(self), name)
     }
 
     fn current_pid(&self) -> Option<&Pid> {
@@ -552,6 +575,17 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         ResidentOps::export_lookup(self)
             .is_some_and(|lookup| lookup.is_exported(module, function, arity))
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_intern_atom_name(
+    atom_table: &dreamvm_atom_table::AtomTable,
+    name: &str,
+) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
+    atom_table
+        .intern(name)
+        .map(|index| index.atom().clone())
+        .map_err(|_| SelectedAtomInternRejection::SystemLimit)
 }
 
 /// Heapless semantic process capability for one selected BIF body.
@@ -603,6 +637,18 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn local_node(&self) -> erly_symbols::Atom {
         self.residents.local_node()
+    }
+
+    /// Intern one fully validated atom name in this VM's canonical table.
+    ///
+    /// The capability returns only canonical atom identity. It exposes no
+    /// atom-table handle or packed registry index, and its closed rejection
+    /// preserves atom-table exhaustion as a catchable `system_limit`.
+    pub fn intern_atom_name(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
+        self.residents.intern_atom_name(name)
     }
 
     /// Borrow the exact current process identity installed by the scheduler.
@@ -988,3 +1034,92 @@ pub struct SelectedProcessBifRegistration {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 inventory::collect!(SelectedProcessBifRegistration);
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_atom_intern_tests {
+    use super::*;
+
+    struct TestResidents {
+        atoms: dreamvm_atom_table::AtomTable,
+        domain: dreamvm_term::VmIdentityDomain,
+    }
+
+    impl TestResidents {
+        fn new(atom_capacity: u32) -> Self {
+            Self {
+                atoms: dreamvm_atom_table::AtomTable::new(atom_capacity),
+                domain: dreamvm_term::VmIdentityDomain::new(),
+            }
+        }
+    }
+
+    impl SelectedProcessBifResidents for TestResidents {
+        fn local_node(&self) -> erly_symbols::Atom {
+            erly_symbols::Atom::known("nonode@nohost")
+        }
+
+        fn intern_atom_name(
+            &self,
+            name: &str,
+        ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection> {
+            selected_intern_atom_name(&self.atoms, name)
+        }
+
+        fn current_pid(&self) -> Option<&Pid> {
+            None
+        }
+
+        fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
+            &self.domain
+        }
+
+        fn mint_ref(&self) -> dreamvm_term::Ref {
+            panic!("atom-intern tests do not mint references")
+        }
+
+        fn is_local_node(&self, _node: &erly_symbols::Atom) -> bool {
+            false
+        }
+
+        fn group_leader(&self, _pid: &Pid) -> Option<Pid> {
+            None
+        }
+
+        fn whereis_name(&self, _name: &erly_symbols::Atom) -> Option<crate::RegName> {
+            None
+        }
+
+        fn current_module_exports(
+            &self,
+            _module: &erly_symbols::Atom,
+            _function: &erly_symbols::Atom,
+            _arity: u32,
+        ) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn selected_context_interns_canonical_atoms_and_closes_capacity_failure() {
+        let mut residents = TestResidents::new(1);
+        let mut process = ProcessBifContext {
+            residents: &mut residents,
+            effect: None,
+        };
+
+        let first = process
+            .intern_atom_name("selected_atom_name")
+            .expect("the first atom fits the VM table");
+        let existing = process
+            .intern_atom_name("selected_atom_name")
+            .expect("an existing atom remains available at capacity");
+
+        assert_eq!(first, existing);
+        assert_eq!(first.as_str(), "selected_atom_name");
+        assert_eq!(
+            process.intern_atom_name("one_atom_too_many"),
+            Err(SelectedAtomInternRejection::SystemLimit)
+        );
+        assert!(process.take_effect().is_none());
+    }
+}

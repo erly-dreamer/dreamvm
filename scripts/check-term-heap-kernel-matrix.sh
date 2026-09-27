@@ -357,6 +357,24 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_bif_provider_inventory
 require_and_run_exact_test \
+    selected_list_to_atom_oracle \
+    selected_list_to_atom_matches_pinned_otp_for_gc_call_errors_and_shared_table \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_get_map_elements_oracle
+require_and_run_exact_test \
+    selected_list_to_atom_composed_inventory \
+    selected_list_to_atom_is_public_process_qualified_cost_one_provider \
+    cargo test -p dreamvm-host-runtime --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_bif_provider_inventory
+require_and_run_exact_test \
+    selected_list_to_atom_process_manifest \
+    selected_lexical_replacement_manifest_is_exact \
+    cargo test -p dreamvm-bif-erlang --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_legacy_process_provider_source_guard
+require_and_run_exact_test \
     selected_is_list_oracle \
     selected_is_list_matches_pinned_otp_for_nil_cons_and_guard_routes \
     cargo test -p dreamvm-sched --no-default-features \
