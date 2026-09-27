@@ -14456,7 +14456,8 @@ fn send_badarg(to_term: &Term, msg_term: &Term) -> dreamvm_error::Exception {
 /// still saved, but with no `error_info` -- so the caller synthesises no frame
 /// for it (DREAM's native-Rust helper BIFs that have no user-visible OTP call
 /// site must not grow a spurious frame).
-fn bif_format_module(module: &str) -> Option<&'static str> {
+#[doc(hidden)]
+pub fn bif_format_module(module: &str) -> Option<&'static str> {
     match module {
         // Erts
         "atomics" | "counters" | "erlang" | "erts_internal" | "persistent_term" => {

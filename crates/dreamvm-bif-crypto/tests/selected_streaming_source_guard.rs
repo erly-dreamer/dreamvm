@@ -198,7 +198,7 @@ fn xof_continuation_releases_arguments_before_retaining_host_state() {
         .0;
     assert!(resume.contains("context.release_root(state_root)?;"));
     assert!(resume.contains("context.release_root(length_root)?;"));
-    assert!(resume.contains("output.advance(XOF_BYTES_PER_SLICE)?"));
+    assert!(resume.contains(".advance(XOF_BYTES_PER_SLICE)?;"));
     assert_eq!(
         resume
             .matches("dreamvm_term::PreparedTermBuildPlan::build(")

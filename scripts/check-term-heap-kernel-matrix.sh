@@ -689,6 +689,12 @@ require_and_run_exact_test \
     --features term-heap-kernel-migration \
     --test selected_yield_oracle
 require_and_run_exact_test \
+    selected_yielding_error_info_oracle \
+    selected_binary_longest_common_suffix_uses_stdlib_error_info_module \
+    cargo test -p dreamvm-sched --no-default-features \
+    --features term-heap-kernel-migration \
+    --test selected_yielding_error_info_oracle
+require_and_run_exact_test \
     selected_receive_candidate_source_stability \
     selected_receive_removal_ignores_an_overwritten_match_register \
     cargo test -p dreamvm-sched --no-default-features \

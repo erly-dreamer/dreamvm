@@ -25995,6 +25995,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                         let (entry_module, entry_function, entry_arity) =
                             (entry.module, entry.function, entry.arity);
+                        let error_info_module = dreamvm_interp::bif_format_module(entry_module)
+                            .unwrap_or("erl_erts_errors");
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -26055,7 +26057,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
                                 let error_module =
-                                    builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+                                    builder.atom(erly_symbols::Atom::known(error_info_module))?;
                                 let error_info = if reason.2 {
                                     let cause =
                                         builder.atom(erly_symbols::Atom::known("badopt"))?;
@@ -26833,6 +26835,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let entry = process_table
                                 .entry_view(call.bif().slot())
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                            let error_info_module = dreamvm_interp::bif_format_module(entry.module)
+                                .unwrap_or("erl_erts_errors");
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -26900,7 +26904,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
                                     let error_module = builder
-                                        .atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+                                        .atom(erly_symbols::Atom::known(error_info_module))?;
                                     let error_info = if reason.2 {
                                         let cause =
                                             builder.atom(erly_symbols::Atom::known("badopt"))?;
@@ -30770,6 +30774,8 @@ impl RunningYieldingResumeDestination<'_, '_> {
         if usize::try_from(entry.arity).ok() != Some(arguments.len()) {
             return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
         }
+        let error_info_module =
+            dreamvm_interp::bif_format_module(entry.module).unwrap_or("erl_erts_errors");
         let module = erly_symbols::Atom::from_utf8(entry.module.as_bytes())
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
         let function = erly_symbols::Atom::from_utf8(entry.function.as_bytes())
@@ -30784,7 +30790,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
             let reason = builder.atom(erly_symbols::Atom::known(reason))?;
             let module = builder.atom(module)?;
             let function = builder.atom(function)?;
-            let error_module = builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
+            let error_module = builder.atom(erly_symbols::Atom::known(error_info_module))?;
             let error_info = if badopt {
                 let cause = builder.atom(erly_symbols::Atom::known("badopt"))?;
                 builder.ordered_atom_map(&[

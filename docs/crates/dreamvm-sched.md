@@ -974,6 +974,14 @@ interpreter's call-local `BifArgs` authority, and settles the owned result
 recipe before replay. Argument returns publish directly. Pinned returns and
 build recipes use `prepare_term_build_with_pins`; named errors build the reason,
 synthetic MFA, argument list, and EEP-54 metadata in one resident transaction.
+A generic selected BIF exception asks the interpreter's pinned OTP selector
+for the formatter module associated with the BIF module, so `erlang`, kernel,
+and stdlib providers cannot silently share one hardcoded EEP-54 value. The
+ordinary stateless, direct ProcessBIF, and yielding builders use that same
+selector. Existing selected providers outside OTP's formatter switch retain
+their prior compatibility metadata rather than turning a declared exception
+into a scheduler invariant; purpose-specific runtime exceptions retain their
+exact local plans.
 A guard failure branches before that allocation. Trap and yielding starts use
 their existing scheduler paths. Any failed settlement aborts the exact request
 before the shared resident transaction-failure terminal is installed.

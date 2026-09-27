@@ -971,13 +971,18 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
         BTreeMap::from([
             ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
             ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 2),
-            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 7),
             ("crates/dreamvm-etf/src/selected_decode.rs".to_owned(), 1),
             ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
             (
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                 27,
+            ),
+            (
+                "crates/dreamvm-term/src/execution_word/region_set/storage/binary_match_range_evidence.rs"
+                    .to_owned(),
+                3,
             ),
         ]),
         "purpose-bound builders and focused lower proofs consume prepared term builds",
@@ -1241,7 +1246,7 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
             BTreeMap::from([
                 ("crates/dreamvm-bif-asn1/src/lib.rs".to_owned(), 1),
                 ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 2),
-                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
+                ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 7),
                 ("crates/dreamvm-etf/src/selected_decode.rs".to_owned(), 1),
                 ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
                 ("crates/dreamvm-gc/src/heap.rs".to_owned(), 3),
@@ -1249,6 +1254,11 @@ fn fragment_install_capabilities_have_exact_recursive_callers() {
                 (
                     "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                     28,
+                ),
+                (
+                    "crates/dreamvm-term/src/execution_word/region_set/storage/binary_match_range_evidence.rs"
+                        .to_owned(),
+                    3,
                 ),
             ]),
             "semantic plans use only purpose-bound complete-inventory seams",
@@ -1909,7 +1919,7 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
                 1,
             ),
             ("crates/dreamvm-bif-erlang/src/counters.rs".to_owned(), 2),
-            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 6),
+            ("crates/dreamvm-bif-traits/src/selected.rs".to_owned(), 7),
             ("crates/dreamvm-etf/src/selected_decode.rs".to_owned(), 1),
             ("crates/dreamvm-fiber/src/registry.rs".to_owned(), 1),
             ("crates/dreamvm-gc/src/heap.rs".to_owned(), 2),
@@ -1932,6 +1942,11 @@ fn trap_resume_capabilities_are_pinned_before_scheduler_publication() {
             (
                 "crates/dreamvm-term/src/execution_word/region_set/storage.rs".to_owned(),
                 28,
+            ),
+            (
+                "crates/dreamvm-term/src/execution_word/region_set/storage/binary_match_range_evidence.rs"
+                    .to_owned(),
+                3,
             ),
         ]),
         "only typed transaction proofs and complete-inventory composition mint local-root maps",

@@ -1048,6 +1048,10 @@ authority crosses that boundary.
 Location data comes from the loaded module's line table. Re-raise operations
 preserve the supplied trace where OTP does. BIF failures must attach the
 observable MFA frame for the call site rather than exposing an internal helper.
+The interpreter owns the pinned OTP module-to-EEP-54 formatter selector used
+by both default exception injection and selected scheduler-side BIF exception
+construction. Default exception injection retains its separate genuine-BIF
+classification, so optimized Erlang helpers do not acquire BIF-only metadata.
 Boot-rooted traces replace DREAM's boot-driver tail with OTP's `init` chain;
 the internal `dreamvm_boot_driver:eval/1` helper is likewise omitted so a
 caught `-eval` stack runs directly from `erl_eval:exprs` into `init:start_it`.
