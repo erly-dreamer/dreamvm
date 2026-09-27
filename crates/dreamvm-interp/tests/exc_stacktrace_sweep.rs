@@ -28,6 +28,14 @@
 //! c_badarity_fun          => {error,{badarity,{#Fun<...>,[1,2]}},{exc_sweep,badarity_boom,0}}
 //! c_function_clause       => {error,function_clause,{exc_sweep,fc_target,[nope]}}
 //! c_system_limit_atom     => {error,system_limit,{erlang,list_to_atom,["aaa..."]}}
+//! c_system_limit_atom_malformed_256
+//!     => {error,system_limit,
+//!               {erlang,list_to_atom,[[97 x 255,not_an_integer]]}}
+//! c_badarg_atom_improper_after_255
+//!     => {error,badarg,{erlang,list_to_atom,[[97 x 255|not_a_list]]}}
+//! c_badarg_existing_atom_malformed_256
+//!     => {error,badarg,
+//!               {erlang,list_to_existing_atom,[[97 x 255,not_an_integer]]}}
 //! c_undef_apply           => {error,undef,{no_mod_xyz,no_fun,[1,2]}}
 //! c_throw                 => {throw,my_throw,{exc_sweep,throw_boom,1}}
 //! c_exit                  => {exit,my_exit,{exc_sweep,exit_boom,1}}
@@ -70,6 +78,10 @@ fn list(items: Vec<Term>) -> Term {
         .into_iter()
         .rev()
         .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+}
+
+fn repeated_charlist(count: usize, tail: Term) -> Term {
+    (0..count).fold(tail, |tail, _| Term::cons(int('a' as i64), tail))
 }
 
 /// `{M, F, ArgsOrArity}` top-frame tuple (Loc dropped by the fixture).
@@ -519,6 +531,45 @@ fn system_limit_atom_reason_and_frame_head() {
     };
     assert_eq!(fr[0], atom("erlang"));
     assert_eq!(fr[1], atom("list_to_atom"));
+}
+
+#[test]
+fn list_to_atom_checks_the_cap_before_the_256th_car() {
+    let argument = repeated_charlist(255, list(vec![atom("not_an_integer")]));
+    assert_triple(
+        "c_system_limit_atom_malformed_256",
+        triple(
+            "error",
+            atom("system_limit"),
+            frame("erlang", "list_to_atom", list(vec![argument])),
+        ),
+    );
+}
+
+#[test]
+fn list_to_atom_checks_an_improper_tail_after_255_characters() {
+    let argument = repeated_charlist(255, atom("not_a_list"));
+    assert_triple(
+        "c_badarg_atom_improper_after_255",
+        triple(
+            "error",
+            atom("badarg"),
+            frame("erlang", "list_to_atom", list(vec![argument])),
+        ),
+    );
+}
+
+#[test]
+fn list_to_existing_atom_collapses_the_same_overlimit_input_to_badarg() {
+    let argument = repeated_charlist(255, list(vec![atom("not_an_integer")]));
+    assert_triple(
+        "c_badarg_existing_atom_malformed_256",
+        triple(
+            "error",
+            atom("badarg"),
+            frame("erlang", "list_to_existing_atom", list(vec![argument])),
+        ),
+    );
 }
 
 // ---------------------------------------------------------------------------

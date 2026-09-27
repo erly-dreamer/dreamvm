@@ -62,7 +62,8 @@ enum NameParse {
 /// Mirrors OTP `erts_unicode_list_to_buf` (used by both `list_to_atom_1` and
 /// `list_to_existing_atom_1`): rejects improper lists, non-integer elements,
 /// and codepoints outside the Unicode scalar range as `BadArg`; a name beyond
-/// `MAX_ATOM_CHARACTERS` is `TooLong`.
+/// `MAX_ATOM_CHARACTERS` is `TooLong`. OTP checks nil and improper tails before
+/// the cap, but checks the cap before decoding the head of the next cons.
 fn parse_charlist(list: &Term) -> NameParse {
     let mut name = String::new();
     let mut char_count = 0;
@@ -71,6 +72,9 @@ fn parse_charlist(list: &Term) -> NameParse {
         match cur.into_repr_owned() {
             ReprOwned::Nil => break,
             ReprOwned::Cons(head, tail) => {
+                if char_count >= ATOM_MAX_CHARS {
+                    return NameParse::TooLong;
+                }
                 let cp = match head.view() {
                     ReprView::Int(n) => n,
                     _ => return NameParse::BadArg,
@@ -79,11 +83,8 @@ fn parse_charlist(list: &Term) -> NameParse {
                     Some(c) => c,
                     None => return NameParse::BadArg,
                 };
-                char_count += 1;
-                if char_count > ATOM_MAX_CHARS {
-                    return NameParse::TooLong;
-                }
                 name.push(ch);
+                char_count += 1;
                 cur = tail;
             }
             _ => return NameParse::BadArg,
@@ -333,6 +334,13 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
     }
 
+    fn charlist_prefix(len: usize, mut tail: Term) -> Term {
+        for _ in 0..len {
+            tail = Term::cons(Term::int('a' as i64), tail);
+        }
+        tail
+    }
+
     fn reason(exc: &Exception) -> Option<String> {
         match exc.value.view() {
             ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
@@ -445,6 +453,38 @@ mod tests {
         // A non-integer list element -> badarg.
         let bad = Term::cons(enc("not_an_int"), Term::nil());
         let err = dispatch_list_to_atom(&[bad], &table).unwrap_err();
+        assert_eq!(reason(&err).as_deref(), Some("badarg"));
+    }
+
+    #[test]
+    fn list_to_atom_checks_length_before_256th_element() {
+        let table = AtomTable::default();
+        let invalid_256th = Term::cons(enc("not_an_int"), Term::nil());
+        let overlong = charlist_prefix(ATOM_MAX_CHARS, invalid_256th);
+
+        let err = dispatch_list_to_atom(&[overlong], &table).unwrap_err();
+
+        assert_eq!(reason(&err).as_deref(), Some("system_limit"));
+    }
+
+    #[test]
+    fn list_to_atom_checks_improper_tail_before_length_limit() {
+        let table = AtomTable::default();
+        let improper = charlist_prefix(ATOM_MAX_CHARS, enc("not_a_list"));
+
+        let err = dispatch_list_to_atom(&[improper], &table).unwrap_err();
+
+        assert_eq!(reason(&err).as_deref(), Some("badarg"));
+    }
+
+    #[test]
+    fn list_to_existing_atom_collapses_256th_element_limit_to_badarg() {
+        let table = AtomTable::default();
+        let invalid_256th = Term::cons(enc("not_an_int"), Term::nil());
+        let overlong = charlist_prefix(ATOM_MAX_CHARS, invalid_256th);
+
+        let err = dispatch_list_to_existing_atom(&[overlong], &table).unwrap_err();
+
         assert_eq!(reason(&err).as_deref(), Some("badarg"));
     }
 

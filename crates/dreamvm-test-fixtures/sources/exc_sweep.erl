@@ -34,6 +34,9 @@
     c_badarity_fun/0,
     c_function_clause/0,
     c_system_limit_atom/0,
+    c_system_limit_atom_malformed_256/0,
+    c_badarg_atom_improper_after_255/0,
+    c_badarg_existing_atom_malformed_256/0,
     c_undef_apply/0,
     c_throw/0,
     c_exit/0,
@@ -86,6 +89,15 @@ c_badfun_call() -> cap(fun() -> badfun_boom(not_a_fun) end).
 c_badarity_fun() -> cap(fun() -> badarity_boom() end).
 c_function_clause() -> cap(fun() -> fc_target(nope) end).
 c_system_limit_atom() -> cap(fun() -> list_to_atom(big_list(256)) end).
+c_system_limit_atom_malformed_256() ->
+    Name = malformed_256th_element(),
+    cap(fun() -> list_to_atom(Name) end).
+c_badarg_atom_improper_after_255() ->
+    Name = improper_after_255(),
+    cap(fun() -> list_to_atom(Name) end).
+c_badarg_existing_atom_malformed_256() ->
+    Name = malformed_256th_element(),
+    cap(fun() -> list_to_existing_atom(Name) end).
 c_undef_apply() -> cap(fun() -> apply(no_mod_xyz, no_fun, [1, 2]) end).
 c_throw() -> cap(fun() -> throw_boom(my_throw) end).
 c_exit() -> cap(fun() -> exit_boom(my_exit) end).
@@ -138,3 +150,16 @@ error_2_boom() -> erlang:error(boom, [1, 2, 3]).
 id(V) -> V.
 big_list(0) -> [];
 big_list(N) -> [$a | big_list(N - 1)].
+
+%% OTP checks the 255-character cap before inspecting the 256th cons CAR.
+%% The atom at that position therefore cannot turn system_limit into badarg.
+malformed_256th_element() ->
+    lists:duplicate(255, $a) ++ [not_an_integer].
+
+%% An improper tail after exactly 255 valid characters is not a 256th cons,
+%% so it remains a malformed charlist and raises badarg.
+improper_after_255() ->
+    improper_after_255(255).
+
+improper_after_255(0) -> not_a_list;
+improper_after_255(N) -> [$a | improper_after_255(N - 1)].
