@@ -341,6 +341,8 @@ pub(crate) enum RetainedBinaryRoot {
         root: Arc<[u8]>,
         retained_byte_charge: usize,
     },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    Prepared(ThinArc<(), u8>),
 }
 
 impl RetainedBinaryRoot {
@@ -353,6 +355,8 @@ impl RetainedBinaryRoot {
             Self::LegacyWritable { .. } => None,
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::PinnedWritable { .. } => None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Prepared(_) => None,
         }
     }
 
@@ -368,6 +372,8 @@ impl RetainedBinaryRoot {
                 retained_byte_charge,
                 ..
             } => *retained_byte_charge,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Prepared(root) => root.slice.len(),
         }
     }
 
@@ -413,6 +419,14 @@ impl RetainedBinaryRoot {
                 id: root.as_ptr() as usize,
                 size: *retained_byte_charge,
                 refcount: Arc::strong_count(root)
+                    .saturating_add(storage_refcount)
+                    .saturating_sub(1),
+            },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::Prepared(root) => BinaryRefcInfo {
+                id: root.slice.as_ptr() as usize,
+                size: root.slice.len(),
+                refcount: ThinArc::strong_count(root)
                     .saturating_add(storage_refcount)
                     .saturating_sub(1),
             },
@@ -628,6 +642,12 @@ pub(crate) enum BinaryOwnerLeaseRejection {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum BinaryOwnerLeaseRepackFailure {
+    Allocation,
+    Owner,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct BinaryOwnerLeaseFailure {
     pub(crate) storage: BinaryStorage,
     pub(crate) rejection: BinaryOwnerLeaseRejection,
@@ -657,6 +677,7 @@ pub(crate) enum ActiveWritableSeedCapacity {
 enum BinaryOwnerLeaseStorage {
     Existing(BinaryStorage),
     Prepared(ThinArc<(), u8>),
+    Repacked(ThinArc<RetainedBinaryRoot, u8>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -850,6 +871,12 @@ impl BinaryOwnerLease {
                     retained_byte_charge: self.retained_byte_charge,
                 });
             }
+            BinaryOwnerLeaseStorage::Repacked(bytes) => {
+                return Ok(Self {
+                    storage: BinaryOwnerLeaseStorage::Repacked(bytes.clone()),
+                    retained_byte_charge: self.retained_byte_charge,
+                });
+            }
         };
         let retained_byte_charge = Self::profile(&storage)?.2;
         Ok(Self {
@@ -989,6 +1016,48 @@ impl BinaryOwnerLease {
         })
     }
 
+    /// Fallibly repack canonical bytes while retaining the source's original root.
+    ///
+    /// A source that is already repacked contributes its root directly, so a
+    /// chain of unaligned derived values never retains intermediate canonical
+    /// buffers. The returned lease is admitted only for values above OTP's
+    /// inline threshold and preserves the source's exact retained-byte charge.
+    pub(crate) fn try_repacked_retaining_root(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<Self, BinaryOwnerLeaseRepackFailure> {
+        self.validate()
+            .map_err(|_| BinaryOwnerLeaseRepackFailure::Owner)?;
+        let accessible_bits = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|bytes| bytes.checked_mul(8))
+            .ok_or(BinaryOwnerLeaseRepackFailure::Owner)?;
+        if accessible_bits > BINARY_OWNER_LEASE_MAX_BITS {
+            return Err(BinaryOwnerLeaseRepackFailure::Owner);
+        }
+        if accessible_bits <= BINARY_OWNER_LEASE_INLINE_BITS {
+            return Err(BinaryOwnerLeaseRepackFailure::Owner);
+        }
+        let root = match &self.storage {
+            BinaryOwnerLeaseStorage::Existing(storage) => storage.retained_root(),
+            BinaryOwnerLeaseStorage::Prepared(root) => RetainedBinaryRoot::Prepared(root.clone()),
+            BinaryOwnerLeaseStorage::Repacked(repacked) => repacked.header.header.clone(),
+        };
+        if root.retained_byte_size() != self.retained_byte_charge {
+            return Err(BinaryOwnerLeaseRepackFailure::Owner);
+        }
+        #[cfg(test)]
+        if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
+            return Err(BinaryOwnerLeaseRepackFailure::Allocation);
+        }
+        let repacked = ThinArc::try_from_header_and_iter(root, bytes.into_iter())
+            .map_err(|_| BinaryOwnerLeaseRepackFailure::Allocation)?;
+        Ok(Self {
+            storage: BinaryOwnerLeaseStorage::Repacked(repacked),
+            retained_byte_charge: self.retained_byte_charge,
+        })
+    }
+
     #[inline]
     pub(crate) fn accessible_bytes(&self) -> &[u8] {
         match &self.storage {
@@ -997,6 +1066,7 @@ impl BinaryOwnerLease {
                 storage.accessible_bytes()
             }
             BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.slice,
+            BinaryOwnerLeaseStorage::Repacked(bytes) => &bytes.slice,
         }
     }
 
@@ -1014,6 +1084,9 @@ impl BinaryOwnerLease {
                 size: bytes.slice.len(),
                 refcount: ThinArc::strong_count(bytes),
             },
+            BinaryOwnerLeaseStorage::Repacked(bytes) => {
+                bytes.header.header.refc_info(ThinArc::strong_count(bytes))
+            }
         }
     }
 
@@ -1027,6 +1100,9 @@ impl BinaryOwnerLease {
                 storage.accessible_bit_len()
             }
             BinaryOwnerLeaseStorage::Prepared(bytes) => {
+                u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
+            }
+            BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
             }
         }
@@ -1052,6 +1128,19 @@ impl BinaryOwnerLease {
         let retained_byte_charge = match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => Self::profile(storage)?.2,
             BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.slice.len(),
+            BinaryOwnerLeaseStorage::Repacked(bytes) => {
+                let accessible_bits = u64::try_from(bytes.slice.len())
+                    .ok()
+                    .and_then(|bytes| bytes.checked_mul(8))
+                    .ok_or(BinaryOwnerLeaseRejection::BitExtentOverflow)?;
+                if accessible_bits > BINARY_OWNER_LEASE_MAX_BITS {
+                    return Err(BinaryOwnerLeaseRejection::BitExtentLimit);
+                }
+                if accessible_bits <= BINARY_OWNER_LEASE_INLINE_BITS {
+                    return Err(BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner);
+                }
+                bytes.header.header.retained_byte_size()
+            }
         };
         if retained_byte_charge != self.retained_byte_charge {
             return Err(BinaryOwnerLeaseRejection::RetainedByteChargeMismatch);
@@ -1074,6 +1163,9 @@ impl BinaryOwnerLease {
                 BinaryOwnerLeaseStorage::Prepared(bytes) => {
                     BinaryOwnerLeaseStorage::Prepared(bytes.clone())
                 }
+                BinaryOwnerLeaseStorage::Repacked(bytes) => {
+                    BinaryOwnerLeaseStorage::Repacked(bytes.clone())
+                }
             },
             retained_byte_charge: self.retained_byte_charge,
         }
@@ -1083,8 +1175,10 @@ impl BinaryOwnerLease {
     pub(crate) fn into_fragment_source_storage(self) -> BinaryStorage {
         match self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage,
-            BinaryOwnerLeaseStorage::Prepared(_) => {
-                panic!("a prepared binary lease has no legacy BinaryStorage projection")
+            BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::Repacked(_) => {
+                panic!(
+                    "a selected prepared or repacked lease has no legacy BinaryStorage projection"
+                )
             }
         }
     }
@@ -1094,8 +1188,10 @@ impl BinaryOwnerLease {
     pub(crate) fn storage(&self) -> &BinaryStorage {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage,
-            BinaryOwnerLeaseStorage::Prepared(_) => {
-                panic!("a prepared binary lease has no legacy BinaryStorage projection")
+            BinaryOwnerLeaseStorage::Prepared(_) | BinaryOwnerLeaseStorage::Repacked(_) => {
+                panic!(
+                    "a selected prepared or repacked lease has no legacy BinaryStorage projection"
+                )
             }
         }
     }
@@ -1105,7 +1201,8 @@ impl BinaryOwnerLease {
     pub(crate) fn root_identity(&self) -> usize {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info().id,
-            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.ptr() as usize,
+            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.slice.as_ptr() as usize,
+            BinaryOwnerLeaseStorage::Repacked(bytes) => bytes.header.header.refc_info(1).id,
         }
     }
 }
@@ -1516,31 +1613,39 @@ impl BinaryStorage {
         Self::Retained(Arc::new(RetainedBinaryStorage::NativeResource(lease)))
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn retained_root(&self) -> RetainedBinaryRoot {
+        match self {
+            Self::Ordinary(root) => RetainedBinaryRoot::Ordinary(Arc::clone(root)),
+            Self::Retained(storage) => match &**storage {
+                RetainedBinaryStorage::NativeResource(lease) => {
+                    RetainedBinaryRoot::NativeResource(lease.clone())
+                }
+                RetainedBinaryStorage::Writable(alloc) => RetainedBinaryRoot::PinnedWritable {
+                    root: Arc::clone(&alloc.bytes),
+                    retained_byte_charge: writable_pin_byte_charge(alloc),
+                },
+                RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
+            },
+        }
+    }
+
     /// Repack value bytes while retaining this storage's original root.
     #[inline]
     pub(crate) fn repacked(&self, bytes: Vec<u8>) -> Self {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let root = self.retained_root();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let root = match self {
             Self::Ordinary(root) => RetainedBinaryRoot::Ordinary(Arc::clone(root)),
             Self::Retained(storage) => match &**storage {
                 RetainedBinaryStorage::NativeResource(lease) => {
                     RetainedBinaryRoot::NativeResource(lease.clone())
                 }
-                RetainedBinaryStorage::Writable(alloc) => {
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        RetainedBinaryRoot::PinnedWritable {
-                            root: Arc::clone(&alloc.bytes),
-                            retained_byte_charge: writable_pin_byte_charge(alloc),
-                        }
-                    }
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        RetainedBinaryRoot::LegacyWritable {
-                            root: Arc::clone(&alloc.bytes),
-                            lifecycle: Arc::clone(&alloc.lifecycle),
-                        }
-                    }
-                }
+                RetainedBinaryStorage::Writable(alloc) => RetainedBinaryRoot::LegacyWritable {
+                    root: Arc::clone(&alloc.bytes),
+                    lifecycle: Arc::clone(&alloc.lifecycle),
+                },
                 RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
             },
         };

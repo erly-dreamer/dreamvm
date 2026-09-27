@@ -28,6 +28,9 @@
     reason = "the B5 owner remains private until the atomic holder cutover"
 )]
 
+#[cfg(test)]
+#[path = "storage/binary_match_range_evidence.rs"]
+mod binary_match_range_evidence;
 mod fragment_copy;
 
 pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
@@ -60,7 +63,8 @@ use crate::NativeResourceBinaryLease;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::binary_storage::{ActiveWritableSeedCapacity, copy_bits};
 use crate::binary_storage::{
-    BINARY_SYSTEM_LIMIT_BITS, BinaryOwnerLease, BinaryOwnerLeaseRejection, BinaryStorage,
+    BINARY_SYSTEM_LIMIT_BITS, BinaryOwnerLease, BinaryOwnerLeaseRejection,
+    BinaryOwnerLeaseRepackFailure, BinaryStorage,
 };
 #[cfg(test)]
 use crate::binary_storage::{
@@ -13091,12 +13095,14 @@ impl<'build> TermBuilder<'build> {
             .backing_bit_start()
             .checked_add(bit_start)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let requires_repack = matches!(
+        let inline_result = bit_len <= BINARY_INLINE_BITS_LIMIT;
+        let unaligned_binary = bit_len.is_multiple_of(8) && !absolute_start.is_multiple_of(8);
+        if matches!(
             source.backing,
             PreparedResidentBinaryMatchBacking::Inline(_)
-        ) || bit_len <= BINARY_INLINE_BITS_LIMIT
-            || (bit_len.is_multiple_of(8) && !absolute_start.is_multiple_of(8));
-        if requires_repack {
+        ) || inline_result
+            || unaligned_binary
+        {
             let byte_len = usize::try_from(bit_len.div_ceil(8))
                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
             let mut bytes = Vec::new();
@@ -13108,6 +13114,38 @@ impl<'build> TermBuilder<'build> {
             }
             bytes.resize(byte_len, 0);
             copy_bits(&mut bytes, 0, source.bytes(), absolute_start, bit_len);
+            if unaligned_binary && !inline_result {
+                let PreparedResidentBinaryMatchBacking::Leased { descriptor, .. } = &source.backing
+                else {
+                    return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+                };
+                let owner = descriptor
+                    .owner
+                    .try_repacked_retaining_root(bytes)
+                    .map_err(|failure| match failure {
+                        BinaryOwnerLeaseRepackFailure::Allocation => {
+                            RegionSetTermBuildRejection::Allocation
+                        }
+                        BinaryOwnerLeaseRepackFailure::Owner => {
+                            RegionSetTermBuildRejection::OwnerStorageInvariant
+                        }
+                    })?;
+                let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+                    BinaryLeaseGeneration::Young,
+                    owner,
+                );
+                self.nodes
+                    .try_reserve(1)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                let node = self.nodes.len();
+                self.nodes.push(TermBuildNode::Binary {
+                    kind: ObjectKind::Binary,
+                    bit_start: 0,
+                    bit_len,
+                    payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+                });
+                return self.push_value(TermBuildValue::Node(node));
+            }
             return self.bitstring(
                 OwnedBitstringBytes::try_from_vec(bytes, bit_len)
                     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,

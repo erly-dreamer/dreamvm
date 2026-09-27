@@ -149,6 +149,19 @@ bits it releases the parent, and above 512 bits it retains the original root
 across nested extraction, unaligned whole-byte repacking, re-matching, clone,
 detach, and destination copy.
 
+Under `term-heap-kernel-migration`, the live resident binary-match range path
+applies that rule without reconstructing an owning `Term`. Its move-only
+prepared source retains either inline bytes or one immutable binary lease.
+Above 512 bits, aligned whole-byte and partial-bit results clone the checked
+lease window. An unaligned whole-byte result stores canonical offset-zero
+bytes in a fallibly allocated `ThinArc` whose header retains the source's
+original root and retained-byte charge. Prepared roots enter the same form,
+and a later unaligned repack copies the original root header rather than
+retaining an intermediate canonical buffer. Binary windows therefore remain
+byte-aligned, while collection relocation and final drop follow the existing
+lease record. This lower interpreter consumer does not by itself activate a
+selected public `binary_part/3` provider.
+
 `binary:part` uses the checked byte subrange API.
 `erlang:split_binary/2` uses the checked bit subrange API so its two results
 apply the threshold independently, and `binary:referenced_byte_size/1` exposes

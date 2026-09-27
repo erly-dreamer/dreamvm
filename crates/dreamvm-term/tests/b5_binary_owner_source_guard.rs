@@ -32,6 +32,18 @@ fn b5_binary_owner_stays_private_feature_only_and_narrowly_consumed() {
     let storage = fs::read_to_string(manifest.join("src/execution_word/region_set/storage.rs"))
         .expect("B5 storage source");
     let storage_production = rust_source::production_code(&storage);
+    let binary_match_range_evidence =
+        manifest.join("src/execution_word/region_set/storage/binary_match_range_evidence.rs");
+    assert!(
+        storage.contains(
+            "#[cfg(test)]\n#[path = \"storage/binary_match_range_evidence.rs\"]\nmod binary_match_range_evidence;"
+        ),
+        "binary-match range evidence must remain reachable only through the test configuration"
+    );
+    assert!(
+        !storage_production.contains("binary_match_range_evidence"),
+        "binary-match range evidence must stay absent from production B5 storage"
+    );
     let planner =
         fs::read_to_string(manifest.join("src/execution_word/region_set/storage/fragment_copy.rs"))
             .expect("Fragment copy planner source");
@@ -204,6 +216,7 @@ fn b5_binary_owner_stays_private_feature_only_and_narrowly_consumed() {
             || source_path == manifest.join("src/execution_word/fragment_lifecycle.rs")
             || source_path
                 == manifest.join("src/execution_word/region_set/storage/fragment_copy.rs")
+            || source_path == binary_match_range_evidence
         {
             continue;
         }

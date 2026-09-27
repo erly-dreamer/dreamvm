@@ -732,9 +732,21 @@ identity, independent of payload or retained-root identity. Ordinary and
 repacked values through 512 bits remain inline. An exact whole small
 native-resource Binary or frozen Writable can retain its required owner;
 small derived views still copy inline. Larger windows may select a checked
-subrange. Writable capture freezes a retained-byte charge from its Untouched
-or Used pin-apparent state without recomputing from later `Arc` counts, while
-canonical accessible bytes remain separate from physical retained capacity.
+subrange. The selected binary-match range builder consumes a move-only
+`PreparedResidentBinaryMatchSource`. A derived value through 512 bits becomes
+independent inline storage. Above that threshold, an aligned whole-byte or
+partial-bit range clones the checked lease window. An unaligned whole-byte
+range instead copies its significant bits into a fallibly allocated,
+offset-zero `ThinArc` payload whose header retains the original immutable root
+and exact retained-byte charge. A lease created from prepared bytes retains
+that prepared allocation as its root. Repacking an already repacked source
+copies its root header rather than retaining the intermediate canonical
+buffer, so nested repacks flatten to the original root. This keeps every B5
+Binary byte-aligned while relocation and final release remain ordinary lease
+and collector operations. Writable capture freezes a retained-byte charge from
+its Untouched or Used pin-apparent state without recomputing from later `Arc`
+counts, while canonical accessible bytes remain separate from physical
+retained capacity.
 Repacked values over Writable preserve a migration-only root identity and
 charge snapshot but remain derived and unforced. The physical allocation may
 remain larger, and mutable alias-cohort or shrink authority remains open.
