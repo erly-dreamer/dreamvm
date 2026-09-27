@@ -111,6 +111,16 @@ fn fixture_bif_table() -> BifTable {
         table
             .resolve_bif(
                 &Atom::from_utf8(b"erlang").expect("erlang atom"),
+                &Atom::from_utf8(b"is_binary").expect("is_binary atom"),
+                1,
+            )
+            .is_some(),
+        "selected is_binary proof must use the production provider, not the fixture fallback",
+    );
+    assert!(
+        table
+            .resolve_bif(
+                &Atom::from_utf8(b"erlang").expect("erlang atom"),
                 &Atom::from_utf8(b"not").expect("not atom"),
                 1,
             )
@@ -808,6 +818,33 @@ fn expected_is_integer_rows() -> EtfTerm {
         etf_atom("not_integer"),
     ]);
     etf_list(rows)
+}
+
+fn is_binary_partial(bit_len: u64) -> EtfTerm {
+    let bits_in_last = u8::try_from(bit_len % 8).expect("partial bit count fits one byte");
+    assert_ne!(bits_in_last, 0, "partial fixture must not be byte-aligned");
+    let mut bytes = vec![u8::MAX; bit_len.div_ceil(8) as usize];
+    *bytes
+        .last_mut()
+        .expect("positive partial width has one byte") = u8::MAX << (8 - bits_in_last);
+    EtfTerm::BitBinary(
+        EtfBitBinary::new(bytes, bits_in_last).expect("partial is_binary fixture has valid bits"),
+    )
+}
+
+fn expected_is_binary_rows() -> EtfTerm {
+    etf_list(vec![
+        etf_atom("true"),
+        etf_atom("true"),
+        etf_atom("true"),
+        etf_atom("true"),
+        EtfTerm::Tuple(vec![etf_atom("false"), etf_atom("bitstring")]),
+        EtfTerm::Tuple(vec![etf_atom("false"), etf_atom("bitstring")]),
+        etf_atom("false"),
+        etf_atom("binary"),
+        etf_atom("not_binary"),
+        etf_atom("not_binary"),
+    ])
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2885,6 +2922,58 @@ fn run_byte_size_pinned_otp() -> Option<String> {
     Some(String::from_utf8(output.stdout).expect("OTP output is UTF-8"))
 }
 
+fn run_is_binary_pinned_otp() -> Option<EtfTerm> {
+    let otp = dreamvm_test_toolchain::OtpInstallation::discover()
+        .ok()?
+        .root()
+        .to_path_buf();
+    let erl = otp.join("bin/erl");
+    erl.is_file().then_some(())?;
+    let fixture = dreamvm_test_fixtures::fixture_path(FIXTURE);
+    let fixture_stem = fixture.with_extension("");
+    let eval = format!(
+        "{{beam_file,argparse,_,_,_,ArgparseFunctions}} = \
+             beam_disasm:file(code:which(argparse)), \
+         [ValueInstructions] = \
+             [Instructions || {{function,'-is_valid_option_help/1-fun-0-',1,_,Instructions}} \
+                              <- ArgparseFunctions], \
+         [ok] = [ok || {{bif,is_binary,{{f,0}},[_],_}} <- ValueInstructions], \
+         {{beam_file,code,_,_,_,CodeFunctions}} = beam_disasm:file(code:which(code)), \
+         [GuardInstructions] = \
+             [Instructions || {{function,load_binary,3,_,Instructions}} <- CodeFunctions], \
+         [ok] = [ok || {{test,is_binary,{{f,Fail}},[_]}} <- GuardInstructions, Fail =/= 0], \
+         {{module,map_ops_test}} = code:load_abs(\"{}\"), \
+         Partial3 = <<5:3>>, Partial9 = <<16#1ff:9>>, \
+         Compound = {{not_binary,{{nested,42}}}}, \
+         Result = [map_ops_test:is_binary_result(<<>>), \
+                   map_ops_test:is_binary_result(<<1,2,3>>), \
+                   map_ops_test:is_binary_zero_sub_binary(<<0>>), \
+                   map_ops_test:is_binary_unaligned_sub_binary(<<16#d5,16#a6>>), \
+                   map_ops_test:is_binary_bitstring_result(Partial3), \
+                   map_ops_test:is_binary_bitstring_result(Partial9), \
+                   map_ops_test:is_binary_result(Compound), \
+                   map_ops_test:is_binary_guard(<<1,2>>), \
+                   map_ops_test:is_binary_guard(Partial3), \
+                   map_ops_test:is_binary_guard(Compound)], \
+         ok = file:write_file(\"/dev/stdout\", term_to_binary(Result)), halt().",
+        fixture_stem.display(),
+    );
+    let output = Command::new(erl)
+        .args(["-noshell", "-eval"])
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP is_binary oracle");
+    assert!(
+        output.status.success(),
+        "OTP is_binary oracle failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    Some(
+        erly_etf::decode_with_prefix(&output.stdout)
+            .expect("OTP is_binary oracle emits one ETF list"),
+    )
+}
+
 fn run_not_pinned_otp() -> Option<EtfTerm> {
     let otp = dreamvm_test_toolchain::OtpInstallation::discover()
         .ok()?
@@ -4932,6 +5021,65 @@ fn default_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
+fn default_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
+    fn to_dream(value: &EtfTerm) -> Term {
+        dreamvm_etf::etf_to_dream_unindexed(value).expect("is_binary argument is a DREAM term")
+    }
+
+    fn run(harness: &mut Harness, function: &str, argument: EtfTerm) -> EtfTerm {
+        let value = run_default(harness, FIXTURE, function, &[to_dream(&argument)]);
+        dreamvm_etf::dream_to_etf(&value).expect("default is_binary result is ETF-portable")
+    }
+
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("map_ops_test fixture must load");
+    let compound = compound_non_integer();
+    let actual = etf_list(vec![
+        run(&mut harness, "is_binary_result", EtfTerm::Binary(vec![])),
+        run(
+            &mut harness,
+            "is_binary_result",
+            EtfTerm::Binary(vec![1, 2, 3]),
+        ),
+        run(
+            &mut harness,
+            "is_binary_zero_sub_binary",
+            EtfTerm::Binary(vec![0]),
+        ),
+        run(
+            &mut harness,
+            "is_binary_unaligned_sub_binary",
+            EtfTerm::Binary(vec![0xd5, 0xa6]),
+        ),
+        run(
+            &mut harness,
+            "is_binary_bitstring_result",
+            is_binary_partial(3),
+        ),
+        run(
+            &mut harness,
+            "is_binary_bitstring_result",
+            is_binary_partial(9),
+        ),
+        run(&mut harness, "is_binary_result", compound.clone()),
+        run(&mut harness, "is_binary_guard", EtfTerm::Binary(vec![1, 2])),
+        run(&mut harness, "is_binary_guard", is_binary_partial(3)),
+        run(&mut harness, "is_binary_guard", compound),
+    ]);
+
+    let expected = expected_is_binary_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_is_binary_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_binary oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[test]
 fn default_is_function_arity_invalid_guards_match_pinned_otp_fail_labels() {
     fn to_dream(value: &EtfTerm) -> Term {
         dreamvm_etf::etf_to_dream_unindexed(value)
@@ -6715,6 +6863,9 @@ impl Scenario {
         let is_integer = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_integer"), 1)
             .expect("selected is_integer/1 provider");
+        let is_binary = bif_table
+            .resolve_bif(&Atom::known("erlang"), &Atom::known("is_binary"), 1)
+            .expect("selected is_binary/1 provider");
         let is_function_arity = bif_table
             .resolve_bif(&Atom::known("erlang"), &Atom::known("is_function"), 2)
             .expect("selected is_function/2 provider");
@@ -6910,6 +7061,26 @@ impl Scenario {
                             if *fail != dreamvm_ir::Label::NO_FAIL
                     )),
                 "is_integer_guard/1 must retain its separate IsInteger fail-label route",
+            );
+            assert!(
+                function_body(&module, "is_binary_result", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::Bif1 { bif, fail, .. }
+                            if *bif == is_binary && *fail == dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_binary_result/1 must retain argparse's fixed non-GC Bif1 value route",
+            );
+            assert!(
+                function_body(&module, "is_binary_guard", 1)
+                    .iter()
+                    .any(|instruction| matches!(
+                        instruction,
+                        Instruction::IsBinary { fail, .. }
+                            if *fail != dreamvm_ir::Label::NO_FAIL
+                    )),
+                "is_binary_guard/1 must retain code:load_binary/3's IsBinary fail-label route",
             );
             assert!(
                 function_body(&module, "is_function_arity_result", 2)
@@ -7861,6 +8032,36 @@ fn selected_is_integer_matches_pinned_otp_for_value_and_guard_routes() {
     assert_eq!(etf_list(actual), expected);
     let Some(pinned) = run_is_integer_pinned_otp() else {
         eprintln!("pinned OTP unavailable; is_integer oracle excluded precisely");
+        return;
+    };
+    assert_eq!(pinned, expected);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_is_binary_matches_pinned_otp_for_alignment_subbinaries_and_guards() {
+    let mut scenario = Scenario::new(FIXTURE);
+    let compound = compound_non_integer();
+    let actual = etf_list(vec![
+        scenario.run_etf("is_binary_result", vec![EtfTerm::Binary(vec![])]),
+        scenario.run_etf("is_binary_result", vec![EtfTerm::Binary(vec![1, 2, 3])]),
+        scenario.run_etf("is_binary_zero_sub_binary", vec![EtfTerm::Binary(vec![0])]),
+        scenario.run_etf(
+            "is_binary_unaligned_sub_binary",
+            vec![EtfTerm::Binary(vec![0xd5, 0xa6])],
+        ),
+        scenario.run_etf("is_binary_bitstring_result", vec![is_binary_partial(3)]),
+        scenario.run_etf("is_binary_bitstring_result", vec![is_binary_partial(9)]),
+        scenario.run_etf("is_binary_result", vec![compound.clone()]),
+        scenario.run_etf("is_binary_guard", vec![EtfTerm::Binary(vec![1, 2])]),
+        scenario.run_etf("is_binary_guard", vec![is_binary_partial(3)]),
+        scenario.run_etf("is_binary_guard", vec![compound]),
+    ]);
+
+    let expected = expected_is_binary_rows();
+    assert_eq!(actual, expected);
+    let Some(pinned) = run_is_binary_pinned_otp() else {
+        eprintln!("pinned OTP unavailable; is_binary oracle excluded precisely");
         return;
     };
     assert_eq!(pinned, expected);

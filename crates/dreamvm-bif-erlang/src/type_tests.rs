@@ -216,7 +216,7 @@ fn selected_is_atom_exception<'call>(
 //
 // OTP source for each: `erts/emulator/beam/erl_bif_op.c`:
 //   is_list/1     line 167   is_tuple/1    line 181
-//   is_binary/1   line 195   is_bitstring/1 line 209
+//   is_binary/1   line 206   is_bitstring/1 line 215
 //   is_pid/1      line 223   is_reference/1 line 237
 //   is_port/1     line 251   is_function/1 line 265
 //   is_function/2 line 279   is_map/1      line 293
@@ -234,9 +234,82 @@ pub fn bif_is_tuple(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_tuple()))
 }
 
+/// `erlang:is_binary/1` returns `true` for bitstrings whose bit length is a
+/// whole number of bytes and `false` for every other term.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_binary_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_binary", arity = 1, cost = 1)]
 pub fn bif_is_binary(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_binary()))
+}
+
+/// Selected lexical `erlang:is_binary/1` implementation.
+///
+/// The lexical binary class carries the exact bit length. Byte-aligned values,
+/// including empty binaries and byte-length subbinaries at nonbyte backing
+/// offsets, return `true`; partial bitstrings and every nonbitstring return
+/// `false`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_binary", arity = 1, cost = 1)]
+pub fn bif_is_binary_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_binary = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Binary { bit_len })) => bit_len.is_multiple_of(8),
+        Ok(Ok(_)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_binary_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_binary_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_binary_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_binary_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_binary) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_binary_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_binary_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_binary_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_binary_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_binary terminal leaves the exception terminal available")
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]

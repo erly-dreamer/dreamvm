@@ -28,6 +28,11 @@
     byte_size_tail_3/1,
     byte_size_tail_9/1,
     byte_size_guard/1,
+    is_binary_result/1,
+    is_binary_zero_sub_binary/1,
+    is_binary_unaligned_sub_binary/1,
+    is_binary_bitstring_result/1,
+    is_binary_guard/1,
     not_result/1,
     not_guard/2,
     and_result/2,
@@ -356,6 +361,28 @@ byte_size_tail_9(<<_:7, Tail/bitstring>>) -> erlang:byte_size(Tail).
 %% the expression form's badarg terminal.
 byte_size_guard(Value) when byte_size(Value) =:= 2 -> two_bytes;
 byte_size_guard(_) -> not_bitstring.
+
+%% Keep argparse's value-producing is_binary/1 route as a real fixed Bif1.
+%% A binary is any bitstring whose exact length is divisible by eight; the
+%% backing bit offset is not observable and the zero-length value qualifies.
+is_binary_result(Value) ->
+    erlang:is_binary(Value).
+
+is_binary_zero_sub_binary(<<_:3, Tail:0/bitstring, _/bitstring>>) ->
+    erlang:is_binary(Tail).
+
+is_binary_unaligned_sub_binary(<<_:3, Tail:8/bitstring, _/bitstring>>) ->
+    erlang:is_binary(Tail).
+
+%% The guard proves the partial value remains a bitstring while the result
+%% distinguishes it from a byte-aligned binary.
+is_binary_bitstring_result(Value) when is_bitstring(Value) ->
+    {erlang:is_binary(Value), bitstring}.
+
+%% The separate guard route must remain an IsBinary test with a nonzero fail
+%% label rather than calling the value-producing BIF.
+is_binary_guard(Value) when is_binary(Value) -> binary;
+is_binary_guard(_) -> not_binary.
 
 %% Keep not/1's exact boolean-atom contract observable through a real fixed
 %% Bif1. The exceptional path preserves the original argument and public BIF
