@@ -2997,7 +2997,7 @@ fn selected_udp_close_raise<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) {
+pub(crate) fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) {
     let key = resource.as_ptr() as usize;
     let registry = current_or_standalone_udp_registry();
     if let Some((inner, delivery_id)) = registry.get(key).and_then(|socket| {

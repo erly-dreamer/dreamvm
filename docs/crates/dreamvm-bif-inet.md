@@ -459,6 +459,12 @@ through the UDP wrapper. `open/0,1,2` binds a `seqpacket` (one-to-many,
 the default) or `stream` (one-to-one) socket, applying OTP's `#sctp_opts{}`
 defaults: binary mode, passive delivery, a 65536-byte `buffer`, and the default
 `sctp_events` subscription. `listen/2` takes OTP's boolean or backlog argument.
+The selected runtime prepares `open/0,1,2` without a process term on the host
+worker, publishes the descriptor only after its return installs, and uses the
+shared datagram close authority for `close/1`. Its `listen/2` closes a
+successfully listening descriptor if the return cannot be installed, since a
+kernel listen cannot be reversed. The remaining direct SCTP operations still
+need selected providers before the inverse callbacks can be deleted.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,

@@ -1409,6 +1409,47 @@ pub fn bif_sctp_close_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(crate::udp::try_udp_close(&socket_term).unwrap_or_else(|| Term::atom(atom_ok())))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_resource(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<dreamvm_term::ResourceRef, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |term| term.retain_resource()) {
+        Ok(Ok(Some(resource))) => Ok(resource),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// Retire a published SCTP descriptor, delivery, and socket monitor only
+/// after the selected ok terminal is installed. A stale resource is
+/// idempotent, matching the already-closed branch.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "close", arity = 1, cost = 5)]
+pub fn bif_sctp_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_open_raise(call, selected_sctp_error_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        crate::udp::close_selected_udp_resource(&resource);
+    }
+    outcome
+}
+
 // ---------------------------------------------------------------------------
 // gen_sctp:listen/2
 // ---------------------------------------------------------------------------
@@ -1445,6 +1486,81 @@ pub fn bif_sctp_listen_2(socket_term: Term, flag: Term) -> Result<Term, Exceptio
         Ok(()) => Ok(Term::atom(atom_ok())),
         Err(error) => Ok(error_tuple(io_reason(&error))),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_backlog(flag: TermRef<'_>) -> Result<i32, ExceptionSpec> {
+    if let Some(name) = selected_projection(flag.as_atom())? {
+        return match name.as_str() {
+            "true" => Ok(5),
+            "false" => Ok(0),
+            _ => Err(ExceptionSpec::Badarg),
+        };
+    }
+    i32::try_from(selected_small(flag)?).map_err(|_| ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_listen_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reason: erly_symbols::Atom,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+        let reason = builder.atom(reason)?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_open_raise(call, selected_sctp_error_install_failure(failure))
+    })
+}
+
+/// Keep the descriptor rooted by the resource reference while the kernel
+/// changes its listening state. A refused success terminal closes the socket,
+/// since the kernel has no operation that reverses listen.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "listen", arity = 2, cost = 20)]
+pub fn bif_sctp_listen_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let backlog = match args.with_term_ref(1, selected_sctp_backlog) {
+        Ok(Ok(backlog)) => backlog,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let Some(descriptor) = descriptor(&socket) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let Some(descriptor) = as_sctp(&descriptor) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    };
+    if let Err(error) = socket2::SockRef::from(descriptor.socket()).listen(backlog) {
+        return selected_sctp_listen_error(call, args, io_reason_atom(&error));
+    }
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            crate::udp::close_selected_udp_resource(&resource);
+            return selected_open_raise(call, selected_sctp_error_install_failure(failure));
+        }
+    };
+    if !matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        crate::udp::close_selected_udp_resource(&resource);
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------
