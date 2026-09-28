@@ -16835,6 +16835,7 @@ enum ResidentCompatibilityBuildAnswer {
     Atom(erly_symbols::Atom),
     Charlist(String),
     StringList(Arc<[String]>),
+    InitGetArguments(Vec<(erly_symbols::Atom, Vec<String>)>),
     Tuple2Atoms(erly_symbols::Atom, erly_symbols::Atom),
     TupleAtomNil(erly_symbols::Atom),
     OkStringList(Arc<[String]>),
@@ -17133,6 +17134,20 @@ impl ResidentCompatibilityBuildAnswer {
                     for value in values.iter().rev() {
                         let value = build_compatibility_charlist(builder, value)?;
                         list = builder.cons(value, list)?;
+                    }
+                    list
+                }
+                Self::InitGetArguments(entries) => {
+                    let mut list = builder.nil()?;
+                    for (flag, arguments) in entries.iter().rev() {
+                        let mut values = builder.nil()?;
+                        for argument in arguments.iter().rev() {
+                            let argument = build_compatibility_charlist(builder, argument)?;
+                            values = builder.cons(argument, values)?;
+                        }
+                        let flag = builder.atom(flag.clone())?;
+                        let entry = builder.tuple(&[flag, values])?;
+                        list = builder.cons(entry, list)?;
                     }
                     list
                 }
@@ -18574,16 +18589,11 @@ fn init_fetch_loaded_answer() -> Term {
     Term::nil()
 }
 
-fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -> Term {
-    let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-    let charlist = |s: &str| {
-        let mut acc = Term::nil();
-        for ch in s.chars().rev() {
-            acc = Term::cons(Term::from(ch as i64), acc);
-        }
-        acc
-    };
-    let singleton_charlist = |s: &str| Term::cons(charlist(s), Term::nil());
+fn init_get_arguments_entries(
+    root: Option<&str>,
+    init_args: Option<&InitArgs>,
+) -> Vec<(erly_symbols::Atom, Vec<String>)> {
+    let atom = |s: &str| erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom");
 
     // Match `init:get_argument/1`'s answer: `root -> [<otp_root>]` when the
     // OTP root is derivable. `mode` uses the init_args value when present,
@@ -18600,9 +18610,9 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     //
     // If the operator passed an explicit `-user <mod>` flag, that wins
     // over the synthesised default (skipped in the loop below).
-    let mut entries: Vec<Term> = Vec::new();
+    let mut entries = Vec::new();
     if let Some(r) = root {
-        entries.push(Term::tuple(vec![atom("root"), singleton_charlist(r)]));
+        entries.push((atom("root"), vec![r.to_owned()]));
     }
     // OTP never synthesises a `mode` entry: `init:get_arguments/0` lists only
     // flags the operator actually passed. Emit `{mode, [Value]}` iff `-mode`
@@ -18614,10 +18624,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
         .and_then(|occs| occs.first())
         .and_then(|vals| vals.first())
     {
-        entries.push(Term::tuple(vec![
-            atom("mode"),
-            singleton_charlist(mode_value),
-        ]));
+        entries.push((atom("mode"), vec![mode_value.to_owned()]));
     }
     // Whether the operator passed an explicit `-user <mod>` flag (appended
     // from init_args in the ordered-flags loop below) and whether this is an
@@ -18651,12 +18658,7 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
             if matches!(name.as_str(), "root" | "mode") {
                 continue;
             }
-            let flag_atom = atom(name);
-            let mut value_list = Term::nil();
-            for v in values.iter().rev() {
-                value_list = Term::cons(charlist(v), value_list);
-            }
-            entries.push(Term::tuple(vec![flag_atom, value_list]));
+            entries.push((atom(name), values.clone()));
         }
     }
 
@@ -18690,14 +18692,31 @@ fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -
     //   `{noshell, []} -> {user_drv, start, [#{initial_shell => noshell,
     //   input => cooked}]}`, both folded last-match-wins.
     if !explicit_user && !master_user_relay && !interactive_shell {
-        entries.push(Term::tuple(vec![
-            atom("user"),
-            singleton_charlist("dreamvm_user_io"),
-        ]));
+        entries.push((atom("user"), vec!["dreamvm_user_io".to_owned()]));
     }
 
+    entries
+}
+
+fn init_get_arguments_answer(root: Option<&str>, init_args: Option<&InitArgs>) -> Term {
+    let charlist = |s: &str| {
+        let mut acc = Term::nil();
+        for ch in s.chars().rev() {
+            acc = Term::cons(Term::from(ch as i64), acc);
+        }
+        acc
+    };
+
     let mut list = Term::nil();
-    for entry in entries.into_iter().rev() {
+    for (flag, arguments) in init_get_arguments_entries(root, init_args)
+        .into_iter()
+        .rev()
+    {
+        let mut values = Term::nil();
+        for argument in arguments.iter().rev() {
+            values = Term::cons(charlist(argument), values);
+        }
+        let entry = Term::tuple(vec![Term::atom(flag), values]);
         list = Term::cons(entry, list);
     }
     list
@@ -60072,9 +60091,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         future
     }
 
-    /// Try the `init:*` intercept (iter 18). DREAM has no init process so the
-    /// OTP request loop cannot run; the dispatcher answers a small subset
-    /// (currently `get_argument/1`) here. `None` falls through so an
+    /// Try the `init:*` intercept (iter 18). DREAM's VM-owned `InitArgs`
+    /// answers the argument queries before OTP's message-based request loop.
+    /// `None` falls through so an
     /// unmodelled `init:*` autoloads `init.beam` and raises undef -- a louder
     /// signal than a wrong answer.
     fn try_intercept_init(
@@ -60107,6 +60126,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
+            if func_name == "get_arguments" && arity == 0 {
+                let entries = {
+                    let ctx = self.proc_ctx.as_deref()?;
+                    let root = ctx
+                        .code_path
+                        .as_deref()
+                        .map(|path| path.read().expect("code path lock poisoned"))
+                        .as_deref()
+                        .and_then(derive_otp_root_from_code_path);
+                    init_get_arguments_entries(root.as_deref(), ctx.init_args.as_deref())
+                };
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                let site = if is_tail {
+                    ResidentStatelessBifSite::CallExtOnly
+                } else {
+                    ResidentStatelessBifSite::CallExt
+                };
+                return Some(
+                    self.process
+                        .prepare_selected_compatibility_build(
+                            site,
+                            is_tail,
+                            self.cur_module.owner().dispatch_borrow(),
+                            ResidentCompatibilityBuildAnswer::InitGetArguments(entries),
+                        )
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
             if func_name != "get_argument" || arity != 1 {
                 return None;
             }

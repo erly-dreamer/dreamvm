@@ -289,6 +289,10 @@ cache reads.
 The noninteractive synthetic `dreamvm_user_io` default is omitted when
 `-master` is present, because `-master` itself selects the OTP user relay and a
 later synthetic `-user` entry would silently override it.
+The selected direct call takes its snapshot from the same VM-owned `InitArgs`
+as `init:get_argument/1`, then builds the list in the caller's destination.
+This lets OTP modules such as `erl_features` query flags during a bare
+scheduler run without depending on an unstarted `init` request loop.
 
 ## Dispatch
 
