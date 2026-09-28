@@ -952,10 +952,10 @@ pub(crate) fn pending_fatal_exit_over<'a>(
             match reason {
                 ExitReason::Normal => {}
                 #[cfg(feature = "term-heap-kernel-migration")]
-                ExitReason::SystemLimit if !trap_exit => return true,
+                ExitReason::SystemLimit | ExitReason::LinkedKill if !trap_exit => return true,
                 ExitReason::Abnormal(_) | ExitReason::Kill if !trap_exit => return true,
                 #[cfg(feature = "term-heap-kernel-migration")]
-                ExitReason::SystemLimit => {}
+                ExitReason::SystemLimit | ExitReason::LinkedKill => {}
                 ExitReason::Abnormal(_) | ExitReason::Kill => {}
             }
             continue;
@@ -978,7 +978,7 @@ pub(crate) fn pending_fatal_exit_over<'a>(
                 }
                 // Abnormal exit: fatal unless trapped.
                 #[cfg(feature = "term-heap-kernel-migration")]
-                ExitReason::SystemLimit => {
+                ExitReason::SystemLimit | ExitReason::LinkedKill => {
                     if !trap_exit {
                         return true;
                     }
@@ -1046,7 +1046,7 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
                 // process before any later signal, so this is also the last
                 // signal that matters -- returning here is correct.
                 #[cfg(feature = "term-heap-kernel-migration")]
-                ExitReason::SystemLimit => return true,
+                ExitReason::SystemLimit | ExitReason::LinkedKill => return true,
                 ExitReason::Abnormal(_) | ExitReason::Kill => return true,
             }
         }
@@ -1093,7 +1093,7 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
             && match reason {
                 ExitReason::Normal => *normal_kills,
                 #[cfg(feature = "term-heap-kernel-migration")]
-                ExitReason::SystemLimit => true,
+                ExitReason::SystemLimit | ExitReason::LinkedKill => true,
                 ExitReason::Abnormal(_) | ExitReason::Kill => true,
             }
         {

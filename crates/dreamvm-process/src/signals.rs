@@ -104,6 +104,12 @@ pub enum ExitReason {
     /// `deliver_exit_signal` and the interpreter drain handle that override at
     /// the call site (gated on `link_exit`), not in these helpers.
     Kill,
+
+    /// The fatal terminal for a nontrapping linked `kill` exit. Its reason
+    /// remains `kill`; only a direct `exit/2` kill becomes `killed`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    LinkedKill,
 }
 
 impl ExitReason {
@@ -128,7 +134,7 @@ impl ExitReason {
     pub(crate) fn selected_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
         match self {
             Self::Abnormal(reason) => Some(reason.word_mut()),
-            Self::Normal | Self::SystemLimit | Self::Kill => None,
+            Self::Normal | Self::SystemLimit | Self::Kill | Self::LinkedKill => None,
         }
     }
 
@@ -144,6 +150,7 @@ impl ExitReason {
             Self::Normal => Some(erly_symbols::Atom::known("normal")),
             Self::SystemLimit => Some(erly_symbols::Atom::known("system_limit")),
             Self::Kill => Some(erly_symbols::Atom::known("killed")),
+            Self::LinkedKill => Some(erly_symbols::Atom::known("kill")),
             Self::Abnormal(_) => None,
         }
     }
@@ -155,7 +162,7 @@ impl ExitReason {
         match self {
             Self::Normal | Self::Kill => {}
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::SystemLimit => {}
+            Self::SystemLimit | Self::LinkedKill => {}
             Self::Abnormal(reason) => {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = reason;

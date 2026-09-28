@@ -7251,7 +7251,7 @@ impl Process {
                 reason: match reason {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
-                    ExitReason::Kill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalFoldReason::Kill,
                     ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
                 },
                 link_exit: *link_exit,
@@ -7264,7 +7264,7 @@ impl Process {
                 reason: match reason {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
-                    ExitReason::Kill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalFoldReason::Kill,
                     ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
                 },
             },
@@ -9428,6 +9428,29 @@ impl Process {
             displaced.is_none(),
             "a fresh selected name monitor cannot displace an origin"
         );
+    }
+
+    /// Commit a name monitor resolved to a local process at creation time.
+    /// Its visible DOWN object remains `{Name, Node}`, while demonitor must
+    /// address the process selected before a later name reassignment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_local_name_monitor_origin(
+        &mut self,
+        monitor_ref: DreamRef,
+        name: AtomIndex,
+        node: AtomIndex,
+        resolved_local_pid: Pid,
+    ) {
+        let displaced = self.rare_mut().monitors_out.insert(
+            monitor_ref,
+            OutgoingMonitorTarget::Name {
+                name,
+                node,
+                resolved_local_pid: Some(resolved_local_pid),
+            },
+        );
+        assert!(displaced.is_none(), "a fresh local name monitor cannot displace an origin");
     }
 
     /// Remove one selected PID-monitor origin after its target cleanup commits.

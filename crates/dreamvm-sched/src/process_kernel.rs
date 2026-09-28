@@ -4164,7 +4164,7 @@ impl ResidentCallbackContext<'_, '_> {
         dreamvm_process::commit_prepared_resident_signal_delivery(self, reply)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn request_internal_system_code_check(
         &mut self,
         requester: &DreamPid,
@@ -4193,6 +4193,16 @@ impl ResidentCallbackContext<'_, '_> {
         };
         dreamvm_process::commit_prepared_resident_signal_delivery(self, request).map_err(|_| ())?;
         Ok(wait)
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn request_internal_system_code_check(
+        &mut self,
+        _requester: &DreamPid,
+        _target: &DreamPid,
+        _module: AtomIndex,
+    ) -> Result<dreamvm_resources::ProcessLivenessWait, ()> {
+        Err(())
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -8065,7 +8075,7 @@ pub(crate) enum SelectedInboundExitPublication {
 }
 
 /// Result of one selected inbound distribution monitor completion.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedInboundMonitorExitPublication {
     /// The relationship was absent or its complete terminal was published.
     Settled {
@@ -33819,6 +33829,33 @@ impl Drop for PreparedSelectedNativeTimer {
 
 /// Sole owner of process lifecycle, resident execution, and host ingress for
 /// one scheduler.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct PendingSelectedHostRelationship(Option<HostOp>);
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl PendingSelectedHostRelationship {
+    fn take(mut self) -> HostOp {
+        self.0.take().expect("one retained host relationship is consumed once")
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for PendingSelectedHostRelationship {
+    fn drop(&mut self) {
+        let Some(op) = self.0.take() else { return };
+        match op {
+            HostOp::Monitor { ack: Some(ack), .. }
+            | HostOp::Demonitor { ack: Some(ack), .. } => {
+                ack.complete(Err(ProcessEffectError::ProcessGone));
+            }
+            HostOp::Monitor { ack: None, .. }
+            | HostOp::Demonitor { ack: None, .. }
+            | HostOp::CommitMonitor { .. } => {}
+            _ => unreachable!("a retained host relationship has one classified variant"),
+        }
+    }
+}
+
 pub struct ProcessKernel {
     pub(crate) state: ProcessState,
     pub(crate) residents: ResidentStore,
@@ -33843,6 +33880,8 @@ pub struct ProcessKernel {
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pending_selected_host_relationship: Option<PendingSelectedHostRelationship>,
     #[cfg(feature = "term-heap-kernel-migration")]
     prepared_selected_native_timers: Vec<PreparedSelectedNativeTimer>,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -37051,7 +37090,7 @@ impl ProcessKernel {
     /// origin-map seat are all prepared. A retry therefore leaves no monitor
     /// half behind. Once committed, the ordinary selected signal fold removes
     /// that origin while publishing the `DOWN` mailbox message.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn publish_selected_immediate_monitor_down(
         &mut self,
         observer: &DreamPid,
@@ -40902,6 +40941,8 @@ impl ProcessKernel {
             pending_selected_off_vm_call: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_off_vm_send: None,
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            pending_selected_host_relationship: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             prepared_selected_native_timers: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -47268,6 +47309,7 @@ impl ProcessKernel {
             #[cfg(not(feature = "beam"))]
             {
                 self.pending_selected_off_vm_send.is_some()
+                    || self.pending_selected_host_relationship.is_some()
             }
         }
     }
@@ -48131,6 +48173,11 @@ impl ProcessKernel {
             let mut external_taken = 0usize;
             loop {
                 let mut round_progressed = false;
+                if let Some(pending) = self.pending_selected_host_relationship.take() {
+                    self.apply_host_op(pending.take());
+                    progressed = true;
+                    round_progressed = true;
+                }
                 if self.drive_selected_off_vm_send() {
                     progressed = true;
                     round_progressed = true;
@@ -48164,6 +48211,120 @@ impl ProcessKernel {
                 }
             }
             progressed
+        }
+    }
+
+    /// Settle one selected native relationship HostOp at its original FIFO
+    /// position. Preparation refusal retains the whole operation, including
+    /// its acknowledgement, ahead of every later trusted or bounded HostOp.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn apply_selected_native_host_relationship(&mut self, op: HostOp) -> Option<HostOp> {
+        match op {
+            HostOp::Monitor {
+                from,
+                target,
+                ref_,
+                deferred,
+                ack,
+            } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if deferred {
+                    match &target {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.state.identity_domain()).is_none() =>
+                        {
+                            Err(ProcessEffectError::RemoteUnsupported)
+                        }
+                        _ => Ok(ProcessEffectOutcome::Done),
+                    }
+                } else if matches!(&target, HostMonitorTarget::Pid(pid)
+                    if pid.local_parts(self.state.identity_domain()).is_none())
+                    && ack.is_some()
+                {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else {
+                    let reason = match &target {
+                        HostMonitorTarget::Pid(pid)
+                            if pid.local_parts(self.state.identity_domain()).is_none() =>
+                        {
+                            erly_symbols::Atom::known("noconnection")
+                        }
+                        _ => erly_symbols::Atom::known("noproc"),
+                    };
+                    match self.commit_selected_native_host_monitor(&from, &target, &ref_, reason) {
+                        Ok(()) => Ok(ProcessEffectOutcome::Done),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship(Some(HostOp::Monitor {
+                                    from,
+                                    target,
+                                    ref_,
+                                    deferred,
+                                    ack,
+                                })));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::CommitMonitor { from, target, ref_ } => {
+                if from.local_parts(self.state.identity_domain()).is_some()
+                    && self.resident_is_alive(&from)
+                    && !matches!(&target, HostMonitorTarget::Pid(pid)
+                        if pid.local_parts(self.state.identity_domain()).is_none())
+                    && self
+                        .commit_selected_native_host_monitor(
+                            &from,
+                            &target,
+                            &ref_,
+                            erly_symbols::Atom::known("noproc"),
+                        )
+                        .is_err()
+                {
+                    assert!(self.pending_selected_host_relationship.is_none());
+                    self.pending_selected_host_relationship =
+                        Some(PendingSelectedHostRelationship(Some(HostOp::CommitMonitor {
+                            from,
+                            target,
+                            ref_,
+                        })));
+                }
+                None
+            }
+            HostOp::Demonitor { from, ref_, ack } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else {
+                    match self.commit_selected_native_host_demonitor(&from, &ref_) {
+                        Ok(active) => Ok(ProcessEffectOutcome::Demonitored(active)),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship(Some(HostOp::Demonitor {
+                                    from,
+                                    ref_,
+                                    ack,
+                                })));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            op => Some(op),
         }
     }
 
@@ -48289,6 +48450,10 @@ impl ProcessKernel {
         let Some(op) = self.route_substrate_timer_op(op) else {
             return;
         };
+        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        let Some(op) = self.apply_selected_native_host_relationship(op) else {
+            return;
+        };
         match op {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Reply { from, to, msg } => {
@@ -48401,6 +48566,13 @@ impl ProcessKernel {
                     ResidentTerminalStart::Deferred => {}
                 }
             }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            HostOp::Monitor { .. }
+            | HostOp::CommitMonitor { .. }
+            | HostOp::Demonitor { .. } => {
+                unreachable!("selected native relationships settle at the HostOp FIFO cutoff")
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Monitor {
                 from,
                 target,
@@ -48472,6 +48644,7 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitMonitor { from, target, ref_ } => {
                 let Some(from_key) = self.local_pid_key(&from) else {
                     return;
@@ -48506,6 +48679,7 @@ impl ProcessKernel {
                     HostMonitorTarget::Pid(_) => {}
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Demonitor { from, ref_, ack } => {
                 let Some(from_key) = self.local_pid_key(&from) else {
                     if let Some(ack) = ack {
@@ -48883,14 +49057,18 @@ impl ProcessKernel {
                     .remove(&alias);
                 if let Some(sender) = sender {
                     if target.local_parts(self.state().identity_domain()).is_none() {
-                        sender.server_down(Term::atom(erly_symbols::Atom::known("noconnection")));
+                        sender.server_down_owned(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noconnection"),
+                        ));
                         return;
                     }
                     if let Err(sender) = self
                         .state_mut()
                         .insert_monitored_channel_alias(alias, target, sender)
                     {
-                        sender.server_down(Term::atom(erly_symbols::Atom::known("noproc")));
+                        sender.server_down_owned(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noproc"),
+                        ));
                     }
                 }
             }
@@ -49259,6 +49437,36 @@ impl ProcessKernel {
         .expect("an exact child close retains terminal authority");
         match terminal {
             ResidentTerminalStart::Ready(selected) => self.finish_selected_resident_terminal(selected),
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+        }
+    }
+
+    /// Close a seated native child whose builder failed before acceptance.
+    /// The admission-abort terminal absorbs cleanup incidents so the caller's
+    /// already selected startup failure remains authoritative.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn reap_failed_child_admission_owned(
+        &mut self,
+        pid: &DreamPid,
+        generation: DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        reason: dreamvm_process::SelectedStartupCloseReason,
+        ticket: &Arc<crate::spawn_child::StartupCloseTicket>,
+    ) {
+        if !self.contains_resident(pid) {
+            drop(reason);
+            return;
+        }
+        let terminal = self
+            .select_owned_child_admission_abort(pid, generation, kind, reason, ticket)
+            .expect("a failed native child admission retains exact terminal authority");
+        match terminal {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected)
+            }
             ResidentTerminalStart::Prepared(prepared) => {
                 self.finish_prepared_selected_resident_terminal(prepared)
             }
@@ -50162,10 +50370,14 @@ impl ProcessKernel {
                 target,
             }));
         }
-        let route = self
-            .state()
-            .prepare_resident_delivery_route(&target)?
-            .ok_or(())?;
+        let Some(route) = self.state().prepare_resident_delivery_route(&target)? else {
+            // The target can exit after sending an alias reply but before this
+            // owner folds it. No target-side monitor remains to demonitor.
+            return Ok(Some(PreparedSelectedReplyDemonitor::Local {
+                reference,
+                target,
+            }));
+        };
         let delivery = route
             .prepare_process_demonitor(reference.clone())
             .map_err(|_| ())?;
@@ -50403,9 +50615,20 @@ impl ProcessKernel {
                         }
                     }
                 } else if reason == ResidentSignalFoldReason::Normal && !normal_kills {
-                    let _ = self.with_resident_mut(pid, |process| {
+                    let discarded = self.with_resident_mut(pid, |process| {
                         process.take_discarded_resident_signal_fold(request)
                     });
+                    if !matches!(discarded, Some(Ok(Signal::Exit { .. }))) {
+                        return SelectedSignalFoldService::Retry;
+                    }
+                    if link_exit {
+                        self.with_resident_mut(pid, |process| {
+                            let rare = process.rare_mut();
+                            rare.links.remove(&from);
+                            rare.priority_links.remove(&from);
+                            rare.links_unlinking.remove(&from);
+                        });
+                    }
                     SelectedSignalFoldService::Progressed
                 } else {
                     let source = self
@@ -50422,6 +50645,11 @@ impl ProcessKernel {
                     }
                     let Some(Signal::Exit { reason, .. }) = source else {
                         return SelectedSignalFoldService::Retry;
+                    };
+                    let reason = if link_exit && matches!(reason, ExitReason::Kill) {
+                        ExitReason::LinkedKill
+                    } else {
+                        reason
                     };
                     self.exit_process(resident_pid, reason);
                     SelectedSignalFoldService::Exited
@@ -53538,6 +53766,232 @@ impl ProcessKernel {
         monitor_ref: DreamRef,
     ) -> bool {
         self.with_resident_owner(|owner| owner.monitor_by_name(observer, name, monitor_ref))
+    }
+
+    /// Apply one native host monitor under the selected relationship owner.
+    /// A capacity refusal leaves the HostOp at the private FIFO cutoff.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn commit_selected_native_host_monitor(
+        &mut self,
+        observer: &DreamPid,
+        target: &HostMonitorTarget,
+        reference: &DreamRef,
+        missing_reason: erly_symbols::Atom,
+    ) -> Result<(), ()> {
+        use dreamvm_process::signal_queue::MonitorObject;
+
+        let (resolved, registered_name, object) = match target {
+            HostMonitorTarget::Pid(pid) => (
+                Some(pid.clone()),
+                None,
+                MonitorObject::Pid(pid.clone()),
+            ),
+            HostMonitorTarget::Name(name) => {
+                let name = AtomIndex::pack(name.clone(), 0, 0);
+                let node = AtomIndex::pack(self.state.local_node(), 0, 0);
+                let resolved = match self.state.whereis_name(&name) {
+                    Some(RegName::Pid(pid)) => Some(pid),
+                    _ => None,
+                };
+                (
+                    resolved,
+                    Some(name.clone()),
+                    MonitorObject::Name { name, node },
+                )
+            }
+        };
+        if let Some(pid) = resolved
+            && pid.local_parts(self.state.identity_domain()).is_some()
+        {
+            // OTP bif.c::erts_monitor skips the relationship when an internal
+            // process monitors itself, while still returning the fresh ref.
+            if &pid == observer {
+                return Ok(());
+            }
+            if self.home_is_local(&pid) {
+                if self.resident_is_alive_observed(&pid) {
+                    let origin_ready = self
+                        .with_resident_mut(observer, |process| {
+                            process.try_reserve_selected_process_monitor_origin().is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !origin_ready {
+                        return Err(());
+                    }
+                    let target_ready = self
+                        .with_resident_mut(&pid, |process| {
+                            process
+                                .try_reserve_selected_process_monitor_target(
+                                    registered_name.is_some(),
+                                )
+                                .is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !target_ready {
+                        return Err(());
+                    }
+                    let established = self.with_resident_owner(|owner| {
+                        ResidentCallbackContext::monitor(
+                            owner,
+                            observer,
+                            &pid,
+                            reference.clone(),
+                            registered_name.clone(),
+                        )
+                        .is_some()
+                    });
+                    if established {
+                        return Ok(());
+                    }
+                }
+            } else {
+                let route = self.state.prepare_resident_delivery_route(&pid)?;
+                if let Some(route) = route {
+                    let delivery = route.prepare_process_monitor_with_name(
+                        reference.clone(),
+                        observer.clone(),
+                        registered_name.clone(),
+                    )?;
+                    let origin_ready = self
+                        .with_resident_mut(observer, |process| {
+                            process.try_reserve_selected_process_monitor_origin().is_ok()
+                        })
+                        .unwrap_or(false);
+                    if !origin_ready {
+                        drop(delivery);
+                        return Err(());
+                    }
+                    let local_node = AtomIndex::pack(self.state.local_node(), 0, 0);
+                    let committed = self.with_resident_mut(observer, |process| {
+                        if let Some(name) = registered_name.clone() {
+                            process.commit_selected_local_name_monitor_origin(
+                                reference.clone(),
+                                name,
+                                local_node,
+                                pid.clone(),
+                            );
+                        } else {
+                            process.commit_selected_process_monitor_origin(
+                                reference.clone(),
+                                pid.clone(),
+                            );
+                        }
+                    });
+                    if committed.is_none() {
+                        drop(delivery);
+                        return Ok(());
+                    }
+                    let mut context = ResidentCallbackContext {
+                        state: &mut self.state,
+                        residents: ResidentAccess::Unleased(&mut self.residents),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    match dreamvm_process::commit_prepared_resident_signal_delivery(
+                        &mut context,
+                        delivery,
+                    ) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {
+                            self.with_resident_mut(observer, |process| {
+                                process.take_selected_process_monitor_origin(reference)
+                            });
+                        }
+                        Err(incident) => {
+                            self.exit_process_with_contained_incident(
+                                observer,
+                                ExitReason::SystemLimit,
+                                incident,
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        match self.publish_selected_immediate_monitor_down(
+            observer,
+            reference,
+            object,
+            missing_reason,
+        ) {
+            SelectedInboundMonitorExitPublication::Retry => Err(()),
+            SelectedInboundMonitorExitPublication::Settled {
+                retirement_incident,
+                incident,
+            }
+            | SelectedInboundMonitorExitPublication::Fatal {
+                retirement_incident,
+                incident,
+            } => {
+                if let Some(incident) = incident {
+                    self.exit_process_with_contained_incident(
+                        observer,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                } else if retirement_incident {
+                    self.exit_process(observer, ExitReason::SystemLimit);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove the selected monitor's target half before its observer origin.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn commit_selected_native_host_demonitor(
+        &mut self,
+        observer: &DreamPid,
+        reference: &DreamRef,
+    ) -> Result<bool, ()> {
+        let target = self
+            .with_resident(observer, |process| {
+                process
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(reference))
+                    .and_then(OutgoingMonitorTarget::process_pid)
+                    .cloned()
+            })
+            .flatten();
+        let cleanup_target = if let Some(target) = target {
+            if self.home_is_local(&target) {
+                Some(target)
+            } else {
+                if let Some(route) = self.state.prepare_resident_delivery_route(&target)? {
+                    let delivery = route.prepare_process_demonitor(reference.clone())?;
+                    let mut context = ResidentCallbackContext {
+                        state: &mut self.state,
+                        residents: ResidentAccess::Unleased(&mut self.residents),
+                        current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                    };
+                    if let Err(incident) =
+                        dreamvm_process::commit_prepared_resident_signal_delivery(
+                            &mut context,
+                            delivery,
+                        )
+                    {
+                        self.exit_process_with_contained_incident(
+                            observer,
+                            ExitReason::SystemLimit,
+                            incident,
+                        );
+                        return Ok(false);
+                    }
+                }
+                None
+            }
+        } else {
+            None
+        };
+        Ok(self.with_resident_owner(|owner| {
+            ResidentCallbackContext::commit_selected_process_demonitor(
+                owner,
+                observer,
+                cleanup_target.as_ref(),
+                reference,
+                false,
+            )
+        }))
     }
 
     /// Apply one inbound `SPAWN_REQUEST` from a peer node.

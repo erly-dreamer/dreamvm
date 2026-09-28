@@ -2619,7 +2619,7 @@ impl PreparedSignalTarget {
                     reason: match reason {
                         ExitReason::Normal => ResidentSignalExitKind::Normal,
                         ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
-                        ExitReason::Kill => ResidentSignalExitKind::Kill,
+                        ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalExitKind::Kill,
                         ExitReason::Abnormal(_) => {
                             unreachable!("a zero-root exit cannot retain an abnormal reason")
                         }
@@ -2634,7 +2634,7 @@ impl PreparedSignalTarget {
                     reason: match reason {
                         ExitReason::Normal => ResidentSignalExitKind::Normal,
                         ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
-                        ExitReason::Kill => ResidentSignalExitKind::Kill,
+                        ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalExitKind::Kill,
                         ExitReason::Abnormal(_) => {
                             unreachable!("a zero-root port exit cannot retain an abnormal reason")
                         }

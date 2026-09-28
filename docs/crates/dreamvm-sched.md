@@ -1373,6 +1373,14 @@ while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.
 
+Native-only host monitor operations settle at that ordered HostOp cutoff. The
+selected relationship owner reserves both local process halves, or a target
+signal route and observer origin, before publication. A missing target
+publishes an immediate DOWN through the arrival-ordered signal fold. Capacity
+refusal retains the whole HostOp and its acknowledgement ahead of later
+ingress; demonitor removes the target half before retiring the observer origin
+and any automatic alias.
+
 Selected native signal drains retain each converting exit, DOWN, or alias
 signal at its arrival marker while its owner builds the mailbox term. The
 ProcessHeap commit admits the complete process word inventory beside exact

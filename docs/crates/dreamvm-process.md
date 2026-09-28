@@ -1291,8 +1291,12 @@ explicit reason. An absent local pid resolves as `noproc`. A source-erased pid
 whose node atom equals the current wire node, but whose creation differs, is a
 stale local incarnation and also resolves as `noproc`. A genuinely remote pid
 which a push-only host monitor cannot route because distribution is unavailable
-resolves as `noconnection`. Neither terminal arm publishes monitor bookkeeping,
-and both use the same owner-routed delivery path for fixed-resident processes.
+resolves as `noconnection`. Both use the same owner-routed delivery path for
+fixed-resident processes. The selected immediate DOWN reserves a transient observer
+origin with its signal carrier. The arrival-ordered fold consumes that origin
+while constructing the mailbox tuple. A live local-name monitor instead keeps
+its creation-time resolved pid beside the visible `{Name, Node}` object, so a
+later demonitor targets the original process after name reassignment.
 
 A table-local link is different: while both process records are resident under
 one mutable owner, the table installs both halves atomically and does not also

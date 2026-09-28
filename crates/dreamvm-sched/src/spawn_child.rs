@@ -1616,7 +1616,6 @@ impl ChildExecutionKind {
 pub(crate) struct ChildDriveGate(Arc<std::sync::atomic::AtomicBool>);
 
 impl ChildDriveGate {
-    #[cfg(feature = "beam")]
     pub(crate) fn assert_gc_field_contract(&self) {
         let Self(released) = self;
         let _: &Arc<std::sync::atomic::AtomicBool> = released;
