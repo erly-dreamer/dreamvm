@@ -30,6 +30,9 @@ a named process or runtime operation with its own holder and terminal.
   result of a native I/O call made without an async runtime.
 - `ErrorName` retains a static named error reason, including POSIX atoms, and
   `ExitBadarg` retains the exit class for the native socket option boundary.
+- `SocketInvalidState` carries OTP's `{invalid, state}` reason when one
+  process queues a second accept on the same modern listener. The scheduler
+  builds that reason in the destination process with the native call frame.
 - `CryptoNifError` carries the pinned C source location, argument ordinal,
   and diagnostic text for a structured crypto private-NIF reason. The
   scheduler installs it with the original arguments and private-NIF frame.

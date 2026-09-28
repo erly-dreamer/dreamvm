@@ -27280,6 +27280,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             spec,
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
                         );
+                        let is_socket_invalid = matches!(
+                            spec,
+                            dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
+                        );
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -27294,6 +27298,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ("no_runtime", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+                            dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
+                                ("invalid", 0, false)
+                            }
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
                                 (kind, 0, false)
                             }
@@ -27354,6 +27361,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     ])?;
                                     let message = selected_static_charlist(builder, message)?;
                                     builder.tuple(&[tag, details, message])?
+                                } else if is_socket_invalid {
+                                    let state = builder.atom(erly_symbols::Atom::known("state"))?;
+                                    builder.tuple(&[tag, state])?
                                 } else {
                                     match case_role {
                                         Some(role) => {
@@ -27365,7 +27375,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 };
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
-                                let roles = if is_exit || is_crypto_nif {
+                                let roles = if is_exit || is_crypto_nif || is_socket_invalid {
                                     builder.tuple(&[built_reason, module, function, args])?
                                 } else {
                                     let error_module =
@@ -28641,6 +28651,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
                             );
+                            let is_socket_invalid = matches!(
+                                spec,
+                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
+                            );
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -28658,6 +28672,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
                                     (name, 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
+                                    ("invalid", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
                                     (kind, 0, false)
@@ -28726,6 +28743,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         ])?;
                                         let message = selected_static_charlist(builder, message)?;
                                         builder.tuple(&[tag, details, message])?
+                                    } else if is_socket_invalid {
+                                        let state =
+                                            builder.atom(erly_symbols::Atom::known("state"))?;
+                                        builder.tuple(&[tag, state])?
                                     } else {
                                         match case_role {
                                             Some(role) => {
@@ -28737,7 +28758,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     };
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
-                                    let roles = if is_exit || is_crypto_nif {
+                                    let roles = if is_exit || is_crypto_nif || is_socket_invalid {
                                         builder.tuple(&[built_reason, module, function, args])?
                                     } else {
                                         let error_module = builder

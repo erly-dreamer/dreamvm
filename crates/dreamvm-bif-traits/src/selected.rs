@@ -3,8 +3,7 @@
 use core::{any::Any, cmp::Ordering, marker::PhantomData};
 
 use crate::cost::{
-    BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay,
-    ResolvedBifCostProvenance,
+    BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay, ResolvedBifCostProvenance,
 };
 use dreamvm_error::{TrapFuture, YieldingBifStart};
 use dreamvm_term::{
@@ -540,9 +539,7 @@ impl<'view> TermRef<'view> {
     /// # Errors
     ///
     /// Returns a projection rejection for malformed resident storage.
-    pub fn retain_resource(
-        self,
-    ) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
+    pub fn retain_resource(self) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
         self.joined.as_resource_ref()
     }
 
@@ -1168,6 +1165,9 @@ pub enum ExceptionSpec {
     NoRuntime,
     /// Error-class exception with one static named reason atom.
     ErrorName(&'static str),
+    /// OTP socket accept rejects a second pending request from one process
+    /// with the structured reason `{invalid, state}`.
+    SocketInvalidState,
     /// Structured OTP crypto private-NIF reason with C source metadata.
     CryptoNifError {
         /// OTP C source basename.
