@@ -61,12 +61,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -142,11 +140,14 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 
 /// Drive the scheduler until `entry` exits. `make_script` does file I/O +
 /// (potentially) a few gen-server-mediated reads; tolerate transient `Drained`.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -170,12 +171,11 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("driver did not reach a terminal state in 2000000 slots".into())
 }
 
-fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist_from_str(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Read an OTP application's version from its `.app` on the code path, so the
@@ -305,16 +305,16 @@ fn run_make_script_differential(
     std::fs::create_dir_all(&dream_out).expect("mkdir dream_out");
     let rel_arg = charlist_from_str(rel_stem.to_str().expect("rel stem utf8"));
     let out_arg = charlist_from_str(dream_out.to_str().expect("out dir utf8"));
-    let mut path_arg = Term::nil();
-    for dir in extra_path_dirs.iter().rev() {
-        path_arg = Term::cons(
-            charlist_from_str(dir.to_str().expect("extra path dir utf8")),
-            path_arg,
-        );
-    }
+    let path_arg = EtfTerm::List {
+        elements: extra_path_dirs
+            .iter()
+            .map(|dir| charlist_from_str(dir.to_str().expect("extra path dir utf8")))
+            .collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
 
-    let args = [rel_arg, out_arg, path_arg].map(|term| dreamvm_term::OffHeapTerm::detach(&term));
-    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
+    let args = [rel_arg, out_arg, path_arg];
+    let result: Result<dreamvm_term::OwnedTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("systools-make-script-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -343,23 +343,17 @@ fn run_make_script_differential(
                     dreamvm_test_fixtures::fixture_bytes("systools_make_script_driver"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: args.into_iter().map(|term| term.into_term()).collect(),
-                    },
-                    SpawnOpts::default(),
-                );
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &args)
+                    .expect("portable systools entry arguments");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
                 drive_to_exit(&mut sched, &entry)
-                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn systools-make-script probe thread")
             .join()
             .expect("systools-make-script probe thread panicked")
     });
-    let result = result.map(|term| term.into_term());
-
     let value = result.unwrap_or_else(|e| {
         let _ = std::fs::remove_dir_all(work);
         panic!(
@@ -374,7 +368,9 @@ fn run_make_script_differential(
     });
 
     // ---- Extract {ok, ScriptBin, BootBin, Warnings} -----------------------
-    let ReprView::Tuple(top) = value.view() else {
+    let value =
+        dreamvm_etf::owned_to_etf(value).expect("systools result has a portable ETF projection");
+    let EtfTerm::Tuple(top) = &value else {
         let _ = std::fs::remove_dir_all(work);
         panic!("driver must return an {{ok, ScriptBin, BootBin, Warnings}} 4-tuple; got {value:?}");
     };
@@ -383,16 +379,16 @@ fn run_make_script_differential(
         4,
         "driver result must be a 4-tuple; got {value:?}"
     );
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &top[0] {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("driver result tag must be `ok`; got {other:?}"),
     }
-    let script_bin = match top[1].view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let script_bin = match &top[1] {
+        EtfTerm::Binary(b) => b.to_vec(),
         other => panic!("ScriptBin must be a binary (term_to_binary result); got {other:?}"),
     };
-    let dream_boot = match top[2].view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let dream_boot = match &top[2] {
+        EtfTerm::Binary(b) => b.to_vec(),
         other => panic!("BootBin must be a binary (file:read_file result); got {other:?}"),
     };
 

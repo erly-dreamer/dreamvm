@@ -55,10 +55,11 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_sched::{
+    BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as gen_event_probe.rs)
@@ -83,11 +84,14 @@ fn preload_bytes(
 /// (gen:call monitor + selective receive on each get_status / suspend /
 /// change_code / resume) park processes in receive-wait, so tolerate transient
 /// `Drained` until a long consecutive run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -115,8 +119,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// Assert `term` is the exact 5-element sys status shape
 /// `{status, Pid, {module, Mod}, [PDict, SysState, Parent, Dbg, Misc]}` and
 /// that `SysState` matches `expect_state`. Returns the SysState atom name.
-fn assert_status_shape(term: &Term, leg: &str, expect_state: &str) {
-    let ReprView::Tuple(top) = term.view() else {
+fn assert_status_shape(term: &EtfTerm, leg: &str, expect_state: &str) {
+    let EtfTerm::Tuple(top) = term else {
         panic!("{leg}: sys:get_status reply must be a tuple; got {term:?}");
     };
     assert_eq!(
@@ -127,20 +131,20 @@ fn assert_status_shape(term: &Term, leg: &str, expect_state: &str) {
         top.len()
     );
     // element 0: the atom `status`
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "status" => {}
+    match &top[0] {
+        EtfTerm::Atom(a) if a.as_str() == "status" => {}
         other => panic!("{leg}: status tuple tag must be `status`; got {other:?}"),
     }
     // element 1: the subject pid
     assert!(
-        matches!(top[1].view(), ReprView::Pid(_)),
+        matches!(top[1], EtfTerm::Pid(_)),
         "{leg}: status element 2 must be the subject Pid; got {:?}",
         top[1]
     );
     // element 2: `{module, Mod}`
-    match top[2].view() {
-        ReprView::Tuple(m) if m.len() == 2 => match m[0].view() {
-            ReprView::Atom(a) if a.atom().as_str() == "module" => {}
+    match &top[2] {
+        EtfTerm::Tuple(m) if m.len() == 2 => match &m[0] {
+            EtfTerm::Atom(a) if a.as_str() == "module" => {}
             other => panic!("{leg}: status element 3 must be {{module, Mod}}; got tag {other:?}"),
         },
         other => panic!("{leg}: status element 3 must be {{module, Mod}}; got {other:?}"),
@@ -158,9 +162,9 @@ fn assert_status_shape(term: &Term, leg: &str, expect_state: &str) {
         fields
     );
     // field[1]: SysState :: running | suspended
-    match fields[1].view() {
-        ReprView::Atom(a) => {
-            let s = a.atom().as_str();
+    match &fields[1] {
+        EtfTerm::Atom(a) => {
+            let s = a.as_str();
             assert!(
                 s == "running" || s == "suspended",
                 "{leg}: SysState must be running|suspended; got `{s}`"
@@ -174,19 +178,12 @@ fn assert_status_shape(term: &Term, leg: &str, expect_state: &str) {
     }
 }
 
-/// Collect a proper Erlang list into a Vec, or None if improper.
-fn collect_list(term: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = term.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(head, tail) => {
-                out.push(head.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
-        }
+/// Borrow the elements of a proper Erlang list.
+fn collect_list(term: &EtfTerm) -> Option<&[EtfTerm]> {
+    match term {
+        EtfTerm::Nil => Some(&[]),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => Some(elements),
+        _ => None,
     }
 }
 
@@ -212,7 +209,7 @@ fn r2_sys_chain_suspend_change_code_resume() {
 
     // The sys-chain involves selective receives (every gen:call) which needs
     // the full interp stack, so spawn + drive on a large-stack thread.
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<dreamvm_term::OwnedTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r2-sys-chain-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -247,31 +244,31 @@ fn r2_sys_chain_suspend_change_code_resume() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn r2-sys-chain probe thread")
             .join()
             .expect("r2-sys-chain probe thread panicked")
     });
 
-    let value = result
-        .unwrap_or_else(|e| {
-            panic!(
-                "r2_sys_chain_probe: the driver did not return cleanly.\n\
+    let value = result.unwrap_or_else(|e| {
+        panic!(
+            "r2_sys_chain_probe: the driver did not return cleanly.\n\
              The driver crashes with a badmatch on ANY sys-chain divergence: a \
              wrong sys:get_status shape, a SysState not flipping to suspended/back \
              to running, a code_change callback that did not fire with the right \
              (OldVsn, Extra), or a behaviour-routing mistake (code_change/3 vs /4).\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-            )
-        })
-        .into_term();
+        )
+    });
+    let value =
+        dreamvm_etf::owned_to_etf(value).expect("sys-chain result has a portable ETF projection");
 
     // The driver returns {pass, [{gen_server, GSStatus}, {gen_statem, STStatus},
     // {supervisor, SVStatus}]}. Re-assert the top-level pass tag here so a
     // future driver change that silently drops a leg is caught.
-    let ReprView::Tuple(top) = value.view() else {
+    let EtfTerm::Tuple(top) = &value else {
         panic!("driver must return a {{pass, Legs}} tuple; got {value:?}");
     };
     assert_eq!(
@@ -279,8 +276,8 @@ fn r2_sys_chain_suspend_change_code_resume() {
         2,
         "driver result must be a 2-tuple; got {value:?}"
     );
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match &top[0] {
+        EtfTerm::Atom(a) if a.as_str() == "pass" => {}
         other => panic!(
             "driver result tag must be `pass` (any sys-chain divergence crashes \
              the driver instead); got {other:?}"
@@ -300,12 +297,12 @@ fn r2_sys_chain_suspend_change_code_resume() {
     );
     let mut seen = Vec::new();
     for leg in &legs {
-        let ReprView::Tuple(pair) = leg.view() else {
+        let EtfTerm::Tuple(pair) = leg else {
             panic!("each leg must be a {{Behaviour, Status}} pair; got {leg:?}");
         };
         assert_eq!(pair.len(), 2, "leg pair must be a 2-tuple; got {leg:?}");
-        let name = match pair[0].view() {
-            ReprView::Atom(a) => a.atom().as_str().to_owned(),
+        let name = match &pair[0] {
+            EtfTerm::Atom(a) => a.as_str().to_owned(),
             other => panic!("leg behaviour tag must be an atom; got {other:?}"),
         };
         // Each captured status was taken while the process was RUNNING.

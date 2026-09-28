@@ -194,7 +194,8 @@ fn drive_to_exit(
 }
 
 fn decode_bool(term: dreamvm_term::OwnedTerm) -> Result<bool, String> {
-    match dreamvm_etf::owned_to_etf(term).map_err(|error| error.to_string())? {
+    let term = dreamvm_etf::owned_to_etf(term).map_err(|error| error.to_string())?;
+    match &term {
         EtfTerm::Atom(a) if a.as_str() == "true" => Ok(true),
         EtfTerm::Atom(a) if a.as_str() == "false" => Ok(false),
         other => Err(format!(

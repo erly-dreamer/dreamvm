@@ -46,12 +46,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -197,11 +195,14 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..4_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -224,32 +225,33 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 }
 
 /// Decode the normalized verdict term the driver returns.
-fn decode_verdict(term: &Term) -> Verdict {
-    match term.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => Verdict::Ok,
-        ReprView::Tuple(elems) => match elems {
-            [tag, reason] => match (tag.view(), reason.view()) {
-                (ReprView::Atom(tg), ReprView::Atom(r)) if tg.atom().as_str() == "bad_cert" => {
-                    Verdict::BadCert(r.atom().as_str().to_string())
+fn decode_verdict(term: dreamvm_term::OwnedTerm) -> Verdict {
+    let term = dreamvm_etf::owned_to_etf(term).expect("verdict has portable ETF projection");
+    match &term {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => Verdict::Ok,
+        EtfTerm::Tuple(elems) => match elems.as_slice() {
+            [tag, reason] => match (tag, reason) {
+                (EtfTerm::Atom(tg), EtfTerm::Atom(r)) if tg.as_str() == "bad_cert" => {
+                    Verdict::BadCert(r.as_str().to_string())
                 }
-                (ReprView::Atom(tg), ReprView::Binary(b)) if tg.atom().as_str() == "other" => {
+                (EtfTerm::Atom(tg), EtfTerm::Binary(b)) if tg.as_str() == "other" => {
                     Verdict::Other(String::from_utf8_lossy(b).into_owned())
                 }
-                _ => Verdict::Other(format!("{:?}", term.view())),
+                _ => Verdict::Other(format!("{term:?}")),
             },
-            _ => Verdict::Other(format!("{:?}", term.view())),
+            _ => Verdict::Other(format!("{term:?}")),
         },
         other => Verdict::Other(format!("{other:?}")),
     }
 }
 
-/// Build the `{Dir, Case, ChainLen}` arg tuple as a DREAM term.
-fn build_arg(sched: &Scheduler, dir: &str, case: &str, chain_len: usize) -> Term {
-    let dir_bin = Term::binary(dir.as_bytes().to_vec());
-    let case_bin = Term::binary(case.as_bytes().to_vec());
-    let len_term = Term::from(chain_len as i64);
-    let _ = sched;
-    Term::tuple(vec![dir_bin, case_bin, len_term])
+/// Build the `{Dir, Case, ChainLen}` portable entry argument.
+fn build_arg(dir: &str, case: &str, chain_len: usize) -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        EtfTerm::Binary(dir.as_bytes().to_vec()),
+        EtfTerm::Binary(case.as_bytes().to_vec()),
+        EtfTerm::Integer(i32::try_from(chain_len).expect("small fixture chain")),
+    ])
 }
 
 fn run_case(
@@ -259,17 +261,13 @@ fn run_case(
     case: &str,
 ) -> Result<Verdict, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let arg = build_arg(sched, dir, case, chain_len(case));
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    let arg = build_arg(dir, case, chain_len(case));
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[arg])
+        .map_err(|error| format!("entry argument failed: {error:?}"))?;
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
-    Ok(decode_verdict(&result))
+    Ok(decode_verdict(result))
 }
 
 // ---------------------------------------------------------------------------

@@ -204,7 +204,8 @@ fn drive_to_exit(
 }
 
 fn decode_string(term: dreamvm_term::OwnedTerm) -> Result<String, String> {
-    match dreamvm_etf::owned_to_etf(term).map_err(|error| error.to_string())? {
+    let term = dreamvm_etf::owned_to_etf(term).map_err(|error| error.to_string())?;
+    match &term {
         EtfTerm::Binary(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
         other => Err(format!("driver must return a binary; got {other:?}")),
     }

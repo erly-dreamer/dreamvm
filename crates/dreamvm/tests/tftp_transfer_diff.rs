@@ -77,12 +77,10 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -225,11 +223,14 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. Polls on a tight cadence so async
 /// UDP completions land promptly; generous wall-clock bound so a genuine hang
 /// still surfaces as a failure rather than spinning forever.
-fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit_timed(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -247,14 +248,13 @@ fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Resu
     }
 }
 
-/// Build a charlist Term (Erlang string) from a path, for passing the tmpdir
+/// Build a portable charlist (Erlang string) from a path, for passing the tmpdir
 /// into `run/1`.
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// `tftp` transfers all four payloads end-to-end (server + client in-VM, over
@@ -307,19 +307,16 @@ fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     let dir_arg = charlist(&dir.to_string_lossy());
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![dir_arg],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[dir_arg])
+        .expect("portable tmpdir entry argument");
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
 
     let result =
         drive_to_exit_timed(&mut sched, &entry).expect("tftp transfer probe must complete");
-    let rendered = match result.view() {
-        ReprView::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+    let result = dreamvm_etf::owned_to_etf(result).expect("result has portable ETF projection");
+    let rendered = match &result {
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         other => panic!("tftp_xfer_probe:run/1 must return a binary; got {other:?}"),
     };
 
