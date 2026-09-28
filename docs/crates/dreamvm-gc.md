@@ -371,13 +371,9 @@ the retained set on every collection.
 ## Resource cleanup
 
 The selected RegionSet retires unreachable resource ownership as part of its
-collection transaction. The exported `ResourceDropHook` remains for external
-legacy callers during the workspace cutover; `ProcessHeap` never invokes it.
-
-Production uses `ForceCloseResourceDropHook`. It closes a resource only when
-both the shared boxed term and its inner `ResourceRef` are on their final
-reference. Another process or runtime table can therefore keep the resource
-alive. Explicit close remains the preferred path for scarce resources.
+collection transaction. Resource cleanup follows the RegionSet's exact
+ownership and final-reference retirement; the old term drop callback is gone.
+Explicit close remains available for scarce resources.
 
 ## Statistics
 

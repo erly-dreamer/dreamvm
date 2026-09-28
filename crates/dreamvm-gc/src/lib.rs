@@ -66,7 +66,6 @@
 #[cfg(all(test, target_pointer_width = "64"))]
 mod execution_word_proof;
 mod heap;
-mod hook;
 mod node_accounting;
 #[cfg(feature = "test-observability")]
 mod observability;
@@ -193,7 +192,6 @@ pub fn request_young_capacity(words: usize) -> bool {
 pub fn take_young_capacity_request() -> Option<usize> {
     dreamvm_term::take_young_capacity_request()
 }
-pub use hook::{ForceCloseResourceDropHook, ResourceDropHook};
 pub use node_accounting::GcAccounting;
 #[cfg(feature = "test-observability")]
 pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};

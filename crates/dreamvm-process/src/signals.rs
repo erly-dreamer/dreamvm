@@ -46,8 +46,6 @@
 use crate::signal_queue::ResidentSignalRoot;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_gc::{ForceCloseResourceDropHook, GcAccounting};
 use dreamvm_term::{AtomIndex, Ref};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Pid, ReprView, Term};
@@ -878,61 +876,6 @@ impl SignalDispatch {
         prev
     }
 
-    // -----------------------------------------------------------------------
-    // Hibernate
-    // -----------------------------------------------------------------------
-
-    /// Hibernate the process.
-    ///
-    /// Runs a full GC on the heap (to minimum footprint) and sets status to
-    /// `Hibernated`. The process will be woken (status -> `Runnable`) when
-    /// a message arrives. The MFA to resume at is a scheduler concern.
-    ///
-    /// ## GC roots: resume args must be passed in
-    ///
-    /// OTP `garbage_collect_hibernate` calls
-    /// `full_sweep_heaps(p, ..., p->arg_reg, p->arity)`: the resume MFA's
-    /// argument registers are live roots during the hibernate GC. Omitting
-    /// them causes the GC to collect the resume args, corrupting the resume
-    /// context.
-    ///
-    /// The caller must
-    /// extract the three argument terms from the interpreter's X-registers
-    /// (`arg_reg[0]` = Module, `arg_reg[1]` = Function, `arg_reg[2]` =
-    /// Args) and pass them here as `resume_args`. Callsites without a real
-    /// resume context (e.g. unit tests exercising the GC-shrink behaviour)
-    /// may pass `&[]`.
-    ///
-    /// OTP: `erlang:hibernate/3` (`erts_hibernate`) routes through
-    /// `garbage_collect_hibernate`, which runs a full sweep, then deschedules
-    /// the process.
-    ///
-    /// DREAM: we run `ProcessHeap::hibernate` (which is the full-GC +
-    /// shrink path) and set status to `Hibernated`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn hibernate(process: &mut Process, resume_args: &[Term], accounting: &GcAccounting) {
-        // Pass resume_args as GC roots so the three argument terms
-        // (Module, Function, Args) allocated on the heap survive the
-        // full-sweep GC.  Without this, any heap-allocated arg terms
-        // (atoms, lists, tuples) would be collected and the resume context
-        // would be corrupted.
-        //
-        // ForceCloseResourceDropHook closes resources that are not retained by
-        // the resume roots.
-        // Calls `ResourceRef::close()` on any `Repr::Resource` term NOT
-        // reachable from resume_args (i.e. resources not needed for the
-        // resume call) during hibernate's full-sweep GC.
-        let hook = ForceCloseResourceDropHook;
-        // K3 residual: hibernate full-sweep charges reductions.
-        // OTP `erts_garbage_collect_hibernate` (`erl_gc.c:1098-1102`) calls
-        // `BUMP_REDS(p, gc_cost(final_size, final_size))`.
-        // `hibernate_reduction_cost` reproduces that formula over `total_kept`.
-        let stats = process.heap.hibernate(resume_args, Some(&hook));
-        accounting.record(&stats);
-        let hib_reds = stats.hibernate_reduction_cost();
-        process.reductions = process.reductions.saturating_add(hib_reds as u64);
-        process.status = ProcessStatus::Hibernated;
-    }
 }
 
 // ---------------------------------------------------------------------------
