@@ -16156,12 +16156,24 @@ impl B5LayoutPlan {
         descriptor: Option<CanonicalDescriptor>,
         kinds: &[DescriptorRecordKind],
     ) -> Result<Self, B5BuildRejection> {
+        Self::prepare_descriptor_with_record_reserve(descriptor, kinds, 0)
+    }
+
+    /// Reserve uninitialized bytes after the dense record prefix in the same
+    /// B5 allocation. Only a stopped owner transaction may later initialize
+    /// that tail and extend `cold_len`; the published record directory still
+    /// names exactly the initialized prefix.
+    fn prepare_descriptor_with_record_reserve(
+        descriptor: Option<CanonicalDescriptor>,
+        kinds: &[DescriptorRecordKind],
+        record_reserve_bytes: usize,
+    ) -> Result<Self, B5BuildRejection> {
         if let Some(descriptor) = descriptor {
             validate_canonical_descriptor_for_build(descriptor)?;
             if descriptor.cold_len != kinds.len() {
                 return Err(B5BuildRejection::MissingDescriptorInput);
             }
-        } else if !kinds.is_empty() {
+        } else if !kinds.is_empty() || record_reserve_bytes != 0 {
             return Err(B5BuildRejection::MissingDescriptorInput);
         }
 
@@ -16219,6 +16231,7 @@ impl B5LayoutPlan {
             records.push(DescriptorRecordPlan { kind, offset });
             layout = next;
         }
+        let (layout, _) = extend(layout, array_layout::<u8>(record_reserve_bytes)?)?;
         let allocation = layout.pad_to_align();
         LayoutFormatWord::encode(allocation)?;
 
@@ -16370,7 +16383,7 @@ impl<'owner> LiveB5Source<'owner> {
             });
             record_layout = next;
         }
-        if record_layout.pad_to_align() != allocation {
+        if record_layout.pad_to_align().size() > allocation.size() {
             return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
         }
 
@@ -23696,13 +23709,27 @@ impl RegionSetOwner {
                 return Err(RegionSetMapUpdatePointRejection::Allocation);
             }
         }
+        let cold_capacity = source
+            .descriptor
+            .cold_capacity
+            .max(
+                new_cold_len
+                    .checked_next_power_of_two()
+                    .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
+            );
+        let spare_records = cold_capacity
+            .checked_sub(new_cold_len)
+            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+        let record_reserve_bytes = spare_records
+            .checked_mul(size_of::<HamtDescriptor>().max(size_of::<ResidentMapOriginDescriptor>()))
+            .ok_or(RegionSetMapUpdatePointRejection::Allocation)?;
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
             young_capacity: source.descriptor.young_capacity,
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len: new_cold_len,
-            cold_capacity: source.descriptor.cold_capacity.max(new_cold_len),
+            cold_capacity,
         };
         validate_canonical_descriptor_for_build(descriptor_layout)
             .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
@@ -23718,8 +23745,12 @@ impl RegionSetOwner {
         if !removing {
             record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
         }
-        let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
-            .map_err(map_map_update_point_build_rejection)?;
+        let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
+            Some(descriptor_layout),
+            &record_kinds,
+            record_reserve_bytes,
+        )
+        .map_err(map_map_update_point_build_rejection)?;
         let (mut draft, destination) = begin_stopped_replacement(
             Some(lease),
             &source,
