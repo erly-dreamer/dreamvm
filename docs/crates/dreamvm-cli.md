@@ -996,7 +996,9 @@ Tests are grouped by the boundary they protect:
   compare scheduler-scale retained reduction charging with exact-source typed
   fallback, and certify representative observability authorities remain typed;
 - differential tests compare language tools and runtime behavior with the
-  pinned OTP and Elixir versions;
+  pinned OTP and Elixir versions. The modern socket TCP differential also
+  observes that an accepted child inherits the listener's OTP receive-buffer
+  setting;
 - the live `eldap` differential drives the real OTP client bytecode through a
   local bind, multi-response search, and asynchronous close under both pinned
   OTP and DREAM. Its external timeout retains protocol progress and any boot

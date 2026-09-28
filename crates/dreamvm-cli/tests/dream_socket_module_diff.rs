@@ -46,24 +46,26 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// A loopback `socket:*` TCP round-trip: open/bind/listen/connect/accept/send/
-/// recv/close. The kernel completes the handshake into the listen backlog, so
-/// `connect` succeeds before `accept` is called (single-process is fine).
+/// A loopback `socket:*` TCP round-trip with accepted-child receive-buffer
+/// inheritance. The kernel completes the handshake into the listen backlog,
+/// so `connect` succeeds before `accept` is called (single-process is fine).
 const TCP_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
     R = try
         {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:setopt(L, {otp, rcvbuf}, {2, 4096}),
         ok = socket:bind(L, #{family => inet, addr => {127,0,0,1}, port => 0}),
         ok = socket:listen(L),
         {ok, #{port := Port}} = socket:sockname(L),
         {ok, C} = socket:open(inet, stream, tcp),
         ok = socket:connect(C, #{family => inet, addr => {127,0,0,1}, port => Port}),
         {ok, A} = socket:accept(L),
+        Inherited = socket:getopt(A, {otp, rcvbuf}),
         ok = socket:send(C, <<"hello-esock">>),
         {ok, Bin} = socket:recv(A, 0),
         ok = socket:close(A), ok = socket:close(C), ok = socket:close(L),
-        Bin
+        {Bin, Inherited}
     catch Cl:E -> {caught, Cl, E} end,
     io:format("tcp_roundtrip=~p~n", [R]),
     halt(0).
@@ -1949,8 +1951,9 @@ fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
     line_starting(&s, prefix).map(str::to_string)
 }
 
-/// The native `socket:*` TCP round-trip must deliver the sent bytes and be
-/// byte-identical on DREAM and OTP 29.0.5.
+/// The native `socket:*` TCP round-trip must deliver the sent bytes and copy
+/// the listener's OTP receive-buffer setting to the accepted child, matching
+/// OTP 29.0.5.
 #[test]
 fn dream_socket_module_tcp_roundtrip_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
@@ -1963,8 +1966,8 @@ fn dream_socket_module_tcp_roundtrip_matches_otp() {
 
     assert_eq!(
         otp.as_deref(),
-        Some("tcp_roundtrip=<<\"hello-esock\">>"),
-        "sanity: OTP 29.0.5 socket:* TCP round-trip baseline changed"
+        Some("tcp_roundtrip={<<\"hello-esock\">>,{ok,{2,4096}}}"),
+        "sanity: OTP 29.0.5 socket:* TCP/accept baseline changed"
     );
     assert_eq!(
         dream, otp,
