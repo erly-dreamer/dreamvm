@@ -6,10 +6,6 @@ publish.workspace = true
 license.workspace = true
 description = "Deadline-ordered BEAM process timers for DREAM"
 
-[features]
-default = []
-term-heap-kernel-migration = []
-
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }

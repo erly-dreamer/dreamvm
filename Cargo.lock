@@ -2494,7 +2494,6 @@ version = "0.8.0-dev"
 dependencies = [
  "arc-swap",
  "bytes",
- "criterion",
  "erly-etf",
  "erly-symbols",
  "erly-term-hash",
@@ -2503,7 +2502,6 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "smallvec",
- "stats_alloc",
  "syn",
  "triomphe",
  "trybuild",
