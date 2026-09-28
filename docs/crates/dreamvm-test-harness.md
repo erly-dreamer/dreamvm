@@ -42,7 +42,8 @@ dependency.
 
 There are two call paths:
 
-- `Harness::call` uses the VM's direct call path for straight-line bytecode.
+- `Harness::call` accepts the test notation `Term` values. In the selected
+  build it projects them to portable ETF before entering the scheduler.
 - `Harness::run_scheduled` uses the scheduler for code that needs processes,
   mailboxes, or receive. The selected build accepts exact `OwnedTerm`
   arguments; `Harness::run_scheduled_etf` accepts portable ETF trees.

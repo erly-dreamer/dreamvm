@@ -224,10 +224,19 @@ impl Harness {
 
     /// Call a function on a loaded module; returns a rich [`CallResult`].
     ///
-    /// Wraps [`Vm::call`].  The module must already be loaded via
-    /// [`Harness::load_fixture`].
+    /// The module must already be loaded via [`Harness::load_fixture`].
+    /// Test notation values are projected to portable ETF before selected
+    /// scheduler entry.
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let result = self.vm.call(module, function, args);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let result = args
+            .iter()
+            .map(dreamvm_etf::dream_to_etf)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| VmError::SchedulerError(error.to_string()))
+            .and_then(|portable| self.vm.run_scheduled_etf(module, function, &portable));
         CallResult { result }
     }
 
