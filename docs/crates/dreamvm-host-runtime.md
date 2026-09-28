@@ -71,14 +71,11 @@ not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native/native-process-capability-boundary.md).
 
-The optional `dreamvm` dependency has implicit defaults disabled. A composition
-root selects the facade's heap policy explicitly; enabling host-runtime's
-`beam` capability does not silently turn on the old arena. The ordinary CLI
-still selects its arena and JIT features explicitly, while the temporary safe
-term-kernel composition remains possible. Selecting
-`term-heap-kernel-migration` forwards that choice through every feature-split
-direct dependency, including the embedded `dreamvm` facade, so one host
-runtime cannot link default provider dispatch beside selected provider bodies.
+The optional `dreamvm` dependency has implicit defaults disabled. The ordinary
+host-runtime build selects the C1 term authority and forwards that choice
+through every feature-split direct dependency, including the embedded `dreamvm`
+facade, so one host runtime cannot link a different provider dispatch beside
+selected provider bodies.
 See the
 [term-heap kernel build-authority packet](../perf/experiments/term-heap-kernel-build-authority.md).
 
@@ -114,7 +111,9 @@ connection-owned monitor. With `beam` enabled, `Node::eval` and
 `Node::eval_terms` add a different final leg: the BEAM scheduler creates a
 transient process and runs the requested MFA through the interpreter. The
 owned-term form accepts heterogeneous arguments and leaves the reply detached
-instead of decoding it. In the selected composition, typed arguments cross the
+instead of decoding it. `Node::eval_selected_sources_blocking` accepts a
+heterogeneous batch of selected encode sources and returns the exact owned
+result. In the selected composition, typed arguments cross the
 off-thread boundary as exact `Send` Rust sources, and owned arguments remain
 canonical owners. Return, raise, and resource-limit completions arrive through
 the typed eval channel without parsing an intermediate reply tuple. Global and

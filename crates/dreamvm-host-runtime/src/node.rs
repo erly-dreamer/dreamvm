@@ -2610,6 +2610,33 @@ impl Node {
         })
     }
 
+    /// Evaluate a BEAM function from heterogeneous selected encode sources.
+    ///
+    /// Each source is sealed and installed by the destination scheduler. The
+    /// result remains an exact detached owner for callers that need to inspect
+    /// its term shape before choosing a Rust decode type.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`EvalError`] variants as [`Self::eval_blocking`].
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn eval_selected_sources_blocking(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<SelectedEncodeSource>,
+        timeout: Duration,
+    ) -> Result<OwnedTerm, EvalError> {
+        crate::blocking::run(|| {
+            self.eval_blocking_owned_terms(
+                module,
+                function,
+                args,
+                BlockingDeadline::new(timeout),
+            )
+        })
+    }
+
     /// Run a pre-built [`Mfa`] synchronously with heterogeneous terms.
     ///
     /// This is the blocking counterpart to [`Self::eval_terms_mfa`] and follows
