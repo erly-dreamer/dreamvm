@@ -101,6 +101,7 @@ mod exor;
 mod extensions;
 mod generate_key;
 mod hash;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod hash_equals;
 mod info;
 mod mac;
@@ -133,6 +134,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),
         streaming_selected::bif_hash_final_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_final_xof_nif_2_selected_shim as *const (),
+        hash_equals::bif_hash_equals_nif_2_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

@@ -739,56 +739,6 @@ fn ecdh_secp521r1_fixed_key_kat() {
 }
 
 // ---------------------------------------------------------------------------
-// hash_equals/2 differential oracle (OTP 29.0.5)
-// ---------------------------------------------------------------------------
-
-/// `crypto:hash_equals/2` matches OTP 29.0.5's behaviour exactly:
-/// - equal same-length binaries -> true
-/// - differing same-length -> false
-/// - size mismatch -> error:badarg (NOT false)
-/// - non-binary arg -> error:badarg
-///
-/// OTP source: `lib/crypto/c_src/hash_equals.c:hash_equals_nif`,
-///             backed by OpenSSL CRYPTO_memcmp.
-#[test]
-fn hash_equals_otp_parity() {
-    let tbl = BifTable::new();
-    let he = tbl.lookup("crypto", "hash_equals", 2).unwrap();
-
-    let b = |v: &[u8]| bin_term(v.to_vec());
-
-    // Equal -> true.
-    let r = unwrap_ok(tbl.dispatch(he, &[b(b"abc"), b(b"abc")]), "equal");
-    assert!(matches!(r.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true"));
-
-    // Differing -> false.
-    let r = unwrap_ok(tbl.dispatch(he, &[b(b"abc"), b(b"abd")]), "differing");
-    assert!(matches!(r.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "false"));
-
-    // Empty -> true.
-    let r = unwrap_ok(tbl.dispatch(he, &[b(b""), b(b"")]), "empty");
-    assert!(matches!(r.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true"));
-
-    // Size mismatch -> badarg (OTP: NOT false).
-    let err = tbl
-        .dispatch(he, &[b(b"abc"), b(b"ab")])
-        .expect_err("size mismatch");
-    assert!(
-        matches!(err.value.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "badarg"),
-        "size mismatch must raise error:badarg (OTP parity)"
-    );
-
-    // Non-binary (atom) -> badarg.
-    let err = tbl
-        .dispatch(he, &[atom_term("not_a_binary"), b(b"abc")])
-        .expect_err("non-binary");
-    assert!(
-        matches!(err.value.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "badarg"),
-        "non-binary arg must raise error:badarg (OTP parity)"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // Post-quantum: ML-KEM honest-present, ML-DSA honest-absent
 // ---------------------------------------------------------------------------
 

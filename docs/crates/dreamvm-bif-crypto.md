@@ -23,9 +23,12 @@ the four streaming-hash leaves behind `crypto.beam`'s local
 `hash_final_xof_nif/2` stubs. The aggregate VM table admits those leaves only
 for local NIF interception; the public streaming MFAs remain BEAM wrappers.
 
-The selected composition registers the same private leaves through lexical
-macro inventory instead of either default callback table. Its public
-streaming API is likewise owned by `crypto.beam`.
+The selected composition registers those private streaming leaves through
+lexical macro inventory. It also registers `hash_equals_nif/2`, which OTP's
+ordinary `crypto.beam:hash_equals/2` wrapper invokes. The selected native leaf
+accepts only whole binaries, raises `badarg` for a size mismatch, and compares
+every byte before returning its boolean result. The retired raw public
+`hash_equals/2` callback does not shadow the OTP wrapper.
 
 Most bodies use the workspace `#[bif]` macro, but the crate retains a small
 hand-built aggregate registry because several implementation modules predate
@@ -123,7 +126,8 @@ threshold with its bounded blocking-trap pool. The worker fills one output
 allocation through RustCrypto's PBKDF2 implementation, and the resumed process
 constructs the BEAM binary; no digest-sized heap allocation occurs per round.
 
-`hash_equals/2` requires equal-length binaries and compares the full payload
+`hash_equals/2` delegates through OTP's private `hash_equals_nif/2` stub. The
+selected leaf requires equal-length binaries and compares the full payload
 without an early content-dependent exit. A length mismatch is `badarg`, not
 `false`.
 
@@ -414,8 +418,7 @@ The most useful focused suites are:
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
   `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
-- `pbkdf2_oracle`, `hash_equals_oracle`, and `oneshot_sweep_oracle` for
-  utility operations;
+- `pbkdf2_oracle` and `oneshot_sweep_oracle` for utility operations;
 - `generate_key`, `key_agreement_oracle`, `pss`, `oaep_padding`,
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
 - `mlkem_kat`, `mldsa_kat`, `pqc_scheduler`, and `c_openssl_backend` for
