@@ -71,7 +71,9 @@
 //! shape and the `Active <= Total` invariant are asserted by the unit tests
 //! below; the `1..=N` enumeration is asserted by `gathers_all_n_schedulers`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
 use crate::vm_registries::{VmRegistries, current_or_fallback};
@@ -215,6 +217,7 @@ pub fn total_us_since_enable(vm: &VmRegistries) -> u64 {
 /// through [`total_us_since_enable`]). The internal `"static atom"`
 /// `.expect()` cannot actually fail: every literal passed is a fixed ASCII
 /// string.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn statistics_result_on(vm: &VmRegistries) -> Term {
     use std::sync::atomic::Ordering;
     let atom = |s: &str| Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"));
@@ -274,6 +277,7 @@ pub fn statistics_result_on(vm: &VmRegistries) -> Term {
 
 /// Build the `statistics(scheduler_wall_time)` result on the current VM (the
 /// slot thread-local, with a process-wide fallback). See [`statistics_result_on`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn statistics_result() -> Term {
     statistics_result_on(&current_or_fallback())
 }
@@ -286,7 +290,7 @@ pub fn statistics_result() -> Term {
 #[cfg(test)]
 pub(crate) static SWT_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
