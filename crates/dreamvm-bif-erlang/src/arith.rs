@@ -28,12 +28,12 @@ use dreamvm_bif_traits::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{bigint_to_f64, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -148,6 +148,39 @@ pub fn bif_unary_plus(a: Term) -> Result<Term, Exception> {
     match a.view() {
         ReprView::Int(_) | ReprView::BigInt(_) | ReprView::Float(_) => Ok(a),
         _ => Err(Exception::badarith_no_interner()),
+    }
+}
+
+/// Selected `erlang:+/1` keeps the exact numeric argument and its identity.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
+pub fn bif_unary_plus_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let class = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class,
+        Ok(Err(rejection)) => {
+            return call
+                .raise(selected_projection_exception(rejection))
+                .expect("a rejected unary plus projection leaves the terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(selected_access_exception(rejection))
+                .expect("a rejected unary plus access leaves the terminal available");
+        }
+    };
+    if !matches!(class, LexicalTermClass::Integer | LexicalTermClass::Float) {
+        return call
+            .raise(ExceptionSpec::Badarith)
+            .expect("a non-number unary plus leaves the terminal available");
+    }
+    match call.return_argument(args, 0) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("a failed unary plus return leaves the terminal available"),
     }
 }
 
@@ -483,8 +516,8 @@ mod selected_test_support {
         RegionTermRefVisitor, TermScope, TermScopeBackend,
     };
     use dreamvm_term::{
-        execution_word_proof, ExecutionWord, PreparedTermBuildPlan, RegionSetOwner,
-        RegionSetPinnedTerm, SchedulerTermLease, VmIdentityDomain, VmIdentityRuntimeOwner,
+        ExecutionWord, PreparedTermBuildPlan, RegionSetOwner, RegionSetPinnedTerm,
+        SchedulerTermLease, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
     };
 
     struct RejectingArgs(BifArgAccessRejection);
@@ -822,6 +855,58 @@ pub fn bif_float_div(a: Term, b: Term) -> Result<Term, Exception> {
     let av = finite_number_to_f64(&a)?;
     let bv = finite_number_to_f64(&b)?;
     finite_float(av / bv)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_division_operand(number: Option<TermNumber>) -> Result<f64, ExceptionSpec> {
+    match number {
+        Some(TermNumber::Integer(value)) => {
+            selected_bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith)
+        }
+        Some(TermNumber::Float(value)) => Ok(value),
+        None => Err(ExceptionSpec::Badarith),
+    }
+}
+
+/// Selected `erlang:'/2` uses the same finite OTP integer conversion as
+/// mixed arithmetic, then installs one floating-point result.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "/", arity = 2, cost = 2)]
+pub fn bif_float_div_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let operands = args.with_term_ref_pair(0, 1, |left, right| {
+        Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
+    });
+    let result = match operands {
+        Ok(Ok((left, right))) => selected_division_operand(left)
+            .and_then(|left| selected_division_operand(right).map(|right| left / right)),
+        Ok(Err(rejection)) => Err(selected_projection_exception(rejection)),
+        Err(rejection) => Err(selected_access_exception(rejection)),
+    };
+    let value = match result {
+        Ok(value) if value.is_finite() => value,
+        Ok(_) | Err(ExceptionSpec::Badarith) => {
+            return call
+                .raise(ExceptionSpec::Badarith)
+                .expect("invalid division leaves the exception terminal available");
+        }
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("rejected division leaves the exception terminal available");
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let result = builder.float(value)?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(selected_install_exception(rejection))
+            .expect("rejected division build leaves the exception terminal available"),
+    }
 }
 
 /// `erlang:div/2` -- integer division, truncates toward zero.

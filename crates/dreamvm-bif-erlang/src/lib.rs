@@ -222,10 +222,12 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         arith::bif_abs_selected_shim as *const (),
         arith::bif_add_selected_shim as *const (),
+        arith::bif_unary_plus_selected_shim as *const (),
         arith::bif_ceil_selected_shim as *const (),
         arith::bif_div_selected_shim as *const (),
         arith::bif_float_selected_shim as *const (),
         arith::bif_floor_selected_shim as *const (),
+        arith::bif_float_div_selected_shim as *const (),
         arith::bif_neg_selected_shim as *const (),
         arith::bif_rem_selected_shim as *const (),
         arith::bif_round_selected_shim as *const (),

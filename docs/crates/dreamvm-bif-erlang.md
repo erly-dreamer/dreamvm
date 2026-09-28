@@ -108,6 +108,10 @@ Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
 accepts both aligned and partial-byte binary classes; unary `is_record`
 accepts native records only, while tuple record checks belong to its
 separate arity forms.
+Selected `erlang:+/1` returns the original numeric argument, and selected
+`erlang:'/2` converts both numbers with OTP's word-at-a-time bignum rounding
+before building a finite float. A non-number, conversion overflow, zero
+divisor, or non-finite quotient raises `badarith`.
 
 The selected `dreamvm:build_info/0` leaf reads the immutable executable
 provenance registry and builds its nested maps and ordered application and
