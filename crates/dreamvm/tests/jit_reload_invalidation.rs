@@ -29,9 +29,13 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -70,7 +74,7 @@ fn lower_beam(_sched: &Scheduler, beam: &Path) -> DreamModule {
 /// Drive `reload_driver:run(NewBin)` to completion and return its exit value:
 /// the `{Before, After}` pair of `hot_reload_target:val/0` results straddling a
 /// `code:load_binary/3` hot reload.
-fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Term {
+fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> EtfTerm {
     // Register the real Cranelift leaf-JIT hook so the hot leaf actually compiles
     // (the bug bites only with the JIT on). Under the default build this whole
     // block is compiled out and the scenario runs interpreter-only -- a sanity
@@ -89,19 +93,28 @@ fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Te
         .expect("portable test driver activates");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        driver,
-        EntryPoint {
-            function: run,
-            args: vec![Term::binary(new_bin)],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(run, &[EtfTerm::Binary(new_bin)])
+        .expect("prepare selected reload binary");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: run,
+        args: vec![Term::binary(new_bin)],
+    };
+    let entry = sched.spawn_activated_module(driver, entry_point, SpawnOpts::default());
 
     let mut idle_parks = 0;
     for _ in 0..200_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable reload result");
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::dream_to_etf(&value).expect("portable reload result");
+            }
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("reload driver raised: {exc:?}")
             }
@@ -116,9 +129,10 @@ fn run_reload_scenario(driver_dir: &Path, v1_dir: &Path, new_bin: Vec<u8>) -> Te
     panic!("reload driver did not reach a terminal state")
 }
 
-fn as_int(term: &Term) -> Option<i64> {
-    match term.view() {
-        ReprView::Int(n) => Some(n),
+fn as_int(term: &EtfTerm) -> Option<i64> {
+    match term {
+        EtfTerm::SmallInteger(n) => Some(i64::from(*n)),
+        EtfTerm::Integer(n) => Some(i64::from(*n)),
         _ => None,
     }
 }
@@ -173,8 +187,8 @@ fn jit_leaf_cache_is_invalidated_on_hot_reload() {
 
     let result = run_reload_scenario(&driver_dir, &v1_dir, new_bin);
 
-    match result.view() {
-        ReprView::Tuple(es) if es.len() == 2 => {
+    match &result {
+        EtfTerm::Tuple(es) if es.len() == 2 => {
             assert_eq!(
                 as_int(&es[0]),
                 Some(1),

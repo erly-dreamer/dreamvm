@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
 
 fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
@@ -68,11 +68,13 @@ fn preload_bytes(sched: &mut Scheduler, label: &str, bytes: &[u8]) {
 fn drive_to_exit(
     sched: &mut Scheduler,
     entry: &dreamvm_term::Pid,
-) -> Result<dreamvm_term::Term, String> {
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return Ok(value),
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return Ok(value);
+            }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("probe exited abnormally: {reason:?}"));
             }

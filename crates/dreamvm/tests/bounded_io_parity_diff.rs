@@ -22,7 +22,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-fn otp_result(erl: &Path, fixture_dir: &Path, sandbox: &Path) -> Term {
+fn otp_result(erl: &Path, fixture_dir: &Path, sandbox: &Path) -> erly_etf::Term {
     let output = Command::new(erl)
         .arg("-noshell")
         .arg("-pz")
@@ -46,7 +46,7 @@ fn otp_result(erl: &Path, fixture_dir: &Path, sandbox: &Path) -> Term {
         .lines()
         .last()
         .expect("OTP bounded-I/O oracle emitted ETF hex");
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP bounded-I/O oracle ETF")
+    erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP bounded-I/O oracle ETF")
 }
 
 #[test]
@@ -92,7 +92,7 @@ fn bounded_io_and_system_edges_match_pinned_otp() {
 
     assert_eq!(
         selected_value::into_etf(actual),
-        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
+        expected,
         "OS monitor guards, prim_file edges, and service lookup semantics must match OTP"
     );
 }

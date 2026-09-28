@@ -57,7 +57,6 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, InitArgs, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -137,7 +136,10 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// the full file_server_2 + file_io_server + erl_scan/erl_parse round-trip; a
 /// transient `Drained` is tolerated (processes parked in receive-wait) until a
 /// long consecutive run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
@@ -247,26 +249,19 @@ fn net_adm_host_file_returns_host_list() {
     let result = drive_to_exit(&mut sched, &entry).expect("probe process must exit normally");
 
     // Green-state contract: a proper list of host atoms.
-    fn is_atom_list(term: &Term, expected: &[&str]) -> bool {
-        let mut cur = term.clone();
-        let mut idx = 0;
-        loop {
-            match cur.view() {
-                ReprView::Nil => return idx == expected.len(),
-                ReprView::Cons(head, tail) => match head.view() {
-                    ReprView::Atom(a) if idx < expected.len() => {
-                        if a.atom().as_str() != expected[idx] {
-                            return false;
-                        }
-                        idx += 1;
-                        cur = tail.clone();
-                    }
-                    _ => return false,
-                },
-                _ => return false,
-            }
-        }
+    fn is_atom_list(term: &EtfTerm, expected: &[&str]) -> bool {
+        let EtfTerm::List { elements, tail } = term else {
+            return expected.is_empty() && matches!(term, EtfTerm::Nil);
+        };
+        matches!(tail.as_ref(), EtfTerm::Nil)
+            && elements.len() == expected.len()
+            && elements.iter().zip(expected).all(
+                |(element, name)| matches!(element, EtfTerm::Atom(atom) if atom.as_str() == *name),
+            )
     }
+
+    let result =
+        dreamvm_etf::owned_to_etf(result).expect("host list has a portable ETF projection");
 
     assert!(
         is_atom_list(

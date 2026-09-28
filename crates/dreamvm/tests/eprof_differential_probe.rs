@@ -52,12 +52,14 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -85,12 +87,17 @@ fn preload_bytes(
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -115,23 +122,24 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 // Term-decoding helpers
 // ---------------------------------------------------------------------------
 
-fn atom_text(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+fn atom_text(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_string()),
         _ => None,
     }
 }
 
-fn small_int(t: &Term) -> Option<i64> {
-    match t.view() {
-        ReprView::Int(n) => Some(n),
+fn small_int(t: &EtfTerm) -> Option<i64> {
+    match t {
+        EtfTerm::SmallInteger(n) => Some(i64::from(*n)),
+        EtfTerm::Integer(n) => Some(i64::from(*n)),
         _ => None,
     }
 }
 
-fn tuple_to_vec(t: &Term) -> Option<Vec<Term>> {
-    match t.view() {
-        ReprView::Tuple(elems) => Some(elems.to_vec()),
+fn tuple_to_vec(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Tuple(elems) => Some(elems),
         _ => None,
     }
 }
@@ -157,7 +165,7 @@ fn eprof_call_time_counts_match_otp() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<EtfTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("eprof-differential-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -211,21 +219,19 @@ fn eprof_call_time_counts_match_otp() {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn eprof probe thread")
             .join()
             .expect("eprof probe thread panicked")
     });
 
-    let report = result
-        .unwrap_or_else(|e| {
-            panic!(
-                "eprof_driver:run/0 failed on DREAM (eprof relies on \
+    let report = result.unwrap_or_else(|e| {
+        panic!(
+            "eprof_driver:run/0 failed on DREAM (eprof relies on \
              trace_pattern([call_time]) + trace_info(call_time)):\n  {e}"
-            );
-        })
-        .into_term();
+        );
+    });
 
     // Expected C BEAM oracle (OTP 29.0.5): {go, 21, helper, 20}.
     let top = tuple_to_vec(&report)
