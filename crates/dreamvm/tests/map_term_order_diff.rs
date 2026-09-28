@@ -46,9 +46,21 @@ fn build_vm() -> Vm {
 #[test]
 fn map_ordering_matches_otp_across_every_ordered_surface() {
     let vm = build_vm();
-    let result = vm
-        .run_scheduled("map_term_order_diff", "check", &[])
-        .expect("map_term_order_diff:check/0 must run");
+    let result = match vm.run_scheduled("map_term_order_diff", "check", &[]) {
+        Ok(result) => result,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        Err(dreamvm::VmError::CallError(dreamvm_interp::InterpError::OwnedUncaughtException(
+            exception,
+        ))) => {
+            let (class, _, reason, stacktrace) = exception.into_parts();
+            panic!(
+                "map_term_order_diff:check/0 raised {class:?}: reason={:?} stacktrace={:?}",
+                dreamvm_etf::owned_to_etf(reason),
+                dreamvm_etf::owned_to_etf(stacktrace),
+            );
+        }
+        Err(error) => panic!("map_term_order_diff:check/0 must run: {error:?}"),
+    };
 
     if selected_value::atom(&result) != Some("ok") {
         panic!(
