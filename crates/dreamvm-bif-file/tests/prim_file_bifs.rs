@@ -190,9 +190,9 @@ fn prim_file_read_file_info_on_nonexistent_parent_is_enoent() {
     let dir = TempDir::new().unwrap();
     let nested = dir.path().join("no_such_subdir").join("file.txt");
 
-    let bif = lookup("prim_file", "read_file_info", 1);
+    let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(nested.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -213,7 +213,7 @@ fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:read_file_info/1
+// prim_file:read_file_info/2 with default options
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -221,9 +221,9 @@ fn prim_file_read_file_info_regular_file_shape() {
     let dir = TempDir::new().unwrap();
     let path = write_fixture(&dir, "info.txt", b"12345");
 
-    let bif = lookup("prim_file", "read_file_info", 1);
+    let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
 
     // {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}.
     let ReprView::Tuple(outer) = reply.view() else {
@@ -241,9 +241,8 @@ fn prim_file_read_file_info_regular_file_shape() {
     assert_eq!(info[2], atom_term("regular"));
     // info[3] (access) varies by umask; just assert it is an atom.
     assert!(matches!(info[3].view(), ReprView::Atom(_)));
-    // info[4..7] (atime/mtime/ctime) for /1 are `{{Y,M,D},{H,M,S}}` calendar
-    // tuples in the LOCAL timezone -- OTP's `prim_file:read_file_info/1`
-    // defaults to `{time, local}`. Shape: `{{int,int,int},{int,int,int}}`.
+    // info[4..7] (atime/mtime/ctime) under the local default are calendar
+    // tuples. Shape: `{{int,int,int},{int,int,int}}`.
     for (i, field) in info.iter().enumerate().take(7).skip(4) {
         let ReprView::Tuple(outer) = field.view() else {
             panic!("time field {i} should be a calendar tuple, got {field:?}");
@@ -414,9 +413,9 @@ fn prim_file_read_file_info_missing_is_enoent() {
     let dir = TempDir::new().unwrap();
     let missing = dir.path().join("nope.txt");
 
-    let bif = lookup("prim_file", "read_file_info", 1);
+    let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
+    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -622,7 +621,7 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     assert_eq!(call_list_dir(bad()), want);
 
     for (module, function, arity, args) in [
-        ("prim_file", "read_link_info", 1, vec![bad()]),
+        ("prim_file", "read_link_info", 2, vec![bad(), Term::nil()]),
         (
             "prim_file",
             "open",
@@ -698,8 +697,8 @@ fn prim_file_treats_empty_list_as_an_empty_path_not_an_atom() {
     // Verified against OTP 29.0.5:
     //   prim_file:read_file([])      -> {error,enoent}
     //   prim_file:read_file_info([]) -> {error,enoent}
-    let bif = lookup("prim_file", "read_file_info", 1);
-    let reply = expect_term((bif.func)(&[Term::nil()]));
+    let bif = lookup("prim_file", "read_file_info", 2);
+    let reply = expect_term((bif.func)(&[Term::nil(), Term::nil()]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
 
@@ -1446,7 +1445,7 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:read_link_info/1
+// prim_file:read_link_info/2 with default options
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1457,10 +1456,11 @@ fn prim_file_read_link_info_follows_symlink_to_regular() {
     let link = dir.path().join("the_link");
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
-    let bif = lookup("prim_file", "read_link_info", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        link.to_str().unwrap().as_bytes(),
-    )]));
+    let bif = lookup("prim_file", "read_link_info", 2);
+    let reply = expect_term((bif.func)(&[
+        binary_term(link.to_str().unwrap().as_bytes()),
+        Term::nil(),
+    ]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple");
@@ -2226,11 +2226,11 @@ fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
         list("foo\0bar".bytes().map(|b| Term::from(b as i64))),
     ] {
         for (module, function, arity) in [
-            ("prim_file", "read_file_info", 1),
-            ("prim_file", "read_link_info", 1),
+            ("prim_file", "read_file_info", 2),
+            ("prim_file", "read_link_info", 2),
         ] {
             let bif = lookup(module, function, arity);
-            let reply = expect_term((bif.func)(std::slice::from_ref(&name)));
+            let reply = expect_term((bif.func)(&[name.clone(), Term::nil()]));
             assert_eq!(
                 reply, want,
                 "{module}:{function}/{arity} on a NUL-bearing name must yield \

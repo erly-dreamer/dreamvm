@@ -112,19 +112,6 @@ pub fn bif_file_native_name_encoding_0_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:read_file_info/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_file_info(Filename) -> {ok, #file_info{}} | {error, Posix}`.
-///
-/// OTP defaults to `{time, local}`; the three time fields come back as
-/// `{{Y,M,D},{H,M,S}}` in the system's local timezone.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_file_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
-    read_file_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:read_file_info/2
 // ---------------------------------------------------------------------------
 
@@ -1116,19 +1103,6 @@ where
             },
         )
     }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link_info/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_link_info(Path) -> {ok, #file_info{}} | {error, Posix}`.
-///
-/// lstat: does not follow symlinks. OTP reference: `prim_file:read_link_info/1`
-/// (`read_info_nif(Path, 0)`, 0 = lstat, 1 = stat).
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
-    read_link_info_with_time_opt(&filename, TimeOpt::Known(FileTimeFormat::Local))
 }
 
 // ---------------------------------------------------------------------------

@@ -103,11 +103,19 @@ The selected `prim_file:read_file/1` continuation retains the filename as a
 process root until it becomes a host path. The cancellable dirty-I/O worker
 reads raw bytes in chunks and returns a typed success, POSIX failure, or
 cancelled result; the caller builds `{ok, Binary}` or `{error, Reason}`. The
-owning-term callback and static row are gone. It currently retains the
-existing atom-path acceptance because `dreamvm-interp` delegates the public
-`file:read_file/1` fast path directly to this provider. Exact `prim_file`
-atom rejection requires the interpreter to normalize atom filenames on that
-public route first, then this collector can reject atoms as OTP does.
+owning-term callback and static row are gone. A top-level atom returns
+`{error, badarg}`, as OTP's `internal_name2native/1` requires. The public
+`file:read_file/1` route must reach OTP `file.beam` for atom names so its
+`file_name/1` conversion runs before this private provider.
+
+Selected `prim_file:read_file_info/1` and `read_link_info/1` use the same
+rooted path continuation and dirty-I/O terminal. The worker performs `stat`
+or `lstat` with OTP's default local-time format, and the resumed process
+builds `{ok, #file_info{}}` or `{error, Posix}`. Their owning-term callbacks
+and static rows are gone. The option-bearing `/2` callbacks remain a separate
+boundary. A bare atom returns `{error, badarg}` on these private paths. Public
+`file:read_file_info/1` and `file:read_link_info/1` atom calls must enter OTP
+`file.beam` so its `file_name/1` conversion runs first.
 
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a
@@ -248,15 +256,15 @@ actually set, the way `erl_errno_id()` does for C BEAM. A socket error crossing
 an errno the platform does not name becomes `errno_<N>` rather than a
 plausible-looking neighbour.
 
-One known divergence remains. OTP's `prim_file` rejects a bare atom filename
-outright, so `prim_file:read_file(foo)` is `{error, badarg}`; DREAM instead
-reads the file named `foo`. Atom filenames belong to the `file` module, whose
-`file_name_1/2` normalises them before `prim_file` sees them. DREAM's
-interpreter delegates `file:read_file/1` and its siblings directly to these
-BIFs, so that normalisation never runs and the atom arm cannot be removed here
-in isolation: doing so would move the divergence from an internal ERTS module
-onto the documented public API. Closing it requires the delegating intercept to
-normalise the filename first.
+One known divergence remains in owning-term path callbacks: OTP's `prim_file`
+rejects a bare atom filename, while the old extractor accepts it as a filename.
+Atom filenames belong to the public `file`
+module, whose `file_name_1/2` normalizes them before calling `prim_file`.
+DREAM's interpreter delegates several public file paths directly to private
+providers. The selected `prim_file:read_file/1`, `read_file_info/1`, and
+`read_link_info/1` providers now reject atoms; their public routes must reach
+OTP `file.beam` for atom inputs. Remaining owning-term private providers need
+the same correction before their atom acceptance can be removed.
 
 `erl_prim_loader:read_file/1` deliberately collapses filesystem failures to the
 loader's bare `error` atom. Other operations return their documented

@@ -143,6 +143,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_read_link_selected_shim as *const (),
         selected::prim_file_read_link_all_selected_shim as *const (),
         selected::prim_file_read_file_selected_shim as *const (),
+        selected::prim_file_read_file_info1_selected_shim as *const (),
+        selected::prim_file_read_link_info1_selected_shim as *const (),
         #[cfg(unix)]
         selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
     ];

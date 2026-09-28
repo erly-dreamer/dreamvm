@@ -7,9 +7,9 @@
 //!   default applies on Linux).
 //! - The empty list `[]`, which encodes as the empty path.
 //!
-//! DREAM's owning-term extractor and selected `read_file/1` collector currently
-//! accept a bare atom, which is a **known divergence** from C BEAM. OTP's
-//! `prim_file` refuses an atom filename outright, in the
+//! DREAM's remaining owning-term extractor accepts a bare atom, which is a
+//! **known divergence** from C BEAM. The selected `read_file/1` collector
+//! rejects it. OTP's `prim_file` refuses an atom filename outright, in the
 //! NIF entry point rather than in `encode_path/1`'s Erlang wrapper:
 //!
 //! ```c
@@ -27,13 +27,13 @@
 //! (`lib/kernel/src/file.erl:2984-2995`), so `file:read_file(foo)` reads the
 //! file named `"foo"`.
 //!
-//! The atom arm cannot be removed here alone. DREAM's interpreter intercepts
-//! `file:read_file/1` and its siblings and delegates them straight to these
-//! `prim_file` BIFs, so `file.erl`'s normalisation never runs; dropping the arm
-//! would fix `prim_file:read_file(foo)` and simultaneously break
-//! `file:read_file(foo)`, trading a divergence on an internal ERTS module for
-//! one on the documented public API. Rejecting atoms here requires the
-//! delegating intercept to apply `file_name_1/2`'s normalisation first.
+//! For the remaining callbacks, the atom arm cannot be removed here alone.
+//! DREAM's interpreter intercepts public `file:*` calls and delegates them
+//! straight to `prim_file` BIFs, so `file.erl`'s normalisation never runs.
+//! The selected `read_file/1` collector rejects atoms; the public read-file
+//! route must therefore enter OTP `file.beam` for atom input. Other routes
+//! require the same normalization before their private providers can reject
+//! bare atoms.
 //!
 //! For anything else, [`extract_path`] returns `Err(badarg)`. The caller (the
 //! `prim_file:*` BIF body) must translate that into the OTP-visible

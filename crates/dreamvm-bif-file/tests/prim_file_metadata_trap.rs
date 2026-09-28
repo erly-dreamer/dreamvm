@@ -87,12 +87,10 @@ fn registered_metadata_and_path_reads_trap_after_term_validation() {
     let posix_opts = list([Term::tuple(vec![atom("time"), atom("posix")])]);
 
     for (function, args) in [
-        ("read_file_info", vec![target_term.clone()]),
         (
             "read_file_info",
             vec![target_term.clone(), posix_opts.clone()],
         ),
-        ("read_link_info", vec![link_term.clone()]),
         (
             "read_link_info",
             vec![link_term.clone(), posix_opts.clone()],
@@ -107,15 +105,15 @@ fn registered_metadata_and_path_reads_trap_after_term_validation() {
     }
 
     let invalid_path = Term::tuple(vec![atom("not"), atom("a_path")]);
-    for (function, arity) in [("read_file_info", 1), ("read_link_info", 1)] {
-        let outcome = call_attributed(lookup(function, arity), std::slice::from_ref(&invalid_path));
+    for function in ["read_file_info", "read_link_info"] {
+        let outcome = call_attributed(lookup(function, 2), &[invalid_path.clone(), Term::nil()]);
         let NativeOutcome::Return(reply) = outcome else {
             panic!("malformed path must return before worker admission");
         };
         assert_eq!(
             reply,
             Term::tuple(vec![atom("error"), atom("badarg")]),
-            "{function}/{arity}"
+            "{function}/2"
         );
     }
 

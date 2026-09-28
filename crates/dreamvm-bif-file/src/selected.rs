@@ -388,6 +388,8 @@ enum OnePathKind {
     Altname,
     ReadLink { accept_raw_names: bool },
     ReadFile,
+    ReadFileInfo,
+    ReadLinkInfo,
 }
 
 struct OnePathSeed {
@@ -415,13 +417,7 @@ impl YieldingBifSeed for OnePathSeed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let path = match self.kind {
-            // The public file:read_file/1 fast path still delegates here
-            // before file.erl can normalize atom names. Preserve that current
-            // behavior until the interpreter takes the normalization cut.
-            OnePathKind::ReadFile => PathCollector::new(*path),
-            _ => PathCollector::for_mutation(*path, self.encoding),
-        };
+        let path = PathCollector::for_mutation(*path, self.encoding);
         Ok(Box::new(OnePathContinuation {
             kind: self.kind,
             encoding: self.encoding,
@@ -487,6 +483,24 @@ impl YieldingBifContinuation for OnePathContinuation {
                         }
                         crate::ops::BlockingIo::Closed => FileReply::error_named("closed"),
                     },
+                    OnePathKind::ReadFileInfo => {
+                        match erly_file_host_core::fs_ops::read_file_info(
+                            &path,
+                            erly_file::FileTimeFormat::Local,
+                        ) {
+                            Ok(info) => crate::reply::selected_ok_file_info(info),
+                            Err(error) => crate::reply::selected_error_posix(error),
+                        }
+                    }
+                    OnePathKind::ReadLinkInfo => {
+                        match erly_file_host_core::fs_ops::read_link_info(
+                            &path,
+                            erly_file::FileTimeFormat::Local,
+                        ) {
+                            Ok(info) => crate::reply::selected_ok_file_info(info),
+                            Err(error) => crate::reply::selected_error_posix(error),
+                        }
+                    }
                 };
                 FileTrapTerminal::Return(reply)
             },
@@ -1493,6 +1507,36 @@ pub fn prim_file_read_file_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::ReadFile)
+}
+
+/// Stat one path using OTP's default local-time metadata format.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_file_info",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_file_info1_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::ReadFileInfo)
+}
+
+/// Lstat one path using OTP's default local-time metadata format.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_link_info",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_link_info1_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::ReadLinkInfo)
 }
 
 fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {
