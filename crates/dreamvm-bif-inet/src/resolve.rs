@@ -213,27 +213,6 @@ pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<NativeOutcome, Excepti
     resolve_addrs(host, family, /* first_only = */ false)
 }
 
-/// `inet:getaddr_tm(Host, Family, Timer) -> {ok, ip_address()} | {error, posix()}`
-///
-/// The timer-bearing internal entry point `gen_tcp`/`ssh`/`inet_tcp:getaddr/2`
-/// call. It is *exported* from `inet` and dispatches the same `getaddrs_tm/3`
-/// body as `getaddr/2`, so a literal-IP or hosts-file lookup resolves
-/// identically; the only difference is the extra `Timer` argument. DREAM has no
-/// `inet_gethost_native` port, so the bytecode path crashes
-/// `{could_not_start_server,inet_gethost_native}` for *every* argument (even a
-/// literal IP) once `lookup` is `[native]`. This intercept resolves it in pure
-/// Rust like `getaddr/2`; the `Timer` is dropped (the literal / loopback /
-/// hosts-file cases are synchronous and the name case traps, neither honouring
-/// a BEAM-level deadline, the same stance the non-`_tm` intercept takes).
-#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
-pub fn bif_getaddr_tm_3(
-    host: Term,
-    family: Term,
-    _timer: Term,
-) -> Result<NativeOutcome, Exception> {
-    resolve_addrs(host, family, /* first_only = */ true)
-}
-
 fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOutcome, Exception> {
     let want_v6 = family_wants_v6(&family);
     match classify_host(&host) {
@@ -431,7 +410,10 @@ enum SelectedAddrsReply {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedAddrsResume(SelectedAddrsReply);
+struct SelectedAddrsResume {
+    reply: SelectedAddrsReply,
+    first_only: bool,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for SelectedAddrsResume {
@@ -439,7 +421,8 @@ impl ResumeRecipe for SelectedAddrsResume {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        match self.0 {
+        let Self { reply, first_only } = *self;
+        match reply {
             SelectedAddrsReply::SystemLimit => {
                 context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
                     debug_assert!(roots.is_empty());
@@ -451,7 +434,7 @@ impl ResumeRecipe for SelectedAddrsResume {
                 debug_assert!(roots.is_empty());
                 match reply {
                     SelectedAddrsReply::Addresses(addresses) => {
-                        build_addrs_result(Some(addresses), false, builder)
+                        build_addrs_result(Some(addresses), first_only, builder)
                     }
                     SelectedAddrsReply::Nxdomain => {
                         crate::selected_build::error_result(builder, atom_nxdomain())
@@ -468,6 +451,7 @@ fn selected_addrs_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     reply: SelectedAddrsReply,
+    first_only: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     match reply {
         SelectedAddrsReply::SystemLimit => {
@@ -476,7 +460,7 @@ fn selected_addrs_terminal<'call>(
         reply => call
             .return_built(args, &[], move |builder| match reply {
                 SelectedAddrsReply::Addresses(addresses) => {
-                    build_addrs_result(Some(addresses), false, builder)
+                    build_addrs_result(Some(addresses), first_only, builder)
                 }
                 SelectedAddrsReply::Nxdomain => {
                     crate::selected_build::error_result(builder, atom_nxdomain())
@@ -494,13 +478,19 @@ fn selected_one_address_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     address: IpAddr,
+    first_only: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let mut addresses = Vec::new();
     if addresses.try_reserve_exact(1).is_err() {
         return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
     }
     addresses.push(address);
-    selected_addrs_terminal(call, args, SelectedAddrsReply::Addresses(addresses))
+    selected_addrs_terminal(
+        call,
+        args,
+        SelectedAddrsReply::Addresses(addresses),
+        first_only,
+    )
 }
 
 /// Keep the resolver's address order, including repeated addresses. The
@@ -542,14 +532,13 @@ fn selected_addrs_error<'call>(
     })
 }
 
-/// `inet:getaddrs_tm/3` is exported, and its private lookup-list path owns
-/// resolver policy. The selected entry keeps only lexical host data across a
-/// trap; the ordered address list is built after owner resume.
+/// Both exported timer-bearing entries share OTP's `getaddrs_tm/3` lexical
+/// decision. `getaddr_tm/3` selects only the first address in resolver order.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
-pub fn bif_getaddrs_tm_3_selected<'call>(
+fn selected_addrs_bif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    first_only: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let host = match args.with_term_ref(0, selected_forward_host) {
         Ok(Ok(host)) => host,
@@ -580,7 +569,7 @@ pub fn bif_getaddrs_tm_3_selected<'call>(
             if want_v6 != Some(address.is_ipv6()) {
                 return selected_addrs_error(call, args, atom_eafnosupport());
             }
-            selected_one_address_terminal(call, args, address)
+            selected_one_address_terminal(call, args, address, first_only)
         }
         SelectedForwardHost::Name(name) => {
             let Some(want_v6) = want_v6 else {
@@ -592,16 +581,21 @@ pub fn bif_getaddrs_tm_3_selected<'call>(
                 crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
             };
             if let Some(address) = literal {
-                return selected_one_address_terminal(call, args, address);
+                return selected_one_address_terminal(call, args, address, first_only);
             }
             match trap_io(
                 selected_resolve_host(name, want_v6),
                 || SelectedAddrsReply::Nxdomain,
-                |reply| Box::new(SelectedAddrsResume(reply)),
-                || Box::new(SelectedAddrsResume(SelectedAddrsReply::Nxdomain)),
+                move |reply| Box::new(SelectedAddrsResume { reply, first_only }),
+                move || {
+                    Box::new(SelectedAddrsResume {
+                        reply: SelectedAddrsReply::Nxdomain,
+                        first_only,
+                    })
+                },
             ) {
                 Ok(InetTrapAdmission::Immediate(reply)) => {
-                    selected_addrs_terminal(call, args, reply)
+                    selected_addrs_terminal(call, args, reply, first_only)
                 }
                 Ok(InetTrapAdmission::Trap(future)) => {
                     dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
@@ -615,6 +609,27 @@ pub fn bif_getaddrs_tm_3_selected<'call>(
             }
         }
     }
+}
+
+/// `inet:getaddrs_tm/3` builds the full address list after host resolution.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
+pub fn bif_getaddrs_tm_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_addrs_bif(call, args, false)
+}
+
+/// OTP `inet:getaddr_tm/3` calls `getaddrs_tm/3` and returns the first result.
+/// The timer is passed through without a local deadline, as for the list form.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
+pub fn bif_getaddr_tm_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_addrs_bif(call, args, true)
 }
 
 /// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
@@ -1609,46 +1624,6 @@ mod tests {
         };
         assert_eq!(rec.len(), 6);
         assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
-    }
-
-    /// The `_tm` variants are the timer-bearing resolver entry points
-    /// `gen_tcp`/`ssh` reach for a literal IP. Before the intercept these
-    /// crashed `{could_not_start_server,inet_gethost_native}` for *every*
-    /// argument under `lookup=[native]`. The fix routes them through the same
-    /// pure-Rust resolution as the non-`_tm` BIFs; these assert the OTP 29.0.5
-    /// oracle (`inet:getaddr_tm` / `getaddrs_tm` / `gethostbyaddr_tm`).
-    #[test]
-    fn getaddr_tm_resolves_literal_ip() {
-        // OTP: inet:getaddr_tm("127.0.0.1", inet, infinity) => {ok,{127,0,0,1}}.
-        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
-        assert_eq!(
-            tuple_ints(&ok_inner(&term_of(bif_getaddr_tm_3_inner(
-                charlist("127.0.0.1"),
-                fam("inet"),
-                inf.clone()
-            )))),
-            vec![127, 0, 0, 1]
-        );
-        // Tuple verbatim. OTP: inet:getaddr_tm({127,0,0,1}, inet, infinity).
-        assert_eq!(
-            tuple_ints(&ok_inner(&term_of(bif_getaddr_tm_3_inner(
-                v4(127, 0, 0, 1),
-                fam("inet"),
-                inf.clone()
-            )))),
-            vec![127, 0, 0, 1]
-        );
-        // Wrong family for an IPv4 literal -> nxdomain (the string path filters
-        // to empty). OTP: inet:getaddr_tm("127.0.0.1", inet6, infinity)
-        //   => {error,nxdomain}.
-        assert!(is_error(
-            &term_of(bif_getaddr_tm_3_inner(
-                charlist("127.0.0.1"),
-                fam("inet6"),
-                inf
-            )),
-            "nxdomain"
-        ));
     }
 
     // -- inet_config's host / domain derivation --------------------------------

@@ -15,8 +15,7 @@ use erly_symbols::Atom;
 
 use crate::net_nif::bif_pn_getifaddrs_1_shim;
 use crate::resolve::{
-    bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_gethostbyaddr_1_shim,
-    bif_gethostbyaddr_2_shim,
+    bif_getaddr_2_shim, bif_getaddrs_2_shim, bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim,
 };
 use crate::sctp::{
     bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
@@ -533,21 +532,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 30,
         func: bif_gethostbyaddr_2_shim,
-    },
-    // The timer-bearing `_tm` internal entry points. These are the resolver
-    // functions `gen_tcp:connect1/4` / `inet_tcp:getaddr{,s}/2` /
-    // `ssh:connect` reach when resolving a host (even a literal IP string),
-    // and they bottom out in `inet_gethost_native` -- which DREAM does not
-    // ship, so the bytecode path crashes `{could_not_start_server,
-    // inet_gethost_native}` for *every* argument once `lookup` is `[native]`
-    // (the OTP default). Routing them through the same pure-Rust resolution as
-    // the non-`_tm` BIFs above closes that crash. See `resolve.rs` / `udp.rs`.
-    BifEntry {
-        module: "inet",
-        function: "getaddr_tm",
-        arity: 3,
-        cost: 30,
-        func: bif_getaddr_tm_3_shim,
     },
     // ---- Native `prim_socket` host (modern `socket` / `net` API, ADR 0025) ----
     //
