@@ -987,6 +987,8 @@ claims that the behavior is permanently out of scope.
 - Exported `inet:getaddr_tm/3` shares that lexical and resolver owner, then
   returns the first address in host order as `{ok, ip_address()}`. It carries
   the same opaque timer and error distinctions as the list form.
+- Public `inet:getaddr/2` and `inet:getaddrs/2` call the same selected lexical
+  and resolver transaction with the implicit infinite timeout.
 - Classic reverse lookup covers hosts-file entries and the loopback self-entry,
   in that order, but does not perform a general PTR query. Hosts-file reads are
   deliberately uncached for per-call freshness and run on the bounded blocking

@@ -14,9 +14,7 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::net_nif::bif_pn_getifaddrs_1_shim;
-use crate::resolve::{
-    bif_getaddr_2_shim, bif_getaddrs_2_shim, bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim,
-};
+use crate::resolve::{bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim};
 use crate::sctp::{
     bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
     bif_sctp_connect_5_shim, bif_sctp_connect_init_3_shim, bif_sctp_connect_init_4_shim,
@@ -505,20 +503,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // hostname / reverse paths crash with
     // `{could_not_start_server,inet_gethost_native}` and `gethostname/0`
     // returns the `"nohost.nodomain"` fallback. See `resolve.rs`.
-    BifEntry {
-        module: "inet",
-        function: "getaddr",
-        arity: 2,
-        cost: 30,
-        func: bif_getaddr_2_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "getaddrs",
-        arity: 2,
-        cost: 30,
-        func: bif_getaddrs_2_shim,
-    },
     BifEntry {
         module: "inet",
         function: "gethostbyaddr",

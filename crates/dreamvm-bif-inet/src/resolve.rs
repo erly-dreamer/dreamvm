@@ -59,9 +59,9 @@ use dreamvm_term::{ReprView, Term};
 use crate::atoms::{
     atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
 };
+use crate::trap::trap_blocking_build;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
-use crate::trap::{trap_blocking_build, trap_io_build};
 
 /// `{ok, Inner}`.
 fn ok_tuple(inner: Term) -> Term {
@@ -93,22 +93,6 @@ fn ip_to_tuple(ip: IpAddr) -> Term {
                 .map(|&s| Term::from(s as i64))
                 .collect(),
         ),
-    }
-}
-
-/// Read the family argument: `inet` -> v4, `inet6` -> v6. Anything else is a
-/// family DREAM cannot resolve here; OTP's tuple clauses answer `eafnosupport`
-/// for a recognised tuple in the wrong family and `einval` for a bad string in
-/// an unsupported family, so the caller distinguishes. Returns `None` for a
-/// non-`inet`/`inet6` family atom (e.g. `any`, `local`).
-fn family_wants_v6(family: &Term) -> Option<bool> {
-    match family.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "inet" => Some(false),
-            "inet6" => Some(true),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -195,118 +179,6 @@ fn read_ints(elems: &[Term], max: i64) -> Option<Vec<i64>> {
 // ---------------------------------------------------------------------------
 // inet:getaddr/2, inet:getaddrs/2
 // ---------------------------------------------------------------------------
-
-/// `inet:getaddr(Host, Family) -> {ok, ip_address()} | {error, posix()}`
-///
-/// First address of `getaddrs/2`. OTP: `inet:getaddr/2` delegates to
-/// `getaddr_tm/3` -> `getaddrs_tm/3`.
-#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
-pub fn bif_getaddr_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
-    resolve_addrs(host, family, /* first_only = */ true)
-}
-
-/// `inet:getaddrs(Host, Family) -> {ok, [ip_address()]} | {error, posix()}`
-///
-/// OTP: `inet:getaddrs/2` delegates to `getaddrs_tm/3`.
-#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
-pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
-    resolve_addrs(host, family, /* first_only = */ false)
-}
-
-fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOutcome, Exception> {
-    let want_v6 = family_wants_v6(&family);
-    match classify_host(&host) {
-        // A valid IP-address tuple: only "syntactic" validation + family check
-        // (`getaddrs_tm({A,B,C,D}=IP, Fam, _)`). The address is returned
-        // verbatim if the family matches, `eafnosupport` otherwise -- the OS
-        // resolver is never consulted.
-        HostArg::Ip(ip) => {
-            let family_ok = match want_v6 {
-                Some(true) => ip.is_ipv6(),
-                Some(false) => ip.is_ipv4(),
-                None => false, // `any` / other: neither inet nor inet6 -> eafnosupport
-            };
-            let term = if family_ok {
-                let addr = ip_to_tuple(ip);
-                ok_tuple(if first_only {
-                    addr
-                } else {
-                    Term::cons(addr, Term::nil())
-                })
-            } else {
-                error_tuple(atom_eafnosupport())
-            };
-            wrap(term)
-        }
-        // A tuple shaped like an address but out of range -> einval.
-        HostArg::BadTuple => wrap(error_tuple(atom_einval())),
-        // A non-string, non-tuple argument (or a string with non-visible
-        // chars) -> einval, mirroring `getaddrs_tm`'s `visible_string` gate.
-        HostArg::Invalid => wrap(error_tuple(atom_einval())),
-        // A host name / IP-literal string. An unsupported family (`any`, etc.)
-        // reaches `gethostbyname_tm` which rejects it as `einval` (matches OTP).
-        HostArg::Name(name) => {
-            let Some(want_v6) = want_v6 else {
-                return wrap(error_tuple(atom_einval()));
-            };
-            // An IP literal resolves without a network round-trip; answer it
-            // synchronously (no task spawn, no runtime requirement). The
-            // family must match or it filters to empty -> nxdomain, mirroring
-            // OTP's `getaddr("127.0.0.1", inet6) => {error,nxdomain}`.
-            if let Ok(ip) = name.parse::<IpAddr>() {
-                let matches = if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() };
-                return wrap(if matches {
-                    addrs_ok(&[ip], first_only)
-                } else {
-                    error_tuple(atom_nxdomain())
-                });
-            }
-            // Split the OS resolve from the BUILD (#53): carry the raw
-            // `Vec<IpAddr>` across the trap boundary and cons the `{ok, [ip()]}`
-            // list spine in-slot at resume (in the `build` closure) so it is
-            // GC-reclaimable rather than off-slot immortal. Bounded (address
-            // count per lookup), but folded into the uniform split.
-            trap_io_build(
-                async move { resolve_host(&name, want_v6).await },
-                move |addrs| match addrs {
-                    Some(addrs) if !addrs.is_empty() => addrs_ok(&addrs, first_only),
-                    _ => error_tuple(atom_nxdomain()),
-                },
-                #[cfg(feature = "term-heap-kernel-migration")]
-                move |addrs, builder| build_addrs_result(addrs, first_only, builder),
-            )
-        }
-    }
-}
-
-/// Resolve `name` (a non-literal host name) to addresses of the requested
-/// family via the OS resolver (`getaddrinfo`, through
-/// `tokio::net::lookup_host`). Returns `None` on resolver failure, `Some(vec)`
-/// (possibly empty if the family filtered all addresses out) on success.
-async fn resolve_host(name: &str, want_v6: bool) -> Option<Vec<IpAddr>> {
-    match tokio::net::lookup_host((name, 0u16)).await {
-        Ok(it) => Some(
-            it.map(|sa| sa.ip())
-                .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
-                .collect(),
-        ),
-        Err(_) => None,
-    }
-}
-
-/// `{ok, ip()}` (getaddr) or `{ok, [ip()]}` (getaddrs) for a non-empty,
-/// already-family-filtered address list.
-fn addrs_ok(addrs: &[IpAddr], first_only: bool) -> Term {
-    if first_only {
-        ok_tuple(ip_to_tuple(addrs[0]))
-    } else {
-        let list = addrs
-            .iter()
-            .rev()
-            .fold(Term::nil(), |tail, ip| Term::cons(ip_to_tuple(*ip), tail));
-        ok_tuple(list)
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn build_addrs_result(
@@ -630,6 +502,26 @@ pub fn bif_getaddr_tm_3_selected<'call>(
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_addrs_bif(call, args, true)
+}
+
+/// OTP `inet:getaddr/2` supplies an infinite timeout to `getaddr_tm/3`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
+pub fn bif_getaddr_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_addrs_bif(call, args, true)
+}
+
+/// OTP `inet:getaddrs/2` supplies an infinite timeout to `getaddrs_tm/3`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
+pub fn bif_getaddrs_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_addrs_bif(call, args, false)
 }
 
 /// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
@@ -1323,10 +1215,6 @@ mod tests {
         ])
     }
 
-    fn fam(s: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
-    }
-
     fn test_pid() -> dreamvm_term::Pid {
         let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
         dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
@@ -1367,119 +1255,6 @@ mod tests {
                 other => panic!("non-int element: {other:?}"),
             })
             .collect()
-    }
-
-    #[test]
-    fn getaddr_tuple_family_matches_otp() {
-        // OTP 29.0.5:
-        //   inet:getaddr({1,2,3,4}, inet)            => {ok,{1,2,3,4}}
-        //   inet:getaddr({0,..,1}, inet)             => {error,eafnosupport}
-        //   inet:getaddr({1,2,3,4}, inet6)           => {error,eafnosupport}
-        //   inet:getaddr({1,2,3,4}, any)             => {error,eafnosupport}
-        //   inet:getaddr({256,0,0,1}, inet)          => {error,einval}
-        //   inet:getaddr(42, inet)                   => {error,einval}
-        assert_eq!(
-            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(
-                v4(1, 2, 3, 4),
-                fam("inet")
-            )))),
-            vec![1, 2, 3, 4]
-        );
-        let v6 = Term::tuple(
-            (0..8)
-                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
-                .collect(),
-        );
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(v6.clone(), fam("inet"))),
-            "eafnosupport"
-        ));
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(v4(1, 2, 3, 4), fam("inet6"))),
-            "eafnosupport"
-        ));
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(v4(1, 2, 3, 4), fam("any"))),
-            "eafnosupport"
-        ));
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(v4(256, 0, 0, 1), fam("inet"))),
-            "einval"
-        ));
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(Term::from(42i64), fam("inet"))),
-            "einval"
-        ));
-    }
-
-    #[test]
-    fn getaddr_v6_tuple_in_v6_family() {
-        // OTP: inet:getaddr({0,..,1}, inet6) => {ok,{0,0,0,0,0,0,0,1}}.
-        let v6 = Term::tuple(
-            (0..8)
-                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
-                .collect(),
-        );
-        assert_eq!(
-            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(v6, fam("inet6"))))),
-            vec![0, 0, 0, 0, 0, 0, 0, 1]
-        );
-    }
-
-    #[test]
-    fn getaddr_ip_literal_string_resolves() {
-        // OTP: inet:getaddr("127.0.0.1", inet) => {ok,{127,0,0,1}}.
-        // An IP literal resolves without a network round-trip, so this runs on
-        // the off-slot sync path.
-        assert_eq!(
-            tuple_ints(&ok_inner(&term_of(bif_getaddr_2_inner(
-                charlist("127.0.0.1"),
-                fam("inet")
-            )))),
-            vec![127, 0, 0, 1]
-        );
-        // Wrong family for an IPv4 literal -> nxdomain (filtered to empty).
-        // OTP: inet:getaddr("127.0.0.1", inet6) => {error,nxdomain}.
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(charlist("127.0.0.1"), fam("inet6"))),
-            "nxdomain"
-        ));
-    }
-
-    #[test]
-    fn getaddr_bad_string_or_family_is_einval() {
-        // OTP: inet:getaddr("127.0.0.1", any) => {error,einval} (family rejected
-        // before resolution). A string with a space fails visible_string.
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(charlist("127.0.0.1"), fam("any"))),
-            "einval"
-        ));
-        assert!(is_error(
-            &term_of(bif_getaddr_2_inner(charlist("a b"), fam("inet"))),
-            "einval"
-        ));
-    }
-
-    #[test]
-    fn getaddrs_ip_literal_returns_list() {
-        // OTP: inet:getaddrs("127.0.0.1", inet) => {ok,[{127,0,0,1}]}.
-        let inner = ok_inner(&term_of(bif_getaddrs_2_inner(
-            charlist("127.0.0.1"),
-            fam("inet"),
-        )));
-        let ReprView::Cons(head, tail) = inner.view() else {
-            panic!("expected a list");
-        };
-        assert_eq!(tuple_ints(head), vec![127, 0, 0, 1]);
-        assert!(matches!(tail.view(), ReprView::Nil));
-        // Tuple form is also a singleton list.
-        // OTP: inet:getaddrs({1,2,3,4}, inet) => {ok,[{1,2,3,4}]}.
-        let inner2 = ok_inner(&term_of(bif_getaddrs_2_inner(v4(1, 2, 3, 4), fam("inet"))));
-        let ReprView::Cons(h2, t2) = inner2.view() else {
-            panic!("expected a list");
-        };
-        assert_eq!(tuple_ints(h2), vec![1, 2, 3, 4]);
-        assert!(matches!(t2.view(), ReprView::Nil));
     }
 
     #[test]
