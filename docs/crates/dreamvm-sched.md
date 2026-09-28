@@ -33,6 +33,9 @@ The selected yielding map snapshot keeps each prepared resident key or value
 root in the complete running inventory while the heap appends its result cons.
 On B5 growth the same inventory rewrites every holder and refreshes the
 snapshot's semantic roots before the opaque result enters the continuation.
+For representation-order key output, a prevalidated scalar tail root retires
+in the same postcommit publication as the cons and cursor checkpoint. Other
+resident keys remain rooted through the snapshot.
 Association snapshots retain the tuple-building transaction.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of

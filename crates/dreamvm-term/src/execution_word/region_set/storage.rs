@@ -8450,6 +8450,89 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         Ok(())
     }
 
+    /// Prove that a published representation-key snapshot can release its
+    /// current scalar child after the result cons commits.
+    ///
+    /// A scalar child has no resident identity or backing to keep alive. The
+    /// tail condition ensures retiring it changes no other snapshot role.
+    #[must_use]
+    pub fn can_retire_snapshot_scalar_key(
+        &self,
+        parent_role: usize,
+        position: usize,
+        direction: RegionSetPersistentMapSnapshotDirection,
+        entry: PreparedResidentMapSnapshotEntry,
+        semantic_root_count: usize,
+    ) -> bool {
+        if semantic_root_count == 0
+            || self.pending_resident_role.is_some()
+            || self.pending_resident_root.is_some()
+            || self.resident_roles.contains(&semantic_root_count)
+        {
+            return false;
+        }
+        let Some(schedule) = self
+            .hybrid_schedule_indices
+            .get(&parent_role)
+            .and_then(|index| self.hybrid_schedules.get(*index))
+            .filter(|schedule| {
+                schedule.parent_role == parent_role
+                    && schedule.requester == PreparedMapUpdateSemanticTaskTarget::Snapshot
+                    && schedule.mode == PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                    && schedule.state == PreparedMapUpdateHybridScheduleState::ReadyUnordered
+            })
+        else {
+            return false;
+        };
+        let pair = match direction {
+            RegionSetPersistentMapSnapshotDirection::Forward => position,
+            RegionSetPersistentMapSnapshotDirection::Reverse => {
+                let Some(pair) = position
+                    .checked_add(1)
+                    .and_then(|visited| schedule.entries.len().checked_sub(visited))
+                else {
+                    return false;
+                };
+                pair
+            }
+        };
+        schedule.entries.get(pair).is_some_and(|selected| {
+            matches!(selected.checkpoint, PreparedMapUpdateHybridEntryCheckpoint::Overlay(_))
+                && entry.checkpoint == Some(selected.checkpoint)
+                && entry.key_role == Some(semantic_root_count)
+                && selected.key_role == entry.key_role
+                && selected.value_role == entry.value_role
+        })
+    }
+
+    /// Complete the prevalidated scalar-key retirement after result publication.
+    /// The caller's move-only snapshot step carries the precommit proof.
+    pub fn retire_published_snapshot_scalar_key(
+        &mut self,
+        parent_role: usize,
+        position: usize,
+        direction: RegionSetPersistentMapSnapshotDirection,
+        entry: PreparedResidentMapSnapshotEntry,
+        semantic_root_count: usize,
+    ) {
+        assert!(self.can_retire_snapshot_scalar_key(
+            parent_role,
+            position,
+            direction,
+            entry,
+            semantic_root_count,
+        ));
+        let schedule_index = self.hybrid_schedule_indices[&parent_role];
+        let schedule = &mut self.hybrid_schedules[schedule_index];
+        let pair = match direction {
+            RegionSetPersistentMapSnapshotDirection::Forward => position,
+            RegionSetPersistentMapSnapshotDirection::Reverse => {
+                schedule.entries.len() - position - 1
+            }
+        };
+        schedule.entries[pair].key_role = None;
+    }
+
     /// Retire the pending receipt for one fulfilled Flat point candidate.
     ///
     /// The upper holder retains the filled category role separately until its

@@ -892,6 +892,10 @@ sorted prefix. Each comparison uses the exact rooted `TotalOrder` relation;
 after the position is known, the owner rotates only source-free schedule
 entries. Duplicate keys still reject the source, and collection retains the
 search bounds and pending semantic task.
+For representation-order key snapshots, the semantic workspace proves when
+the just-emitted overlay key is a scalar at the sole tail role. After its cons
+commits, the workspace forgets that entry's role so the holder can release the
+now-redundant root. Object keys and association snapshots retain their roots.
 For an immediate-only changed Hybrid point, the owner stages the result and
 origin records in reserved coallocated tail space, then publishes their slots
 and complete root after fallible checks. Targeted source projection avoids a

@@ -11539,6 +11539,7 @@ pub struct PreparedYieldingMapSnapshotStep {
     has_more: bool,
     direction: dreamvm_error::YieldingMapSnapshotDirection,
     role: dreamvm_error::YieldingMapSnapshotRole,
+    retire_scalar_key: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -11760,11 +11761,17 @@ impl PreparedYieldingMapSnapshotStep {
 #[must_use = "an advanced map snapshot must publish its result and checkpoint"]
 pub struct YieldingMapSnapshotResultPartition<'slot> {
     result: &'slot mut ProcessWord,
+    semantic_roots: &'slot mut Vec<ProcessWord>,
+    semantics: &'slot mut PreparedMapUpdateCandidateSemanticWorkspace,
     checkpoint: &'slot mut dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     next_checkpoint: dreamvm_term::RegionSetPersistentMapSnapshotCheckpoint,
     position: &'slot mut usize,
     ready_entry: &'slot mut Option<dreamvm_term::PreparedResidentMapSnapshotEntry>,
     ready_has_more: &'slot mut Option<bool>,
+    entry: dreamvm_term::PreparedResidentMapSnapshotEntry,
+    old_position: usize,
+    direction: dreamvm_term::RegionSetPersistentMapSnapshotDirection,
+    retire_scalar_key: bool,
     next_position: usize,
     published: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
@@ -11773,6 +11780,18 @@ pub struct YieldingMapSnapshotResultPartition<'slot> {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingMapSnapshotResultPartition<'_> {
     fn publish_progress(&mut self) {
+        if self.retire_scalar_key {
+            self.semantics.retire_published_snapshot_scalar_key(
+                0,
+                self.old_position,
+                self.direction,
+                self.entry,
+                self.semantic_roots.len(),
+            );
+            self.semantic_roots
+                .pop()
+                .expect("a prevalidated scalar snapshot root remains at the tail");
+        }
         *self.checkpoint = self.next_checkpoint;
         *self.position = self.next_position;
         *self.ready_entry = None;
@@ -44261,6 +44280,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let has_more = slot
             .ready_has_more
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let term_direction = match slot.direction {
+            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
+            }
+            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
+            }
+        };
+        let retire_scalar_key = slot.order
+            == dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
+            && slot.role == dreamvm_error::YieldingMapSnapshotRole::Key
+            && slot.semantics.can_retire_snapshot_scalar_key(
+                0,
+                slot.position,
+                term_direction,
+                entry,
+                slot.semantic_roots.len(),
+            );
         Ok(PreparedYieldingMapSnapshotStep {
             snapshot,
             map,
@@ -44271,6 +44308,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             has_more,
             direction: slot.direction,
             role: slot.role,
+            retire_scalar_key,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -44312,13 +44350,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .value
             .as_mut()
             .expect("a prepared map accumulator remains occupied");
+        let direction = match prepared.direction {
+            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
+            }
+            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
+            }
+        };
         YieldingMapSnapshotResultPartition {
             result,
+            semantic_roots: &mut snapshot_slot.semantic_roots,
+            semantics: &mut snapshot_slot.semantics,
             checkpoint: &mut snapshot_slot.checkpoint,
             next_checkpoint,
             position: &mut snapshot_slot.position,
             ready_entry: &mut snapshot_slot.ready_entry,
             ready_has_more: &mut snapshot_slot.ready_has_more,
+            entry: prepared.entry,
+            old_position: prepared.position,
+            direction,
+            retire_scalar_key: prepared.retire_scalar_key,
             next_position,
             published: false,
             _thread_bound: core::marker::PhantomData,

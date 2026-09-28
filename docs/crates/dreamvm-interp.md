@@ -974,6 +974,10 @@ The lexical map snapshot uses the exact executing module capability and
 requires the scheduler lease to belong to the same VM before it observes or
 mutates continuation workspace. Flat and HAMT maps therefore survive bounded
 steps and collection without retaining a raw child word or source pointer.
+An emitted representation-order scalar key keeps a prepared tail-role
+retirement proof through the heap commit. The postcommit snapshot partition
+forgets that semantic role and releases its holder root together with result
+and checkpoint publication. Object keys keep their inventoried roots.
 
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried
