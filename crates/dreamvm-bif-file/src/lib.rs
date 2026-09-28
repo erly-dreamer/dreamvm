@@ -93,27 +93,35 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod advise_allocate;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod copy;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 mod encoding;
 mod errno;
 mod handles;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod io_progress;
 mod iolist;
 mod ops;
 mod path;
 mod pread_pwrite;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod read_line;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod read_pos;
 mod reply;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod sendfile;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod sync_datasync;
 mod trap;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use copy::copy_paths;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry};
@@ -122,6 +130,7 @@ pub use encoding::{
 };
 pub use ops::{list_dir_detached, virtual_read_file_info};
 pub use reply::{VirtualFileInfo, VirtualFileType};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use sendfile::{sendfile_handle, sendfile_path};
 
 /// Retain both selected lexical file-provider modules for inventory discovery.

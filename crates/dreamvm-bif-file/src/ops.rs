@@ -983,336 +983,344 @@ pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
     handles::close(&fd)
 }
 
-// ---------------------------------------------------------------------------
-// prim_file:read/2
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:read/2`.
-///
-/// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
-pub fn bif_prim_file_read_2_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 2 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_pos::read(&args[0], &args[1]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:position/2
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:position/2`.
-///
-/// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
-pub fn bif_prim_file_position_2_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 2 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_pos::position(&args[0], &args[1]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:truncate/1
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:truncate/1`.
-///
-/// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
-pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 1 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_pos::truncate(&args[0]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:ipread_s32bu_p32bu/3
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:ipread_s32bu_p32bu/3`.
-///
-/// `prim_file:ipread_s32bu_p32bu(Fd, Offset, MaxSize) ->
-///     {ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
-///
-/// Indexed positioned read used by `dets_utils:ipread/3` on every slot
-/// lookup / member / foldl / traverse operation. Reads an 8-byte index
-/// block at `Offset` then reads the data block it points to.
-///
-/// OTP reference: `prim_file:ipread_s32bu_p32bu/3`.
-pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 3 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::pread_pwrite::ipread_s32bu_p32bu3(&args[0], &args[1], &args[2]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:pread/3
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:pread/3`.
-///
-/// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 3 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
+mod inverse_shims {
+    use super::*;
+
+    // ---------------------------------------------------------------------------
+    // prim_file:read/2
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:read/2`.
+    ///
+    /// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
+    pub fn bif_prim_file_read_2_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 2 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_pos::read(&args[0], &args[1]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
     }
-    match crate::pread_pwrite::pread3(&args[0], &args[1], &args[2]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
+
+    // ---------------------------------------------------------------------------
+    // prim_file:position/2
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:position/2`.
+    ///
+    /// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
+    pub fn bif_prim_file_position_2_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 2 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_pos::position(&args[0], &args[1]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:truncate/1
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:truncate/1`.
+    ///
+    /// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
+    pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 1 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_pos::truncate(&args[0]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:ipread_s32bu_p32bu/3
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:ipread_s32bu_p32bu/3`.
+    ///
+    /// `prim_file:ipread_s32bu_p32bu(Fd, Offset, MaxSize) ->
+    ///     {ok, {Size, Pointer, Data}} | eof | {error, Reason}`.
+    ///
+    /// Indexed positioned read used by `dets_utils:ipread/3` on every slot
+    /// lookup / member / foldl / traverse operation. Reads an 8-byte index
+    /// block at `Offset` then reads the data block it points to.
+    ///
+    /// OTP reference: `prim_file:ipread_s32bu_p32bu/3`.
+    pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 3 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::pread_pwrite::ipread_s32bu_p32bu3(&args[0], &args[1], &args[2]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:pread/3
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:pread/3`.
+    ///
+    /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 3 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::pread_pwrite::pread3(&args[0], &args[1], &args[2]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:pread/2
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:pread/2`.
+    ///
+    /// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 2 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::pread_pwrite::pread2(&args[0], &args[1]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:pwrite/3
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:pwrite/3`.
+    ///
+    /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 3 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::pread_pwrite::pwrite3(&args[0], &args[1], &args[2]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:pwrite/2
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:pwrite/2`.
+    ///
+    /// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 2 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::pread_pwrite::pwrite2(&args[0], &args[1]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:sync/1
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:sync/1`.
+    ///
+    /// `prim_file:sync(Fd) -> ok | {error, Reason}`.
+    pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 1 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::sync_datasync::sync(&args[0]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:datasync/1
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:datasync/1`.
+    ///
+    /// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
+    pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 1 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::sync_datasync::datasync(&args[0]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:advise/4
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:advise/4`.
+    ///
+    /// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
+    pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 4 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::advise_allocate::advise(&args[0], &args[1], &args[2], &args[3]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:allocate/3
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:allocate/3`.
+    ///
+    /// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
+    pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 3 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::advise_allocate::allocate(&args[0], &args[1], &args[2]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:read_line/1
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:read_line/1`.
+    ///
+    /// `prim_file:read_line(Fd) -> eof | {ok, Binary} | {error, Reason}`.
+    /// Reads bytes from the open handle up to and including the next `\n` (or EOF).
+    /// CRLF (`\r\n`) is normalised to `\n`.
+    pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 1 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_line::read_line(&args[0]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:read_handle_info/1
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:read_handle_info/1`.
+    ///
+    /// `prim_file:read_handle_info(Fd) -> {ok, #file_info{}} | {error, Posix}`.
+    /// fstat on the open handle, returning a `#file_info{}` with local times.
+    pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 1 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_line::read_handle_info_1(&args[0]).map(NativeOutcome::Return) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:read_handle_info/2
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:read_handle_info/2`.
+    ///
+    /// `prim_file:read_handle_info(Fd, Opts) -> {ok, #file_info{}} | {error, Posix}`.
+    /// fstat on the open handle with `{time, posix | local | universal}` option.
+    pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 2 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::read_line::read_handle_info_2(&args[0], &args[1]).map(NativeOutcome::Return) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:copy/3
+    // ---------------------------------------------------------------------------
+
+    /// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
+    ///
+    /// Copies at most `Length` bytes from the open file `Source` to the open file
+    /// `Dest`. `Length` is a non-negative integer or the atom `infinity` (copy to
+    /// EOF). Returns `{ok, BytesCopied}` or `{error, Reason}`.
+    ///
+    /// Both `Source` and `Dest` must be `#file_descriptor{module=prim_file}`
+    /// handles returned by `prim_file:open/2`. The current seek position of each
+    /// handle is used and advanced as data flows, matching the behaviour of OTP's
+    /// `file:copy_opened_int/4` which calls `file:read/2` + `file:write/2` on the
+    /// live handles.
+    ///
+    /// On Linux: tries `copy_file_range(2)` first (zero-copy kernel path); falls
+    /// back to a read/write loop on `ENOSYS` / `EXDEV`. On non-Linux: read/write
+    /// loop with chunks up to 128 KB, bounded by a smaller finite copy length.
+    ///
+    /// OTP references: `prim_file:copy/3` and `file:copy_opened_int/4`.
+    pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 3 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::copy::copy(&args[0], &args[1], &args[2]) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // prim_file:sendfile/8
+    // ---------------------------------------------------------------------------
+
+    /// Shim for `prim_file:sendfile/8` (hand-written to avoid the clippy
+    /// `too_many_arguments` lint that the `#[bif]` macro cannot suppress on an
+    /// 8-arity function body).
+    ///
+    /// Zero-copy file-to-socket transfer. On Linux uses `sendfile(2)` via
+    /// `rustix::fs::sendfile`; falls back to a chunked `pread` + `write` loop on
+    /// other platforms. Returns `{ok, BytesSent}` or `{error, Reason}`.
+    ///
+    /// The supported OTP clause of `prim_file:sendfile/8` requires `[], []` for
+    /// `Headers` and `Trailers`; any other value returns `{error, enotsup}`.
+    /// `Bytes = 0` means "send from Offset to EOF" (OTP's `sendfile_1/4` maps 0
+    /// to a whole-file sentinel).
+    ///
+    /// OTP references: `prim_file:sendfile/8` and `prim_inet:sendfile/4`.
+    ///
+    /// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<NativeOutcome, Exception>`).
+    /// `dispatch.rs` registers this directly in `BIF_REGISTRY`.
+    pub fn bif_prim_file_sendfile_8_shim(args: &[Term]) -> NativeOutcome {
+        if args.len() != 8 {
+            return NativeOutcome::Except(Exception::badarg_no_interner());
+        }
+        match crate::sendfile::sendfile(
+            &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
+        ) {
+            Ok(o) => o,
+            Err(e) => NativeOutcome::Except(e),
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// prim_file:pread/2
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:pread/2`.
-///
-/// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 2 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::pread_pwrite::pread2(&args[0], &args[1]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:pwrite/3
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:pwrite/3`.
-///
-/// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 3 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::pread_pwrite::pwrite3(&args[0], &args[1], &args[2]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:pwrite/2
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:pwrite/2`.
-///
-/// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 2 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::pread_pwrite::pwrite2(&args[0], &args[1]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:sync/1
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:sync/1`.
-///
-/// `prim_file:sync(Fd) -> ok | {error, Reason}`.
-pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 1 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::sync_datasync::sync(&args[0]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:datasync/1
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:datasync/1`.
-///
-/// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
-pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 1 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::sync_datasync::datasync(&args[0]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:advise/4
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:advise/4`.
-///
-/// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
-pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 4 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::advise_allocate::advise(&args[0], &args[1], &args[2], &args[3]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:allocate/3
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:allocate/3`.
-///
-/// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
-pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 3 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::advise_allocate::allocate(&args[0], &args[1], &args[2]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_line/1
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:read_line/1`.
-///
-/// `prim_file:read_line(Fd) -> eof | {ok, Binary} | {error, Reason}`.
-/// Reads bytes from the open handle up to and including the next `\n` (or EOF).
-/// CRLF (`\r\n`) is normalised to `\n`.
-pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 1 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_line::read_line(&args[0]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_handle_info/1
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:read_handle_info/1`.
-///
-/// `prim_file:read_handle_info(Fd) -> {ok, #file_info{}} | {error, Posix}`.
-/// fstat on the open handle, returning a `#file_info{}` with local times.
-pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 1 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_line::read_handle_info_1(&args[0]).map(NativeOutcome::Return) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_handle_info/2
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:read_handle_info/2`.
-///
-/// `prim_file:read_handle_info(Fd, Opts) -> {ok, #file_info{}} | {error, Posix}`.
-/// fstat on the open handle with `{time, posix | local | universal}` option.
-pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 2 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::read_line::read_handle_info_2(&args[0], &args[1]).map(NativeOutcome::Return) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:copy/3
-// ---------------------------------------------------------------------------
-
-/// `prim_file:copy(Source, Dest, Length) -> {ok, BytesCopied} | {error, Reason}`.
-///
-/// Copies at most `Length` bytes from the open file `Source` to the open file
-/// `Dest`. `Length` is a non-negative integer or the atom `infinity` (copy to
-/// EOF). Returns `{ok, BytesCopied}` or `{error, Reason}`.
-///
-/// Both `Source` and `Dest` must be `#file_descriptor{module=prim_file}`
-/// handles returned by `prim_file:open/2`. The current seek position of each
-/// handle is used and advanced as data flows, matching the behaviour of OTP's
-/// `file:copy_opened_int/4` which calls `file:read/2` + `file:write/2` on the
-/// live handles.
-///
-/// On Linux: tries `copy_file_range(2)` first (zero-copy kernel path); falls
-/// back to a read/write loop on `ENOSYS` / `EXDEV`. On non-Linux: read/write
-/// loop with chunks up to 128 KB, bounded by a smaller finite copy length.
-///
-/// OTP references: `prim_file:copy/3` and `file:copy_opened_int/4`.
-pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 3 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::copy::copy(&args[0], &args[1], &args[2]) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:sendfile/8
-// ---------------------------------------------------------------------------
-
-/// Shim for `prim_file:sendfile/8` (hand-written to avoid the clippy
-/// `too_many_arguments` lint that the `#[bif]` macro cannot suppress on an
-/// 8-arity function body).
-///
-/// Zero-copy file-to-socket transfer. On Linux uses `sendfile(2)` via
-/// `rustix::fs::sendfile`; falls back to a chunked `pread` + `write` loop on
-/// other platforms. Returns `{ok, BytesSent}` or `{error, Reason}`.
-///
-/// The supported OTP clause of `prim_file:sendfile/8` requires `[], []` for
-/// `Headers` and `Trailers`; any other value returns `{error, enotsup}`.
-/// `Bytes = 0` means "send from Offset to EOF" (OTP's `sendfile_1/4` maps 0
-/// to a whole-file sentinel).
-///
-/// OTP references: `prim_file:sendfile/8` and `prim_inet:sendfile/4`.
-///
-/// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<NativeOutcome, Exception>`).
-/// `dispatch.rs` registers this directly in `BIF_REGISTRY`.
-pub fn bif_prim_file_sendfile_8_shim(args: &[Term]) -> NativeOutcome {
-    if args.len() != 8 {
-        return NativeOutcome::Except(Exception::badarg_no_interner());
-    }
-    match crate::sendfile::sendfile(
-        &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
-    ) {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
+pub use inverse_shims::*;
