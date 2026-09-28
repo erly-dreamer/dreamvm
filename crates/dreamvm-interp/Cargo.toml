@@ -9,7 +9,6 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 [features]
 unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
-    "dreamvm-mailbox/unsafe-arena",
 ]
 # Temporary interpreter-only non-owning term-kernel vertical. The interpreter
 # sees the selected family boundary and safe ProcessHeap through one additive

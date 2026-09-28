@@ -1466,18 +1466,14 @@ dependencies = [
 name = "dreamvm-bif-lists"
 version = "0.8.0-dev"
 dependencies = [
- "criterion",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
- "dreamvm-test-harness",
  "erly-symbols",
  "inventory",
  "num-bigint",
  "num-traits",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -1505,19 +1501,14 @@ dependencies = [
 name = "dreamvm-bif-maps"
 version = "0.8.0-dev"
 dependencies = [
- "criterion",
- "dreamvm-bif-lists",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-term",
  "dreamvm-test-harness",
- "erly-symbols",
+ "erly-etf",
  "inventory",
- "num-bigint",
- "num-traits",
- "serde",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -2143,14 +2134,11 @@ name = "dreamvm-messaging"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-bif-traits",
- "dreamvm-error",
- "dreamvm-etf",
  "dreamvm-gc",
  "dreamvm-nif",
  "dreamvm-nif-derive",
  "dreamvm-term",
  "erly-symbols",
- "trybuild",
 ]
 
 [[package]]
@@ -2209,7 +2197,6 @@ dependencies = [
 name = "dreamvm-nif"
 version = "0.8.0-dev"
 dependencies = [
- "criterion",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
@@ -2220,7 +2207,6 @@ dependencies = [
  "inventory",
  "num-bigint",
  "num-traits",
- "stats_alloc",
  "trybuild",
 ]
 
@@ -2311,19 +2297,10 @@ dependencies = [
 name = "dreamvm-persistent-term"
 version = "0.8.0-dev"
 dependencies = [
- "criterion",
- "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
- "dreamvm-test-harness",
- "erly-symbols",
  "inventory",
- "rustc-hash",
- "serde",
- "smallvec",
- "stats_alloc",
- "toml 0.8.23",
 ]
 
 [[package]]
