@@ -1474,10 +1474,23 @@ impl DescriptorRecordKind {
     }
 
     fn from_code(code: u8) -> Result<Self, DescriptorControlRejection> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.code() == code)
-            .ok_or(DescriptorControlRejection::UnknownRecordKind(code))
+        match code {
+            0x81 => Ok(Self::ResidentBigInt),
+            0x82 => Ok(Self::ResidentFloat),
+            0x83 => Ok(Self::ResidentRef),
+            0x84 => Ok(Self::ResidentMagicRef),
+            0x85 => Ok(Self::ResidentFun),
+            0x86 => Ok(Self::ResidentPort),
+            0x87 => Ok(Self::ResidentResource),
+            0x88 => Ok(Self::ResidentPid),
+            0x8a => Ok(Self::ResidentFlatMap),
+            0x8b => Ok(Self::HamtMap),
+            0x8c => Ok(Self::ResidentBinaryLease),
+            0x8d => Ok(Self::ResidentMapOrigin),
+            0x8e => Ok(Self::ResidentMatchContext),
+            0x8f => Ok(Self::ResidentNativeRecord),
+            _ => Err(DescriptorControlRejection::UnknownRecordKind(code)),
+        }
     }
 
     const fn layout(self) -> Layout {
