@@ -15828,7 +15828,7 @@ impl B5RetirementPlan {
             validate_record_extent(observed_offset, kind.layout(), allocation.size())?;
             record_layout = next;
         }
-        if record_layout.pad_to_align() != allocation {
+        if record_layout.pad_to_align().size() > allocation.size() {
             return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
         }
         Ok(Self {
@@ -23126,7 +23126,10 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
-        for word in [current_map, key, value] {
+        // The route-specific Flat or HAMT descriptor check below validates the
+        // map root. Avoid rebuilding the complete cold directory here for an
+        // already published owner; immediate key/value roots are checked now.
+        for word in [key, value] {
             self.shallow_validate_root_word(&identity, word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
         }
@@ -23613,7 +23616,7 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(|_| RegionSetMapUpdatePointRejection::TermDomain)?;
-        for word in [current_map, key, value] {
+        for word in [key, value] {
             self.shallow_validate_root_word(&identity, word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
         }
@@ -23639,32 +23642,9 @@ impl RegionSetOwner {
                 faults,
             );
         }
-        let DecodedExecutionWord::External(reference) = current_map
-            .decode()
-            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?
-        else {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        };
-        if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        }
-        let one_based = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
-        let descriptor_reference = self
-            .descriptor_reference(one_based)
-            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
-        if descriptor_reference.kind != DescriptorRecordKind::HamtMap {
-            return Err(RegionSetMapUpdatePointRejection::SourceChanged);
-        }
         let descriptor = self
-            .project_hamt_descriptor(descriptor_reference)
-            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
-        descriptor
-            .validate_vm(
-                self.publication_marker()
-                    .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?,
-            )
-            .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
+            .map_update_hamt_descriptor(current_map)
+            .ok_or(RegionSetMapUpdatePointRejection::SourceChanged)?;
 
         let base_route = descriptor
             .store
@@ -23704,8 +23684,8 @@ impl RegionSetOwner {
                 })?
                 .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?
                 .value();
-            let source =
-                LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_map_update_point_relocation_rejection)?;
             let qualified = source
                 .qualify_resident_map_origin(
                     descriptor,
@@ -23723,7 +23703,8 @@ impl RegionSetOwner {
             }
         }
 
-        let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_map_update_point_relocation_rejection)?;
         let new_result_index = source.descriptor.cold_len;
         let removing = matches!(
             receipt.route,
@@ -23938,11 +23919,9 @@ impl RegionSetOwner {
             && new_cold_len <= source.descriptor.cold_capacity
         {
             let last_record = source
-                .records
-                .as_deref()
-                .and_then(|records| records.last())
-                .copied()
-                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                .record_pointer(source.descriptor.cold_len - 1)
+                .map_err(map_map_update_point_relocation_rejection)?
+                .1;
             let record_end = last_record
                 .offset
                 .checked_add(last_record.kind.layout().size())
@@ -24041,6 +24020,7 @@ impl RegionSetOwner {
                 });
             }
         }
+        let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
         let cold_capacity = source.descriptor.cold_capacity.max(
             new_cold_len
                 .checked_next_power_of_two()
@@ -28029,12 +28009,19 @@ impl RegionSetOwner {
         if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
             return None;
         }
-        let one_based = NonZeroU32::new(reference.owner_slot())?;
-        let descriptor = self.descriptor_reference(one_based).ok()?;
-        if descriptor.kind != DescriptorRecordKind::HamtMap {
+        let index = usize::try_from(reference.owner_slot().checked_sub(1)?).ok()?;
+        let published = LiveB5Source::open_region_set_detach(self).ok()?;
+        let (_, plan, record) = published.record_pointer(index).ok()?;
+        if plan.kind != DescriptorRecordKind::HamtMap {
             return None;
         }
-        self.project_hamt_descriptor(descriptor).ok()
+        // SAFETY: this private published owner retains the exact initialized
+        // slot and the targeted record projection checks kind, offset, and
+        // allocation extent before the typed borrow. The returned reference
+        // cannot outlive the shared borrow of the owner.
+        let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
+        descriptor.validate_vm(published.marker()).ok()?;
+        Some(descriptor)
     }
 
     fn map_update_flat_descriptor(
