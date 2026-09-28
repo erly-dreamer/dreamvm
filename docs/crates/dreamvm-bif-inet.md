@@ -626,7 +626,9 @@ caller, because its `catch` guards only the flag encoding. On Linux,
 an address binary beginning with NUL selects the abstract namespace; an
 unbound endpoint is reported as `<<>>`, matching OTP. `socket:info/0` reports
 OTP's host-information shape and a consistent
-per-VM snapshot of live sockets by domain, type, and protocol. It names Tokio
+per-VM snapshot of live sockets by domain, type, and protocol. Its selected
+`prim_socket:info/0` result is built under the destination owner from host
+counters and configuration scalars, with no retained raw term. It names Tokio
 as the I/O backend and reports the host's I/O-vector limit; implementation
 toggles for debugging, extended-error payloads, and separate esock I/O workers
 stay false because DREAM does not load the esock NIF. The `use_registry` toggle

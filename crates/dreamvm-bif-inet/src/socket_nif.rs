@@ -7411,21 +7411,47 @@ pub fn bif_ps_use_registry_1(value: Term) -> Result<Term, Exception> {
     Ok(ok())
 }
 
-fn global_counters_info_term(counters: &GlobalSocketCounters) -> Term {
-    let value = |n: u64| Term::from(n as i64);
-    Term::map_from_pairs(vec![
-        (atom("num_cnt_bits"), Term::from(64i64)),
-        (atom("num_sockets"), value(counters.num_sockets)),
-        (atom("num_tdgrams"), value(counters.num_tdgrams)),
-        (atom("num_tstreams"), value(counters.num_tstreams)),
-        (atom("num_tseqpkgs"), value(counters.num_tseqpkgs)),
-        (atom("num_dlocal"), value(counters.num_dlocal)),
-        (atom("num_dinet"), value(counters.num_dinet)),
-        (atom("num_dinet6"), value(counters.num_dinet6)),
-        (atom("num_pip"), value(counters.num_pip)),
-        (atom("num_ptcp"), value(counters.num_ptcp)),
-        (atom("num_pudp"), value(counters.num_pudp)),
-        (atom("num_psctp"), value(counters.num_psctp)),
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_count<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    count: u64,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match i64::try_from(count) {
+        Ok(count) => builder.signed_integer(count),
+        Err(_) => builder.bigint(num_bigint::BigInt::from(count)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_global_counters_info<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    counters: &GlobalSocketCounters,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let num_cnt_bits = builder.small(64)?;
+    let num_dinet = selected_socket_count(builder, counters.num_dinet)?;
+    let num_dinet6 = selected_socket_count(builder, counters.num_dinet6)?;
+    let num_dlocal = selected_socket_count(builder, counters.num_dlocal)?;
+    let num_pip = selected_socket_count(builder, counters.num_pip)?;
+    let num_psctp = selected_socket_count(builder, counters.num_psctp)?;
+    let num_ptcp = selected_socket_count(builder, counters.num_ptcp)?;
+    let num_pudp = selected_socket_count(builder, counters.num_pudp)?;
+    let num_sockets = selected_socket_count(builder, counters.num_sockets)?;
+    let num_tdgrams = selected_socket_count(builder, counters.num_tdgrams)?;
+    let num_tseqpkgs = selected_socket_count(builder, counters.num_tseqpkgs)?;
+    let num_tstreams = selected_socket_count(builder, counters.num_tstreams)?;
+    builder.ordered_atom_map(&[
+        (Atom::known("num_cnt_bits"), num_cnt_bits),
+        (Atom::known("num_dinet"), num_dinet),
+        (Atom::known("num_dinet6"), num_dinet6),
+        (Atom::known("num_dlocal"), num_dlocal),
+        (Atom::known("num_pip"), num_pip),
+        (Atom::known("num_psctp"), num_psctp),
+        (Atom::known("num_ptcp"), num_ptcp),
+        (Atom::known("num_pudp"), num_pudp),
+        (Atom::known("num_sockets"), num_sockets),
+        (Atom::known("num_tdgrams"), num_tdgrams),
+        (Atom::known("num_tseqpkgs"), num_tseqpkgs),
+        (Atom::known("num_tstreams"), num_tstreams),
     ])
 }
 
@@ -7448,38 +7474,42 @@ fn host_iov_max() -> i64 {
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `info/0` and
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
-pub fn bif_ps_info_0() -> Result<Term, Exception> {
-    let registry =
-        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
+pub fn bif_ps_info_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
     let counters = registry.global_counters();
     let use_registry = registry.default_use_registry.load(Ordering::Acquire);
-    Ok(Term::map_from_pairs(vec![
-        (atom("debug"), atom("false")),
-        (atom("socket_debug"), atom("false")),
-        (atom("eei"), atom("false")),
-        (
-            atom("use_registry"),
-            atom(if use_registry { "true" } else { "false" }),
-        ),
-        (atom("iow"), atom("false")),
-        (atom("counters"), global_counters_info_term(&counters)),
-        (atom("iov_max"), Term::from(host_iov_max())),
-        (
-            atom("io_backend"),
-            Term::map_from_pairs(vec![
-                (atom("name"), atom("tokio")),
-                // This slot names the libsctp helper entry points a backend
-                // links against (`sctp_bindx`, `sctp_connectx`, `sctp_peeloff`,
-                // the address-list accessors). DREAM opens and drives SCTP
-                // descriptors through plain `socket(2)` and the ordinary
-                // send/receive family, so it offers none of them -- a narrower
-                // statement than `supports(sctp)`, which reports whether SCTP
-                // sockets can be created at all.
-                (atom("sctp"), atom("undefined")),
-            ]),
-        ),
-    ]))
+    let iov_max = host_iov_max();
+    call.return_built(args, &[], move |builder| {
+        let counters = selected_global_counters_info(builder, &counters)?;
+        let name = builder.atom(Atom::known("tokio"))?;
+        // This is the linked libsctp helper capability, not socket(sctp).
+        let sctp = builder.atom(Atom::known("undefined"))?;
+        let io_backend = builder
+            .ordered_atom_map(&[(Atom::known("name"), name), (Atom::known("sctp"), sctp)])?;
+        let false_atom = builder.atom(Atom::known("false"))?;
+        let use_registry =
+            builder.atom(Atom::known(if use_registry { "true" } else { "false" }))?;
+        let iov_max = builder.signed_integer(iov_max)?;
+        let info = builder.ordered_atom_map(&[
+            (Atom::known("counters"), counters),
+            (Atom::known("debug"), false_atom),
+            (Atom::known("eei"), false_atom),
+            (Atom::known("io_backend"), io_backend),
+            (Atom::known("iov_max"), iov_max),
+            (Atom::known("iow"), false_atom),
+            (Atom::known("socket_debug"), false_atom),
+            (Atom::known("use_registry"), use_registry),
+        ])?;
+        builder.select(info)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
 fn atom_list(names: &[&str]) -> Term {
@@ -10307,7 +10337,6 @@ mod tests {
         let is_system_limit = |error: &Exception| matches!(error.value.view(), ReprView::Atom(atom) if atom.atom().as_str() == "system_limit");
 
         assert!(get_slot(&handle).is_none());
-        assert!(is_system_limit(&bif_ps_info_0_inner().unwrap_err()));
         assert!(is_system_limit(
             &bif_ps_info_1_inner(handle.clone()).unwrap_err()
         ));

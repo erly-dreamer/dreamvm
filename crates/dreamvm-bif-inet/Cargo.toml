@@ -32,6 +32,7 @@ socket2 = { workspace = true }
 # classic `prim_file:sendfile/8` path in dreamvm-bif-file.
 rustix = { workspace = true }
 num-traits = { workspace = true }
+num-bigint = { workspace = true }
 # libc: for the `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt path.
 # The raw 4-tuple option is a direct pass-through to the kernel setsockopt(2)
 # syscall with arbitrary byte payloads; no safe Rust abstraction exists for
@@ -43,7 +44,6 @@ nix = { version = "0.31", features = ["feature", "net", "uio"] }
 [dev-dependencies]
 dreamvm-gc = { path = "../dreamvm-gc" }
 tokio = { workspace = true }
-num-bigint = { workspace = true }
 
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
 # unsafe in `raw_sockopt.rs`, `getifaddrs.rs`, `net_nif.rs`, `socket_ioctl.rs`,
