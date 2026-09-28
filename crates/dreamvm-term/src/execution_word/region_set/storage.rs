@@ -1267,7 +1267,7 @@ impl HamtDescriptor {
             self.origins.lineage.as_ref(),
         ) {
             (HamtSemanticAuthority::Detached { .. }, true, None)
-            | (HamtSemanticAuthority::Hybrid { .. }, false, Some(_)) => Ok(()),
+            | (HamtSemanticAuthority::Hybrid { .. }, _, Some(_)) => Ok(()),
             (HamtSemanticAuthority::Detached { .. }, _, _)
             | (HamtSemanticAuthority::Hybrid { .. }, _, _) => {
                 Err(HamtDescriptorRejection::SemanticAuthorityMismatch)
@@ -6216,7 +6216,7 @@ impl PreparedMapUpdateHybridVersion {
             HamtSemanticAuthority::Detached { .. } if descriptor.origins.is_empty() => {
                 PreparedMapUpdateHybridOverlayVersion::Detached
             }
-            HamtSemanticAuthority::Hybrid { .. } if !descriptor.origins.is_empty() => {
+            HamtSemanticAuthority::Hybrid { .. } if descriptor.origins.lineage.is_some() => {
                 PreparedMapUpdateHybridOverlayVersion::Hybrid {
                     origins: Arc::downgrade(&descriptor.origins),
                     lineage: Arc::downgrade(descriptor.origins.lineage.as_ref().ok_or(
@@ -23087,7 +23087,14 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
         }
-        if current_map_role == key_role || current_map_role == value_role {
+        let removing = matches!(
+            route,
+            PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
+                | PreparedMapUpdatePointRoute::BaseRemove { .. }
+                | PreparedMapUpdatePointRoute::RemoveMissing
+        );
+        if !removing && (current_map_role == key_role || current_map_role == value_role) {
             return Err(RegionSetMapUpdatePointRejection::RootOrdinal);
         }
         if matches!(route, PreparedMapUpdatePointRoute::RemoveMissing) {
@@ -23421,8 +23428,16 @@ impl RegionSetOwner {
             .get(receipt.value_role)
             .copied()
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        if receipt.current_map_role == receipt.key_role
-            || receipt.current_map_role == receipt.value_role
+        let removing = matches!(
+            receipt.route,
+            PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
+                | PreparedMapUpdatePointRoute::BaseRemove { .. }
+                | PreparedMapUpdatePointRoute::RemoveMissing
+        );
+        if !removing
+            && (receipt.current_map_role == receipt.key_role
+                || receipt.current_map_role == receipt.value_role)
         {
             return Err(RegionSetMapUpdatePointRejection::RootOrdinal);
         }
@@ -23657,7 +23672,12 @@ impl RegionSetOwner {
                 let prepared = base_route
                     .try_prepare_selected_remove(candidate)
                     .map_err(map_map_update_point_persistent_rejection)?;
-                (Arc::new(prepared.commit()), Arc::clone(&descriptor.origins))
+                let overlay = if descriptor.origins.lineage.is_some() {
+                    Arc::clone(&descriptor.origins)
+                } else {
+                    Arc::new(ResidentMapOriginOverlay::changed(OtpHamtMap::new()))
+                };
+                (Arc::new(prepared.commit()), overlay)
             }
             PreparedMapUpdatePointRoute::FlatReplace { .. }
             | PreparedMapUpdatePointRoute::FlatInsert { .. }
@@ -61320,6 +61340,28 @@ mod tests {
         else {
             panic!("missing key must return the same map root")
         };
+        let aliased = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                76,
+                1,
+                roots[1],
+                1,
+                roots[1],
+                0,
+                PreparedMapUpdatePointRoute::RemoveMissing,
+            )
+            .unwrap();
+        let aliased = owner
+            .install_prepared_map_update_point(&domain.lease, 76, roots, aliased)
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::NoOp {
+            rewritten_existing_roots: roots,
+            ..
+        } = aliased
+        else {
+            panic!("a map used as its own absent key must preserve the map")
+        };
 
         let value = ExecutionWord::small(11).unwrap();
         let replacement = owner
@@ -61362,6 +61404,9 @@ mod tests {
                 .len(),
             1
         );
+        // Retain a second root to the overlay version across deletion.
+        let mut roots = roots;
+        roots[0] = roots[1];
         let receipt = owner
             .prepare_map_remove_point_receipt(
                 &domain.lease,

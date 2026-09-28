@@ -2244,9 +2244,6 @@ impl ProcessTermScope<'_> {
                 promotion: None,
             })?;
         drop(admission);
-        if current_map_ordinal == key_ordinal {
-            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion: None });
-        }
         let mut root_words = Vec::new();
         root_words.try_reserve_exact(roots.len()).map_err(|_| {
             ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion: None }
