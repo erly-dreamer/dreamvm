@@ -676,7 +676,7 @@ fn file_time_term(t: FileTime) -> Term {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
@@ -763,70 +763,6 @@ mod tests {
             error.reply.into_term(),
             error_no_translation(b"bad_b_\xfe".to_vec())
         );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_link_target_decode_follows_filename_encoding_and_raw_policy() {
-        use crate::encoding::NativeNameEncoding;
-
-        let raw = vec![0xff];
-        let FileReply::Tuple(error) =
-            selected_read_link_reply(raw.clone(), false, NativeNameEncoding::Utf8)
-        else {
-            panic!("invalid UTF-8 must return an error tuple");
-        };
-        assert!(
-            matches!(error.as_slice(), [FileReply::Atom(tag), FileReply::Atom(reason)]
-            if tag.as_str() == "error" && reason.as_str() == "einval")
-        );
-
-        let FileReply::Tuple(ok_raw) =
-            selected_read_link_reply(raw.clone(), true, NativeNameEncoding::Utf8)
-        else {
-            panic!("read_link_all must return an ok tuple");
-        };
-        assert!(
-            matches!(ok_raw.as_slice(), [FileReply::Atom(tag), FileReply::Binary(bytes)]
-            if tag.as_str() == "ok" && bytes.as_slice() == raw.as_slice())
-        );
-
-        let FileReply::Tuple(ok_decoded) =
-            selected_read_link_reply(raw, false, NativeNameEncoding::Latin1)
-        else {
-            panic!("Latin-1 target must return an ok tuple");
-        };
-        assert!(
-            matches!(ok_decoded.as_slice(), [FileReply::Atom(tag), FileReply::List(chars)]
-            if tag.as_str() == "ok"
-                && matches!(chars.as_slice(), [FileReply::Integer(value)]
-                    if value == &num_bigint::BigInt::from(255)))
-        );
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_loader_full_name_uses_active_filename_encoding() {
-        use crate::encoding::NativeNameEncoding;
-
-        let bytes = [0xc3, 0xa9];
-        let FileReply::List(latin1) =
-            selected_decode_native_name(&bytes, NativeNameEncoding::Latin1).unwrap()
-        else {
-            panic!("Latin-1 filename must decode to a charlist");
-        };
-        assert!(matches!(latin1.as_slice(),
-            [FileReply::Integer(first), FileReply::Integer(second)]
-                if first == &num_bigint::BigInt::from(0xc3)
-                    && second == &num_bigint::BigInt::from(0xa9)));
-
-        let FileReply::List(utf8) =
-            selected_decode_native_name(&bytes, NativeNameEncoding::Utf8).unwrap()
-        else {
-            panic!("UTF-8 filename must decode to a charlist");
-        };
-        assert!(matches!(utf8.as_slice(), [FileReply::Integer(value)]
-            if value == &num_bigint::BigInt::from(0xe9)));
     }
 
     fn all_undefined_file_info() -> FileInfo {
@@ -943,5 +879,74 @@ mod tests {
             panic!("u64::MAX must be a positive bignum")
         };
         assert_eq!(value, &BigInt::from(u64::MAX));
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_link_target_decode_follows_filename_encoding_and_raw_policy() {
+        use crate::encoding::NativeNameEncoding;
+
+        let raw = vec![0xff];
+        let FileReply::Tuple(error) =
+            selected_read_link_reply(raw.clone(), false, NativeNameEncoding::Utf8)
+        else {
+            panic!("invalid UTF-8 must return an error tuple");
+        };
+        assert!(
+            matches!(error.as_slice(), [FileReply::Atom(tag), FileReply::Atom(reason)]
+            if tag.as_str() == "error" && reason.as_str() == "einval")
+        );
+
+        let FileReply::Tuple(ok_raw) =
+            selected_read_link_reply(raw.clone(), true, NativeNameEncoding::Utf8)
+        else {
+            panic!("read_link_all must return an ok tuple");
+        };
+        assert!(
+            matches!(ok_raw.as_slice(), [FileReply::Atom(tag), FileReply::Binary(bytes)]
+            if tag.as_str() == "ok" && bytes.as_slice() == raw.as_slice())
+        );
+
+        let FileReply::Tuple(ok_decoded) =
+            selected_read_link_reply(raw, false, NativeNameEncoding::Latin1)
+        else {
+            panic!("Latin-1 target must return an ok tuple");
+        };
+        assert!(
+            matches!(ok_decoded.as_slice(), [FileReply::Atom(tag), FileReply::List(chars)]
+            if tag.as_str() == "ok"
+                && matches!(chars.as_slice(), [FileReply::Integer(value)]
+                    if value == &num_bigint::BigInt::from(255)))
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_loader_full_name_uses_active_filename_encoding() {
+        use crate::encoding::NativeNameEncoding;
+
+        let bytes = [0xc3, 0xa9];
+        let FileReply::List(latin1) =
+            selected_decode_native_name(&bytes, NativeNameEncoding::Latin1).unwrap()
+        else {
+            panic!("Latin-1 filename must decode to a charlist");
+        };
+        assert!(matches!(latin1.as_slice(),
+            [FileReply::Integer(first), FileReply::Integer(second)]
+                if first == &num_bigint::BigInt::from(0xc3)
+                    && second == &num_bigint::BigInt::from(0xa9)));
+
+        let FileReply::List(utf8) =
+            selected_decode_native_name(&bytes, NativeNameEncoding::Utf8).unwrap()
+        else {
+            panic!("UTF-8 filename must decode to a charlist");
+        };
+        assert!(matches!(utf8.as_slice(), [FileReply::Integer(value)]
+            if value == &num_bigint::BigInt::from(0xe9)));
     }
 }

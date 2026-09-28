@@ -496,12 +496,11 @@ targets use a functionally equivalent chunked `pread` and `write` fallback.
 
 ## Verification
 
-The crate's integration tests exercise registered BIF entries against real
-temporary files. They cover reply shapes, error ordering, filename policies,
-raw handles (including closed, malformed, and open-unlinked metadata),
-positioned I/O, copying, sendfile, and virtual metadata. The workspace
-differential test runs representative `file:*` and `prim_file:*` behavior on
-DREAM and the `mise.toml`-pinned C BEAM:
+The inverse-profile integration tests exercise registered BIF entries against
+real temporary files, including the owning-term virtual metadata adapter.
+Selected tests keep their typed filename decoding checks. Real `.beam`
+differentials cover selected raw handles, positioned I/O, and directory
+warning order against the `mise.toml`-pinned C BEAM:
 
 ```console
 cargo test -p dreamvm-bif-file

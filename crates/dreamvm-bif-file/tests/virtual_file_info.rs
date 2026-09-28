@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Metadata replies for immutable archive-backed virtual paths.
 
 use dreamvm_bif_file::{VirtualFileInfo, VirtualFileType, virtual_read_file_info};
