@@ -153,6 +153,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         cipher_selected::bif_ng_crypto_update_nif_2_selected_shim as *const (),
         cipher_selected::bif_ng_crypto_final_nif_1_selected_shim as *const (),
         cipher_selected::bif_ng_crypto_get_data_nif_1_selected_shim as *const (),
+        cipher_selected::bif_ng_crypto_one_time_nif_5_selected_shim as *const (),
         streaming_selected::bif_hash_nif_2_selected_shim as *const (),
         streaming_selected::bif_hash_init_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),

@@ -1781,7 +1781,7 @@ fn option_atom(value: TermRef<'_>, index: usize) -> Result<Option<Atom>, CipherF
         .map_err(projection_failure)
 }
 
-fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
+fn read_options(root: TermRef<'_>, option_index: i64) -> Result<CipherOptions, CipherFailure> {
     let mut options = CipherOptions {
         encrypt: true,
         padding: CipherPadding::Undefined,
@@ -1795,7 +1795,7 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
             }
             _ => Err(api_badarg(
                 122,
-                3,
+                option_index,
                 "Options are not a boolean or a proper list",
             )),
         };
@@ -1812,7 +1812,7 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
     ) {
         return Err(api_badarg(
             122,
-            3,
+            option_index,
             "Options are not a boolean or a proper list",
         ));
     }
@@ -1826,18 +1826,22 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
         };
         let parsed = (|| {
             if value.tuple_arity().map_err(projection_failure)? != Some(2) {
-                return Err(api_badarg(141, 3, "Options must be a property list!"));
+                return Err(api_badarg(
+                    141,
+                    option_index,
+                    "Options must be a property list!",
+                ));
             }
             let key = option_atom(value, 0)?;
             let Some(key) = key else {
-                return Err(api_badarg(176, 3, "Bad tag in option!"));
+                return Err(api_badarg(176, option_index, "Bad tag in option!"));
             };
             match key.as_str() {
                 "encrypt" => {
                     if saw_encrypt {
                         return Err(api_badarg(
                             146,
-                            3,
+                            option_index,
                             "'encrypt' option is present more than once!",
                         ));
                     }
@@ -1848,7 +1852,7 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
                         _ => {
                             return Err(api_badarg(
                                 154,
-                                3,
+                                option_index,
                                 "The 'encrypt' option must be a boolean!",
                             ));
                         }
@@ -1858,7 +1862,7 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
                     if saw_padding {
                         return Err(api_badarg(
                             159,
-                            3,
+                            option_index,
                             "The 'padding' option is present more than once!",
                         ));
                     }
@@ -1869,10 +1873,16 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
                         Some("pkcs_padding") => CipherPadding::Pkcs,
                         Some("zero") => CipherPadding::Zero,
                         Some("random") => CipherPadding::Random,
-                        _ => return Err(api_badarg(170, 3, "Bad 'padding' option value")),
+                        _ => {
+                            return Err(api_badarg(
+                                170,
+                                option_index,
+                                "Bad 'padding' option value",
+                            ));
+                        }
                     };
                 }
-                _ => return Err(api_badarg(176, 3, "Bad tag in option!")),
+                _ => return Err(api_badarg(176, option_index, "Bad tag in option!")),
             }
             Ok(())
         })();
@@ -1894,7 +1904,7 @@ fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
 }
 
 fn options_at(args: BifArgs<'_>, index: usize) -> Result<CipherOptions, CipherFailure> {
-    args.with_term_ref(index, read_options)
+    args.with_term_ref(index, |root| read_options(root, index as i64))
         .map_err(access_failure)?
 }
 
@@ -2188,4 +2198,108 @@ pub fn bif_ng_crypto_get_data_nif_1_selected<'call>(
         Ok(outcome) => outcome,
         Err(rejection) => raise_install(call, rejection),
     }
+}
+
+/// OTP's private one-shot block or stream cipher leaf. The public
+/// `crypto_one_time/4,5` wrappers own alias normalization and error remapping.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ng_crypto_one_time_nif",
+    arity = 5,
+    cost = 20,
+    visibility = "private_nif"
+)]
+pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    // The NIF's small-input path inspects Data before get_init_args reads
+    // options, key, cipher, or IV. Large input uses OTP's dirty CPU route.
+    let data = match read_iodata(args, 3) {
+        Ok(data) if data.len() <= i32::MAX as usize => data,
+        Ok(_) => return raise(call, api_badarg(854, 3, "too long data")),
+        Err(CipherFailure::Badarg) => {
+            return raise(call, api_badarg(851, 3, "expected binary as data"));
+        }
+        Err(failure) => return raise(call, failure),
+    };
+    let options = match options_at(args, 4) {
+        Ok(options) => options,
+        Err(failure) => return raise(call, failure),
+    };
+    let key = match read_iodata(args, 1) {
+        Ok(key) => key,
+        Err(CipherFailure::Badarg) => return raise(call, api_badarg(230, 1, "Bad key")),
+        Err(failure) => return raise(call, failure),
+    };
+    let cipher = match read_atom(args, 0) {
+        Ok(Some(cipher)) => cipher,
+        Ok(None) => return raise(call, api_badarg(237, 0, "Cipher id is not an atom")),
+        Err(failure) => return raise(call, failure),
+    };
+    let name = cipher.as_str();
+    match cipher_key_len_is_valid(name, key.len()) {
+        None => return raise(call, api_badarg(244, 0, "Unknown cipher")),
+        Some(false) => return raise(call, api_badarg(246, 1, "Bad key size")),
+        Some(true) => {}
+    }
+    let kind = match resolve_cipher(name, key.len()) {
+        Ok(kind) => kind,
+        Err(_) => return raise(call, api_badarg(244, 0, "Unknown cipher")),
+    };
+    if matches!(kind, CipherKind::Aead) {
+        return raise(
+            call,
+            api_badarg(252, 0, "Missing arguments for this cipher"),
+        );
+    }
+    let iv_atom = match read_atom(args, 2) {
+        Ok(atom) => atom,
+        Err(failure) => return raise(call, failure),
+    };
+    if matches!(iv_atom, Some(value) if value.as_str() == "undefined") {
+        return raise(
+            call,
+            CipherFailure::Api {
+                kind: "notsup",
+                line: 295,
+                argument: -1,
+                message: "Dynamic IV is not supported since OTP 27.0",
+            },
+        );
+    }
+    let expected_iv_len = cipher_iv_len(name);
+    let iv = if expected_iv_len == 0 {
+        Vec::new()
+    } else {
+        match read_iodata(args, 2) {
+            Ok(iv) if iv.len() == expected_iv_len => iv,
+            Ok(_) => return raise(call, api_badarg(309, 2, "Bad iv size")),
+            Err(CipherFailure::Badarg) => return raise(call, api_badarg(303, 2, "Bad iv type")),
+            Err(failure) => return raise(call, failure),
+        }
+    };
+    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return raise(
+                call,
+                crypto_api_error("error", 356, "Can't initialize context, step 1"),
+            );
+        }
+    };
+    let mut state = StreamState::new(inner, options);
+    let mut output = match state.update(&data) {
+        Ok(output) => output,
+        Err(failure) => return raise(call, failure),
+    };
+    let final_output = match state.finalize() {
+        Ok(output) => output,
+        Err(failure) => return raise(call, failure),
+    };
+    if output.try_reserve(final_output.len()).is_err() {
+        return raise(call, CipherFailure::Allocation);
+    }
+    output.extend(final_output);
+    return_binary(call, args, output)
 }
