@@ -1,31 +1,32 @@
 //! Canonical coallocated B5 RegionSet storage.
 //!
 //! This private module owns the raw allocation and destruction mechanics that
-//! ADR 0049 selects for `RegionSetOwner`. It remains unreachable from
-//! `ProcessHeap`: the only cross-crate constructor lends one empty owner inside
-//! a higher-ranked migration callback.
-//! The packet closes fresh allocation, checked spare capacity, qualified
+//! ADR 0049 selects for `RegionSetOwner`. Under
+//! `term-heap-kernel-migration`, `dreamvm-gc::ProcessHeap` embeds one owner and
+//! reaches it only through purpose-scoped construction, projection, build,
+//! transfer, root, and collection operations. Raw storage and owner authority
+//! remain private to this module.
+//!
+//! The implementation closes fresh allocation, checked spare capacity, qualified
 //! cold-record projection, stopped growth and relocation for tuple, cons, and
-//! the exact typed big-int, float, ref, Fun, port, pid, flat-map, and native-record
-//! resident descriptor subset, plus the detached `PersistentMapStore` HAMT
-//! record, immutable binary owners over every current storage form, windows,
-//! and match contexts. It also closes
-//! pre-swap rollback, stopped full-reachability collection, and terminal
-//! teardown for that admitted graph. An inactive private transaction also
-//! copies the portable-immediate, tuple, cons, flat-map, topology-neutral raw-HAMT
-//! pair, finite-float,
-//! canonical-bignum, VM-local Ref/Port/Pid, dormant Fun, self-describing NativeRecord,
-//! Binary/BitBinary, Resource, and MagicRef Fragment cohort into B5 and
-//! rewrites its supplied roots. Flat-map and raw-HAMT pair carriers of every
-//! checked size become one `ResidentFlatMapDescriptor` with canonical-at-build
-//! children; stopped relocation preserves that historical tag and exact child
-//! order. The production `HamtMapStorage` source-node adapter remains open.
+//! the exact typed big-int, float, ref, Fun, port, pid, flat-map, native-record,
+//! persistent-map, binary-window, match-context, Resource, and MagicRef
+//! descriptor set. It also closes pre-swap rollback, stopped full-reachability
+//! collection, and terminal teardown for that admitted graph. Active Fragment,
+//! owned-value, and direct-build transactions copy their admitted cohorts into
+//! B5 and rewrite the supplied roots. Flat-map and topology-neutral raw-HAMT
+//! pair carriers of every checked size become one `ResidentFlatMapDescriptor`
+//! with canonical-at-build children; stopped relocation preserves that tag and
+//! exact child order. The production `HamtMapStorage` source-node adapter
+//! remains open.
+//!
 //! This module deliberately does not claim attachment, unrestricted fresh graph
-//! admission, or complete term-family coverage.
+//! admission, complete term-family or upper-holder coverage, or the final
+//! default-runtime switch.
 
 #![allow(
     dead_code,
-    reason = "the B5 owner remains private until the atomic holder cutover"
+    reason = "private typed operations retain focused family, fault, and lifecycle evidence while exact upper consumers and the default cutover remain open"
 )]
 
 #[cfg(test)]

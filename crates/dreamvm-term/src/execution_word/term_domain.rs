@@ -1536,6 +1536,7 @@ impl PublicationTargetMarker {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn advance_scope_epoch(
         &mut self,
         lease: &SchedulerTermLease,
