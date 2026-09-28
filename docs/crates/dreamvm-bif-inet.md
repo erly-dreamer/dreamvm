@@ -1297,8 +1297,13 @@ claims that the behavior is permanently out of scope.
   buffer that fits nothing (the common shape) therefore matches OTP exactly,
   and a partially-truncating one reports an empty `ctrl` list where OTP reports
   the messages that fit. Stream `recvmsg` / `sendmsg`, `sendmmsg`,
-  `sendv`, ioctl, the libsctp helper entry points, modern Unix-domain datagram
+  ioctl, the libsctp helper entry points, modern Unix-domain datagram
   sockets, and opening an existing host descriptor are not implemented.
+  Selected stream `socket:sendv` reaches OTP's private `nif_sendv/3` leaf.
+  Each invocation inspects at most the host IOV limit, writes that prefix
+  through `writev(2)`, and returns OTP's `ok`, `select`, `{select, Written}`,
+  or `{iov, Written}` result to the OTP wrapper. Its writer reference shares
+  the existing FIFO, cancellation, and close retirement with `nif_send/4`.
   `socket:sendfile/5` is implemented and advertised for both deadline and
   `nowait` callers. Backpressure returns OTP's `{select, BytesSent}` result,
   retains the duplicated input descriptor for `prim_socket:sendfile/4`, and

@@ -9147,6 +9147,329 @@ fn selected_send_partial<'call>(
     .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSendVector {
+    chunks: Vec<Vec<u8>>,
+    byte_len: usize,
+    has_tail: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSendVectorRejection {
+    Invalid,
+    Exception(ExceptionSpec),
+}
+
+/// OTP's `enif_inspect_iovec` examines at most `iov_max` list elements per
+/// NIF invocation. `prim_socket:sendv_result/5` retries the remaining list
+/// immediately when the inspected prefix was written in full.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_send_vector_arg(
+    args: BifArgs<'_>,
+) -> Result<SelectedSendVector, SelectedSendVectorRejection> {
+    let limit = usize::try_from(host_iov_max().max(16)).unwrap_or(16);
+    let projected = args.with_term_ref(1, |value| {
+        let mut chunks = Vec::new();
+        let mut byte_len = 0usize;
+        let mut invalid = false;
+        let mut projection_failure = None;
+        let visited = value.visit_list(limit, |item| {
+            let TermRefListItem::Element(item) = item else {
+                invalid = true;
+                return false;
+            };
+            let bytes = match item.as_binary_bytes() {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    invalid = true;
+                    return false;
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    projection_failure = Some(ExceptionSpec::SystemLimit);
+                    return false;
+                }
+                Err(_) => {
+                    projection_failure = Some(ExceptionSpec::RustPanic);
+                    return false;
+                }
+            };
+            let Some(sum) = byte_len.checked_add(bytes.len()) else {
+                invalid = true;
+                return false;
+            };
+            if sum > isize::MAX as usize {
+                invalid = true;
+                return false;
+            }
+            byte_len = sum;
+            if !bytes.is_empty() {
+                if chunks.try_reserve(1).is_err() {
+                    projection_failure = Some(ExceptionSpec::SystemLimit);
+                    return false;
+                }
+                chunks.push(bytes);
+            }
+            true
+        });
+        if let Some(exception) = projection_failure {
+            return Err(SelectedSendVectorRejection::Exception(exception));
+        }
+        if invalid {
+            return Err(SelectedSendVectorRejection::Invalid);
+        }
+        match visited {
+            Ok(TermRefListVisit::Proper { .. }) => Ok(SelectedSendVector {
+                chunks,
+                byte_len,
+                has_tail: false,
+            }),
+            Ok(TermRefListVisit::Limit { .. }) => Ok(SelectedSendVector {
+                chunks,
+                byte_len,
+                has_tail: true,
+            }),
+            Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. }) => {
+                Err(SelectedSendVectorRejection::Invalid)
+            }
+            Ok(TermRefListVisit::Stopped { .. }) => Err(SelectedSendVectorRejection::Exception(
+                ExceptionSpec::RustPanic,
+            )),
+            Err(RegionSetTermProjectionRejection::Allocation) => Err(
+                SelectedSendVectorRejection::Exception(ExceptionSpec::SystemLimit),
+            ),
+            Err(_) => Err(SelectedSendVectorRejection::Exception(
+                ExceptionSpec::RustPanic,
+            )),
+        }
+    });
+    match projected {
+        Ok(result) => result,
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(SelectedSendVectorRejection::Exception(
+                ExceptionSpec::SystemLimit,
+            ))
+        }
+        Err(_) => Err(SelectedSendVectorRejection::Exception(
+            ExceptionSpec::RustPanic,
+        )),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn try_writev_now(
+    wr: &Arc<Mutex<Option<ModernWriteHalf>>>,
+    vector: &SelectedSendVector,
+) -> Result<WriteNow, ExceptionSpec> {
+    let mut slices = Vec::new();
+    slices
+        .try_reserve_exact(vector.chunks.len())
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
+    slices.extend(vector.chunks.iter().map(|chunk| io::IoSlice::new(chunk)));
+    let write = wr.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(write) = write.as_ref() else {
+        return Ok(WriteNow::Error(io::ErrorKind::NotConnected.into()));
+    };
+    Ok(
+        match nix::sys::uio::writev(write.as_fd(), &slices).map_err(nix_io_error) {
+            Ok(written) if written == vector.byte_len => WriteNow::Complete(written),
+            Ok(written) => WriteNow::Partial(written),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => WriteNow::WouldBlock,
+            Err(error) => WriteNow::Error(error),
+        },
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sendv_count<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    tag: &'static str,
+    written: usize,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let tag = builder.atom(Atom::known(tag))?;
+        let written = match i64::try_from(written) {
+            Ok(written) => builder.signed_integer(written)?,
+            Err(_) => builder.bigint(num_bigint::BigInt::from(written))?,
+        };
+        let result = builder.tuple(&[tag, written])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+/// The private vector leaf reports only the inspected-prefix byte count.
+/// `prim_socket:sendv_result/5` owns the remaining IOV and its immediate
+/// `iov` retry, while this leaf owns descriptor FIFO and select registration.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_sendv",
+    arity = 3,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_sendv_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let handle = match selected_select_handle_arg(args, 2) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let handle_key = match selected_socket_select_ref_key(&handle, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let wr = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Stream(stream) => Arc::clone(&stream.wr),
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            SockState::Connecting(_) => {
+                return selected_open_result(call, args, "invalid", "state");
+            }
+            _ => return selected_open_result(call, args, "error", "enotconn"),
+        }
+    };
+    let vector = match selected_send_vector_arg(args) {
+        Ok(vector) => vector,
+        Err(SelectedSendVectorRejection::Invalid) => {
+            return selected_open_result(call, args, "invalid", "iov");
+        }
+        Err(SelectedSendVectorRejection::Exception(exception)) => {
+            return selected_socket_raise(call, exception);
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    if owner.local_parts(&registry.identity_domain).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let registration = match admit_operation_ref(
+        &slot.write_queue,
+        &slot.pending_send,
+        handle_key,
+        handle,
+        owner.clone(),
+    ) {
+        QueueAdmission::Waiting(registration) => {
+            let outcome = call
+                .return_atom(args, Atom::known("select"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            } else if let Some(registration) = take_owned_queued_select(
+                &slot.write_queue,
+                &slot.pending_send,
+                &handle_key,
+                Some(&owner),
+            ) {
+                cancel_select_registration(&registration);
+            }
+            return outcome;
+        }
+        QueueAdmission::SystemLimit => {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        QueueAdmission::Active(registration) => registration,
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let attempt = match try_writev_now(&wr, &vector) {
+        Ok(attempt) => attempt,
+        Err(exception) => {
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            return selected_socket_raise(call, exception);
+        }
+    };
+    match attempt {
+        WriteNow::Complete(written) if !vector.has_tail => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            call.return_atom(args, Atom::known("ok"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                })
+        }
+        WriteNow::Complete(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            let outcome = selected_sendv_count(call, args, "iov", written);
+            if !matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::Partial(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            let outcome = selected_sendv_count(call, args, "select", written);
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::WouldBlock => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            let outcome = call
+                .return_atom(args, Atom::known("select"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::Error(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            selected_open_result(call, args, "error", io_reason(&error))
+        }
+    }
+}
+
 /// OTP's private send leaf takes an already encoded flags integer and a
 /// whole-byte binary. A blocked writer keeps its reference in the socket's
 /// FIFO; the wrapper owns the unsent binary and retries after select.
@@ -9610,7 +9933,7 @@ pub fn bif_ps_nif_cancel_3_selected<'call>(
             &handle_key,
             owner.as_ref(),
         ),
-        "send" => take_owned_queued_select(
+        "send" | "sendv" => take_owned_queued_select(
             &slot.write_queue,
             &slot.pending_send,
             &handle_key,
