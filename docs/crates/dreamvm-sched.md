@@ -1034,6 +1034,13 @@ system-task request ID detach and its `ok` return do not require two complete
 inventories. A caught incident after effect publication consumes a prevalidated
 owner-exit carrier and cannot return to a BEAM catch.
 
+The selected process-monitor BIF effect currently reserves a live local PID's
+origin and target maps before publishing its reference result, then commits
+both identity-only halves. Its demonitor effect uses the selected origin and
+target cleanup and optional DOWN scrub. Name, remote, dead-target, and
+time-offset monitor forms still require their signal or distribution
+publication and fail closed at this checkpoint.
+
 A direct asynchronous ProcessBIF arms an interpreter-owned parked continuation
 before the scheduler makes its `TrapFuture` visible. The holder retains the
 exact ProcessBIF row, call and continuation coordinates, tail shape, prepared

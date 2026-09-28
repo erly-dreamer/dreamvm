@@ -127,6 +127,13 @@ its resolver reads those inventories. A linked crate therefore cannot restore
 the old callback ABI by contributing an inventory row. Process MFAs without a
 complete lexical producer and consumer boundary stay absent and fail closed.
 
+The selected `monitor/2` and `demonitor/{1,2}` rows currently settle live
+local-PID relationships through the process-owned monitor maps. This enables
+the local `gen:do_call/4` monitor and `[flush]` demonitor transaction. Named,
+remote, dead-target, and time-offset monitor setup still fail closed until
+their selected signal or distribution publication is integrated; a reference
+is never returned without its corresponding relationship authority.
+
 `erlang:node/0` reads no `Term` argument slice and returns the exact node atom
 through the owner-local immediate atom terminal. `erlang:self/0` validates the
 scheduler's exact current process identity against its caller and returns that

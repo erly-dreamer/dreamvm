@@ -809,6 +809,12 @@ Selected demonitor preparation clones that identity-only origin for target and
 mailbox preflight, then withdraws the exact origin allocation-free only when
 the combined effect commits.
 
+The lexical process-BIF capability stages process monitor and demonitor
+identities as post-call effects. It does not expose `ResidentOps` or a term
+carrier to the BIF. The current scheduler consumer settles live local-PID
+relations and uses the selected origin cleanup and DOWN scrub for `[flush]`;
+other target forms remain fail-closed at this checkpoint.
+
 Prevalidation compares the brand, active epoch, complete queue snapshot, and
 the exact final queue state computed during reservation. Its rollback holder
 retains the locked snapshot until commitment; dropping a precommit candidate

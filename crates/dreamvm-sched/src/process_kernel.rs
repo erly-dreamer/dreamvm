@@ -2027,6 +2027,17 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
         Option<dreamvm_term::OwnedTerm>,
     )>,
     trace_delivered: Option<crate::io::SelectedTraceDeliveredStartBatch>,
+    relationship: Option<PreparedSelectedProcessBifRelationship>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum PreparedSelectedProcessBifRelationship {
+    Monitor { reference: DreamRef, target: DreamPid },
+    Demonitor {
+        reference: DreamRef,
+        target: Option<DreamPid>,
+        flush: bool,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -28807,6 +28818,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     failure_reply: None,
                     pg_request: Some((producer, group)),
                     trace_delivered: None,
+                    relationship: None,
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::TraceDelivered(request) => {
@@ -28819,6 +28831,82 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     failure_reply: None,
                     pg_request: None,
                     trace_delivered: Some(start),
+                    relationship: None,
+                })
+            }
+            dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target } => {
+                let dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target) = target else {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                };
+                if target.local_parts(self.context.state.identity_domain()).is_none() {
+                    return Err(ResidentStatelessBifFailure::Dispatch);
+                }
+                let observer = self.process().pid.clone();
+                self.process_mut()
+                    .try_reserve_selected_process_monitor_origin()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let reserved = if target == observer {
+                    Some(
+                        self.process_mut()
+                            .try_reserve_selected_process_monitor_target(false),
+                    )
+                } else {
+                    self.context.write_process(&target, |process| {
+                        process.map(|process| {
+                            process.try_reserve_selected_process_monitor_target(false)
+                        })
+                    })
+                };
+                match reserved {
+                    Some(Ok(())) => Ok(PreparedSelectedProcessBifEffect {
+                        request: None,
+                        failure_reply: None,
+                        pg_request: None,
+                        trace_delivered: None,
+                        relationship: Some(PreparedSelectedProcessBifRelationship::Monitor {
+                            reference,
+                            target,
+                        }),
+                    }),
+                    Some(Err(_)) => Err(ResidentStatelessBifFailure::TerminalInstall),
+                    None => Err(ResidentStatelessBifFailure::Dispatch),
+                }
+            }
+            dreamvm_process::SelectedProcessBifEffect::Demonitor {
+                reference,
+                flush,
+                info: _,
+            } => {
+                let target = self
+                    .process()
+                    .rare_opt()
+                    .and_then(|rare| rare.monitors_out.get(&reference))
+                    .cloned();
+                let target = match target {
+                    Some(dreamvm_process::OutgoingMonitorTarget::Pid(target)) => {
+                        if target.local_parts(self.context.state.identity_domain()).is_none()
+                            || (target != self.process().pid.clone()
+                                && !self.context.read_process(&target, |process| process.is_some()))
+                        {
+                            return Err(ResidentStatelessBifFailure::Dispatch);
+                        }
+                        Some(target)
+                    }
+                    Some(dreamvm_process::OutgoingMonitorTarget::Name { .. }) => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                    None => None,
+                };
+                Ok(PreparedSelectedProcessBifEffect {
+                    request: None,
+                    failure_reply: None,
+                    pg_request: None,
+                    trace_delivered: None,
+                    relationship: Some(PreparedSelectedProcessBifRelationship::Demonitor {
+                        reference,
+                        target,
+                        flush,
+                    }),
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::SystemTask {
@@ -28894,6 +28982,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     failure_reply,
                     pg_request: None,
                     trace_delivered: None,
+                    relationship: None,
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::ProcessLiveness {
@@ -28930,12 +29019,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         failure_reply: None,
                         pg_request: None,
                         trace_delivered: None,
+                        relationship: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
                         trace_delivered: None,
+                        relationship: None,
                     }),
                 }
             }
@@ -29091,12 +29182,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         failure_reply: None,
                         pg_request: None,
                         trace_delivered: None,
+                        relationship: None,
                     }),
                     None => Ok(PreparedSelectedProcessBifEffect {
                         request: None,
                         failure_reply: Some(reply),
                         pg_request: None,
                         trace_delivered: None,
+                        relationship: None,
                     }),
                 }
             }
@@ -29120,7 +29213,44 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             failure_reply,
             pg_request,
             trace_delivered,
+            relationship,
         } = effect;
+        if let Some(relationship) = relationship {
+            match relationship {
+                PreparedSelectedProcessBifRelationship::Monitor { reference, target } => {
+                    let observer = self.process().pid.clone();
+                    self.process_mut()
+                        .commit_selected_process_monitor_origin(reference.clone(), target.clone());
+                    if observer == target {
+                        self.process_mut()
+                            .record_incoming_monitor(reference, observer, None);
+                    } else {
+                        let recorded = self.context.write_process(&target, |process| {
+                            process.map(|process| {
+                                process.record_incoming_monitor(reference, observer, None)
+                            })
+                        });
+                        if recorded != Some(()) {
+                            return Err(());
+                        }
+                    }
+                }
+                PreparedSelectedProcessBifRelationship::Demonitor {
+                    reference,
+                    target,
+                    flush,
+                } => {
+                    let observer = self.process().pid.clone();
+                    ResidentCallbackContext::commit_selected_process_demonitor(
+                        &mut self.context,
+                        &observer,
+                        target.as_ref(),
+                        &reference,
+                        flush,
+                    );
+                }
+            }
+        }
         if let Some((producer, group)) = pg_request {
             producer.publish(group)?;
         }

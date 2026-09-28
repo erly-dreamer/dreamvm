@@ -69,6 +69,8 @@ use dreamvm_process::{
     SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
     SelectedProcessFlag,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::process_bif::SelectedMonitorTarget;
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3419,6 +3421,97 @@ fn bif_monitor_2(
     monitor_setup(caller, monitor_type, target, None, table)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_target(
+    target: TermRef<'_>,
+    local_node: &Atom,
+) -> Result<SelectedMonitorTarget, ExceptionSpec> {
+    match target.class().map_err(|_| ExceptionSpec::RustPanic)? {
+        LexicalTermClass::Pid => target
+            .with_pid(Clone::clone)
+            .map_err(|_| ExceptionSpec::RustPanic)?
+            .map(SelectedMonitorTarget::Pid)
+            .ok_or(ExceptionSpec::RustPanic),
+        LexicalTermClass::Atom => target
+            .as_atom()
+            .map_err(|_| ExceptionSpec::RustPanic)?
+            .map(|name| SelectedMonitorTarget::Name {
+                name,
+                node: local_node.clone(),
+            })
+            .ok_or(ExceptionSpec::RustPanic),
+        LexicalTermClass::Tuple { arity: 2 } => {
+            let name = target
+                .with_tuple_element(0, |value| value.as_atom())
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .ok_or(ExceptionSpec::RustPanic)?
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            let node = target
+                .with_tuple_element(1, |value| value.as_atom())
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .ok_or(ExceptionSpec::RustPanic)?
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            Ok(SelectedMonitorTarget::Name { name, node })
+        }
+        _ => Err(ExceptionSpec::Badarg),
+    }
+}
+
+/// Lexical process-monitor producer. The scheduler commits the relation only
+/// after the reference build and exact source roots have passed validation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "monitor", arity = 2, cost = 3, wants_process = true)]
+fn bif_monitor_2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let kind = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(kind))) => kind,
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let target = if kind.as_str() == "process" {
+        match args.with_term_ref(1, |value| {
+            selected_monitor_target(value, &process.local_node())
+        }) {
+            Ok(Ok(target)) => target,
+            Ok(Err(exception)) => return selected_process_observation_raise(call, exception),
+            Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        }
+    } else if kind.as_str() == "time_offset" {
+        // The selected runtime has no time-offset change or cancellation
+        // authority yet. Never publish an untracked reference.
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    } else {
+        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+    };
+    let reference = process.mint_monitor_reference();
+    let result = call.return_built(args, &[], {
+        let reference = reference.clone();
+        move |builder| {
+            let value = builder.reference(reference)?;
+            builder.select(value)
+        }
+    });
+    let outcome = match result {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_monitor(reference, target)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
 /// Set up the cross-node `{Name, Node}` remote-monitor (the remote arm of
 /// `monitor/2,3`): queue the outbound name-target `DOP_MONITOR_P`, record the
 /// watcher-side typed `{Name, Node}` target in `monitors_out`, and auto-connect
@@ -4209,6 +4302,96 @@ fn bif_demonitor_1(
     demonitor_impl(caller, mref_term, false, false, table)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_demonitor_reference(
+    args: BifArgs<'_>,
+) -> Result<Ref, ExceptionSpec> {
+    match args.with_term_ref(0, |value| value.with_ordinary_ref(Clone::clone)) {
+        Ok(Ok(Some(reference))) => Ok(reference),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        _ => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_demonitor_options(args: BifArgs<'_>) -> Result<(bool, bool), ExceptionSpec> {
+    let mut flush = false;
+    let mut info = false;
+    let mut invalid = false;
+    let visited = args
+        .with_term_ref(1, |value| {
+            value.visit_list(usize::MAX, |item| match item {
+                TermRefListItem::ImproperTail(_) => {
+                    invalid = true;
+                    false
+                }
+                TermRefListItem::Element(value) => match value.as_atom() {
+                    Ok(Some(atom)) if atom.as_str() == "flush" => {
+                        flush = true;
+                        true
+                    }
+                    Ok(Some(atom)) if atom.as_str() == "info" => {
+                        info = true;
+                        true
+                    }
+                    _ => {
+                        invalid = true;
+                        false
+                    }
+                },
+            })
+        })
+        .map_err(|_| ExceptionSpec::RustPanic)?
+        .map_err(|_| ExceptionSpec::RustPanic)?;
+    if invalid || !matches!(visited, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::Badarg);
+    }
+    Ok((flush, info))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_demonitor<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reference = match selected_demonitor_reference(args) {
+        Ok(reference) => reference,
+        Err(exception) => return selected_process_observation_raise(call, exception),
+    };
+    let (flush, info) = if options {
+        match selected_demonitor_options(args) {
+            Ok(options) => options,
+            Err(exception) => return selected_process_observation_raise(call, exception),
+        }
+    } else {
+        (false, false)
+    };
+    let result = !info || process.monitor_active(&reference);
+    let outcome = match call.return_bool(args, result) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_demonitor(reference, flush, info)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "demonitor", arity = 1, cost = 2, wants_process = true)]
+fn bif_demonitor_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_demonitor(call, args, process, false)
+}
+
 // ---------------------------------------------------------------------------
 // erlang:demonitor/2
 // ---------------------------------------------------------------------------
@@ -4257,6 +4440,17 @@ fn bif_demonitor_2(
     }
 
     demonitor_impl(caller, mref_term, flush, info, table)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "demonitor", arity = 2, cost = 2, wants_process = true)]
+fn bif_demonitor_2_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_demonitor(call, args, process, true)
 }
 
 /// Shared implementation for `demonitor/1` and `demonitor/2`.

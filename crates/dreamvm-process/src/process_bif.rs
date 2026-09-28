@@ -369,6 +369,17 @@ pub enum SelectedProcessBifEffect {
     /// Start one VM-wide selected call/send trace delivery barrier after the
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
+    /// Establish one process monitor after its reference terminal is prepared.
+    Monitor {
+        reference: dreamvm_term::Ref,
+        target: SelectedMonitorTarget,
+    },
+    /// Withdraw one process monitor, with OTP's optional DOWN scrub.
+    Demonitor {
+        reference: dreamvm_term::Ref,
+        flush: bool,
+        info: bool,
+    },
     /// Detach one arbitrary `pg` group argument and admit the host request only
     /// after the caller's trap is durably installed.
     PgHost {
@@ -415,6 +426,17 @@ pub enum SelectedProcessBifEffect {
     /// Retain one move-only distributed-spawn ticket through a bounded
     /// yielding option traversal and publish it only after completion.
     DistSpawnRequest(SelectedDistSpawnTicket),
+}
+
+/// Canonical identity-only target of a lexical `erlang:monitor/2` call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub enum SelectedMonitorTarget {
+    Pid(Pid),
+    Name {
+        name: erly_symbols::Atom,
+        node: erly_symbols::Atom,
+    },
 }
 
 /// One fully validated `erlang:process_flag/2` transition.
@@ -521,6 +543,7 @@ trait SelectedProcessBifResidents {
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
+    fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
     fn current_module_exports(
         &self,
         module: &erly_symbols::Atom,
@@ -564,6 +587,12 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
         ResidentOps::whereis_name(self, &dreamvm_term::AtomIndex::pack(name.clone(), 0, 0))
+    }
+
+    fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
+        ResidentOps::current_pid(self).is_some_and(|caller| {
+            ResidentOps::outgoing_monitor_target(self, caller, reference).is_some()
+        })
     }
 
     fn current_module_exports(
@@ -664,6 +693,12 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName> {
         self.residents.whereis_name(name)
+    }
+
+    /// Observe the current caller's exact process monitor before demonitoring.
+    #[must_use]
+    pub fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool {
+        self.residents.monitor_active(reference)
     }
 
     /// Whether the active module generation exports one exact MFA.
@@ -813,6 +848,45 @@ impl<'resident> ProcessBifContext<'resident> {
         self.residents.mint_ref()
     }
 
+    /// Mint one canonical process-monitor identity before its lexical return.
+    #[doc(hidden)]
+    pub fn mint_monitor_reference(&self) -> dreamvm_term::Ref {
+        self.residents.mint_ref()
+    }
+
+    /// Stage one identity-only process monitor for post-terminal settlement.
+    #[doc(hidden)]
+    pub fn select_monitor(
+        &mut self,
+        reference: dreamvm_term::Ref,
+        target: SelectedMonitorTarget,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Monitor { reference, target });
+        Ok(())
+    }
+
+    /// Stage one process demonitor after the caller's boolean terminal exists.
+    #[doc(hidden)]
+    pub fn select_demonitor(
+        &mut self,
+        reference: dreamvm_term::Ref,
+        flush: bool,
+        info: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Demonitor {
+            reference,
+            flush,
+            info,
+        });
+        Ok(())
+    }
+
     /// Stage one selected trace-delivery barrier.
     ///
     /// The target has already passed lexical shape validation. A PID is
@@ -926,6 +1000,8 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
+                    | SelectedProcessBifEffect::Monitor { .. }
+                    | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. },
                 ),
                 SelectedNativeOutcome::Return(_),
