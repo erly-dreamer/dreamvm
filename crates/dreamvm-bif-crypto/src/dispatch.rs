@@ -43,7 +43,6 @@ use crate::pubkey::{
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
 };
-use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -76,9 +75,6 @@ const CRYPTO_HASH_FINAL_COST: u32 = 8;
 
 /// Baseline cost for `hash_final_xof` (XOF finalize, output length variable).
 const CRYPTO_HASH_FINAL_XOF_COST: u32 = 10;
-
-/// Baseline cost for `supports/0` and `supports/1`. Discovery; cheap.
-const CRYPTO_SUPPORTS_COST: u32 = 3;
 
 /// Admission cost for `pbkdf2_hmac/5`. OTP-sized small requests run directly;
 /// requests above 100 iterations or 64 output bytes park on the bounded
@@ -197,23 +193,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_MAC_COST,
         func: bif_mac_4_shim,
-    },
-    // crypto:supports/0 + supports/1 -- TLS-1.3 discovery surface.
-    // Required by ssl:versions/0 which Bandit invokes during HTTPS
-    // endpoint setup. See `supports.rs` for the TLS-1.3 gate atoms.
-    BifEntry {
-        module: "crypto",
-        function: "supports",
-        arity: 0,
-        cost: CRYPTO_SUPPORTS_COST,
-        func: bif_supports_0_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "supports",
-        arity: 1,
-        cost: CRYPTO_SUPPORTS_COST,
-        func: bif_supports_1_shim,
     },
     BifEntry {
         module: "crypto",

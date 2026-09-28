@@ -89,14 +89,15 @@ The source is split by cryptographic contract:
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
 - `pki`, `ocsp`, and `cacerts` implement the native `public_key` leaves for
   PEM, DER, certificates, signatures, revocation data, and trust stores;
-- `supports` and `info` describe the algorithms the current build can actually
-  execute;
+- `supports` provides the private algorithm-list NIFs called by OTP
+  `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `backend` is the optional OpenSSL seam for algorithms without a mature
   pure-Rust implementation.
 
-Keep `supports/0,1`, the accepted option parser, and the backend implementation
-in lockstep. Advertising an algorithm that later returns `notsup` is a
-compatibility bug.
+Keep the private algorithm lists, accepted option parser, and backend
+implementation in lockstep. OTP's BEAM wrapper owns category dispatch and
+adds the generic AES cipher aliases to the provider list. Advertising an
+algorithm that later returns `notsup` is a compatibility bug.
 
 Metadata follows the same authority: every hash and cipher returned by
 `supports/1` has a pinned-OTP-compatible `hash_info/1` or `cipher_info/1` map.

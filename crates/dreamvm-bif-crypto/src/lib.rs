@@ -121,6 +121,7 @@ mod srp;
 mod streaming;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod streaming_selected;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod supports;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod trap_resume;
@@ -147,6 +148,13 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         rand_selected::bif_strong_rand_bytes_nif_1_selected_shim as *const (),
         rand_selected::bif_strong_rand_range_nif_1_selected_shim as *const (),
         rand_selected::bif_rand_uniform_nif_2_selected_shim as *const (),
+        supports::bif_hash_algorithms_0_selected_shim as *const (),
+        supports::bif_pubkey_algorithms_0_selected_shim as *const (),
+        supports::bif_cipher_algorithms_0_selected_shim as *const (),
+        supports::bif_kem_algorithms_nif_0_selected_shim as *const (),
+        supports::bif_mac_algorithms_0_selected_shim as *const (),
+        supports::bif_curve_algorithms_0_selected_shim as *const (),
+        supports::bif_rsa_opts_algorithms_0_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }
