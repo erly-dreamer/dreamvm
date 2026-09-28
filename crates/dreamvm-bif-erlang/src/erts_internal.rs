@@ -158,6 +158,7 @@ struct AtomicsResource {
 }
 
 impl AtomicsResource {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn new(size: usize, mode: AtomicsMode) -> Arc<Self> {
         let mut cells = Vec::with_capacity(size);
         cells.resize_with(size, || AtomicI64::new(0));
@@ -168,7 +169,24 @@ impl AtomicsResource {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<AtomicsResource>())
     }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_new(
+        size: usize,
+        mode: AtomicsMode,
+    ) -> Result<Arc<Self>, std::collections::TryReserveError> {
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(size)?;
+        cells.resize_with(size, || AtomicI64::new(0));
+        Ok(Arc::new(Self { cells, mode }))
+    }
 }
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "atomics_selected.rs"]
+mod atomics_selected;
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use atomics_selected::*;
 
 impl ErasedResource for AtomicsResource {
     fn is_closed(&self) -> bool {
@@ -185,6 +203,7 @@ impl ErasedResource for AtomicsResource {
 }
 
 /// Downcast a term to `&AtomicsResource`, or return `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_atomics<F, R>(ref_term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&AtomicsResource) -> Result<R, Exception>,
@@ -203,6 +222,7 @@ where
 }
 
 /// Extract a 1-based index into a 0-based cell offset, validating bounds.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
     let n = match index.view() {
         ReprView::Int(n) => n,
@@ -219,6 +239,7 @@ fn atomics_cell_index(index: &Term, len: usize) -> Result<usize, Exception> {
 }
 
 /// Extract a `num_bigint::BigInt` from an integer term, or `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn int_bigint(t: &Term) -> Result<num_bigint::BigInt, Exception> {
     match t.view() {
         ReprView::Int(n) => Ok(num_bigint::BigInt::from(n)),
@@ -234,6 +255,7 @@ fn int_bigint(t: &Term) -> Result<num_bigint::BigInt, Exception> {
 /// (range `-2^63 .. 2^63-1`); unsigned arrays use `term_to_Uint64`
 /// (range `0 .. 2^64-1`). Anything outside the declared range is `badarg`.
 /// The stored bits are identical (two's-complement) regardless of mode.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn value_arg(mode: AtomicsMode, t: &Term) -> Result<i64, Exception> {
     // Fast path: a small integer decodes without allocating a `BigInt`. Small
     // ints are i61-bounded, so a signed store always fits; an unsigned store
@@ -263,6 +285,7 @@ fn value_arg(mode: AtomicsMode, t: &Term) -> Result<i64, Exception> {
 /// term_to_Uint64`: the increment may be any signed *or* unsigned 64-bit value
 /// (`-2^63 .. 2^64-1`). It is applied as a two's-complement 64-bit add. So
 /// `add(_, _, 2^64-1)` is the same as adding the bit pattern `-1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn incr_arg(t: &Term) -> Result<i64, Exception> {
     // Fast path: a small-integer increment is already a valid `Sint64`. This is
     // the atomics:add / add_get hot path, so skip the per-call `BigInt`.
@@ -286,6 +309,7 @@ fn incr_arg(t: &Term) -> Result<i64, Exception> {
 /// `add`'s `get_incr` range (`-2^63 .. 2^64-1`). So a `Decr` whose negation
 /// lands outside that range (e.g. `2^64-1`, whose negation is `-(2^64-1)`)
 /// raises `badarg`, exactly as OTP does.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decr_arg(t: &Term) -> Result<i64, Exception> {
     // Fast path: a small-integer decrement negates within i64 (small ints are
     // i61-bounded, so `-n` never overflows), skipping the per-call `BigInt`.
@@ -306,6 +330,7 @@ fn decr_arg(t: &Term) -> Result<i64, Exception> {
 /// OTP `bld_atomic` (`erl_bif_atomics.c:125`): signed -> the value as a signed
 /// integer; unsigned -> the value as an unsigned integer (a positive bignum
 /// when the high bit is set, i.e. `> i64::MAX`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bld_value(mode: AtomicsMode, bits: i64) -> Term {
     match mode {
         AtomicsMode::Signed => Term::int(bits),
@@ -325,6 +350,7 @@ fn bld_value(mode: AtomicsMode, bits: i64) -> Term {
 /// OTP source: `erts/preloaded/src/atomics.erl` `new/2` ->
 /// `erts_internal:atomics_new(Arity, EncodedOpts)`;
 /// `erts/emulator/beam/erl_bif_atomics.c` `erts_internal_atomics_new_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "atomics_new", arity = 2, cost = 2)]
 pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
     let size = match arity.view() {
@@ -359,6 +385,7 @@ pub fn bif_erts_internal_atomics_new(arity: Term, opts: Term) -> Result<Term, Ex
 /// `atomics:get(Ref, Ix) -> integer()`.
 ///
 /// OTP source: `atomics.erl` NIF `get/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "get", arity = 2, cost = 1)]
 pub fn bif_atomics_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -370,6 +397,7 @@ pub fn bif_atomics_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
 /// `atomics:put(Ref, Ix, Value) -> ok`.
 ///
 /// OTP source: `atomics.erl` NIF `put/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "put", arity = 3, cost = 1)]
 pub fn bif_atomics_put(ref_term: Term, index: Term, value: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -383,6 +411,7 @@ pub fn bif_atomics_put(ref_term: Term, index: Term, value: Term) -> Result<Term,
 /// `atomics:add(Ref, Ix, Incr) -> ok`.
 ///
 /// OTP source: `atomics.erl` NIF `add/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "add", arity = 3, cost = 1)]
 pub fn bif_atomics_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -397,6 +426,7 @@ pub fn bif_atomics_add(ref_term: Term, index: Term, incr: Term) -> Result<Term, 
 ///
 /// Atomically adds `Incr` and returns the new value.
 /// OTP source: `atomics.erl` NIF `add_get/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "add_get", arity = 3, cost = 1)]
 pub fn bif_atomics_add_get(ref_term: Term, index: Term, incr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -411,6 +441,7 @@ pub fn bif_atomics_add_get(ref_term: Term, index: Term, incr: Term) -> Result<Te
 ///
 /// Atomically sets to `Desired` and returns the previous value.
 /// OTP source: `atomics.erl` NIF `exchange/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "exchange", arity = 3, cost = 1)]
 pub fn bif_atomics_exchange(ref_term: Term, index: Term, desired: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -426,6 +457,7 @@ pub fn bif_atomics_exchange(ref_term: Term, index: Term, desired: Term) -> Resul
 /// CAS: if current == Expected, set to Desired and return `ok`. Otherwise
 /// return the actual current value.
 /// OTP source: `atomics.erl` NIF `compare_exchange/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "compare_exchange", arity = 4, cost = 1)]
 pub fn bif_atomics_compare_exchange(
     ref_term: Term,
@@ -447,6 +479,7 @@ pub fn bif_atomics_compare_exchange(
 /// `atomics:info(Ref) -> #{size, max, min, memory}`.
 ///
 /// OTP source: `atomics.erl` NIF `info/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "info", arity = 1, cost = 1)]
 pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -490,6 +523,7 @@ pub fn bif_atomics_info(ref_term: Term) -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/atomics.erl` `new/2` + `encode_opts/2`;
 /// `erts/emulator/beam/erl_bif_atomics.c` `erts_internal_atomics_new_2`
 /// (OTP_SIGNED = 1 bsl 0, default = OPT_SIGNED).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "new", arity = 2, cost = 2)]
 pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
     let size = match arity.view() {
@@ -555,6 +589,7 @@ pub fn bif_atomics_new(arity: Term, opts: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/atomics.erl` `sub/3` ->
 /// `?MODULE:add(Ref, Ix, -Decr)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "sub", arity = 3, cost = 1)]
 pub fn bif_atomics_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -576,6 +611,7 @@ pub fn bif_atomics_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term, 
 ///
 /// OTP source: `erts/preloaded/src/atomics.erl` `sub_get/3` ->
 /// `?MODULE:add_get(Ref, Ix, -Decr)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "atomics", name = "sub_get", arity = 3, cost = 1)]
 pub fn bif_atomics_sub_get(ref_term: Term, index: Term, decr: Term) -> Result<Term, Exception> {
     with_atomics(&ref_term, |a| {
@@ -2674,7 +2710,7 @@ pub fn bif_erts_internal_port_call(
 // Unit tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::{ReprView, Term};

@@ -141,6 +141,17 @@ The selected `erts_internal:erase_persistent_terms/0` registration preserves
 builtin lookup; the interpreter's process-owned intercept clears the table
 before ordinary BIF dispatch. Its off-slot lexical fallback returns `ok`.
 
+The selected `erts_internal:atomics_new/2` allocates the shared atomic array
+from lexical size and option arguments and publishes its resource only through
+the destination build. The selected `atomics` resource operations borrow that
+exact retained payload, validate one-based indices and signed or unsigned
+64-bit ranges, and use sequentially ordered atomic updates. OTP's preloaded
+`atomics.beam` owns `new/2`, `sub/3`, and `sub_get/3`; its NIF stubs reach the
+selected get, put, add, add_get, exchange, compare_exchange, and info leaves.
+The C allocator accepts extra nonnegative option bits and reads only bit zero,
+which the selected entry preserves. The former native bypasses and their
+owning-term callbacks are absent from the selected registration inventory.
+
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame
 without detaching the reason or trace. The interpreter must return the atom
