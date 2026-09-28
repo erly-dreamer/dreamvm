@@ -199,6 +199,8 @@ same selected destination builder.
 The selected `shutdown/2` and `inet:peername/1`, `sockname/1`,
 `peernames/1`, `socknames/1`, and `port/1` entries query the live typed
 descriptor and build their classic result shapes under the destination owner.
+Selected `inet:close/1` installs `ok` before retiring a TCP listener, TCP
+stream, or UDP resource; a repeated close remains successful.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
@@ -497,6 +499,10 @@ match OTP's distinct record-or-integer send and record-only EOF/abort forms.
 Invalid send-record fields follow `prim_inet:type_value_record` checks and
 return its nested `{type,{record,set,Types,Values,N}}` reason, retaining the
 original record only as a selected destination root.
+The selected `connect/3,4,5` and `connect_init/3,4,5` paths detach address
+and ordered options before host DNS and association wait. Each wait owns its
+receipt, so cancellation retires only that wait, and the resumed association
+record is built under the destination owner.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,

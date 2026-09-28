@@ -5421,6 +5421,35 @@ pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(Term::atom(atom_ok()))
 }
 
+/// Close a classic inet resource after its `ok` terminal is installed.
+/// `prim_inet:close/1` accepts a closed port and catches a repeated close;
+/// a value that is not port-shaped reaches its function clause instead.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "close", arity = 1, cost = 5)]
+pub fn bif_inet_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = match call.return_atom(args, atom_ok()) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_tcp_raise(call, selected_tcp_install_exception(failure)),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        if crate::udp::is_live_udp_socket(&resource) {
+            crate::udp::close_selected_udp_resource(&resource);
+        } else {
+            close_selected_tcp_resource(&resource);
+        }
+    }
+    outcome
+}
+
 // ---------------------------------------------------------------------------
 // Owner-EOL cleanup (process exit)
 // ---------------------------------------------------------------------------
