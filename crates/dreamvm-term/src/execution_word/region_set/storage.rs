@@ -4039,6 +4039,38 @@ impl PreparedResidentMapSnapshotEntry {
     }
 }
 
+/// Source-free overlay-key prefix selected from one representation snapshot.
+/// Each need is requalified by the stopped owner before any cons is written.
+#[doc(hidden)]
+pub struct PreparedResidentScalarOverlaySnapshotBatch {
+    source_role: usize,
+    position: usize,
+    pair_count: usize,
+    needs: Box<[PreparedMapUpdateResidentSemanticRootNeed]>,
+}
+
+impl PreparedResidentScalarOverlaySnapshotBatch {
+    /// Number of selected overlay entries, bounded by the caller's request.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.needs.len()
+    }
+
+    /// A batch always contains at least its first selected overlay entry.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.needs.is_empty()
+    }
+}
+
+/// One scalar overlay prefix committed under the complete process inventory.
+#[doc(hidden)]
+pub struct RegionSetScalarOverlaySnapshotBatchCommit {
+    pub commit: RegionSetTermBuildCommit,
+    pub associations: usize,
+    pub has_more: bool,
+}
+
 /// Bounded progress while preparing one resident map snapshot entry.
 #[derive(Clone, Debug)]
 #[doc(hidden)]
@@ -8497,8 +8529,10 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
         };
         schedule.entries.get(pair).is_some_and(|selected| {
-            matches!(selected.checkpoint, PreparedMapUpdateHybridEntryCheckpoint::Overlay(_))
-                && entry.checkpoint == Some(selected.checkpoint)
+            matches!(
+                selected.checkpoint,
+                PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+            ) && entry.checkpoint == Some(selected.checkpoint)
                 && entry.key_role == Some(semantic_root_count)
                 && selected.key_role == entry.key_role
                 && selected.value_role == entry.value_role
@@ -8531,6 +8565,94 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             }
         };
         schedule.entries[pair].key_role = None;
+    }
+
+    /// Select a bounded source-free overlay-key prefix. Physical qualification
+    /// and scalar admission remain with the stopped RegionSet owner.
+    pub fn prepare_scalar_overlay_snapshot_batch(
+        &self,
+        snapshot_generation: u64,
+        parent_role: usize,
+        position: usize,
+        direction: RegionSetPersistentMapSnapshotDirection,
+        limit: usize,
+    ) -> Result<
+        Option<PreparedResidentScalarOverlaySnapshotBatch>,
+        PreparedMapUpdateSemanticPlanRejection,
+    > {
+        if limit == 0 || limit > 64 {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        if self.receipt_update_generation != Some(snapshot_generation)
+            || self.receipt_source
+                != Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
+                    parent_role,
+                ))
+            || self.pending_resident_role.is_some()
+            || self.pending_resident_root.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(schedule) = self
+            .hybrid_schedule_indices
+            .get(&parent_role)
+            .and_then(|index| self.hybrid_schedules.get(*index))
+            .filter(|schedule| {
+                schedule.parent_role == parent_role
+                    && schedule.requester == PreparedMapUpdateSemanticTaskTarget::Snapshot
+                    && schedule.mode == PreparedMapUpdateHybridScheduleMode::UnorderedHash
+                    && schedule.state == PreparedMapUpdateHybridScheduleState::ReadyUnordered
+                    && schedule.entries.len() == schedule.version.logical_len
+            })
+        else {
+            return Ok(None);
+        };
+        if position >= schedule.entries.len() {
+            return Ok(None);
+        }
+        let available = schedule.entries.len() - position;
+        let mut needs = Vec::new();
+        needs
+            .try_reserve_exact(limit.min(available))
+            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Allocation)?;
+        for offset in 0..limit.min(available) {
+            let visited = position + offset;
+            let pair = match direction {
+                RegionSetPersistentMapSnapshotDirection::Forward => visited,
+                RegionSetPersistentMapSnapshotDirection::Reverse => {
+                    schedule.entries.len() - visited - 1
+                }
+            };
+            let entry = &schedule.entries[pair];
+            if !matches!(
+                entry.checkpoint,
+                PreparedMapUpdateHybridEntryCheckpoint::Overlay(_)
+            ) || entry.key_role.is_some()
+            {
+                break;
+            }
+            needs.push(PreparedMapUpdateResidentSemanticRootNeed {
+                update_generation: snapshot_generation,
+                source_role: parent_role,
+                locus: PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry {
+                    parent_role,
+                    pair,
+                    pair_count: schedule.entries.len(),
+                    side: PreparedMapUpdateHybridEntrySide::Key,
+                    checkpoint: entry.checkpoint,
+                    version: schedule.version.clone(),
+                },
+            });
+        }
+        if needs.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PreparedResidentScalarOverlaySnapshotBatch {
+            source_role: parent_role,
+            position,
+            pair_count: schedule.entries.len(),
+            needs: needs.into_boxed_slice(),
+        }))
     }
 
     /// Retire the pending receipt for one fulfilled Flat point candidate.
@@ -20004,7 +20126,9 @@ impl RegionSetOwner {
             let descriptor = source.descriptor;
             let next_len = descriptor.young_len.checked_add(2)?;
             if next_len > descriptor.young_capacity
-                || source.start(DirectSpace::Young, descriptor.young_len).ok()?
+                || source
+                    .start(DirectSpace::Young, descriptor.young_len)
+                    .ok()?
                     != DirectStartShape::Vacant
                 || source
                     .start(DirectSpace::Young, descriptor.young_len + 1)
@@ -20070,6 +20194,177 @@ impl RegionSetOwner {
         })
     }
 
+    /// Append one validated scalar overlay prefix under a single complete
+    /// inventory admission. Every key and destination slot is checked before
+    /// the first cons; the audited single-cons writer then has no retry edge.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_scalar_overlay_snapshot_batch(
+        &mut self,
+        lease: &SchedulerTermLease,
+        mut existing_roots: Box<[ExecutionWord]>,
+        map_root_ordinal: usize,
+        accumulator_root_ordinal: usize,
+        batch: PreparedResidentScalarOverlaySnapshotBatch,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetScalarOverlaySnapshotBatchCommit>, RegionSetTermBuildRejection>
+    {
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        for (index, word) in existing_roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, word)
+                .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+        }
+        let map = *existing_roots
+            .get(map_root_ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        let accumulator = *existing_roots
+            .get(accumulator_root_ordinal)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        if map_root_ordinal == accumulator_root_ordinal
+            || batch.source_role != 0
+            || batch.needs.is_empty()
+            || batch.position >= batch.pair_count
+            || batch.needs.len() > 64
+            || batch.needs.len() > batch.pair_count - batch.position
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.with_term_ref(lease, accumulator, |_| ())
+            .map_err(RegionSetTermBuildRejection::ExistingValue)?;
+        let mut heads = Vec::new();
+        heads
+            .try_reserve_exact(batch.needs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for need in &batch.needs {
+            if need.source_role() != batch.source_role {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let mut head = ExecutionWord::nil();
+            self.fulfill_map_update_resident_semantic_root_with_identity(
+                &identity,
+                map,
+                batch.source_role,
+                need,
+                &mut head,
+            )
+            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            match head.decode_public() {
+                Ok(
+                    DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil,
+                ) => heads.push(head),
+                Ok(DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)) => break,
+                Ok(DecodedExecutionWord::NonValue) | Err(_) => {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+            }
+        }
+        if heads.is_empty() {
+            return Ok(None);
+        }
+        let count = heads.len();
+        let words = count
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let descriptor = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?
+            .descriptor;
+        let needed = descriptor
+            .young_len
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let mut grew = false;
+        let mut retirement_incident = false;
+        if needed > descriptor.young_capacity {
+            let minimum = needed
+                .max(descriptor.young_capacity.saturating_add(1))
+                .max(64);
+            let capacity = minimum
+                .checked_next_power_of_two()
+                .filter(|capacity| {
+                    u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
+                })
+                .unwrap_or(needed);
+            if capacity <= descriptor.young_capacity {
+                return Err(RegionSetTermBuildRejection::Capacity);
+            }
+            let owner = Self {
+                handle: self.handle.take(),
+            };
+            let mut grown = match owner.grow_stopped_inner(
+                Some(lease),
+                existing_roots,
+                B5Growth {
+                    young_capacity: capacity,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+                RelocationFaultSelector::default(),
+            ) {
+                Ok(grown) => grown,
+                Err(mut failure) => {
+                    self.handle = failure.owner.handle.take();
+                    return Err(map_term_build_relocation_rejection(failure.rejection));
+                }
+            };
+            self.handle = grown.owner.handle.take();
+            retirement_incident = grown.retirement_incident.is_some();
+            existing_roots = grown.roots;
+            grew = true;
+        }
+        // The growth has already committed, so all remaining checks are
+        // representation invariants. Prove every planned cell before writing.
+        let source = LiveB5Source::open_region_set_detach(self)
+            .expect("a published snapshot owner remains projectable after growth");
+        let descriptor = source.descriptor;
+        assert!(descriptor.young_capacity >= descriptor.young_len + words);
+        for offset in 0..count {
+            let index = descriptor.young_len + offset * 2;
+            assert_eq!(
+                source.start(DirectSpace::Young, index).unwrap(),
+                DirectStartShape::Vacant
+            );
+            assert_eq!(
+                source.start(DirectSpace::Young, index + 1).unwrap(),
+                DirectStartShape::Vacant
+            );
+            let pointer =
+                destination_direct_pointer(source.base, &source.direct, DirectSpace::Young, index)
+                    .expect("reserved snapshot cons pointer belongs to the live owner");
+            ExecutionWord::direct(pointer, DirectKind::Cons)
+                .expect("reserved snapshot cons pointer remains encodable");
+        }
+        drop(source);
+        let mut last = None;
+        for head in heads {
+            let commit = self
+                .try_append_rooted_snapshot_cons(
+                    &existing_roots,
+                    accumulator_root_ordinal,
+                    head,
+                    binary_vheap_base,
+                )
+                .expect("prevalidated batch cells cannot refuse a scalar cons");
+            existing_roots[accumulator_root_ordinal] = commit.exported_root;
+            last = Some(commit);
+        }
+        let mut commit = last.expect("a selected snapshot prefix contains a cons");
+        commit.constructed_objects = count;
+        commit.constructed_words = words;
+        commit.retirement_incident = retirement_incident;
+        if grew {
+            commit.rewritten_existing_roots = Some(existing_roots);
+        }
+        Ok(Some(RegionSetScalarOverlaySnapshotBatchCommit {
+            commit,
+            associations: count,
+            has_more: batch.position + count < batch.pair_count,
+        }))
+    }
+
     /// Cons one already-rooted resident snapshot item onto its accumulator.
     ///
     /// The two selected words remain in the supplied complete root inventory.
@@ -20122,9 +20417,7 @@ impl RegionSetOwner {
             .max(64);
         let capacity = minimum
             .checked_next_power_of_two()
-            .filter(|capacity| {
-                u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
-            })
+            .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
             .unwrap_or(needed);
         if capacity <= descriptor.young_capacity {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
@@ -28699,25 +28992,23 @@ impl RegionSetOwner {
         // would make a long-lived list walk depend on unrelated cold records.
         let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let validate = |word: ExecutionWord| {
-            match word
-                .decode()
-                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-            {
-                DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil => Ok(()),
-                DecodedExecutionWord::NonValue => {
-                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
-                }
-                DecodedExecutionWord::Direct(reference) => source
-                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
-                    .map(|_| ())
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
-                DecodedExecutionWord::External(reference) => source
-                    .validate_external(reference, RelocationWordLocation::Root(0))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        let validate = |word: ExecutionWord| match word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => Ok(()),
+            DecodedExecutionWord::NonValue => {
+                Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
             }
+            DecodedExecutionWord::Direct(reference) => source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map(|_| ())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            DecodedExecutionWord::External(reference) => source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
         validate(*source_slot)?;
         match source_slot
@@ -30937,7 +31228,9 @@ impl RegionSetOwner {
             // back to the exact live extent.
             next_direct
                 .checked_next_power_of_two()
-                .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
+                .filter(|capacity| {
+                    u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS)
+                })
                 .unwrap_or(next_direct)
                 .max(source.descriptor.young_capacity)
         } else {
