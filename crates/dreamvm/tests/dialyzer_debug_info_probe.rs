@@ -66,12 +66,16 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
+    BootExecutor, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -127,12 +131,11 @@ fn compile_with(erlc: &Path, dir: &Path, name: &str, src: &str, extra: &[&str]) 
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
@@ -165,12 +168,17 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// `beam_lib` read, the `binary_to_term` of the Dbgi chunk, and the
 /// `compile:noenv_forms` forms -> Core lowering (the compiler is a large
 /// pure-Erlang surface, so the slot budget is generous).
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..50_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -194,21 +202,26 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry process did not reach a terminal state in 50000000 slots".into())
 }
 
-/// Spawn `module:run/1` with `arg`, drive to exit, return the result Term.
+/// Spawn `module:run/1` with `arg` and project the result into ETF.
 fn run_probe(
     sched: &mut Scheduler,
     module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
-    arg: Term,
-) -> Result<Term, String> {
+    arg: EtfTerm,
+) -> Result<EtfTerm, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[arg])
+        .expect("prepare selected debug_info entry");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: run_fn,
+        args: vec![
+            dreamvm_etf::etf_to_dream(&arg, sched.atom_table())
+                .expect("decode debug_info argument"),
+        ],
+    };
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
@@ -232,31 +245,20 @@ fn run_probe(
 // BEAM for the deterministic surface above.
 // ---------------------------------------------------------------------------
 
-fn term_to_string(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
-        ReprView::Int(i) => i.to_string(),
-        ReprView::Nil => "[]".to_owned(),
-        ReprView::Tuple(elems) => {
+fn term_to_string(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        EtfTerm::SmallInteger(i) => i.to_string(),
+        EtfTerm::Integer(i) => i.to_string(),
+        EtfTerm::Nil => "[]".to_owned(),
+        EtfTerm::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(term_to_string).collect();
             format!("{{{}}}", inner.join(","))
         }
-        ReprView::Cons(_, _) => {
-            // Render as a list of its elements.
-            let mut parts = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tl) => {
-                        parts.push(term_to_string(h));
-                        cur = tl.clone();
-                    }
-                    other => {
-                        parts.push(format!("|{other:?}"));
-                        break;
-                    }
-                }
+        EtfTerm::List { elements, tail } => {
+            let mut parts: Vec<String> = elements.iter().map(term_to_string).collect();
+            if !matches!(**tail, EtfTerm::Nil) {
+                parts.push(format!("|{}", term_to_string(tail)));
             }
             format!("[{}]", parts.join(","))
         }
@@ -408,16 +410,15 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
         .expect("portable test module activates");
 
     // Helper: build the {Tag, FileCharlist} arg tuple.
-    let tagged_arg = |sched: &Scheduler, tag: &str| -> Term {
-        let tag_idx = sched.atom_table().intern(tag).expect("intern tag");
-        Term::tuple(vec![
-            Term::atom_indexed(tag_idx),
+    let tagged_arg = |tag: &str| -> EtfTerm {
+        EtfTerm::Tuple(vec![
+            EtfTerm::Atom(atom(tag)),
             charlist(&subject_path.to_string_lossy()),
         ])
     };
 
     // 1. debug_info -> core_v1 -> Core (the dialyzer headline path).
-    let core_arg = tagged_arg(&sched, "core");
+    let core_arg = tagged_arg("core");
     let dream_core = term_to_string(&run_probe(&mut sched, &module, core_arg).expect(
         "beam_lib:chunks(F, [debug_info]) -> erl_abstract_code:debug_info(core_v1, ...) \
              must complete on DREAM",
@@ -438,7 +439,7 @@ fn debug_info_chunk_lowers_to_core_matching_c_beam() {
     // 2. abstract_code chunk shape (beam_lib resolves it internally via
     //    erl_abstract_code:debug_info(erlang_v1, ...) -- a distinct branch).
     let abstract_oracle = c_beam_oracle(&otp_root, &ebins, &dir, &subject_path, "abstract");
-    let abstract_arg = tagged_arg(&sched, "abstract");
+    let abstract_arg = tagged_arg("abstract");
     let dream_abstract = term_to_string(
         &run_probe(&mut sched, &module, abstract_arg)
             .expect("beam_lib:chunks(F, [abstract_code]) must complete on DREAM"),

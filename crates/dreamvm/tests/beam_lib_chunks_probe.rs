@@ -56,12 +56,16 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
+    BootExecutor, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -100,12 +104,11 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
@@ -137,12 +140,17 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. Budget covers the streaming
 /// `file:open`/`read`/`close` loop, the ets-backed chunk parse, and the
 /// gen_server round-trips a kernel-booted file path entails.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -165,29 +173,33 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry process did not reach a terminal state in 2000000 slots".into())
 }
 
-/// Spawn `module:run/1` with `arg`, drive to exit, return the result Term.
+/// Spawn `module:run/1` with `arg` and project the result into ETF.
 fn run_probe(
     sched: &mut Scheduler,
     module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
-    arg: Term,
-) -> Result<Term, String> {
+    arg: EtfTerm,
+) -> Result<EtfTerm, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[arg])
+        .expect("prepare selected beam_lib entry");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: run_fn,
+        args: vec![
+            dreamvm_etf::etf_to_dream(&arg, sched.atom_table()).expect("decode beam_lib argument"),
+        ],
+    };
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
 /// Project the `{ok, {Module, [{exports, ExportList}]}}` reply to
 /// `(module_name, sorted [(fun_atom, arity)])`. Panics on any other shape so
 /// the failure mode is loud.
-fn extract_module_and_exports(result: &Term) -> (String, Vec<(String, i64)>) {
-    let ReprView::Tuple(outer) = result.view() else {
+fn extract_module_and_exports(result: &EtfTerm) -> (String, Vec<(String, i64)>) {
+    let EtfTerm::Tuple(outer) = result else {
         panic!("beam_lib:chunks/2 must return an ok-tuple; got {result:?}");
     };
     assert_eq!(
@@ -195,51 +207,52 @@ fn extract_module_and_exports(result: &Term) -> (String, Vec<(String, i64)>) {
         2,
         "expected {{ok, {{Module, Chunks}}}}: {result:?}"
     );
-    match outer[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &outer[0] {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("beam_lib:chunks/2 returned a non-ok tag {other:?}: {result:?}"),
     }
-    let ReprView::Tuple(inner) = outer[1].view() else {
+    let EtfTerm::Tuple(inner) = &outer[1] else {
         panic!("expected {{Module, Chunks}} inner tuple: {result:?}");
     };
     assert_eq!(inner.len(), 2, "expected {{Module, Chunks}}: {result:?}");
-    let module = match inner[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+    let module = match &inner[0] {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
         other => panic!("module name must be an atom; got {other:?}"),
     };
 
     // inner[1] = [{exports, [{F, A}, ...]}]
-    let mut chunks = inner[1].clone();
     let mut exports: Vec<(String, i64)> = Vec::new();
-    loop {
-        match chunks.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                if let ReprView::Tuple(pair) = head.view()
-                    && pair.len() == 2
-                    && matches!(pair[0].view(), ReprView::Atom(a) if a.atom().as_str() == "exports")
-                {
-                    let mut ex_list = pair[1].clone();
-                    loop {
-                        match ex_list.view() {
-                            ReprView::Nil => break,
-                            ReprView::Cons(eh, et) => {
-                                if let ReprView::Tuple(fa) = eh.view()
-                                    && fa.len() == 2
-                                    && let ReprView::Atom(f) = fa[0].view()
-                                    && let ReprView::Int(arity) = fa[1].view()
-                                {
-                                    exports.push((f.atom().as_str().to_owned(), arity));
-                                }
-                                ex_list = et.clone();
-                            }
-                            other => panic!("exports must be a proper list; got {other:?}"),
-                        }
-                    }
-                }
-                chunks = tail.clone();
+    let EtfTerm::List {
+        elements: chunks,
+        tail,
+    } = &inner[1]
+    else {
+        panic!("chunks must be a proper list: {result:?}");
+    };
+    assert!(matches!(**tail, EtfTerm::Nil), "chunks must be proper");
+    for chunk in chunks {
+        let EtfTerm::Tuple(pair) = chunk else {
+            continue;
+        };
+        if pair.len() != 2 || !matches!(&pair[0], EtfTerm::Atom(a) if a.as_str() == "exports") {
+            continue;
+        }
+        let EtfTerm::List { elements, tail } = &pair[1] else {
+            panic!("exports must be a proper list: {:?}", pair[1]);
+        };
+        assert!(matches!(**tail, EtfTerm::Nil), "exports must be proper");
+        for export in elements {
+            if let EtfTerm::Tuple(fa) = export
+                && fa.len() == 2
+                && let EtfTerm::Atom(function) = &fa[0]
+            {
+                let arity = match &fa[1] {
+                    EtfTerm::SmallInteger(value) => i64::from(*value),
+                    EtfTerm::Integer(value) => i64::from(*value),
+                    other => panic!("export arity must be an integer: {other:?}"),
+                };
+                exports.push((function.as_str().to_owned(), arity));
             }
-            other => panic!("chunks must be a proper list; got {other:?}"),
         }
     }
     exports.sort();
@@ -347,7 +360,7 @@ fn beam_lib_chunks_reads_exports_from_real_beam_file() {
 
     // 2. In-memory binary path (no file I/O): cross-check the streamed result
     //    equals reading the same bytes directly.
-    let bin_arg = Term::binary(subject_bytes);
+    let bin_arg = EtfTerm::Binary(subject_bytes);
     let bin_result = run_probe(&mut sched, &module, bin_arg)
         .expect("beam_lib:chunks/2 on a binary must complete");
     let (bin_mod, bin_exports) = extract_module_and_exports(&bin_result);
