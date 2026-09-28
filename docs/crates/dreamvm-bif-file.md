@@ -84,6 +84,13 @@ paths; the resumed process builds `ok` or `{error, Posix}`. The host adapter
 retains OTP's rename errno adjustment and Unix link behavior. Their old
 owning-term callbacks and static rows are gone.
 
+On Unix, `prim_file:altname/1` uses the same rooted one-path collector.
+Pinned OTP evaluates `encode_path/1` and marshals the native path before its
+Unix NIF returns `ENOTSUP`, so a malformed name returns `{error, badarg}`
+first. A valid path takes the dirty-I/O terminal and returns `{error, enotsup}`
+without querying the filesystem. The former owning-term callback returned
+`enotsup` before validating the name and has been removed.
+
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a
 boxed bignum, rejects values outside C `int` and non-integers with `badarg`,

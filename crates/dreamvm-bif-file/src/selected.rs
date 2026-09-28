@@ -381,18 +381,19 @@ impl YieldingBifContinuation for SetCwdContinuation {
 }
 
 #[derive(Clone, Copy)]
-enum PathMutationKind {
+enum OnePathKind {
     Delete,
     MakeDir,
     DelDir,
+    Altname,
 }
 
-struct PathMutationSeed {
-    kind: PathMutationKind,
+struct OnePathSeed {
+    kind: OnePathKind,
     encoding: crate::NativeNameEncoding,
 }
 
-impl YieldingBifSeed for PathMutationSeed {
+impl YieldingBifSeed for OnePathSeed {
     fn root_seed_count(&self) -> usize {
         1
     }
@@ -412,19 +413,19 @@ impl YieldingBifSeed for PathMutationSeed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        Ok(Box::new(PathMutationContinuation {
+        Ok(Box::new(OnePathContinuation {
             kind: self.kind,
             path: PathCollector::for_mutation(*path, self.encoding),
         }))
     }
 }
 
-struct PathMutationContinuation {
-    kind: PathMutationKind,
+struct OnePathContinuation {
+    kind: OnePathKind,
     path: PathCollector,
 }
 
-impl YieldingBifContinuation for PathMutationContinuation {
+impl YieldingBifContinuation for OnePathContinuation {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -443,9 +444,12 @@ impl YieldingBifContinuation for PathMutationContinuation {
         match trap_blocking_resume_future_with(
             move |_token| {
                 let result = match kind {
-                    PathMutationKind::Delete => erly_file_host_core::fs_ops::delete(&path),
-                    PathMutationKind::MakeDir => erly_file_host_core::fs_ops::make_dir(&path),
-                    PathMutationKind::DelDir => erly_file_host_core::fs_ops::del_dir(&path),
+                    OnePathKind::Delete => erly_file_host_core::fs_ops::delete(&path),
+                    OnePathKind::MakeDir => erly_file_host_core::fs_ops::make_dir(&path),
+                    OnePathKind::DelDir => erly_file_host_core::fs_ops::del_dir(&path),
+                    // Pinned OTP's Unix efile_altname ignores the validated
+                    // path and returns ENOTSUP without a filesystem query.
+                    OnePathKind::Altname => Err(erly_file::PosixError::Enotsup),
                 };
                 FileTrapTerminal::Return(match result {
                     Ok(()) => FileReply::ok(),
@@ -1334,8 +1338,8 @@ pub fn prim_file_set_cwd_selected<'call>(
     }))
 }
 
-fn start_path_mutation<'call>(kind: PathMutationKind) -> NativeOutcome<'call> {
-    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PathMutationSeed {
+fn start_one_path<'call>(kind: OnePathKind) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(OnePathSeed {
         kind,
         encoding: crate::encoding::resolve_native_name_encoding(),
     }))
@@ -1353,7 +1357,7 @@ pub fn prim_file_delete_selected<'call>(
     _: &mut NativeCall<'call>,
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    start_path_mutation(PathMutationKind::Delete)
+    start_one_path(OnePathKind::Delete)
 }
 
 /// Create one directory without recursively creating parents.
@@ -1368,7 +1372,7 @@ pub fn prim_file_make_dir_selected<'call>(
     _: &mut NativeCall<'call>,
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    start_path_mutation(PathMutationKind::MakeDir)
+    start_one_path(OnePathKind::MakeDir)
 }
 
 /// Remove one empty directory through the shared POSIX host adapter.
@@ -1383,7 +1387,22 @@ pub fn prim_file_del_dir_selected<'call>(
     _: &mut NativeCall<'call>,
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    start_path_mutation(PathMutationKind::DelDir)
+    start_one_path(OnePathKind::DelDir)
+}
+
+/// Validate the path before the Unix NIF's dirty-I/O ENOTSUP result.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "altname",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_altname_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::Altname)
 }
 
 fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {

@@ -98,3 +98,25 @@ fn prim_file_two_path_mutations_have_selected_lexical_registrations() {
         assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
     }
 }
+
+#[test]
+fn prim_file_altname_has_one_selected_lexical_registration() {
+    let _ = dreamvm_bif_file::selected_stateless_bif_link_anchor();
+    let registrations: Vec<_> = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
+        .filter(|registration| {
+            registration.module == "prim_file"
+                && registration.function == "altname"
+                && registration.arity == 1
+        })
+        .collect();
+    let [registration] = registrations.as_slice() else {
+        panic!(
+            "expected one selected prim_file:altname/1 registration, got {}",
+            registrations.len()
+        );
+    };
+    assert_eq!(registration.native_impl, "dreamvm-bif-file");
+    assert_eq!(registration.visibility, BifVisibility::Public);
+    assert!(matches!(registration.cost_model, BifCostModel::Constant(1)));
+    assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
+}

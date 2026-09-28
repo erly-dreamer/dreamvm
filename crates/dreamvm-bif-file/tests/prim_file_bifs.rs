@@ -2338,38 +2338,6 @@ fn prim_file_read_handle_info_2_non_list_opts_precede_malformed_fd() {
     assert_eq!(exc.value, atom_term("function_clause"));
 }
 
-// ---------------------------------------------------------------------------
-// prim_file:altname/1
-// ---------------------------------------------------------------------------
-//
-// OTP contract (probed against OTP 29.0.5):
-//   prim_file:altname(Path) -> {error, enotsup}
-// This is the Windows 8.3 short name; on Linux it is always enotsup.
-// Reference: `erts/preloaded/src/prim_file.erl:842` `altname/1` ->
-//   `altname_nif/1` -- on Linux the NIF returns ENOTSUP.
-
-#[test]
-fn prim_file_altname_returns_enotsup_on_linux() {
-    // OTP 29.0.5 probe:
-    //   prim_file:altname("/etc/hostname") -> {error, enotsup}
-    let bif = lookup("prim_file", "altname", 1);
-    let reply = expect_term((bif.func)(&[binary_term(b"/etc/hostname")]));
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("enotsup")]),
-        "prim_file:altname/1 must return {{error, enotsup}} on Linux (OTP 29.0.5 probed)"
-    );
-}
-
-#[test]
-fn prim_file_altname_on_nonexistent_path_still_enotsup() {
-    // Linux altname NIF returns enotsup unconditionally (does not stat the path).
-    // OTP 29.0.5: prim_file:altname("/no/such/path") -> {error, enotsup}
-    let bif = lookup("prim_file", "altname", 1);
-    let reply = expect_term((bif.func)(&[binary_term(b"/no/such/path")]));
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enotsup")]));
-}
-
 #[test]
 fn prim_file_open_append_mode_appends() {
     let dir = TempDir::new().unwrap();

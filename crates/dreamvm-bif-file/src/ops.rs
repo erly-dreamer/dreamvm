@@ -1619,24 +1619,6 @@ pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:altname/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:altname(Path) -> {ok, AltName} | {error, Posix}`.
-///
-/// Returns the Windows 8.3 short name (alternative filename) for `Path`.
-/// On Linux and all non-Windows platforms the underlying NIF (`altname_nif/1`)
-/// is not implemented and the kernel has no concept of 8.3 names; the correct
-/// OTP return is `{error, enotsup}` for any path.
-///
-/// OTP reference: `prim_file:altname/1`. On a non-Windows target the NIF is
-/// not compiled in, so it returns `ENOTSUP`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "altname", arity = 1, cost = 1)]
-pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
-    Ok(error_named_reason("enotsup"))
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:copy/3
 // ---------------------------------------------------------------------------
 
