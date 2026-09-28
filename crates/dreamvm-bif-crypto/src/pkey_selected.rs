@@ -16,7 +16,12 @@ use dreamvm_term::{
 #[derive(Clone, Copy, Debug)]
 enum PkeyFailure {
     Badarg,
+    BadDigestType(i64),
+    BadDigestList,
+    ExpectedDigestHead,
+    BadDigestElement,
     BadDigestSize,
+    UnknownAlgorithm,
     Notsup,
     Provider,
     Allocation,
@@ -26,12 +31,47 @@ enum PkeyFailure {
 fn exception(failure: PkeyFailure) -> ExceptionSpec {
     match failure {
         PkeyFailure::Badarg => ExceptionSpec::Badarg,
+        PkeyFailure::BadDigestType(argument) => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "badarg",
+            line: 278,
+            argument,
+            message: "Bad digest type",
+        },
+        PkeyFailure::BadDigestList => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "badarg",
+            line: 329,
+            argument: 2,
+            message: "Bad list",
+        },
+        PkeyFailure::ExpectedDigestHead => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "badarg",
+            line: 331,
+            argument: 2,
+            message: "Expected 'digest' as head",
+        },
+        PkeyFailure::BadDigestElement => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "badarg",
+            line: 333,
+            argument: 2,
+            message: "Bad 2nd element in list",
+        },
         PkeyFailure::BadDigestSize => ExceptionSpec::CryptoNifError {
             file: "pkey.c",
             kind: "badarg",
             line: 338,
             argument: 2,
             message: "Bad binary size for the algorithm",
+        },
+        PkeyFailure::UnknownAlgorithm => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "error",
+            line: 616,
+            argument: -1,
+            message: "Can't create PKEY_CTX from name",
         },
         PkeyFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
         PkeyFailure::Provider => ExceptionSpec::ErrorName("error"),
@@ -172,21 +212,25 @@ fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure>
         let arity = root.tuple_arity().map_err(projection_failure)?;
         if let Some(arity) = arity {
             if arity != 2 {
-                return Err(PkeyFailure::Badarg);
+                return Err(PkeyFailure::BadDigestList);
             }
             let tag = root
                 .with_tuple_element(0, |value| value.as_atom())
                 .map_err(projection_failure)?
                 .ok_or(PkeyFailure::Badarg)?
                 .map_err(projection_failure)?
-                .ok_or(PkeyFailure::Badarg)?;
+                .ok_or(PkeyFailure::ExpectedDigestHead)?;
             if tag.as_str() != "digest" {
-                return Err(PkeyFailure::Badarg);
+                return Err(PkeyFailure::ExpectedDigestHead);
             }
             let bytes = root
                 .with_tuple_element(1, copy_iodata)
                 .map_err(projection_failure)?
-                .ok_or(PkeyFailure::Badarg)??;
+                .ok_or(PkeyFailure::BadDigestElement)?
+                .map_err(|failure| match failure {
+                    PkeyFailure::Badarg => PkeyFailure::BadDigestElement,
+                    other => other,
+                })?;
             Ok(SignInput {
                 bytes,
                 prehashed: true,
@@ -277,9 +321,21 @@ fn digest_len(name: &str) -> Option<usize> {
     }
 }
 
+fn check_digest(algorithm: &str, digest: &str) -> Result<(), PkeyFailure> {
+    if algorithm == "eddsa"
+        || (digest == "none"
+            && (algorithm == "rsa" || crate::mldsa::Variant::from_atom(algorithm).is_some()))
+        || digest_len(digest).is_some()
+    {
+        Ok(())
+    } else {
+        Err(PkeyFailure::BadDigestType(1))
+    }
+}
+
 fn check_prehashed_size(digest: &str, input: &SignInput) -> Result<(), PkeyFailure> {
     if input.prehashed && digest != "none" {
-        let expected = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+        let expected = digest_len(digest).ok_or(PkeyFailure::BadDigestType(1))?;
         if input.bytes.len() != expected {
             return Err(PkeyFailure::BadDigestSize);
         }
@@ -296,7 +352,7 @@ fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<
     {
         return Ok(input.bytes);
     }
-    digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    digest_len(digest).ok_or(PkeyFailure::BadDigestType(1))?;
     check_prehashed_size(digest, &input)?;
     if input.prehashed {
         return Ok(input.bytes);
@@ -663,7 +719,7 @@ fn read_options(
                             .map_err(projection_failure)?
                             .ok_or(PkeyFailure::Badarg)?;
                         if digest_len(name.as_str()).is_none() {
-                            return Err(PkeyFailure::Badarg);
+                            return Err(PkeyFailure::BadDigestType(index as i64));
                         }
                         mgf1_digest = Some(name.as_str().to_owned());
                     }
@@ -936,14 +992,14 @@ fn check_algorithm(algorithm: &str) -> Result<(), PkeyFailure> {
     {
         Ok(())
     } else {
-        Err(PkeyFailure::Badarg)
+        Err(PkeyFailure::UnknownAlgorithm)
     }
 }
 
 fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
     let algorithm = atom_at(args, 0)?;
-    check_algorithm(&algorithm)?;
     let digest = atom_at(args, 1)?;
+    check_digest(&algorithm, &digest)?;
     let source = read_input(args, 2)?;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
@@ -954,6 +1010,7 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
         resolve_input(&algorithm, &digest, source.clone())?
     };
     let options = read_options(args, 4, &algorithm, &digest, false)?;
+    check_algorithm(&algorithm)?;
     match algorithm.as_str() {
         "rsa" => {
             let key = read_rsa_private(args, 3)?;
@@ -1011,8 +1068,8 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
 
 fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     let algorithm = atom_at(args, 0)?;
-    check_algorithm(&algorithm)?;
     let digest = atom_at(args, 1)?;
+    check_digest(&algorithm, &digest)?;
     let source = read_input(args, 2)?;
     let input = if algorithm == "dss" {
         check_prehashed_size(&digest, &source)?;
@@ -1023,6 +1080,7 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     let options = read_options(args, 5, &algorithm, &digest, true)?;
     // pkey.c validates options before inspecting the signature binary.
     let signature = binary_at(args, 3)?;
+    check_algorithm(&algorithm)?;
     match algorithm.as_str() {
         "rsa" => {
             let key = read_rsa_public(args, 4)?;
