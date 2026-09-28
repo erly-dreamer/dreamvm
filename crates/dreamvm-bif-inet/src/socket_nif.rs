@@ -73,8 +73,8 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, LexicalBoundedMapField, RegionSetBoundedMapProjection,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalBoundedMapField, NativeBuild,
+    NativeBuilt, NativeCall, NativeCallInstallRejection, RegionSetBoundedMapProjection,
     TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
@@ -584,11 +584,15 @@ fn socket_ref_identity(sref: &Term) -> Option<dreamvm_term::Ref> {
 /// `{'$socket', add|del, {'$socket', SockRef}}`. DREAM queues that term through
 /// the per-VM native-message inbox; the scheduler resolves the registered name
 /// against its own process table before mailbox delivery.
-fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &Term) {
+fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &dreamvm_term::Ref) {
     let registry = Atom::from_utf8(b"socket_registry").expect("valid registry atom");
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     {
-        let message = Term::tuple(vec![atom("$socket"), atom(tag), socket_handle(sref)]);
+        let message = Term::tuple(vec![
+            atom("$socket"),
+            atom(tag),
+            socket_handle(&Term::reference(sref.clone())),
+        ]);
         inbox.push_registered(registry, OffHeapTerm::detach(&message));
     }
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -598,11 +602,13 @@ fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &Term) {
             "del" => SocketRegistryAction::Delete,
             _ => panic!("socket registry transition must be add or del"),
         };
-        let socket = socket_ref_identity(sref).expect("registered socket handle must be a ref");
         inbox.push_registered(
             registry,
             OwnedMessageEnvelope::from_recipe(
-                OwnedMessageBuildRecipe::SocketRegistry { action, socket },
+                OwnedMessageBuildRecipe::SocketRegistry {
+                    action,
+                    socket: sref.clone(),
+                },
                 StagedToken::Preserve,
                 false,
             ),
@@ -954,7 +960,7 @@ enum SockState {
 struct SocketRegistryEntry {
     /// The bare reference used to reconstruct this socket's public handle for
     /// registry deletion during owner-exit cleanup.
-    socket_ref: OffHeapTerm,
+    socket_ref: dreamvm_term::Ref,
     /// Per-VM native ingress captured when the descriptor is created. Accepted
     /// sockets can be registered from a Tokio worker, where no scheduler
     /// thread-local is installed, so lifecycle delivery must not rediscover a
@@ -1028,9 +1034,9 @@ struct ActiveSendfile {
 }
 
 impl SocketRegistryEntry {
-    fn new(socket_ref: &Term, inbox: Arc<NativeMessageInbox>, enabled: bool) -> Self {
+    fn new(socket_ref: dreamvm_term::Ref, inbox: Arc<NativeMessageInbox>, enabled: bool) -> Self {
         Self {
-            socket_ref: OffHeapTerm::detach(socket_ref),
+            socket_ref,
             registry_inbox: inbox,
             use_registry: AtomicBool::new(enabled),
         }
@@ -1490,32 +1496,20 @@ impl PrimSocketRegistry {
                 stop_queue_on_controller_exit(
                     &slot.accept_queue,
                     &slot.pending_accept,
-                    slot.registry.socket_ref.as_term(),
+                    &slot.registry.socket_ref,
                 );
-                stop_all_select(
-                    &slot.pending_connect,
-                    slot.registry.socket_ref.as_term(),
-                    true,
-                );
+                stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
                 stop_queue_on_controller_exit(
                     &slot.read_queue,
                     &slot.pending_recv,
-                    slot.registry.socket_ref.as_term(),
+                    &slot.registry.socket_ref,
                 );
-                stop_all_select(
-                    &slot.pending_recvfrom,
-                    slot.registry.socket_ref.as_term(),
-                    true,
-                );
-                stop_all_select(
-                    &slot.pending_recvmsg,
-                    slot.registry.socket_ref.as_term(),
-                    true,
-                );
+                stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
+                stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
                 stop_queue_on_controller_exit(
                     &slot.write_queue,
                     &slot.pending_send,
-                    slot.registry.socket_ref.as_term(),
+                    &slot.registry.socket_ref,
                 );
                 slot.active_sendfile
                     .lock()
@@ -1526,7 +1520,7 @@ impl PrimSocketRegistry {
                     notify_socket_registry(
                         &slot.registry.registry_inbox,
                         "del",
-                        slot.registry.socket_ref.as_term(),
+                        &slot.registry.socket_ref,
                     );
                 }
                 closed += 1;
@@ -1916,7 +1910,7 @@ fn reset_operation_queue(queue: &Mutex<OperationQueue>) {
 fn stop_queue_on_controller_exit(
     queue: &Mutex<OperationQueue>,
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
-    socket_ref: &Term,
+    socket_ref: &dreamvm_term::Ref,
 ) {
     let current = queue.lock().expect("operation queue poisoned").current;
     let registrations: Vec<(RefKey, Arc<SelectRegistration>)> = pending
@@ -1930,7 +1924,7 @@ fn stop_queue_on_controller_exit(
         if Some(key) != current && result != CancelSelectResult::NotFound {
             publish_select_notification(
                 &registration,
-                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                socket_ref.clone(),
                 SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom")),
             );
         }
@@ -1966,7 +1960,7 @@ fn retire_owner_operation(
 
 fn stop_all_select(
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
-    socket_ref: &Term,
+    socket_ref: &dreamvm_term::Ref,
     notify_abort: bool,
 ) {
     let registrations: Vec<Arc<SelectRegistration>> = pending
@@ -1980,7 +1974,7 @@ fn stop_all_select(
         if notify_abort && result != CancelSelectResult::NotFound {
             publish_select_notification(
                 &registration,
-                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                socket_ref.clone(),
                 SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom")),
             );
         }
@@ -3291,7 +3285,11 @@ fn ps_open_4(
         _ => registry.default_use_registry.load(Ordering::Acquire),
     };
     let slot = Arc::new(Slot::new(
-        SocketRegistryEntry::new(&ref_term, Arc::clone(&registry_inbox), use_registry),
+        SocketRegistryEntry::new(
+            socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+            Arc::clone(&registry_inbox),
+            use_registry,
+        ),
         domain,
         typ,
         effective_protocol,
@@ -3300,7 +3298,11 @@ fn ps_open_4(
     ));
     registry.insert(key, slot);
     if use_registry {
-        notify_socket_registry(&registry_inbox, "add", &ref_term);
+        notify_socket_registry(
+            &registry_inbox,
+            "add",
+            &socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+        );
     }
     Ok((ok_tuple(ref_term), use_registry))
 }
@@ -3469,7 +3471,11 @@ fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
         _ => registry.default_use_registry.load(Ordering::Acquire),
     };
     let mut slot = Slot::new(
-        SocketRegistryEntry::new(&ref_term, Arc::clone(&registry_inbox), use_registry),
+        SocketRegistryEntry::new(
+            socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+            Arc::clone(&registry_inbox),
+            use_registry,
+        ),
         domain,
         typ,
         protocol,
@@ -3485,7 +3491,11 @@ fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
     slot.listening.store(listening, Ordering::Release);
     registry.insert(key, Arc::new(slot));
     if use_registry {
-        notify_socket_registry(&registry_inbox, "add", &ref_term);
+        notify_socket_registry(
+            &registry_inbox,
+            "add",
+            &socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+        );
     }
     Ok((ok_tuple(ref_term), use_registry))
 }
@@ -3868,7 +3878,11 @@ fn register_accepted(
     let (ref_term, key) = mint_ref_in(registry);
     let owner = owner.filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
     let new_slot = Arc::new(Slot::new(
-        SocketRegistryEntry::new(&ref_term, Arc::clone(registry_inbox), use_registry),
+        SocketRegistryEntry::new(
+            socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+            Arc::clone(registry_inbox),
+            use_registry,
+        ),
         identity.domain,
         identity.typ,
         identity.protocol,
@@ -3877,7 +3891,11 @@ fn register_accepted(
     ));
     registry.insert(key, new_slot);
     if use_registry {
-        notify_socket_registry(registry_inbox, "add", &ref_term);
+        notify_socket_registry(
+            registry_inbox,
+            "add",
+            &socket_ref_identity(&ref_term).expect("new socket handle is a reference"),
+        );
     }
     ref_term
 }
@@ -6652,14 +6670,14 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
     if let Some(key) = ref_key_in(&registry, &sref)
         && let Some(slot) = registry.remove(&key)
     {
-        stop_all_select(&slot.pending_accept, &sref, true);
+        stop_all_select(&slot.pending_accept, &slot.registry.socket_ref, true);
         reset_operation_queue(&slot.accept_queue);
-        stop_all_select(&slot.pending_connect, &sref, true);
-        stop_all_select(&slot.pending_recv, &sref, true);
+        stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
+        stop_all_select(&slot.pending_recv, &slot.registry.socket_ref, true);
         reset_operation_queue(&slot.read_queue);
-        stop_all_select(&slot.pending_recvfrom, &sref, true);
-        stop_all_select(&slot.pending_recvmsg, &sref, true);
-        stop_all_select(&slot.pending_send, &sref, true);
+        stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
+        stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
+        stop_all_select(&slot.pending_send, &slot.registry.socket_ref, true);
         reset_operation_queue(&slot.write_queue);
         slot.active_sendfile
             .lock()
@@ -6694,7 +6712,11 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         }
         close_slot_state(&slot);
         if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
-            notify_socket_registry(&slot.registry.registry_inbox, "del", &sref);
+            notify_socket_registry(
+                &slot.registry.registry_inbox,
+                "del",
+                &slot.registry.socket_ref,
+            );
             notified = true;
         }
     }
@@ -7477,9 +7499,7 @@ fn selected_ioctl_read_terminal<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_ioctl_map(
-    args: BifArgs<'_>,
-) -> Result<RegionSetBoundedMapProjection, ExceptionSpec> {
+fn selected_ioctl_map(args: BifArgs<'_>) -> Result<RegionSetBoundedMapProjection, ExceptionSpec> {
     match args.with_term_ref(3, |value| value.bounded_map_pairs(65_536, 8)) {
         Ok(Ok(map)) => Ok(map),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -7523,14 +7543,15 @@ fn selected_ioctl_sockaddr(
     raw[..2].copy_from_slice(&(family_number as u16).to_ne_bytes());
     match (native_family, family_number) {
         (false, libc::AF_INET) => {
-            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
+            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")?
+            else {
                 return None;
             };
             raw[2..4].copy_from_slice(&(i32::try_from(*port).ok()? as u16).to_be_bytes());
             let address = selected_ioctl_map_value(pairs, "addr")?;
             match address {
                 LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
-                    "any" => {},
+                    "any" => {}
                     "loopback" => raw[4..8].copy_from_slice(&[127, 0, 0, 1]),
                     "broadcast" => raw[4..8].fill(255),
                     _ => return None,
@@ -7544,20 +7565,27 @@ fn selected_ioctl_sockaddr(
             }
         }
         (false, libc::AF_INET6) => {
-            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
+            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")?
+            else {
                 return None;
             };
             raw[2..4].copy_from_slice(&(i32::try_from(*port).ok()? as u16).to_be_bytes());
-            let LexicalBoundedMapField::Small(flowinfo) = selected_ioctl_map_value(pairs, "flowinfo")? else {
+            let LexicalBoundedMapField::Small(flowinfo) =
+                selected_ioctl_map_value(pairs, "flowinfo")?
+            else {
                 return None;
             };
             raw[4..8].copy_from_slice(&u32::try_from(*flowinfo).ok()?.to_ne_bytes());
-            let LexicalBoundedMapField::Small(scope_id) = selected_ioctl_map_value(pairs, "scope_id")? else {
+            let LexicalBoundedMapField::Small(scope_id) =
+                selected_ioctl_map_value(pairs, "scope_id")?
+            else {
                 return None;
             };
             u32::try_from(*scope_id).ok()?;
             match selected_ioctl_map_value(pairs, "addr")? {
-                LexicalBoundedMapField::Atom(atom) if matches!(atom.as_str(), "any" | "loopback") => {
+                LexicalBoundedMapField::Atom(atom)
+                    if matches!(atom.as_str(), "any" | "loopback") =>
+                {
                     // The first half of both addresses is zero. The trailing
                     // loopback byte falls outside Linux ifreq's sockaddr field.
                 }
@@ -7566,7 +7594,11 @@ fn selected_ioctl_sockaddr(
                         raw[8 + 2 * index..10 + 2 * index]
                             .copy_from_slice(&u16::try_from(*part).ok()?.to_be_bytes());
                     }
-                    if parts.iter().skip(4).any(|part| u16::try_from(*part).is_err()) {
+                    if parts
+                        .iter()
+                        .skip(4)
+                        .any(|part| u16::try_from(*part).is_err())
+                    {
                         return None;
                     }
                 }
@@ -7574,7 +7606,8 @@ fn selected_ioctl_sockaddr(
             }
         }
         (false, libc::AF_UNIX) => {
-            let LexicalBoundedMapField::Binary(path) = selected_ioctl_map_value(pairs, "path")? else {
+            let LexicalBoundedMapField::Binary(path) = selected_ioctl_map_value(pairs, "path")?
+            else {
                 return None;
             };
             if path.len() > 108 || path.is_empty() {
@@ -7583,7 +7616,8 @@ fn selected_ioctl_sockaddr(
             raw[2..2 + path.len().min(14)].copy_from_slice(&path[..path.len().min(14)]);
         }
         _ => {
-            let LexicalBoundedMapField::Binary(address) = selected_ioctl_map_value(pairs, "addr")? else {
+            let LexicalBoundedMapField::Binary(address) = selected_ioctl_map_value(pairs, "addr")?
+            else {
                 return None;
             };
             // OTP's ESockAddress union is sockaddr_storage (128 bytes) on
@@ -7591,17 +7625,14 @@ fn selected_ioctl_sockaddr(
             if address.len() > 126 {
                 return None;
             }
-            raw[2..2 + address.len().min(14)]
-                .copy_from_slice(&address[..address.len().min(14)]);
+            raw[2..2 + address.len().min(14)].copy_from_slice(&address[..address.len().min(14)]);
         }
     }
     Some(raw)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_ioctl_flag_changes(
-    args: BifArgs<'_>,
-) -> Result<Vec<(i32, bool)>, ExceptionSpec> {
+fn selected_ioctl_flag_changes(args: BifArgs<'_>) -> Result<Vec<(i32, bool)>, ExceptionSpec> {
     let RegionSetBoundedMapProjection::Pairs(mut pairs) = selected_ioctl_map(args)? else {
         return Err(ExceptionSpec::Badarg);
     };
@@ -7612,13 +7643,18 @@ fn selected_ioctl_flag_changes(
         _ => i64::MIN,
     });
     let mut changes = Vec::new();
-    changes.try_reserve_exact(pairs.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    changes
+        .try_reserve_exact(pairs.len())
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
     for (key, value) in pairs {
         let LexicalBoundedMapField::Small(mask) = key else {
             return Err(ExceptionSpec::Badarg);
         };
         let mask = i32::try_from(mask).map_err(|_| ExceptionSpec::Badarg)?;
-        changes.push((mask, matches!(value, LexicalBoundedMapField::Atom(atom) if atom.as_str() == "true")));
+        changes.push((
+            mask,
+            matches!(value, LexicalBoundedMapField::Atom(atom) if atom.as_str() == "true"),
+        ));
     }
     Ok(changes)
 }
@@ -7745,14 +7781,22 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
     let slot = match selected_ioctl_slot(args) {
         Ok(Some(slot)) => slot,
         Ok(None) => {
-            return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error("closed"));
+            return selected_ioctl_write_terminal(
+                call,
+                args,
+                SelectedIoctlWriteResult::Error("closed"),
+            );
         }
         Err(exception) => return selected_socket_raise(call, exception),
     };
     let (name, code) = match request {
         SelectedIoctlRequest::Known(name, code) => (name, code),
         SelectedIoctlRequest::Unsupported => {
-            return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error("enotsup"));
+            return selected_ioctl_write_terminal(
+                call,
+                args,
+                SelectedIoctlWriteResult::Error("enotsup"),
+            );
         }
     };
     let interface = match args.with_term_ref(2, selected_ioctl_interface_name) {
@@ -7772,7 +7816,9 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
         return match result {
             Ok(Ok(())) => selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Ok),
             Ok(Err(exception)) => selected_socket_raise(call, exception),
-            Err(reason) => selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error(reason)),
+            Err(reason) => {
+                selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error(reason))
+            }
         };
     }
 
@@ -7787,7 +7833,11 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
                 return selected_ioctl_write_terminal(
                     call,
                     args,
-                    SelectedIoctlWriteResult::Invalid(if name == "sifmtu" { "mtu" } else { "txqlen" }),
+                    SelectedIoctlWriteResult::Invalid(if name == "sifmtu" {
+                        "mtu"
+                    } else {
+                        "txqlen"
+                    }),
                 );
             };
             socket_ioctl::SelectedIoctlWrite::Integer(integer)
@@ -7799,9 +7849,14 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
             };
             let Some(address) = (match map {
                 RegionSetBoundedMapProjection::Pairs(pairs) => selected_ioctl_sockaddr(&pairs),
-                RegionSetBoundedMapProjection::NotMap | RegionSetBoundedMapProjection::Limit { .. } => None,
+                RegionSetBoundedMapProjection::NotMap
+                | RegionSetBoundedMapProjection::Limit { .. } => None,
             }) else {
-                return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Invalid("sockaddr"));
+                return selected_ioctl_write_terminal(
+                    call,
+                    args,
+                    SelectedIoctlWriteResult::Invalid("sockaddr"),
+                );
             };
             socket_ioctl::SelectedIoctlWrite::Sockaddr(address)
         }
@@ -9473,7 +9528,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
                 notify_socket_registry(
                     &slot.registry.registry_inbox,
                     "add",
-                    slot.registry.socket_ref.as_term(),
+                    &slot.registry.socket_ref,
                 );
                 // `socket:monitor/1` sends its registry request immediately
                 // after this call returns. Park for one scheduler turn so the
