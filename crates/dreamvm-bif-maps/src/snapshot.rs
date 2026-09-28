@@ -16,7 +16,11 @@ const REDUCTIONS_PER_SLICE: usize = 4_000;
 const ASSOCIATIONS_PER_SLICE: usize = REDUCTIONS_PER_SLICE / REDUCTIONS_PER_ASSOCIATION as usize;
 
 pub(crate) fn start_map_snapshot(role: YieldingMapSnapshotRole) -> NativeOutcome {
-    NativeOutcome::Yielding(YieldingBifStart::new(MapSnapshotSeed { role }))
+    NativeOutcome::Yielding(selected_map_snapshot_start(role))
+}
+
+pub(crate) fn selected_map_snapshot_start(role: YieldingMapSnapshotRole) -> YieldingBifStart {
+    YieldingBifStart::new(MapSnapshotSeed { role })
 }
 
 struct MapSnapshotSeed {

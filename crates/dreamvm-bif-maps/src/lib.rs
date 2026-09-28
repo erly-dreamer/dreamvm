@@ -102,3 +102,15 @@ pub use higher_order::{
     resume_maps_intersect_with, resume_maps_merge_with, resume_maps_update_with_3,
     resume_maps_update_with_4,
 };
+
+/// Retain selected lexical map providers in the final binary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        iteration::maps_keys_selected_shim as *const (),
+        iteration::maps_values_selected_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
