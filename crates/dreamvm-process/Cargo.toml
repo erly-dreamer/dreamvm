@@ -7,7 +7,7 @@ license.workspace = true
 description = "BEAM process lifecycle, links, monitors, signals, and process tables for DREAM"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 # Test-only hooks for forcing narrow delivery race windows. The feature forwards
 # to `dreamvm-resources` and is off by default.
 fault-inject = ["dreamvm-resources/fault-inject"]
