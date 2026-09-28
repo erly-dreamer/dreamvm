@@ -48,8 +48,9 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef, TermRefListItem,
-    TermRefListVisit,
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
+    TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
+    TermRefWalkEvent, TermRefWalkVisit,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
@@ -79,6 +80,8 @@ use crate::atoms::{
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::http_parser::HttpParsed;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::http_parser::{HttpUri, HttpVersion};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::resource::bytes_to_charlist;
 use crate::resource::{
@@ -3774,6 +3777,9 @@ fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, E
         Some(Field::Atom(atom)) if atom.as_str() == "inet6" => true,
         _ => return Ok(None),
     };
+    if !family && (field("flowinfo").is_some() || field("scope_id").is_some()) {
+        return Ok(None);
+    }
     let port = match field("port") {
         Some(Field::Small(port)) => match u16::try_from(*port) {
             Ok(port) => port,
@@ -4165,6 +4171,211 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
     )
 }
 
+/// Copy iodata under its lexical root before the host send leaves the slot.
+/// A list tail may be a binary, while byte integers are valid only as heads.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let walk = selected_tcp_projection(value.walk_selected(|event| match event {
+        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Enter { edge, value } => {
+            let step = match value.class() {
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Integer)
+                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                {
+                    match value
+                        .as_small()
+                        .and_then(|number| u8::try_from(number).ok())
+                    {
+                        Some(byte) => bytes
+                            .try_reserve(1)
+                            .map_err(|_| ExceptionSpec::SystemLimit)
+                            .map(|()| {
+                                bytes.push(byte);
+                                TermRefWalkControl::Skip
+                            }),
+                        None => Err(ExceptionSpec::Badarg),
+                    }
+                }
+                Ok(dreamvm_term::LexicalTermClass::Binary { .. }) => {
+                    let copied = selected_tcp_projection(value.with_binary_bytes(|source| {
+                        bytes
+                            .try_reserve(source.len())
+                            .map_err(|_| ExceptionSpec::SystemLimit)?;
+                        bytes.extend_from_slice(source);
+                        Ok::<(), ExceptionSpec>(())
+                    }));
+                    copied.and_then(|copied| {
+                        copied
+                            .ok_or(ExceptionSpec::Badarg)?
+                            .map(|()| TermRefWalkControl::Skip)
+                    })
+                }
+                Ok(_) => Err(ExceptionSpec::Badarg),
+                Err(rejection) => Err(match rejection {
+                    dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                        ExceptionSpec::SystemLimit
+                    }
+                    _ => ExceptionSpec::RustPanic,
+                }),
+            };
+            match step {
+                Ok(control) => control,
+                Err(error) => {
+                    failure = Some(error);
+                    TermRefWalkControl::Stop
+                }
+            }
+        }
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match walk {
+        TermRefWalkVisit::Complete { .. } => Ok(bytes),
+        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+            Err(ExceptionSpec::Badarg)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_data_path_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    resource: &dreamvm_term::ResourceRef,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if lookup_listener(resource).is_some() {
+        selected_tcp_error(call, args, atom_enotconn())
+    } else if is_closed_handle(resource) {
+        selected_tcp_error(call, args, atom_closed())
+    } else {
+        selected_tcp_raise(call, ExceptionSpec::Badarg)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTcpSendResume(TcpTrapReply);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedTcpSendResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_tcp_trap_reply(self.0, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_send_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: TcpTrapReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        TcpTrapReply::Atom(atom) => call.return_atom(args, atom).unwrap_or_else(|failure| {
+            selected_tcp_raise(call, selected_tcp_install_exception(failure))
+        }),
+        TcpTrapReply::Error(reason) => selected_tcp_error(call, args, reason),
+        TcpTrapReply::Resource(_) => selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
+pub fn bif_send_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(1, selected_tcp_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_socket(&resource) else {
+        return selected_tcp_data_path_terminal(call, args, &resource);
+    };
+    let (inner, send_timeout_ms, send_timeout_close, packet) = match socket.with_value(|state| {
+        (
+            state.clone_inner(),
+            state.send_timeout_ms(),
+            state.send_timeout_close(),
+            state.soft_opts().packet,
+        )
+    }) {
+        Ok(parts) => parts,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+    };
+    let data = if let Some(FrameMode::LenPrefix(n)) = FrameMode::from_packet_mode(&packet) {
+        let len_be = (data.len() as u32).to_be_bytes();
+        let header = &len_be[len_be.len() - n as usize..];
+        let mut framed = Vec::new();
+        if framed
+            .try_reserve(header.len().saturating_add(data.len()))
+            .is_err()
+        {
+            return selected_tcp_raise(call, ExceptionSpec::SystemLimit);
+        }
+        framed.extend_from_slice(header);
+        framed.extend_from_slice(&data);
+        framed
+    } else {
+        data
+    };
+    match trap_io_build(
+        async move {
+            let result = match send_timeout_ms {
+                Some(ms) => match tokio::time::timeout(
+                    std::time::Duration::from_millis(ms),
+                    socket_send(&inner, data),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if send_timeout_close {
+                            socket_close(&inner);
+                        }
+                        return TcpTrapReply::Error(atom_timeout());
+                    }
+                },
+                None => socket_send(&inner, data).await,
+            };
+            match result {
+                Ok(()) => TcpTrapReply::Atom(atom_ok()),
+                Err(error) => TcpTrapReply::Error(io_error_atom(&error)),
+            }
+        },
+        || TcpTrapReply::Error(atom_closed()),
+        |reply| Box::new(SelectedTcpSendResume(reply)),
+        || Box::new(SelectedTcpSendResume(TcpTrapReply::Error(atom_closed()))),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_tcp_send_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
 // The `{packet, http | http_bin}` term builder lives in
 // `dreamvm-resources::http_delivery` (`http_parsed_to_term`) so the active-mode
 // reader can defer the build off its task -- shipping the parsed structure in a
@@ -4401,6 +4612,357 @@ fn build_recv_io(
     builder.select_result(result)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTcpRecvResume {
+    io: RecvIo,
+    binary_mode: bool,
+    header: u32,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedTcpRecvResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_recv_io(self.io, self.binary_mode, self.header, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_native_bytes<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: Vec<u8>,
+    binary: bool,
+) -> Result<NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    if binary {
+        return builder.binary(bytes);
+    }
+    let mut tail = builder.nil()?;
+    for byte in bytes.into_iter().rev() {
+        let head = builder.small(i64::from(byte))?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_native_version<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    version: HttpVersion,
+) -> Result<NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let major = builder.small(i64::from(version.major))?;
+    let minor = builder.small(i64::from(version.minor))?;
+    builder.tuple(&[major, minor])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_native_uri<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    uri: HttpUri,
+    binary: bool,
+) -> Result<NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    match uri {
+        HttpUri::Star => builder.atom(erly_symbols::Atom::known("*")),
+        HttpUri::AbsPath(path) => {
+            let tag = builder.atom(erly_symbols::Atom::known("abs_path"))?;
+            let path = selected_tcp_native_bytes(builder, path, binary)?;
+            builder.tuple(&[tag, path])
+        }
+        HttpUri::AbsoluteUri {
+            https,
+            host,
+            port,
+            path,
+        } => {
+            let tag = builder.atom(erly_symbols::Atom::known("absoluteURI"))?;
+            let scheme = builder.atom(erly_symbols::Atom::known(if https {
+                "https"
+            } else {
+                "http"
+            }))?;
+            let host = selected_tcp_native_bytes(builder, host, binary)?;
+            let port = match port {
+                Some(port) => builder.small(i64::from(port))?,
+                None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+            };
+            let path = selected_tcp_native_bytes(builder, path, binary)?;
+            builder.tuple(&[tag, scheme, host, port, path])
+        }
+        HttpUri::Scheme { scheme, rest } => {
+            let tag = builder.atom(erly_symbols::Atom::known("scheme"))?;
+            let scheme = selected_tcp_native_bytes(builder, scheme, binary)?;
+            let rest = selected_tcp_native_bytes(builder, rest, binary)?;
+            builder.tuple(&[tag, scheme, rest])
+        }
+        HttpUri::String(value) => selected_tcp_native_bytes(builder, value, binary),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_native_http<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    parsed: HttpParsed,
+    binary: bool,
+) -> Result<NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    match parsed {
+        HttpParsed::Request {
+            method,
+            uri,
+            version,
+        } => {
+            let tag = builder.atom(erly_symbols::Atom::known("http_request"))?;
+            let method = match method {
+                Ok(method) => builder.atom(erly_symbols::Atom::known(method))?,
+                Err(method) => selected_tcp_native_bytes(builder, method, binary)?,
+            };
+            let uri = selected_tcp_native_uri(builder, uri, binary)?;
+            let version = selected_tcp_native_version(builder, version)?;
+            builder.tuple(&[tag, method, uri, version])
+        }
+        HttpParsed::Response {
+            version,
+            status,
+            phrase,
+        } => {
+            let tag = builder.atom(erly_symbols::Atom::known("http_response"))?;
+            let version = selected_tcp_native_version(builder, version)?;
+            let status = builder.small(i64::from(status))?;
+            let phrase = selected_tcp_native_bytes(builder, phrase, binary)?;
+            builder.tuple(&[tag, version, status, phrase])
+        }
+        HttpParsed::Header {
+            field,
+            reserved,
+            value,
+        } => {
+            let tag = builder.atom(erly_symbols::Atom::known("http_header"))?;
+            let (number, field) = match field {
+                Ok((number, name)) => (
+                    builder.small(number as i64)?,
+                    builder.atom(erly_symbols::Atom::known(name))?,
+                ),
+                Err(name) => (
+                    builder.small(0)?,
+                    selected_tcp_native_bytes(builder, name, binary)?,
+                ),
+            };
+            let reserved = selected_tcp_native_bytes(builder, reserved, binary)?;
+            let value = selected_tcp_native_bytes(builder, value, binary)?;
+            builder.tuple(&[tag, number, field, reserved, value])
+        }
+        HttpParsed::Eoh => builder.atom(erly_symbols::Atom::known("http_eoh")),
+        HttpParsed::Error(line) => {
+            let tag = builder.atom(erly_symbols::Atom::known("http_error"))?;
+            let line = selected_tcp_native_bytes(builder, line, binary)?;
+            builder.tuple(&[tag, line])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_native_recv<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    io: RecvIo,
+    binary_mode: bool,
+    header: u32,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let result = match io {
+        RecvIo::Http {
+            binary,
+            parsed: Ok(parsed),
+        } => {
+            let payload = selected_tcp_native_http(builder, parsed, binary)?;
+            let ok = builder.atom(atom_ok())?;
+            builder.tuple(&[ok, payload])?
+        }
+        RecvIo::Http {
+            parsed: Err(error), ..
+        }
+        | RecvIo::Data(Err(error)) => {
+            let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                atom_timeout()
+            } else {
+                io_error_atom(&error)
+            };
+            let error = builder.atom(atom_error())?;
+            let reason = builder.atom(reason)?;
+            builder.tuple(&[error, reason])?
+        }
+        RecvIo::Data(Ok(mut data)) => {
+            let payload = if binary_mode && header > 0 && (header as usize) <= data.len() {
+                let tail = data.split_off(header as usize);
+                let mut tail = builder.binary(tail)?;
+                for byte in data.into_iter().rev() {
+                    let head = builder.small(i64::from(byte))?;
+                    tail = builder.cons(head, tail)?;
+                }
+                tail
+            } else {
+                let as_binary = binary_mode && header == 0;
+                selected_tcp_native_bytes(builder, data, as_binary)?
+            };
+            let ok = builder.atom(atom_ok())?;
+            builder.tuple(&[ok, payload])?
+        }
+    };
+    builder.select(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_recv_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    io: RecvIo,
+    binary_mode: bool,
+    header: u32,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        selected_tcp_native_recv(builder, io, binary_mode, header)
+    })
+    .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_recv_length(value: TermRef<'_>) -> Result<usize, ExceptionSpec> {
+    value
+        .as_small()
+        .and_then(|number| usize::try_from(number).ok())
+        .ok_or(ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_recv<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    length: usize,
+    timeout: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_socket(&resource) else {
+        return selected_tcp_data_path_terminal(call, args, &resource);
+    };
+    let (inner, packet, binary_mode, header) = match socket.with_value(|state| {
+        let soft = state.soft_opts();
+        (
+            state.clone_inner(),
+            soft.packet,
+            soft.binary_mode,
+            soft.header,
+        )
+    }) {
+        Ok(parts) => parts,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+    };
+    let frame_mode = FrameMode::from_packet_mode(&packet);
+    if inner
+        .active_budget
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != 0
+        || (length > 0 && frame_mode.is_some())
+    {
+        return selected_tcp_error(call, args, atom_einval());
+    }
+    if let Some(frame) = frame_mode
+        .as_ref()
+        .and_then(|mode| crate::resource::try_buffered_frame(&inner, mode))
+    {
+        return selected_tcp_recv_terminal(
+            call,
+            args,
+            RecvIo::Data(Ok(frame)),
+            binary_mode,
+            header,
+        );
+    }
+    let closing = inner.clone();
+    match trap_io_build(
+        async move {
+            let receive = async {
+                let io = async {
+                    match frame_mode {
+                        Some(FrameMode::Http { binary }) => RecvIo::Http {
+                            binary,
+                            parsed: socket_recv_http(&inner).await,
+                        },
+                        Some(mode) => RecvIo::Data(socket_recv_framed(&inner, mode).await),
+                        None => RecvIo::Data(socket_recv(&inner, length).await),
+                    }
+                };
+                tokio::select! {
+                    io = io => io,
+                    () = crate::resource::socket_closed_signal(&closing) => {
+                        RecvIo::Data(Err(crate::resource::socket_closed_error()))
+                    }
+                }
+            };
+            match timeout {
+                None => receive.await,
+                Some(ms) => {
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), receive).await
+                    {
+                        Ok(io) => io,
+                        Err(_) => RecvIo::Data(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timeout",
+                        ))),
+                    }
+                }
+            }
+        },
+        || RecvIo::Data(Err(crate::resource::socket_closed_error())),
+        move |io| {
+            Box::new(SelectedTcpRecvResume {
+                io,
+                binary_mode,
+                header,
+            })
+        },
+        move || {
+            Box::new(SelectedTcpRecvResume {
+                io: RecvIo::Data(Err(crate::resource::socket_closed_error())),
+                binary_mode,
+                header,
+            })
+        },
+    ) {
+        Ok(InetTrapAdmission::Immediate(io)) => {
+            selected_tcp_recv_terminal(call, args, io, binary_mode, header)
+        }
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
+pub fn bif_recv_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let length = match args.with_term_ref(1, selected_tcp_recv_length) {
+        Ok(Ok(length)) => length,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_tcp_recv(call, args, length, None)
+}
+
 /// `gen_tcp:recv(Socket, Length, Timeout) -> {ok, Data} | {error, Reason}`
 ///
 /// Receive bytes with a timeout in milliseconds.
@@ -4525,6 +5087,25 @@ pub fn bif_recv_3(
         #[cfg(feature = "term-heap-kernel-migration")]
         move |io, builder| build_recv_io(io, binary_mode, header, builder),
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 3, cost = 20)]
+pub fn bif_recv_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let length = match args.with_term_ref(1, selected_tcp_recv_length) {
+        Ok(Ok(length)) => length,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let timeout = match args.with_term_ref(2, selected_tcp_accept_timeout) {
+        Ok(Ok(timeout)) => timeout,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_tcp_recv(call, args, length, timeout)
 }
 
 // ---------------------------------------------------------------------------

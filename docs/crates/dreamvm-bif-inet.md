@@ -191,6 +191,11 @@ resource after the destination accepts `{ok, Socket}`. The default-connect
 environment still needs the same typed admission work before the inverse route
 is removed. The selected `connect/3` also accepts OTP's overloaded sockaddr
 map form, while its address guard distinguishes binary input from `connect/4`.
+The selected `send/2` and `recv/2,3` paths detach iodata or framing state
+before asynchronous host I/O. They retain the typed socket across the trap,
+race close and timeout against the wait, and build data, HTTP, or error results
+under the destination owner. The direct immediate receive branch uses that
+same selected destination builder.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
