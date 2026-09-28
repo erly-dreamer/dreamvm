@@ -900,30 +900,9 @@ pub fn init(input: TokenStream) -> TokenStream {
         load,
     } = parse_macro_input!(input as InitArgs);
     let module_const = syn::Ident::new(MODULE_CONST, proc_macro2::Span::call_site());
-    let (load_thunk, load_value, selected_load_registration) = match load {
+    let (load_thunk, selected_load_registration) = match load {
         Some(load) => (
             quote! {
-                #[doc(hidden)]
-                fn __dream_rustler_load(
-                    transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
-                    resource_domain: &::std::sync::Arc<::rustler::__private::resources::NativeResourceDomain>,
-                    timeslice: &mut dyn ::rustler::__private::resources::NativeLoadTimeslice,
-                    process: &mut dyn ::rustler::__private::bif_traits::NifLoadProcessEnv,
-                    load_info: ::rustler::__private::term::Term,
-                ) -> bool {
-                    ::rustler::__private::run_init_callback(
-                        transaction,
-                        resource_domain,
-                        timeslice,
-                        process,
-                        load_info,
-                        |env, load_info| {
-                            let callback = #load;
-                            callback(env, load_info)
-                        },
-                    )
-                }
-
                 #[doc(hidden)]
                 fn __dream_rustler_selected_load(
                     transaction: &mut ::rustler::__private::resources::NativeResourceTransaction,
@@ -945,7 +924,6 @@ pub fn init(input: TokenStream) -> TokenStream {
                     )
                 }
             },
-            quote!(Some(__dream_rustler_load)),
             quote! {
                 ::rustler::__private::inventory::submit! {
                     ::rustler::__private::code_server::nif_interception::SelectedModuleNifLoadInterception {
@@ -956,7 +934,7 @@ pub fn init(input: TokenStream) -> TokenStream {
                 }
             },
         ),
-        None => (quote!(), quote!(None), quote!()),
+        None => (quote!(), quote!()),
     };
     quote! {
         #deprecated_function_list_warning
@@ -978,7 +956,6 @@ pub fn init(input: TokenStream) -> TokenStream {
             ::rustler::__private::code_server::nif_interception::ModuleNifInterception {
                 module: #module,
                 native_impl: env!("CARGO_PKG_NAME"),
-                load: #load_value,
                 verified_against:
                     ::rustler::__private::code_server::nif_interception::VerifiedAgainst {
                         provenance: concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION")),
