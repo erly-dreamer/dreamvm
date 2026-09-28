@@ -68,11 +68,14 @@ use std::time::Duration;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
+    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{
@@ -91,6 +94,8 @@ use crate::resource::{DatagramSocket, Endpoint, SctpDescriptor};
 use crate::sctp_sys as sys;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::trap::trap_io;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
 use crate::udp::UdpSocketState;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::udp::register_udp;
@@ -242,6 +247,272 @@ fn build_sctp_message<'build>(
             crate::selected_build::tuple(builder, &[address, port, ancillary, event])
         }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_atom<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    name: &'static str,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    builder.atom(erly_symbols::Atom::known(name))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_list<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    values: &[NativeBuilt<'build>],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for value in values.iter().rev() {
+        list = builder.cons(*value, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_charlist<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in bytes.iter().rev() {
+        let head = builder.small(i64::from(*byte))?;
+        list = builder.cons(head, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_ip<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    ip: IpAddr,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(if ip.is_ipv4() { 4 } else { 8 })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    match ip {
+        IpAddr::V4(address) => {
+            for octet in address.octets() {
+                fields.push(builder.small(i64::from(octet))?);
+            }
+        }
+        IpAddr::V6(address) => {
+            for segment in address.segments() {
+                fields.push(builder.small(i64::from(segment))?);
+            }
+        }
+    }
+    builder.tuple(&fields)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_info<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    info: SctpSndRcvInfo,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut flags = Vec::new();
+    flags
+        .try_reserve_exact(info.flags.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for flag in info.flags {
+        let name = match flag {
+            SctpMsgFlag::Unordered => "unordered",
+            SctpMsgFlag::AddrOver => "addr_over",
+            SctpMsgFlag::Abort => "abort",
+            SctpMsgFlag::Eof => "eof",
+        };
+        flags.push(native_sctp_atom(builder, name)?);
+    }
+    let tag = native_sctp_atom(builder, "sctp_sndrcvinfo")?;
+    let stream = builder.small(i64::from(info.stream))?;
+    let ssn = builder.small(i64::from(info.ssn))?;
+    let flags = native_sctp_list(builder, &flags)?;
+    let ppid = builder.small(i64::from(info.ppid))?;
+    let context = builder.small(i64::from(info.context))?;
+    let timetolive = builder.small(i64::from(info.timetolive))?;
+    let tsn = builder.small(i64::from(info.tsn))?;
+    let cumtsn = builder.small(i64::from(info.cumtsn))?;
+    let assoc_id = builder.small(i64::from(info.assoc_id))?;
+    builder.tuple(&[
+        tag, stream, ssn, flags, ppid, context, timetolive, tsn, cumtsn, assoc_id,
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_sctp_event<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    event: SctpEvent,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match event {
+        SctpEvent::AssocChange {
+            state,
+            error,
+            outbound_streams,
+            inbound_streams,
+            assoc_id,
+        } => {
+            let tag = native_sctp_atom(builder, "sctp_assoc_change")?;
+            let state = native_sctp_atom(
+                builder,
+                match state {
+                    SctpAssocState::CommUp => "comm_up",
+                    SctpAssocState::CommLost => "comm_lost",
+                    SctpAssocState::Restart => "restart",
+                    SctpAssocState::ShutdownComp => "shutdown_comp",
+                    SctpAssocState::CantAssoc => "cant_assoc",
+                },
+            )?;
+            let error = builder.small(i64::from(error))?;
+            let outbound_streams = builder.small(i64::from(outbound_streams))?;
+            let inbound_streams = builder.small(i64::from(inbound_streams))?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            builder.tuple(&[
+                tag,
+                state,
+                error,
+                outbound_streams,
+                inbound_streams,
+                assoc_id,
+            ])
+        }
+        SctpEvent::PaddrChange {
+            addr,
+            state,
+            error,
+            assoc_id,
+        } => {
+            let tag = native_sctp_atom(builder, "sctp_paddr_change")?;
+            let address = match addr {
+                Some(address) => {
+                    let ip = native_sctp_ip(builder, address.ip())?;
+                    let port = builder.small(i64::from(address.port()))?;
+                    builder.tuple(&[ip, port])?
+                }
+                None => builder.nil()?,
+            };
+            let state = native_sctp_atom(
+                builder,
+                match state {
+                    SctpAddrState::Available => "addr_available",
+                    SctpAddrState::Unreachable => "addr_unreachable",
+                    SctpAddrState::Removed => "addr_removed",
+                    SctpAddrState::Added => "addr_added",
+                    SctpAddrState::MadePrim => "addr_made_prim",
+                    SctpAddrState::Confirmed => "addr_confirmed",
+                },
+            )?;
+            let error = builder.small(i64::from(error))?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            builder.tuple(&[tag, address, state, error, assoc_id])
+        }
+        SctpEvent::SendFailed {
+            data_sent,
+            error,
+            info,
+            assoc_id,
+            data,
+        } => {
+            let tag = native_sctp_atom(builder, "sctp_send_failed")?;
+            let data_sent = native_sctp_atom(builder, if data_sent { "true" } else { "false" })?;
+            let error = builder.small(i64::from(error))?;
+            let info = native_sctp_info(builder, info)?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            let data = builder.binary(data)?;
+            builder.tuple(&[tag, data_sent, error, info, assoc_id, data])
+        }
+        SctpEvent::RemoteError {
+            error,
+            assoc_id,
+            causes,
+        } => {
+            let tag = native_sctp_atom(builder, "sctp_remote_error")?;
+            let error = builder.small(i64::from(error))?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            let mut values = Vec::new();
+            values
+                .try_reserve_exact(causes.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for cause in causes {
+                values.push(builder.small(i64::from(cause))?);
+            }
+            let causes = native_sctp_list(builder, &values)?;
+            builder.tuple(&[tag, error, assoc_id, causes])
+        }
+        SctpEvent::ShutdownEvent { assoc_id } => {
+            let tag = native_sctp_atom(builder, "sctp_shutdown_event")?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            builder.tuple(&[tag, assoc_id])
+        }
+        SctpEvent::AdaptationEvent {
+            adaptation_ind,
+            assoc_id,
+        } => {
+            let tag = native_sctp_atom(builder, "sctp_adaptation_event")?;
+            let adaptation_ind = builder.small(i64::from(adaptation_ind))?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            builder.tuple(&[tag, adaptation_ind, assoc_id])
+        }
+        SctpEvent::PdapiEvent { assoc_id } => {
+            let tag = native_sctp_atom(builder, "sctp_pdapi_event")?;
+            let reason = native_sctp_atom(builder, "partial_delivery_aborted")?;
+            let assoc_id = builder.small(i64::from(assoc_id))?;
+            builder.tuple(&[tag, reason, assoc_id])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_sctp_native_recv(
+    io: SelectedSctpRecvIo,
+    builder: &mut NativeBuild<'_, '_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let result = match io {
+        SelectedSctpRecvIo::Error(reason) => {
+            let error = native_sctp_atom(builder, "error")?;
+            let reason = builder.atom(reason)?;
+            builder.tuple(&[error, reason])?
+        }
+        SelectedSctpRecvIo::Message { message, list_mode } => {
+            let is_error =
+                matches!(&message.payload, DecodedPayload::Event(event) if event.is_error());
+            let mut infos = Vec::new();
+            infos
+                .try_reserve_exact(message.ancillary.len())
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for info in message.ancillary {
+                infos.push(native_sctp_info(builder, info)?);
+            }
+            let ancillary = native_sctp_list(builder, &infos)?;
+            let inner = match message.payload {
+                DecodedPayload::Data(data) => {
+                    let address = native_sctp_ip(builder, message.from.ip())?;
+                    let port = builder.small(i64::from(message.from.port()))?;
+                    let data = if list_mode {
+                        native_sctp_charlist(builder, &data)?
+                    } else {
+                        builder.binary(data)?
+                    };
+                    builder.tuple(&[address, port, ancillary, data])?
+                }
+                DecodedPayload::Event(event) if event.is_error() => {
+                    let bytes = crate::udp::encode_port_peer_pub(&Endpoint::Inet(message.from));
+                    let address = native_sctp_charlist(builder, &bytes)?;
+                    let event = native_sctp_event(builder, event)?;
+                    builder.tuple(&[address, ancillary, event])?
+                }
+                DecodedPayload::Event(event) => {
+                    let address = native_sctp_ip(builder, message.from.ip())?;
+                    let port = builder.small(i64::from(message.from.port()))?;
+                    let event = native_sctp_event(builder, event)?;
+                    builder.tuple(&[address, port, ancillary, event])?
+                }
+            };
+            let status = native_sctp_atom(builder, if is_error { "error" } else { "ok" })?;
+            builder.tuple(&[status, inner])?
+        }
+    };
+    builder.select(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,21 +1372,31 @@ struct PreparedSelectedSctpOpen {
 impl PreparedSelectedSctpOpen {
     fn commit(mut self) {
         let resource = self.resource.take().expect("one SCTP open publishes once");
-        crate::udp::publish_selected_sctp_resource(resource.clone());
-        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.clone()) {
+        let mut reader = None;
+        if let (Some(delivery), Some(owner)) = (self.delivery, self.owner.clone()) {
             let inner = resource
                 .with_value(|state| state.clone_inner())
                 .expect("fresh selected SCTP resource is open");
-            let (tx, rx) = std::sync::mpsc::channel();
-            assert!(
-                socket_delivery::arm(delivery, self.active, owner, Some(rx)),
-                "private SCTP delivery remains registered through publication"
-            );
-            inner.arm_budget(self.active);
-            spawn_sctp_reader(inner, tx, socket_delivery::waker(), &self.handle);
+            // The resource is still private. A close after registry insertion
+            // must see the delivery ID, and no reader may publish a message
+            // before the resource itself is visible.
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected SCTP resource is open");
+            let (tx, rx) = std::sync::mpsc::channel();
+            if !socket_delivery::arm(delivery, self.active, owner, Some(rx)) {
+                // The owning process can exit between private registration
+                // and terminal commit. Drop retracts the private delivery and
+                // descriptor; no resource is published for a dead owner.
+                return;
+            }
+            inner.arm_budget(self.active);
+            reader = Some((inner, tx));
+        }
+        crate::udp::publish_selected_sctp_resource(resource);
+        self.delivery.take();
+        if let Some((inner, tx)) = reader {
+            spawn_sctp_reader(inner, tx, socket_delivery::waker(), &self.handle);
         }
         if self.notify_passive
             && let Some(owner) = self.owner.take()
@@ -1963,6 +2244,198 @@ fn recv_impl(socket_term: Term, timeout_ms: Option<u64>) -> Result<NativeOutcome
         #[cfg(feature = "term-heap-kernel-migration")]
         build_sctp_trap_reply,
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSctpRecvIo {
+    Message {
+        message: DecodedMessage,
+        list_mode: bool,
+    },
+    Error(erly_symbols::Atom),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSctpRecvResume(SelectedSctpRecvIo);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedSctpRecvResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reply = match self.0 {
+                SelectedSctpRecvIo::Message { message, list_mode } => {
+                    SctpTrapReply::Recv { message, list_mode }
+                }
+                SelectedSctpRecvIo::Error(reason) => SctpTrapReply::Error(reason),
+            };
+            build_sctp_trap_reply(reply, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_recv_resume(io: SelectedSctpRecvIo) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedSctpRecvResume(io))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_recv_timeout(term: TermRef<'_>) -> Result<Option<u64>, ExceptionSpec> {
+    if let Some(atom) = selected_projection(term.as_atom())?
+        && atom.as_str() == "infinity"
+    {
+        return Ok(None);
+    }
+    match term.as_small() {
+        Some(milliseconds) if (0..i64::from(u32::MAX)).contains(&milliseconds) => {
+            Ok(Some(milliseconds as u64))
+        }
+        _ => Err(ExceptionSpec::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_recv_admit<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    resource: dreamvm_term::ResourceRef,
+    timeout_ms: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let (inner, list_mode, delivery_id) = match socket.with_value(|state| {
+        (
+            state.clone_inner(),
+            !state.binary_mode(),
+            state.delivery_id(),
+        )
+    }) {
+        Ok(state) => state,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    if delivery_id
+        .and_then(socket_delivery::active_mode)
+        .is_some_and(|mode| mode.is_active())
+    {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    }
+    // The trap future owns only host state. Dropping it closes this cancellation
+    // channel before it can consume a message after the caller has gone away.
+    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
+    match trap_io_build(
+        async move {
+            let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+                return SelectedSctpRecvIo::Error(erly_symbols::Atom::known("einval"));
+            };
+            let closed = inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                return SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed"));
+            }
+            let receive = async {
+                loop {
+                    match recv_one(descriptor).await {
+                        Ok(Some(message)) => {
+                            return SelectedSctpRecvIo::Message { message, list_mode };
+                        }
+                        Ok(None) => continue,
+                        Err(error) => return SelectedSctpRecvIo::Error(io_reason_atom(&error)),
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = cancel_receiver => SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed")),
+                () = &mut closed => SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed")),
+                result = async {
+                    match timeout_ms {
+                        None => receive.await,
+                        Some(milliseconds) => match tokio::time::timeout(
+                            Duration::from_millis(milliseconds),
+                            receive,
+                        ).await {
+                            Ok(result) => result,
+                            Err(_) => SelectedSctpRecvIo::Error(erly_symbols::Atom::known("timeout")),
+                        },
+                    }
+                } => result,
+            }
+        },
+        || SelectedSctpRecvIo::Error(erly_symbols::Atom::known("closed")),
+        selected_sctp_recv_resume,
+        || {
+            selected_sctp_recv_resume(SelectedSctpRecvIo::Error(erly_symbols::Atom::known(
+                "closed",
+            )))
+        },
+    ) {
+        Ok(InetTrapAdmission::Immediate(io)) => {
+            match call.return_built(args, &[], move |builder| {
+                build_sctp_native_recv(io, builder)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    selected_open_raise(call, selected_sctp_error_install_failure(failure))
+                }
+            }
+        }
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let _cancel_on_drop = cancel_sender;
+                future.await
+            }))
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_open_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_open_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "recv", arity = 1, cost = 25)]
+pub fn bif_sctp_recv_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    selected_sctp_recv_admit(call, args, resource, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "recv", arity = 2, cost = 25)]
+pub fn bif_sctp_recv_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let timeout = match args.with_term_ref(1, selected_sctp_recv_timeout) {
+        Ok(Ok(timeout)) => timeout,
+        Ok(Err(ExceptionSpec::Badarg)) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+        }
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_sctp_recv_admit(call, args, resource, timeout)
 }
 
 // ---------------------------------------------------------------------------

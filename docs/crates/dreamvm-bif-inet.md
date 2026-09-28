@@ -463,8 +463,12 @@ The selected runtime prepares `open/0,1,2` without a process term on the host
 worker, publishes the descriptor only after its return installs, and uses the
 shared datagram close authority for `close/1`. Its `listen/2` closes a
 successfully listening descriptor if the return cannot be installed, since a
-kernel listen cannot be reversed. The remaining direct SCTP operations still
-need selected providers before the inverse callbacks can be deleted.
+kernel listen cannot be reversed. The selected `recv/1,2` retains the typed
+socket through a bounded trap, races close and caller cancellation, and builds
+data and event tuples only under the destination owner. Its open path arms
+active delivery before registry publication, so a concurrent close always
+sees the delivery ID. The remaining direct SCTP operations still need selected
+providers before the inverse callbacks can be deleted.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
