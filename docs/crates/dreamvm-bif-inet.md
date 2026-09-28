@@ -496,6 +496,9 @@ The selected `inet:gethostname/0,1` provider uses the OS hostname and builds
 its charlist in the result owner. The zero-argument form returns the short
 host label. The socket form returns the full name for a live classic socket;
 an unrecognized argument follows OTP's `function_clause` socket guard.
+`prim_net:gethostname/0`, the entry used by `net:gethostname/0`, retains the
+full OS hostname and reports POSIX failure as `{error, Reason}`. Its selected
+result build also owns the complete charlist before publication.
 
 The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
 just the dotted-quad. A trailing field expands to fill every octet the leading

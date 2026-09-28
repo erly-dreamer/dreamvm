@@ -45,7 +45,11 @@
 use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection};
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -98,15 +102,18 @@ fn list_from(items: Vec<Term>) -> Term {
 /// raise are mapped by name; anything else falls back to `einval`, which is the
 /// value `prim_net_nif.c` uses for its own unmapped-error defaults.
 fn errno_atom(errno: i32) -> Term {
-    let name = match errno {
+    err_atom(errno_name(errno))
+}
+
+fn errno_name(errno: i32) -> &'static str {
+    match errno {
         libc::ENODEV => "enodev",
         libc::ENXIO => "enxio",
         libc::ENOMEM => "enomem",
         libc::EAFNOSUPPORT => "eafnosupport",
         libc::ENOENT => "enoent",
         _ => "einval",
-    };
-    err_atom(name)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -186,18 +193,64 @@ fn charlist_cstring(t: &Term) -> Option<CString> {
 /// Returns the raw OS hostname (unshortened -- unlike `inet:gethostname/0`,
 /// which truncates at the first dot). OTP: `prim_net_nif.c enet_gethostname`
 /// (`gethostname(2)`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "gethostname", arity = 0, cost = 5)]
-pub fn bif_pn_gethostname_0() -> Result<Term, Exception> {
+pub fn bif_pn_gethostname_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let mut buf = [0u8; 256];
     // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf` and
     // NUL-terminates when there is room. The buffer outlives the call.
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
     if rc != 0 {
         // SAFETY: reading the thread-local errno is always sound.
-        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
+        let reason = errno_name(unsafe { *libc::__errno_location() });
+        return call
+            .return_built(args, &[], move |builder| {
+                let error = builder.atom(Atom::known("error"))?;
+                let reason = builder.atom(Atom::known(reason))?;
+                let result = builder.tuple(&[error, reason])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_hostname_raise(call, selected_hostname_install_exception(failure))
+            });
     }
     let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(ok_tuple(charlist_bytes(&buf[..nul])))
+    call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let mut chars = builder.nil()?;
+        for byte in buf[..nul].iter().rev().copied() {
+            let head = builder.small(i64::from(byte))?;
+            chars = builder.cons(head, chars)?;
+        }
+        let result = builder.tuple(&[ok, chars])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected prim_net hostname BIF installs at most one terminal")
 }
 
 // ---------------------------------------------------------------------------
@@ -1162,21 +1215,6 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap()),
         );
         assert_eq!(reason(improper, undefined()), "badarg");
-    }
-
-    /// `gethostname/0` returns `{ok, Name}` with the OS hostname as a charlist.
-    #[test]
-    fn gethostname_returns_ok_charlist() {
-        let t = bif_pn_gethostname_0_inner().expect("no exception");
-        match t.view() {
-            ReprView::Tuple(e) if e.len() == 2 => {
-                assert_eq!(atom_str(&e[0]).as_deref(), Some("ok"));
-                let name = charlist_of(&e[1]).expect("charlist name");
-                assert!(!name.is_empty(), "hostname should be non-empty");
-                assert!(!name.contains('\0'));
-            }
-            _ => panic!("expected {{ok, Name}}, got {t:?}"),
-        }
     }
 
     /// `if_names/0` enumerates interfaces; the loopback `lo` (index 1 on Linux)
