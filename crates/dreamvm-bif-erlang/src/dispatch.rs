@@ -16,22 +16,24 @@ use std::sync::LazyLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, BifCostModel, BifRegistration, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    NativeOutcome,
+    BifArgs, BifCostModel, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay,
+    ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    ResolvedBifCostProvenance,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{
-    BifCostModel, BifCostPole, BifRegistration, BifSchedule, NativeAuthoringSurface,
+    BifCostModel, BifCostPole, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay,
+    Exception, NativeAuthoringSurface, ResolvedBifCostProvenance,
 };
-use dreamvm_error::{BifVisibility, EmbeddedBifCostOverlay, Exception, ResolvedBifCostProvenance};
-use dreamvm_term::{BifRef, BifResolver, BifSymbolizer, Term};
+use dreamvm_term::{BifRef, BifResolver, BifSymbolizer};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{Pid, VmIdentityDomain};
+use dreamvm_term::{Pid, Term, VmIdentityDomain};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use sha2::{Digest, Sha256};
 
 /// Result value for the narrow direct `erlang:++/2` dispatch helper.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub enum AppendOpDirectResult {
     /// The append result is the left operand already stored in `X[0]`.
     KeepLeft,
@@ -43,6 +45,7 @@ pub enum AppendOpDirectResult {
 use crate::dirty_rustler_vm::{
     DirtyRustlerVm, RustlerDirtyBifFn, RustlerDirtyDispatch, RustlerDirtyRegistration,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::int_fast::IntFastOp;
 
 const PROCESS_DICTIONARY_MFAS: &[(&str, &str, u32)] = &[
@@ -68,6 +71,7 @@ const PROCESS_DICTIONARY_MFAS: &[(&str, &str, u32)] = &[
 /// Shared with [`crate::process::ProcessBifTable::dispatch`], the sibling
 /// process-context dispatch chokepoint, so both registry-shim paths produce
 /// the identical `error:rust_panic` shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn rust_panic_exception() -> Exception {
     use std::sync::OnceLock;
     static RUST_PANIC: OnceLock<erly_symbols::Atom> = OnceLock::new();
@@ -95,6 +99,7 @@ pub(crate) fn rust_panic_exception() -> Exception {
 /// Shared with [`crate::process::ProcessBifTable::dispatch_isolated`]'s
 /// equivalent inline downcast so every registry-shim path names its panic the
 /// same way.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -118,6 +123,7 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
 /// underlying `stdlib::append_lists_metered_borrowed`
 /// call panics; the panic is caught via `catch_unwind` so it cannot unwind
 /// past this boundary and take the scheduler thread down with it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn dispatch_append_op_direct(
     list1: &Term,
     list2: &Term,
@@ -521,6 +527,7 @@ pub struct BifTable {
     /// arms consult this to skip the slice-build + indirect call + shim
     /// re-clone when both operands are small integers; see
     /// [`crate::int_fast`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     int_fast_ops: Vec<Option<IntFastOp>>,
     /// Native BIFs whose unchanged BEAM wrapper must commit before dispatch.
     ///
@@ -666,10 +673,7 @@ impl BifTable {
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             assert!(
-                matches!(
-                    reg.cost_metadata.schedule,
-                    dreamvm_error::BifSchedule::Normal
-                ),
+                matches!(reg.cost_metadata.schedule, BifSchedule::Normal),
                 "selected stateless registration rejects dirty BIF {}:{}/{}",
                 reg.module,
                 reg.function,
@@ -725,6 +729,7 @@ impl BifTable {
         // BifRef (A2). Each entry's MFA either has a trivial `Int op Int`
         // inline form (arithmetic / comparison) or `None`. Built once here so
         // the hot dispatch path is a single indexed read, never an MFA lookup.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let int_fast_ops: Vec<Option<IntFastOp>> = entries
             .iter()
             .map(|e| IntFastOp::classify(e.module, e.function, e.arity))
@@ -814,6 +819,7 @@ impl BifTable {
             process_resolver: HashMap::default(),
             process_symbols: Vec::new(),
             pdict_bifs,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             int_fast_ops,
             wrapper_required_bifs: Vec::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -990,10 +996,7 @@ impl BifTable {
         // an admitted unchanged Rustler body runs to completion and only its
         // completion may be discarded. This metadata check covers both
         // authoring surfaces without maintaining a second MFA inventory here.
-        if !matches!(
-            view.cost_metadata.schedule,
-            dreamvm_error::BifSchedule::Normal
-        ) {
+        if !matches!(view.cost_metadata.schedule, BifSchedule::Normal) {
             return true;
         }
 
@@ -1025,6 +1028,7 @@ impl BifTable {
     /// evaluate inline via [`IntFastOp::eval`] -- skipping the operand slice,
     /// the indirect dispatch call, and the `#[bif]` shim's second clone.
     #[inline]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn int_fast_op(&self, bif: BifRef) -> Option<IntFastOp> {
         self.int_fast_ops
             .get(bif.index() as usize)
@@ -1093,10 +1097,7 @@ impl BifTable {
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             assert!(
-                matches!(
-                    entry.cost_metadata.schedule,
-                    dreamvm_error::BifSchedule::Normal
-                ),
+                matches!(entry.cost_metadata.schedule, BifSchedule::Normal),
                 "selected stateless registration rejects dirty BIF {}:{}/{}",
                 entry.module,
                 entry.function,
@@ -1168,10 +1169,7 @@ impl BifTable {
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             assert!(
-                matches!(
-                    entry.cost_metadata.schedule,
-                    dreamvm_error::BifSchedule::Normal
-                ),
+                matches!(entry.cost_metadata.schedule, BifSchedule::Normal),
                 "selected stateless registration rejects dirty BIF {}:{}/{}",
                 entry.module,
                 entry.function,

@@ -99,6 +99,10 @@ process sentinels, panicking costs, post-terminal panics, and terminal-contract
 violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
+The old dirty Rustler VM companion and small-integer `IntFastOp` table belong
+to the owning-`Term` dispatcher only. Selected arithmetic and comparisons
+use lexical providers and destination-owned results; those old direct-call
+helpers are absent from the selected table and exports.
 
 The selected `dreamvm:build_info/0` leaf reads the immutable executable
 provenance registry and builds its nested maps and ordered application and

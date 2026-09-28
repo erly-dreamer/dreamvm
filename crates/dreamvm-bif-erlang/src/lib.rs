@@ -123,6 +123,7 @@ pub use counters::test_selected_fixed_ok_mutation_admission;
 pub use counters::test_take_selected_counters_observation;
 pub mod debugger;
 mod decode_packet;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub mod dirty_rustler_vm;
 mod dispatch;
@@ -137,6 +138,7 @@ mod erts_internal;
 mod exc;
 pub mod export_registry;
 mod extensions;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod int_fast;
 pub(crate) mod io_format;
 
@@ -336,12 +338,15 @@ pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 pub use counters::counters_add_checked;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dispatch::StatelessDispatchFault;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use dispatch::{AppendOpDirectResult, dispatch_append_op_direct};
 pub use dispatch::{
-    AppendOpDirectResult, BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry,
-    BifEntryView, BifFn, BifTable, dispatch_append_op_direct,
+    BIF_REGISTRY, BifAbiFingerprint, BifAbiFingerprintError, BifEntry, BifEntryView, BifFn,
+    BifTable,
 };
 pub use dreamvm_test::native_module_present;
 pub use export_registry::ExportRegistry;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
     ConnectReq, ConnectedPeers, HaltAction, NetKernelStartOpts, NetKernelStartQueue,

@@ -4,7 +4,9 @@
 //! integer/bignum split is a `Term` internal, and BIF callers should use
 //! `Term::is_integer` / `Term::int` / `Term::bigint` at the public surface.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use num_bigint::BigInt as NumBigInt;
 
 /// OTP's maximum representable bignum magnitude, measured as the bit length
@@ -31,6 +33,7 @@ pub(crate) const MAX_BIGNUM_BITS: u64 = 65_535 * 64;
 /// split -- the arithmetic family (`+`, `-`, `*`, `div`, `rem`) and the
 /// bitwise family (`band`, `bor`, `bxor`, `bsl`, `bsr`, `bnot`).
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn as_bigint(t: &Term) -> Option<NumBigInt> {
     match t.view() {
         ReprView::Int(n) => Some(NumBigInt::from(n)),
