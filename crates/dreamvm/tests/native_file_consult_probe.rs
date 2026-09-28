@@ -3,40 +3,41 @@
 //! OTP's wrapper opens a file through registered `file_server_2`, drives
 //! `io:read/3` until EOF, then closes the device. The committed fixture carries
 //! that exact transaction separately from its public `file:consult/1` call so
-//! this default-runtime test can prove the replacement while the compatibility
-//! intercept remains enabled. The selected source guard joins the public call
-//! to this already-live destination-owned route.
+//! the test compares the registered host transaction with the public call
+//! through the selected runtime.
 
-#![cfg(not(feature = "term-heap-kernel-migration"))]
+#![cfg(feature = "term-heap-kernel-migration")]
 
 mod support;
 
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_host_runtime::install_file_server_2;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{AtomIndex, NodeIdentityReservation};
+use erly_etf::Term as EtfTerm;
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, NodeName};
 
 const NODE: &str = "dream@127.0.0.1";
 const SLOT_BUDGET: usize = 100_000;
+const TEST_BUDGET: Duration = Duration::from_secs(120);
+const STALL_BUDGET: Duration = Duration::from_secs(10);
 
 fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
 }
 
-fn charlist(value: &str) -> Term {
-    let mut result = Term::nil();
-    for byte in value.bytes().rev() {
-        result = Term::cons(Term::int(i64::from(byte)), result);
+fn charlist(value: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: value.bytes().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    result
 }
 
 fn activate_test_node(scheduler: &Scheduler) {
@@ -57,87 +58,114 @@ fn drive_call(
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
     path: &str,
-) -> Term {
-    let function = scheduler
+    deadline: Instant,
+) -> EtfTerm {
+    let run_atom = scheduler
         .atom_table()
         .intern(function)
         .expect("intern fixture entry");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: vec![charlist(path)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = scheduler
+        .prepare_selected_direct_entry(run_atom, &[charlist(path)])
+        .expect("prepare selected file path");
+    let entry = scheduler.spawn_activated_module(owner, entry_point, SpawnOpts::default());
 
-    for _ in 0..SLOT_BUDGET {
+    let mut last_progress = Instant::now();
+    let mut last_worker_exception = None;
+    let mut drains = 0;
+    let mut resident_waits = 0;
+    let mut runnable_slots = 0;
+    for slot in 0..SLOT_BUDGET {
+        assert!(
+            Instant::now() < deadline && last_progress.elapsed() < STALL_BUDGET,
+            "{function}/1 did not complete after {slot} slots: \
+             runnable_slots={runnable_slots}, drains={drains}, resident_waits={resident_waits}, \
+             last_worker_exception={last_worker_exception:?}"
+        );
         match scheduler.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => return value,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable consult reply");
+            }
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("file consult fixture exited abnormally: {reason:?}")
             }
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!("file consult fixture raised: {error:?}")
             }
-            RunResult::Drained => std::thread::sleep(Duration::from_millis(1)),
+            RunResult::Exception(pid, error) => {
+                last_worker_exception = Some(format!("{pid:?}: {error:?}"));
+                last_progress = Instant::now();
+            }
+            RunResult::Drained => {
+                drains += 1;
+                if !scheduler.park_for_pending_trap(10) {
+                    scheduler.park_for_io_public(10);
+                }
+            }
+            RunResult::ProcessCapacityWait(wait) => scheduler.park_for_process_capacity(wait),
+            RunResult::ResidentActionWait(_) => {
+                resident_waits += 1;
+                scheduler.park_for_io_public(10);
+            }
+            RunResult::Yielded(_) | RunResult::Waiting(_) | RunResult::Exited(_, _, _) => {
+                runnable_slots += 1;
+                last_progress = Instant::now();
+            }
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving file consult fixture")
             }
-            _ => {}
         }
     }
-    panic!("file consult fixture exceeded its scheduler budget")
+    panic!("{function}/1 exceeded {SLOT_BUDGET} scheduler slots")
 }
 
-fn assert_error(term: &Term, reason: &str) {
+fn is_atom(term: &EtfTerm, name: &str) -> bool {
+    matches!(term, EtfTerm::Atom(atom) if atom.as_str() == name)
+}
+
+fn assert_error(term: &EtfTerm, reason: &str) {
     assert!(
-        matches!(term.view(), ReprView::Tuple(fields)
+        matches!(term, EtfTerm::Tuple(fields)
             if fields.len() == 2
-                && matches!(fields[0].view(), ReprView::Atom(atom)
-                    if atom.atom().as_str() == "error")
-                && matches!(fields[1].view(), ReprView::Atom(atom)
-                    if atom.atom().as_str() == reason)),
+                && is_atom(&fields[0], "error")
+                && is_atom(&fields[1], reason)),
         "expected {{error,{reason}}}, got {term:?}"
     );
 }
 
-fn assert_consult_terms(term: &Term) {
-    let ReprView::Tuple(fields) = term.view() else {
+fn assert_consult_terms(term: &EtfTerm) {
+    let EtfTerm::Tuple(fields) = term else {
         panic!("consult success must be a tuple: {term:?}");
     };
     assert!(
-        fields.len() == 2
-            && matches!(fields[0].view(), ReprView::Atom(atom)
-                if atom.atom().as_str() == "ok"),
+        fields.len() == 2 && is_atom(&fields[0], "ok"),
         "consult success must be {{ok, Terms}}: {term:?}"
     );
-    let ReprView::Cons(first, rest) = fields[1].view() else {
-        panic!("consult result must contain the first term: {term:?}");
+    let EtfTerm::List { elements, tail } = &fields[1] else {
+        panic!("consult result must contain a list: {term:?}");
     };
-    let ReprView::Tuple(first_fields) = first.view() else {
-        panic!("first consulted term must be a tuple: {first:?}");
+    assert!(matches!(tail.as_ref(), EtfTerm::Nil));
+    assert_eq!(elements.len(), 2, "consult result has two terms: {term:?}");
+    let EtfTerm::Tuple(first) = &elements[0] else {
+        panic!("first consulted term must be a tuple: {:?}", elements[0]);
     };
-    assert!(
-        first_fields.len() == 2
-            && matches!(first_fields[0].view(), ReprView::Atom(atom)
-                if atom.atom().as_str() == "alpha")
-            && matches!(first_fields[1].view(), ReprView::Int(1)),
-        "first consulted term must be {{alpha,1}}: {first:?}"
-    );
-    let ReprView::Cons(second, tail) = rest.view() else {
-        panic!("consult result must contain the second term: {term:?}");
+    assert!(first.len() == 2 && is_atom(&first[0], "alpha"));
+    assert!(matches!(
+        &first[1],
+        EtfTerm::SmallInteger(1) | EtfTerm::Integer(1)
+    ));
+    let EtfTerm::List {
+        elements: second,
+        tail,
+    } = &elements[1]
+    else {
+        panic!("second consulted term must be a list: {:?}", elements[1]);
     };
-    assert!(matches!(tail.view(), ReprView::Nil));
-    let ReprView::Cons(beta, second_tail) = second.view() else {
-        panic!("second consulted term must be a list: {second:?}");
-    };
-    assert!(matches!(beta.view(), ReprView::Atom(atom) if atom.atom().as_str() == "beta"));
-    let ReprView::Cons(two, nil) = second_tail.view() else {
-        panic!("second consulted term must contain its integer: {second:?}");
-    };
-    assert!(matches!(two.view(), ReprView::Int(2)));
-    assert!(matches!(nil.view(), ReprView::Nil));
+    assert!(matches!(tail.as_ref(), EtfTerm::Nil));
+    assert!(second.len() == 2 && is_atom(&second[0], "beta"));
+    assert!(matches!(
+        &second[1],
+        EtfTerm::SmallInteger(2) | EtfTerm::Integer(2)
+    ));
 }
 
 fn run_pinned_otp(otp: &dreamvm_test_toolchain::OtpInstallation, root: &std::path::Path) -> String {
@@ -192,6 +220,7 @@ fn committed_beam_consult_transaction_reaches_native_file_device() {
         .into_owned();
 
     let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
+    let deadline = Instant::now() + TEST_BUDGET;
     activate_test_node(&scheduler);
     for ebin in otp.ebin_dirs().expect("pinned OTP ebin directories") {
         scheduler.code_path_mut().add_pathz(ebin);
@@ -226,12 +255,14 @@ fn committed_beam_consult_transaction_reaches_native_file_device() {
         Arc::clone(&owner),
         "server_consult",
         &terms_path,
+        deadline,
     );
     let server_missing = drive_call(
         &mut scheduler,
         Arc::clone(&owner),
         "server_consult",
         &missing_path,
+        deadline,
     );
     assert_consult_terms(&server_success);
     assert_error(&server_missing, "enoent");
@@ -241,8 +272,15 @@ fn committed_beam_consult_transaction_reaches_native_file_device() {
         Arc::clone(&owner),
         "wrapper_consult",
         &terms_path,
+        deadline,
     );
-    let retained_missing = drive_call(&mut scheduler, owner, "wrapper_consult", &missing_path);
+    let retained_missing = drive_call(
+        &mut scheduler,
+        owner,
+        "wrapper_consult",
+        &missing_path,
+        deadline,
+    );
     assert_eq!(retained_default, server_success);
     assert_eq!(retained_missing, server_missing);
     assert_eq!(
