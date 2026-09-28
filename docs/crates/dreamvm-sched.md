@@ -29,10 +29,11 @@ with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
 
-Selected crypto hash errors use one scheduler-owned exception transaction for
-the one-shot and streaming private NIFs. It validates the registered NIF
-identity, retains the original arguments, and installs pinned `hash.c` reason
-metadata with the synthetic frame.
+Selected crypto private-NIF errors use one scheduler-owned exception
+transaction for stateless pkey calls and yielding hash calls. It retains the
+original arguments and installs pinned C source reason metadata with the
+synthetic private-NIF frame. The yielding hash path also validates its
+registered NIF identity before publication.
 
 Selected atomics share the existing once-only resource-BIF settlement with
 counters. The scheduler prepares a fixed `ok` destination before put, add, or

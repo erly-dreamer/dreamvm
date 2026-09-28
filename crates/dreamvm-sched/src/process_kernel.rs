@@ -27274,6 +27274,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             .unwrap_or("erl_erts_errors");
                         let is_exit =
                             matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+                        let is_crypto_nif = matches!(
+                            spec,
+                            dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
+                        );
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -27288,6 +27292,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 ("no_runtime", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+                            dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
+                                (kind, 0, false)
+                            }
                             dreamvm_bif_traits::ExceptionSpec::ExitBadarg => ("badarg", 0, false),
                             dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                 ("rust_panic", 0, false)
@@ -27328,17 +27335,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     args = builder.cons(argument, args)?;
                                 }
                                 let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                let built_reason = match case_role {
-                                    Some(role) => {
-                                        let value =
-                                            selected_existing_build_root(builder, roots, role)?;
-                                        builder.tuple(&[tag, value])?
+                                let built_reason = if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                                    file,
+                                    line,
+                                    argument,
+                                    message,
+                                    ..
+                                } = spec {
+                                    let c_file_name = selected_static_charlist(builder, file)?;
+                                    let c_file_line = builder.small(line)?;
+                                    let c_argument = builder.small(argument)?;
+                                    let details = builder.ordered_atom_map(&[
+                                        (erly_symbols::Atom::known("c_file_line_num"), c_file_line),
+                                        (erly_symbols::Atom::known("c_file_name"), c_file_name),
+                                        (erly_symbols::Atom::known("c_function_arg_num"), c_argument),
+                                    ])?;
+                                    let message = selected_static_charlist(builder, message)?;
+                                    builder.tuple(&[tag, details, message])?
+                                } else {
+                                    match case_role {
+                                        Some(role) => {
+                                            let value = selected_existing_build_root(builder, roots, role)?;
+                                            builder.tuple(&[tag, value])?
+                                        }
+                                        None => tag,
                                     }
-                                    None => tag,
                                 };
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
-                                let roles = if is_exit {
+                                let roles = if is_exit || is_crypto_nif {
                                     builder.tuple(&[built_reason, module, function, args])?
                                 } else {
                                     let error_module =
@@ -27369,7 +27394,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                         let mut roles = [owner_nil; 5];
-                        let role_count = if is_exit { 4 } else { 5 };
+                        let role_count = if is_exit || is_crypto_nif { 4 } else { 5 };
                         if heap_scope
                             .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                             .is_err()
@@ -27396,6 +27421,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         let metadata = if is_exit {
                             ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                        } else if is_crypto_nif {
+                            ResidentExceptionInstallMetadata::crypto_private_nif_error()
                         } else {
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                 reason.1,
@@ -28452,6 +28479,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .unwrap_or("erl_erts_errors");
                             let is_exit =
                                 matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
+                            let is_crypto_nif = matches!(
+                                spec,
+                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError { .. }
+                            );
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -28469,6 +28500,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
                                     (name, 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
+                                    (kind, 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::ExitBadarg => {
                                     ("badarg", 0, false)
@@ -28517,17 +28551,35 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         args = builder.cons(argument, args)?;
                                     }
                                     let tag = builder.atom(erly_symbols::Atom::known(reason.0))?;
-                                    let built_reason = match case_role {
-                                        Some(role) => {
-                                            let value =
-                                                selected_existing_build_root(builder, roots, role)?;
-                                            builder.tuple(&[tag, value])?
+                                    let built_reason = if let dreamvm_bif_traits::ExceptionSpec::CryptoNifError {
+                                        file,
+                                        line,
+                                        argument,
+                                        message,
+                                        ..
+                                    } = spec {
+                                        let c_file_name = selected_static_charlist(builder, file)?;
+                                        let c_file_line = builder.small(line)?;
+                                        let c_argument = builder.small(argument)?;
+                                        let details = builder.ordered_atom_map(&[
+                                            (erly_symbols::Atom::known("c_file_line_num"), c_file_line),
+                                            (erly_symbols::Atom::known("c_file_name"), c_file_name),
+                                            (erly_symbols::Atom::known("c_function_arg_num"), c_argument),
+                                        ])?;
+                                        let message = selected_static_charlist(builder, message)?;
+                                        builder.tuple(&[tag, details, message])?
+                                    } else {
+                                        match case_role {
+                                            Some(role) => {
+                                                let value = selected_existing_build_root(builder, roots, role)?;
+                                                builder.tuple(&[tag, value])?
+                                            }
+                                            None => tag,
                                         }
-                                        None => tag,
                                     };
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
-                                    let roles = if is_exit {
+                                    let roles = if is_exit || is_crypto_nif {
                                         builder.tuple(&[built_reason, module, function, args])?
                                     } else {
                                         let error_module = builder
@@ -28565,7 +28617,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
-                            let role_count = if is_exit { 4 } else { 5 };
+                            let role_count = if is_exit || is_crypto_nif { 4 } else { 5 };
                             if heap_scope
                                 .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                                 .is_err()
@@ -28579,6 +28631,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             installed[..role_count].copy_from_slice(&roles[..role_count]);
                             let metadata = if is_exit {
                                 ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                            } else if is_crypto_nif {
+                                ResidentExceptionInstallMetadata::crypto_private_nif_error()
                             } else {
                                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                     reason.1,
@@ -34098,7 +34152,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.install_exception_plan(
             plan,
             &arguments,
-            dreamvm_error::ResidentExceptionInstallMetadata::crypto_hash_private_nif_error(),
+            dreamvm_error::ResidentExceptionInstallMetadata::crypto_private_nif_error(),
         )
     }
 

@@ -29,6 +29,11 @@ failures. The scheduler joins every retained role to the process's complete
 root inventory before publication. A failed build leaves the prior resident
 state intact.
 
+The crypto private-NIF schema retains the structured raw reason and exact
+original argument frame. The same four-role installation serves stateless
+pkey calls and yielding hash calls before `crypto.beam` translates their
+source metadata to the public error shape.
+
 `ExceptionFlags` preserves OTP's packed class-independent flags and reason
 code index. Named constructors on the install metadata preserve OTP's reason
 codes; generic fresh reasons retain the appropriate error, exit, or throw

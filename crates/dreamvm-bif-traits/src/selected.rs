@@ -1155,6 +1155,19 @@ pub enum ExceptionSpec {
     NoRuntime,
     /// Error-class exception with one static named reason atom.
     ErrorName(&'static str),
+    /// Structured OTP crypto private-NIF reason with C source metadata.
+    CryptoNifError {
+        /// OTP C source basename.
+        file: &'static str,
+        /// Reason atom named by the pinned OTP source.
+        kind: &'static str,
+        /// OTP C source line.
+        line: i64,
+        /// Zero-based C NIF argument ordinal.
+        argument: i64,
+        /// OTP diagnostic text.
+        message: &'static str,
+    },
     /// Exit-class `badarg` from a native socket option boundary.
     ExitBadarg,
     /// A Rust panic isolated at the stateless dispatch boundary.

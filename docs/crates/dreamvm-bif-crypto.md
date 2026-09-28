@@ -60,9 +60,9 @@ their sign/verify leaves. The selected key-generation and agreement leaves do
 not yet expose DSS, Ed448, or exotic EC curves, so `supports(public_keys)` and
 `supports(curves)` withhold those incomplete families even in an OpenSSL build.
 X9.31 is listed in `supports(rsa_opts)` only with OpenSSL, where selected
-sign/verify execute it. Exact native EEP-54 reason tuples remain an acceptance
-gap; a simple atom error is not an exact substitute for OTP's structured
-failure.
+sign/verify execute it. A prehashed digest with the wrong length raises the
+structured `pkey.c` private-NIF reason used by OTP's wrapper. The remaining
+native EEP-54 failure cases still need exact reason parity.
 
 The selected `hash_info/1` and `cipher_info_nif/1` leaves publish the pinned
 algorithm metadata maps. OTP registers `hash_info/1` as a NIF, replacing its

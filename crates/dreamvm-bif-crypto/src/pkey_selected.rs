@@ -16,6 +16,7 @@ use dreamvm_term::{
 #[derive(Clone, Copy, Debug)]
 enum PkeyFailure {
     Badarg,
+    BadDigestSize,
     Notsup,
     Provider,
     Allocation,
@@ -25,6 +26,13 @@ enum PkeyFailure {
 fn exception(failure: PkeyFailure) -> ExceptionSpec {
     match failure {
         PkeyFailure::Badarg => ExceptionSpec::Badarg,
+        PkeyFailure::BadDigestSize => ExceptionSpec::CryptoNifError {
+            file: "pkey.c",
+            kind: "badarg",
+            line: 338,
+            argument: 2,
+            message: "Bad binary size for the algorithm",
+        },
         PkeyFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
         PkeyFailure::Provider => ExceptionSpec::ErrorName("error"),
         PkeyFailure::Allocation => ExceptionSpec::SystemLimit,
@@ -269,6 +277,16 @@ fn digest_len(name: &str) -> Option<usize> {
     }
 }
 
+fn check_prehashed_size(digest: &str, input: &SignInput) -> Result<(), PkeyFailure> {
+    if input.prehashed && digest != "none" {
+        let expected = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+        if input.bytes.len() != expected {
+            return Err(PkeyFailure::BadDigestSize);
+        }
+    }
+    Ok(())
+}
+
 fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<u8>, PkeyFailure> {
     if algorithm == "eddsa" {
         return Ok(input.bytes);
@@ -278,11 +296,9 @@ fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<
     {
         return Ok(input.bytes);
     }
-    let expected = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    check_prehashed_size(digest, &input)?;
     if input.prehashed {
-        if input.bytes.len() != expected {
-            return Err(PkeyFailure::Badarg);
-        }
         return Ok(input.bytes);
     }
     use digest::Digest;
@@ -930,6 +946,7 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
     let digest = atom_at(args, 1)?;
     let source = read_input(args, 2)?;
     let input = if algorithm == "dss" {
+        check_prehashed_size(&digest, &source)?;
         // The OpenSSL DSA adapter owns its digest context for plaintext and
         // consumes prehashed bytes unchanged for OTP's {digest, Data} form.
         source.bytes.clone()
@@ -998,6 +1015,7 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     let digest = atom_at(args, 1)?;
     let source = read_input(args, 2)?;
     let input = if algorithm == "dss" {
+        check_prehashed_size(&digest, &source)?;
         source.bytes.clone()
     } else {
         resolve_input(&algorithm, &digest, source.clone())?

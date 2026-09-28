@@ -226,7 +226,7 @@ impl ResidentExceptionInstallMetadata {
         }
     }
 
-    /// Prepare one structured streaming-hash private-NIF error.
+    /// Prepare one structured crypto private-NIF error.
     ///
     /// The atomic transaction supplies the raw reason followed by the exact
     /// private module, function, and original argument list. The synthetic
@@ -234,7 +234,7 @@ impl ResidentExceptionInstallMetadata {
     /// already returned from the Erlang stub, so the remaining live frames are
     /// callers and must remain behind this synthetic private-NIF frame.
     #[must_use]
-    pub fn crypto_hash_private_nif_error() -> Self {
+    pub fn crypto_private_nif_error() -> Self {
         Self {
             class: Class::Error,
             flags: ExceptionFlags::generic_error(),
@@ -1090,7 +1090,7 @@ mod tests {
 
     #[test]
     fn resident_crypto_private_nif_schema_keeps_exact_original_args_frame() {
-        let metadata = ResidentExceptionInstallMetadata::crypto_hash_private_nif_error();
+        let metadata = ResidentExceptionInstallMetadata::crypto_private_nif_error();
         assert_eq!(metadata.term_count(), 4);
         assert!(!metadata.omit_raise_site_frame);
         assert_eq!(
