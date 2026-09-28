@@ -17,7 +17,6 @@ test-observability = ["dreamvm-resources/test-observability"]
 # Legacy arena selectors still forwarded by unconverted process consumers.
 # The GC arena collector has been retired in favor of the selected ProcessHeap.
 unsafe-arena = [
-    "dreamvm-mailbox/unsafe-arena",
 ]
 # Temporary non-owning term-kernel vertical. The process layer forwards the
 # selection to its safe ProcessHeap owner; no process chooses a representation
@@ -25,7 +24,6 @@ unsafe-arena = [
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-trace/term-heap-kernel-migration",
 ]
 
 [dependencies]

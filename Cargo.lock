@@ -2137,9 +2137,6 @@ dependencies = [
 [[package]]
 name = "dreamvm-mailbox"
 version = "0.8.0-dev"
-dependencies = [
- "dreamvm-term",
-]
 
 [[package]]
 name = "dreamvm-messaging"

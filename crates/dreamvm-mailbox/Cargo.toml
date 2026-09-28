@@ -4,16 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Selective-receive result and sweep value types shared by the unified process inbox"
-
-[features]
-default = []
-# Forward the arena-backed term representation to dependents that detach terms
-# before placing them in another process's inbox. Disabled by default.
-unsafe-arena = []
-
-[dependencies]
-dreamvm-term = { path = "../dreamvm-term" }
+description = "Process-independent sweep action for DREAM mailboxes"
 
 [lints]
 workspace = true
