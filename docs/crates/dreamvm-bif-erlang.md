@@ -817,12 +817,17 @@ binary argument's bytes where OTP visits one element.
 A BIF that only reads its binary argument reads it where it already is.
 `ReprView::Binary` hands back a byte slice, so copying it into an owned vector
 first buys nothing and costs the whole payload. `binary:split/2,3`,
-`match/2,3`, `matches/2,3`, `replace/3,4`, `encode_hex/1,2`, `decode_hex/1`,
-`decode_unsigned/1,2`, `copy/2`, `bin_to_list/2,3`, `erlang:binary_to_list/3`,
+`match/2,3`, `matches/2,3`, `replace/3,4`, `decode_unsigned/1,2`,
+`copy/2`, `bin_to_list/2,3`, `erlang:binary_to_list/3`,
 `erlang:decode_packet/3`, and the streaming MD5 context readers all take the
 borrow. Where an owned value is genuinely the result (`binary:copy/1`, or
 `replace/3,4`'s no-match arm returning the subject unchanged), the copy stays
 on that arm alone.
+
+OTP `binary.erl` implements `encode_hex/1,2` and `decode_hex/1` completely in
+BEAM code. The selected runtime loads those bodies, so the native inventory
+has no hex callback. The existing binary differential covers uppercase,
+lowercase, malformed input, and round trips through the OTP functions.
 
 Argument validation runs before the payload is touched, so an out-of-range
 `erlang:binary_to_list/3` reports `badarg` without reading the subject at all.
