@@ -217,7 +217,6 @@ fn selected_higher_order_callbacks_have_no_synchronous_fallback() {
     for branch in [
         "            if module_name == \"lists\"\n",
         "            if module_name == \"maps\"\n",
-        "            if module_name == \"ssl\"\n",
         "                let ets_ho_idx = if ets_idx.is_none() {",
         "                if let Some(ho_idx) = ets_ho_idx {",
     ] {
@@ -237,7 +236,6 @@ fn selected_higher_order_callbacks_have_no_synchronous_fallback() {
     for relative in [
         "../dreamvm-bif-lists/src/higher_order.rs",
         "../dreamvm-bif-maps/src/higher_order.rs",
-        "../dreamvm-bif-ssl/src/tls.rs",
         "../dreamvm-ets/src/registry.rs",
     ] {
         let source = source(manifest.join(relative));

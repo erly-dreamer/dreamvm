@@ -15,7 +15,7 @@
 //! The active-mode reader-waker seam is wired and DOES wake an idle-parked
 //! owner: the reader task pokes the per-VM `SocketDeliveryWaker` on every push
 //! (`dreamvm_bif_inet::resource::spawn_socket_reader`,
-//! `dreamvm_bif_ssl::resource::spawn_tls_socket_reader`), and the scheduler's
+//! native socket reader), and the scheduler's
 //! idle parks (`do_park_for_io` / `do_park_until_next_timer`) select on
 //! `socket_delivery_notify` whenever an active-mode registration exists
 //! (`registration_count() > 0`). Unlike the acceptor case -- a *passive*

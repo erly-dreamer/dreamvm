@@ -131,7 +131,6 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         dreamvm_persistent_term::BIF_REGISTRY.len(),
         dreamvm_bif_asn1::BIF_REGISTRY.len(),
         dreamvm_bif_inet::BIF_REGISTRY.len(),
-        dreamvm_bif_ssl::BIF_REGISTRY.len(),
         dreamvm_bif_jiffy::BIF_REGISTRY.len(),
         dreamvm_logging::BIF_REGISTRY.len(),
         dreamvm_bif_file::BIF_REGISTRY.len(),
@@ -145,10 +144,10 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         // peeloff/close plus the `sctp_*` options), then 126 -> 132 with the
         // modern-socket operations: ioctl, descriptor adoption, `sendv`,
         // `sendmmsg`, and stream `sendmsg`/`recvmsg`.
-        [38, 24, 54, 24, 7, 3, 132, 49, 4, 4, 51, 7, 2],
+        [38, 24, 54, 24, 7, 3, 132, 4, 4, 51, 7, 2],
         "the facade registry walk changed; review order, duplicate precedence, and metadata",
     );
-    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 399);
+    assert_eq!(registry_lengths.into_iter().sum::<usize>(), 350);
     // These callbacks are hand-written adapters rather than the generated
     // inventory shim for their MFA: seven persistent-term fallbacks, four
     // logging adapters, and seventeen file adapters. Compare callback identity,
@@ -187,10 +186,6 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
             .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
             .count()
         + dreamvm_bif_inet::BIF_REGISTRY
-            .iter()
-            .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
-            .count()
-        + dreamvm_bif_ssl::BIF_REGISTRY
             .iter()
             .filter(|entry| is_manual(entry.module, entry.function, entry.arity, entry.func))
             .count()
@@ -273,27 +268,4 @@ fn logging_registry_adapters_do_not_displace_inventory_descriptors() {
         let view = table.entry_view(bif_ref).expect("logging entry view");
         assert_ne!(view.origin, "dreamvm_logging::dispatch::BIF_REGISTRY");
     }
-}
-
-#[test]
-fn ssl_controlling_process_keeps_plain_and_process_costs_distinct() {
-    let table = dreamvm::build_bif_table();
-    let plain = table
-        .lookup("ssl", "controlling_process", 2)
-        .expect("plain ssl:controlling_process/2 resolves");
-    assert_eq!(
-        table
-            .entry_view(plain)
-            .expect("plain descriptor")
-            .cost_model
-            .constant(),
-        Some(3)
-    );
-    assert_eq!(table.reduction_cost(plain, &[]), 3);
-
-    let process_table = dreamvm_bif_erlang::ProcessBifTable::new();
-    let process = process_table
-        .lookup("ssl", "controlling_process", 2)
-        .expect("process ssl:controlling_process/2 resolves");
-    assert_eq!(process_table.cost(process, &[]), Some(5));
 }

@@ -1173,7 +1173,6 @@ dependencies = [
  "dreamvm-bif-maps",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
- "dreamvm-bif-ssl",
  "dreamvm-bif-zstd",
  "dreamvm-code-server",
  "dreamvm-config",
@@ -1572,38 +1571,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-bif-ssl"
-version = "0.8.0-dev"
-dependencies = [
- "dreamvm-atom-table",
- "dreamvm-bif-crypto",
- "dreamvm-bif-inet",
- "dreamvm-bif-macro",
- "dreamvm-bif-traits",
- "dreamvm-error",
- "dreamvm-etf",
- "dreamvm-node-substrate",
- "dreamvm-process",
- "dreamvm-resources",
- "dreamvm-term",
- "erly-etf",
- "erly-symbols",
- "inventory",
- "libc",
- "ml-kem",
- "rcgen",
- "rustls",
- "rustls-pemfile",
- "serde",
- "socket2 0.5.10",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml 0.8.23",
- "tracing",
-]
-
-[[package]]
 name = "dreamvm-bif-traits"
 version = "0.8.0-dev"
 dependencies = [
@@ -1971,7 +1938,6 @@ dependencies = [
  "dreamvm-bif-maps",
  "dreamvm-bif-os-mon",
  "dreamvm-bif-password",
- "dreamvm-bif-ssl",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
  "dreamvm-config",
@@ -2396,7 +2362,6 @@ dependencies = [
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
  "dreamvm-bif-os-mon",
- "dreamvm-bif-ssl",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-code-server",
@@ -2433,13 +2398,10 @@ dependencies = [
  "futures-util",
  "num-bigint",
  "proptest",
- "rcgen",
  "rustler",
- "rustls",
  "serde",
  "thiserror",
  "tokio",
- "tokio-rustls",
  "toml 0.8.23",
  "tracing",
  "trybuild",
@@ -7231,7 +7193,6 @@ dependencies = [
  "dreamvm-bif-jiffy",
  "dreamvm-bif-lists",
  "dreamvm-bif-maps",
- "dreamvm-bif-ssl",
  "dreamvm-error",
  "dreamvm-interp",
  "dreamvm-ir",

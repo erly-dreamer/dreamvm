@@ -713,7 +713,7 @@ impl Vm {
         function: &str,
         args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
-        // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
+        // Enter the VM runtime handle so async socket BIFs can resolve
         // `Handle::current()` and `block_on`. The interpreter runs on this
         // (non-worker) thread, so `block_on` is valid here. The guard is held
         // for the duration of the call.
@@ -748,7 +748,7 @@ impl Vm {
         function: &str,
         args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
-        // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) invoked by
+        // Enter the VM runtime handle so async socket BIFs invoked by
         // scheduled processes can resolve `Handle::current()` and `block_on`.
         // The scheduler drives processes synchronously on this (non-worker)
         // thread, so `block_on` is valid. The guard is held for the run.
@@ -1617,7 +1617,7 @@ mod tests {
     /// The VM owns a live tokio runtime, and entering its handle (as the
     /// `call`/`run_scheduled` paths do) makes `Handle::current()` resolve on
     /// the executing thread without making that thread a runtime worker. This
-    /// is the exact invariant the async `gen_tcp:*`/`ssl:*` BIFs rely on:
+    /// is the exact invariant the async `gen_tcp:*` BIFs rely on:
     /// `Handle::current().block_on(..)` is valid on a non-worker thread with
     /// an entered handle, and panics inside a worker task.
     #[test]
@@ -2541,11 +2541,11 @@ mod tests {
     }
 
     #[test]
-    fn merged_table_resolves_ssl_listen() {
+    fn merged_table_leaves_ssl_listen_to_otp_bytecode() {
         let table = build_bif_table();
         assert!(
-            table.lookup("ssl", "listen", 2).is_some(),
-            "ssl:listen/2 must resolve in the merged BIF table"
+            table.lookup("ssl", "listen", 2).is_none(),
+            "ssl:listen/2 must resolve through OTP bytecode"
         );
     }
 

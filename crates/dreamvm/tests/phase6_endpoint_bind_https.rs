@@ -19,8 +19,8 @@
 //!
 //! Assertion (3) is the load-bearing one: it proves DREAM's crypto BIF
 //! surface is wide enough to satisfy OTP's `ssl` application *and* that
-//! the rustls-backed `ssl:listen/2` / `transport_accept/1` BIFs drive the
-//! TLS handshake to completion.
+//! OTP's `ssl:listen/2` / `transport_accept/1` bytecode drives the TLS
+//! handshake to completion over DREAM's socket and crypto providers.
 //!
 //! ## Cert material
 //!
@@ -231,13 +231,11 @@ fn build_endpoint_override(https_port: u16, certfile: &Path, keyfile: &Path) -> 
 /// connection is then dropped (we do not push any HTTP traffic -- the
 /// load-bearing assertion is "handshake completed").
 ///
-/// Runs inside an async block so we can use `tokio-rustls`, which mirrors
-/// the server-side path (`dreamvm-bif-ssl` accepts via tokio-rustls
-/// `TlsAcceptor`). The harness's `tls_client::https_connect` uses the
+/// Runs inside an async block so the probe can use `tokio-rustls` as the
+/// external client. The harness's `tls_client::https_connect` uses the
 /// same shape.
 async fn tls_handshake(port: u16, leaf_der: Vec<u8>) -> Result<(), String> {
-    // Install the ring `CryptoProvider`. The server-side already installs it
-    // when `ssl:listen/2` runs; `install_default` is idempotent.
+    // Install the client's ring `CryptoProvider` before building its config.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut roots = RootCertStore::empty();

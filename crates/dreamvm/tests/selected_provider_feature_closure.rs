@@ -76,7 +76,6 @@ fn selected_facade_forwards_every_live_provider_boundary() {
         "dreamvm-bif-maps",
         "dreamvm-bif-os-mon",
         "dreamvm-bif-password",
-        "dreamvm-bif-ssl",
         "dreamvm-code-server",
         "dreamvm-error",
         "dreamvm-ets",
