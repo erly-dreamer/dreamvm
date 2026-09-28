@@ -10,8 +10,10 @@ defines the later closed-product and VM-generation binding replacement. The
 applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
 to every current route that C4 must bind or make incapable of publication.
-Artifact-key-v2 and typed candidate fallback are active. This work preserves
-the current `LegacyOwningAbi12` executable path. It does not activate the
+Artifact-key-v2 and typed candidate fallback are active. The default selected
+runtime retains safe lowering and artifact inspection but has no generated
+execution entry. The older `LegacyOwningAbi12` path remains outside that
+default. This work does not activate the
 sealed text request, binding open, or any generated execution route through
 the new service.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
@@ -334,13 +336,21 @@ valid BEAM program can overflow the scheduler thread's machine stack.
 
 ### Unsafe boundary and compiler failure
 
-The crate builds without unsafe code by default. Its `unsafe-jit` feature
-enables raw register access and transfer of control to generated machine code;
-without that feature, the default term profile's `run_or_interpret` remains a
-safe interpreter path. The selected term heap profile omits that schedulerless
-owning-term entry while retaining Cranelift IR lowering, object emission, and
-artifact inspection. The workspace's normal CLI feature set enables JIT
-execution, while an interpreter-only CLI build remains supported and tested.
+The crate selects the term heap kernel by default and builds without unsafe
+code. This profile omits the schedulerless owning-term `run_or_interpret` entry
+while retaining Cranelift IR lowering, object emission, and artifact
+inspection. Generated execution requires a later resident binding. The older
+owning-term profile can enable `unsafe-jit` for raw register access and
+transfer of control to generated machine code; that feature cannot coexist
+with the selected term heap kernel.
+
+The selected profile still lowers the pinned real `arith.beam` fixture and
+exercises object planning and inspection in the crate's compiler tests. The
+legacy interpreter-versus-JIT execution suites are excluded from the selected
+profile until generated execution has a resident binding. The former native
+execution benches and bit-match completion probe are retired with that
+owning-term entry; the selected profile retains the tool-only register-storage
+projection example.
 
 Every `unsafe-jit` composition also selects the term crate's temporary
 `legacy-owning-term-abi` requirement. `CraneliftLeafJit` owns that zero-sized
@@ -1498,7 +1508,7 @@ The crate exposes these groups of maintainer-facing API:
 
 - `JitCompiler`, `CompiledFunction`, `JitCache`, and `JitError` for compilation
   and cache tests;
-- `run_or_interpret` in the default term profile for the safe
+- `run_or_interpret` only in the older owning-term profile for its
   compile-or-fallback path;
 - `NativeDiagnosticBatch` and observed compiler and artifact entry points for
   exact opt-in native diagnostic evidence;
@@ -1660,14 +1670,9 @@ performance suites; repeating an exponential recursion tree at every depth does
 not add a new unwind shape.
 
 Follow the [working loop](../process/loop.md) for checkpoint and integration
-validation. JIT behavior changes also require both feature modes:
+validation. The selected C1 profile checks safe lowering and object behavior:
 
 ```bash
 cargo test -p dreamvm-jit-cranelift
-cargo test -p dreamvm-jit-cranelift --features unsafe-jit
-cargo check -p dreamvm-jit-cranelift --features unsafe-jit,test-observability
-cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
-cargo test -p dreamvm-jit-cranelift \
-  --features register-storage-tournament \
-  --test register_storage_tournament
+cargo clippy -p dreamvm-jit-cranelift --all-targets -- -D warnings
 ```
