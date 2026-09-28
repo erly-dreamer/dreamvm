@@ -74,7 +74,8 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
+    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
@@ -7293,70 +7294,6 @@ fn ioctl_flag_pairs(value: &Term) -> Option<Vec<(String, Option<bool>, Term)>> {
     )
 }
 
-/// `prim_socket:ioctl(SockRef, Request) -> {ok, Value} | {error, _}`
-///
-/// The argument-free device controls: `gifconf` (the interface list), `nread`
-/// (bytes readable), and `atmark` (out-of-band mark).
-///
-/// OTP: `prim_socket.erl` `ioctl/2` -> `nif_ioctl/2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 2, cost = 10)]
-pub fn bif_ps_ioctl_2(sref: Term, request: Term) -> Result<Term, Exception> {
-    let code = match ioctl_lookup(&request, &[IoctlShape::Nullary]) {
-        Ok(code) => code,
-        Err(error) => return Ok(error),
-    };
-    let Some(slot) = get_slot(&sref) else {
-        return Ok(err_atom("closed"));
-    };
-    let name = atom_name(&request)
-        .expect("checked by ioctl_lookup")
-        .to_string();
-    Ok(with_ioctl_fd(&slot, |fd| {
-        socket_ioctl::ioctl_nullary(fd, &name, code)
-    }))
-}
-
-/// `prim_socket:ioctl(SockRef, Request, Arg) -> {ok, Value} | {error, _}`
-///
-/// The interface get requests: `gifname` takes an index, the rest take an
-/// interface name.
-///
-/// OTP: `prim_socket.erl` `ioctl/3` -> `nif_ioctl/3`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 3, cost = 10)]
-pub fn bif_ps_ioctl_3(sref: Term, request: Term, arg: Term) -> Result<Term, Exception> {
-    let code = match ioctl_lookup(&request, &[IoctlShape::Index, IoctlShape::Name]) {
-        Ok(code) => code,
-        Err(error) => return Ok(error),
-    };
-    let name = atom_name(&request)
-        .expect("checked by ioctl_lookup")
-        .to_string();
-    let Some(slot) = get_slot(&sref) else {
-        return Ok(err_atom("closed"));
-    };
-    if name == "gifname" {
-        let ReprView::Int(index) = arg.view() else {
-            return Err(Exception::badarg());
-        };
-        let Ok(index) = i32::try_from(index) else {
-            return Err(Exception::badarg());
-        };
-        return Ok(with_ioctl_fd(&slot, |fd| {
-            socket_ioctl::ioctl_by_index(fd, code, index)
-        }));
-    }
-    // `esock_decode_string` rejects anything that is not a charlist with
-    // `badarg`, before the syscall.
-    let Some(interface) = ioctl_interface_name(&arg) else {
-        return Err(Exception::badarg());
-    };
-    Ok(with_ioctl_fd(&slot, |fd| {
-        socket_ioctl::ioctl_by_name(fd, &name, code, &interface)
-    }))
-}
-
 /// `prim_socket:ioctl(SockRef, Request, Name, Value) -> ok | {error, _}`
 ///
 /// The interface set requests. These need `CAP_NET_ADMIN`, so an ordinary
@@ -7399,16 +7336,77 @@ pub fn bif_ps_ioctl_4(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedIoctlRequest {
+    Known(&'static str, libc::c_ulong),
+    InvalidName,
+    Unsupported,
+    Badarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_ioctl_request(
     args: BifArgs<'_>,
     shapes: &[IoctlShape],
-) -> Result<Option<(Atom, libc::c_ulong)>, ExceptionSpec> {
-    let Some(name) = selected_socket_atom_arg(args, 1)? else {
-        return Ok(None);
+) -> Result<SelectedIoctlRequest, ExceptionSpec> {
+    enum Source {
+        Atom(Atom),
+        Unsigned(u64),
+        Badarg,
+        Other,
+    }
+    let source = args.with_term_ref(1, |value| {
+        if let Some(atom) = value.as_atom()? {
+            return Ok(Source::Atom(atom));
+        }
+        Ok(match value.integer_sign_magnitude()? {
+            TermIntegerSignMagnitude::Nonnegative(value) => Source::Unsigned(value),
+            TermIntegerSignMagnitude::Negative(_)
+            | TermIntegerSignMagnitude::PositiveOverflow
+            | TermIntegerSignMagnitude::NegativeOverflow => Source::Badarg,
+            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => Source::Other,
+        })
+    });
+    let source = match source {
+        Ok(Ok(source)) => source,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return Err(ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
     };
-    Ok(match socket_ioctl::ioctl_request(name.as_str()) {
-        Some((code, shape)) if shapes.contains(&shape) => Some((name, code)),
-        _ => None,
+    let match_request = |code, shape| {
+        if shapes.contains(&shape) {
+            socket_ioctl::IOCTL_REQUESTS
+                .iter()
+                .find(|(_, candidate, candidate_shape)| {
+                    *candidate == code && *candidate_shape == shape
+                })
+                .map(|(name, _, _)| SelectedIoctlRequest::Known(name, code))
+                .unwrap_or(SelectedIoctlRequest::Unsupported)
+        } else {
+            SelectedIoctlRequest::Unsupported
+        }
+    };
+    Ok(match source {
+        Source::Atom(name) => match socket_ioctl::ioctl_request(name.as_str()) {
+            Some((code, shape)) => match_request(code, shape),
+            None => SelectedIoctlRequest::InvalidName,
+        },
+        Source::Unsigned(value) => match libc::c_ulong::try_from(value) {
+            Ok(code) => match socket_ioctl::IOCTL_REQUESTS
+                .iter()
+                .find(|(_, candidate, _)| *candidate == code)
+            {
+                Some((name, _, shape)) if shapes.contains(shape) => {
+                    SelectedIoctlRequest::Known(name, code)
+                }
+                _ => SelectedIoctlRequest::Unsupported,
+            },
+            Err(_) => SelectedIoctlRequest::Badarg,
+        },
+        Source::Badarg => SelectedIoctlRequest::Badarg,
+        Source::Other => SelectedIoctlRequest::InvalidName,
     })
 }
 
@@ -7532,18 +7530,28 @@ pub fn bif_ps_ioctl_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let (name, code) = match selected_ioctl_request(args, &[IoctlShape::Nullary]) {
-        Ok(Some(request)) => request,
-        Ok(None) => return selected_ioctl_invalid_request(call, args),
+    let request = match selected_ioctl_request(args, &[IoctlShape::Nullary]) {
+        Ok(request) => request,
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    if matches!(request, SelectedIoctlRequest::InvalidName) {
+        return selected_ioctl_invalid_request(call, args);
+    }
     let slot = match selected_ioctl_slot(args) {
         Ok(Some(slot)) => slot,
         Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    let (name, code) = match request {
+        SelectedIoctlRequest::Known(name, code) => (name, code),
+        SelectedIoctlRequest::Unsupported => {
+            return selected_ioctl_read_terminal(call, args, Err("enotsup"));
+        }
+        SelectedIoctlRequest::Badarg => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        SelectedIoctlRequest::InvalidName => unreachable!("handled before socket lookup"),
+    };
     let result = selected_ioctl_fd(&slot, |fd| {
-        socket_ioctl::selected_ioctl_nullary(fd, name.as_str(), code)
+        socket_ioctl::selected_ioctl_nullary(fd, name, code)
     });
     selected_ioctl_read_terminal(call, args, result)
 }
@@ -7554,17 +7562,27 @@ pub fn bif_ps_ioctl_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let (name, code) = match selected_ioctl_request(args, &[IoctlShape::Index, IoctlShape::Name]) {
-        Ok(Some(request)) => request,
-        Ok(None) => return selected_ioctl_invalid_request(call, args),
+    let request = match selected_ioctl_request(args, &[IoctlShape::Index, IoctlShape::Name]) {
+        Ok(request) => request,
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    if matches!(request, SelectedIoctlRequest::InvalidName) {
+        return selected_ioctl_invalid_request(call, args);
+    }
     let slot = match selected_ioctl_slot(args) {
         Ok(Some(slot)) => slot,
         Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let result = if name.as_str() == "gifname" {
+    let (name, code) = match request {
+        SelectedIoctlRequest::Known(name, code) => (name, code),
+        SelectedIoctlRequest::Unsupported => {
+            return selected_ioctl_read_terminal(call, args, Err("enotsup"));
+        }
+        SelectedIoctlRequest::Badarg => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        SelectedIoctlRequest::InvalidName => unreachable!("handled before socket lookup"),
+    };
+    let result = if name == "gifname" {
         let index = match args.with_term_ref(2, |value| value.as_small()) {
             Ok(Some(value)) => match i32::try_from(value) {
                 Ok(value) => value,
@@ -7583,7 +7601,7 @@ pub fn bif_ps_ioctl_3_selected<'call>(
             Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
         };
         selected_ioctl_fd(&slot, |fd| {
-            socket_ioctl::selected_ioctl_by_name(fd, name.as_str(), code, &interface)
+            socket_ioctl::selected_ioctl_by_name(fd, name, code, &interface)
         })
     };
     selected_ioctl_read_terminal(call, args, result)

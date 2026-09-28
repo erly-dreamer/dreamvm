@@ -25,12 +25,12 @@ use crate::sctp::{
 use crate::socket_nif::{
     bif_ps_accept_2_shim, bif_ps_bind_2_shim, bif_ps_cancel_3_shim, bif_ps_close_1_shim,
     bif_ps_connect_1_shim, bif_ps_connect_3_shim, bif_ps_finalize_close_1_shim,
-    bif_ps_getopt_2_shim, bif_ps_info_1_shim, bif_ps_ioctl_2_shim, bif_ps_ioctl_3_shim,
-    bif_ps_ioctl_4_shim, bif_ps_listen_2_shim, bif_ps_open_2_shim, bif_ps_open_4_shim,
-    bif_ps_peername_1_shim, bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_recvmmsg_6_shim,
-    bif_ps_recvmsg_5_shim, bif_ps_send_4_shim, bif_ps_sendfile_5_shim, bif_ps_sendmmsg_4_shim,
-    bif_ps_sendmsg_4_shim, bif_ps_sendmsg_5_shim, bif_ps_sendto_4_shim, bif_ps_sendto_5_shim,
-    bif_ps_sendv_3_shim, bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim,
+    bif_ps_getopt_2_shim, bif_ps_info_1_shim, bif_ps_ioctl_4_shim, bif_ps_listen_2_shim,
+    bif_ps_open_2_shim, bif_ps_open_4_shim, bif_ps_peername_1_shim, bif_ps_recv_4_shim,
+    bif_ps_recvfrom_4_shim, bif_ps_recvmmsg_6_shim, bif_ps_recvmsg_5_shim, bif_ps_send_4_shim,
+    bif_ps_sendfile_5_shim, bif_ps_sendmmsg_4_shim, bif_ps_sendmsg_4_shim, bif_ps_sendmsg_5_shim,
+    bif_ps_sendto_4_shim, bif_ps_sendto_5_shim, bif_ps_sendv_3_shim, bif_ps_setopt_3_shim,
+    bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::tcp::bif_controlling_process_2_shim;
@@ -698,20 +698,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 3,
         func: bif_ps_cancel_3_shim,
-    },
-    BifEntry {
-        module: "prim_socket",
-        function: "ioctl",
-        arity: 2,
-        cost: 10,
-        func: bif_ps_ioctl_2_shim,
-    },
-    BifEntry {
-        module: "prim_socket",
-        function: "ioctl",
-        arity: 3,
-        cost: 10,
-        func: bif_ps_ioctl_3_shim,
     },
     BifEntry {
         module: "prim_socket",

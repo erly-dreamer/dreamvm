@@ -18,8 +18,6 @@
 #![allow(unsafe_code)]
 
 use std::io;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -725,190 +723,14 @@ pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
     ("private", 0),
 ];
 
-/// `ARPHRD_*` values OTP names in `esock_encode_hwsockaddr`. Anything else is
-/// reported as the bare integer.
-#[cfg(all(not(feature = "term-heap-kernel-migration"), target_os = "linux"))]
-fn hwaddr_family(family: u16) -> Term {
-    match family {
-        libc::ARPHRD_NETROM => atom("netrom"),
-        libc::ARPHRD_ETHER => atom("ether"),
-        libc::ARPHRD_IEEE802 => atom("ieee802"),
-        libc::ARPHRD_DLCI => atom("dlci"),
-        libc::ARPHRD_IEEE1394 => atom("ieee1394"),
-        libc::ARPHRD_LOOPBACK => atom("loopback"),
-        // `ARPHRD_RAWIP` is not exported by `libc`; named from
-        // `<linux/if_arp.h>`.
-        519 => atom("rawip"),
-        libc::ARPHRD_NONE => atom("none"),
-        other => Term::from(i64::from(other)),
-    }
-}
-
-/// No named hardware families on a host whose `ARPHRD_*` set DREAM has not
-/// enumerated; OTP's own fallback is the bare integer.
-#[cfg(all(not(feature = "term-heap-kernel-migration"), not(target_os = "linux")))]
-fn hwaddr_family(family: u16) -> Term {
-    Term::from(i64::from(family))
-}
-
-// ---------------------------------------------------------------------------
-// Term encoding
-// ---------------------------------------------------------------------------
-
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::socket_nif::{
-    SocketEndpoint, atom, endpoint_term, err_invalid, io_err, ok_tuple, term_list,
-};
-
-/// An interface name as OTP's `esock_decode_string` produces it: a charlist.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn charlist(bytes: &[u8]) -> Term {
-    term_list(bytes.iter().map(|byte| Term::from(i64::from(*byte))))
-}
-
-/// Decode a `struct sockaddr` prefix into OTP's `sockaddr()` map, as
-/// `encode_ioctl_ifraddr` does through `esock_encode_sockaddr`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn sockaddr_map(raw: &[u8; 16]) -> Term {
-    let family = u16::from_ne_bytes([raw[0], raw[1]]);
-    let port = u16::from_be_bytes([raw[2], raw[3]]);
-    match i32::from(family) {
-        libc::AF_INET => {
-            let addr = Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7]);
-            endpoint_term(&SocketEndpoint::Inet(SocketAddr::V4(SocketAddrV4::new(
-                addr, port,
-            ))))
-        }
-        libc::AF_INET6 => {
-            // A `struct sockaddr` is only 16 bytes, so an AF_INET6 interface
-            // address never fits; report what the kernel gave rather than
-            // reading past the record.
-            let mut octets = [0u8; 16];
-            octets[..8].copy_from_slice(&raw[8..16]);
-            endpoint_term(&SocketEndpoint::Inet(SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::from(octets),
-                port,
-                0,
-                0,
-            ))))
-        }
-        other => Term::map_from_pairs(vec![
-            (atom("family"), Term::from(i64::from(other))),
-            (atom("addr"), Term::binary(raw[2..].to_vec())),
-        ]),
-    }
-}
-
-/// Decode `ifr_hwaddr` into OTP's hardware `#{family, addr}` map: the family
-/// atom plus the 14 raw `sa_data` bytes.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn hwaddr_map(raw: &[u8; 16]) -> Term {
-    let family = u16::from_ne_bytes([raw[0], raw[1]]);
-    Term::map_from_pairs(vec![
-        (atom("family"), hwaddr_family(family)),
-        (atom("addr"), Term::binary(raw[2..].to_vec())),
-    ])
-}
-
-/// Decode `ifr_flags` into OTP's flag-atom list, in `esock_ioctl_flags` order,
-/// with any bits the table does not name appended as a trailing integer.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn flags_list(flags: i16) -> Term {
-    let mut remaining = i32::from(flags) & 0xffff;
-    if remaining == 0 {
-        return Term::nil();
-    }
-    let mut out = Vec::new();
-    for (name, bit) in IOCTL_FLAGS {
-        if *bit != 0 && remaining & *bit == *bit {
-            remaining &= !*bit;
-            out.push(atom(name));
-        }
-    }
-    if remaining != 0 {
-        out.push(Term::from(i64::from(remaining as i16)));
-    }
-    term_list(out)
-}
-
-/// Decode `ifr_map` into OTP's `ioctl_device_map()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn device_map(data: &[u8; IF_REQ_UNION_SIZE]) -> Term {
-    let word = |at: usize| {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&data[at..at + 8]);
-        Term::from(u64::from_ne_bytes(buf) as i64)
-    };
-    let short = |at: usize| Term::from(i64::from(u16::from_ne_bytes([data[at], data[at + 1]])));
-    Term::map_from_pairs(vec![
-        (atom("mem_start"), word(0)),
-        (atom("mem_end"), word(8)),
-        (atom("base_addr"), short(16)),
-        (atom("irq"), Term::from(i64::from(data[18]))),
-        (atom("dma"), Term::from(i64::from(data[19]))),
-        (atom("port"), Term::from(i64::from(data[20]))),
-    ])
-}
+use crate::socket_nif::{atom, err_invalid, io_err};
 
 /// `{error, {invalid, {ioctl_flag, Flag}}}` -- `prim_socket.erl`'s
 /// `invalid_ioctl_flag`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_ioctl_flag(flag: Term) -> Term {
     err_invalid(Term::tuple(vec![atom("ioctl_flag"), flag]))
-}
-
-/// `ioctl/2`: a request taking no argument.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn ioctl_nullary(fd: impl AsFd, name: &str, request: libc::c_ulong) -> Term {
-    if name == "gifconf" {
-        return match ioctl_ifconf(fd) {
-            Ok(entries) => ok_tuple(term_list(entries.iter().map(|req| {
-                Term::map_from_pairs(vec![
-                    (atom("name"), charlist(&req.name_string())),
-                    (atom("addr"), sockaddr_map(&req.sockaddr())),
-                ])
-            }))),
-            Err(error) => io_err(&error),
-        };
-    }
-    match ioctl_int(fd, request) {
-        // `atmark` is OTP's one boolean-valued nullary request
-        // (`encode_ioctl_bvalue`); the rest report the integer.
-        Ok(value) if name == "atmark" => ok_tuple(atom(if value != 0 { "true" } else { "false" })),
-        Ok(value) => ok_tuple(Term::from(i64::from(value))),
-        Err(error) => io_err(&error),
-    }
-}
-
-/// `ioctl/3` with an interface index: `gifname`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn ioctl_by_index(fd: impl AsFd, request: libc::c_ulong, index: i32) -> Term {
-    let mut req = IfReq::indexed(index);
-    match ioctl_ifreq(fd, request, &mut req) {
-        Ok(()) => ok_tuple(charlist(&req.name_string())),
-        Err(error) => io_err(&error),
-    }
-}
-
-/// `ioctl/3` with an interface name: every remaining get request.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn ioctl_by_name(
-    fd: impl AsFd,
-    name: &str,
-    request: libc::c_ulong,
-    interface: &[u8],
-) -> Term {
-    let mut req = IfReq::named(interface);
-    if let Err(error) = ioctl_ifreq(fd, request, &mut req) {
-        return io_err(&error);
-    }
-    match name {
-        "gifindex" | "gifmtu" | "giftxqlen" => ok_tuple(Term::from(i64::from(req.int()))),
-        "gifflags" => ok_tuple(flags_list(req.short())),
-        "gifhwaddr" => ok_tuple(hwaddr_map(&req.sockaddr())),
-        "gifmap" => ok_tuple(device_map(&req.data)),
-        _ => ok_tuple(sockaddr_map(&req.sockaddr())),
-    }
 }
 
 /// `ioctl/4`: the set requests. `value` is the already-decoded argument
