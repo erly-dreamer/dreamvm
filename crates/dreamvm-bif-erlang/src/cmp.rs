@@ -23,6 +23,7 @@
 //! `Term::cmp_arith`.
 
 use std::cmp::Ordering;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -35,6 +36,7 @@ use dreamvm_error::{
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
     YieldingSemanticPurpose, YieldingSemanticResult, YieldingSemanticStep,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -74,6 +76,7 @@ fn beam_eq(a: &Term, b: &Term) -> bool {
 /// at index 0 (documented foot-gun; see `dreamvm-term` scope doc), which is
 /// safe for BIF-internal exception reason atoms that are never indexed.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn bool_term(v: bool) -> Term {
     static TRUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
     static FALSE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();

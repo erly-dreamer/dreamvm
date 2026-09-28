@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay,
-    ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+    ExceptionSpec, NativeAuthoringSurface, NativeCall, NativeCallInstallRejection, NativeOutcome,
     ResolvedBifCostProvenance,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -99,7 +99,6 @@ pub(crate) fn rust_panic_exception() -> Exception {
 /// Shared with [`crate::process::ProcessBifTable::dispatch_isolated`]'s
 /// equivalent inline downcast so every registry-shim path names its panic the
 /// same way.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -943,8 +942,7 @@ impl BifTable {
                 continue;
             };
             if entry.native_impl == native_impl
-                && entry.cost_metadata.authoring_surface
-                    == dreamvm_error::NativeAuthoringSurface::Rustler
+                && entry.cost_metadata.authoring_surface == NativeAuthoringSurface::Rustler
             {
                 self.wrapper_required_bifs[bif.index() as usize] = 1;
             }
@@ -1837,6 +1835,9 @@ pub struct BifEntryView<'a> {
     /// Executable reduction-cost model.
     pub cost_model: BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub cost_metadata: dreamvm_bif_traits::BifCostMetadata,
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub cost_metadata: dreamvm_error::BifCostMetadata,
     /// Why this executable model won during table construction.
     pub resolved_cost_provenance: ResolvedBifCostProvenance,
