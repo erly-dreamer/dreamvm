@@ -265,7 +265,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "unsafe-arena"))]
     fn snapshot_gc_collects_one_of_two_equal_resource_terms() {
         let (root, closes) = counting_resource();
         let same_resource =

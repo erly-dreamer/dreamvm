@@ -7,16 +7,8 @@ license.workspace = true
 description = "Per-process generational garbage collection for DREAM terms"
 
 [features]
-default = []
-# The live Cheney collector over per-process bump regions. This crate keeps the
-# feature off by default; the `dreamvm` facade enables it in its default build.
-# Enabling it forwards the matching term representation feature and permits the
-# two audited unsafe boundaries described below. See ADR 0009.
-unsafe-arena = ["dreamvm-term/unsafe-arena"]
-# Compile-time boundary for the selected ProcessHeap, whose sole heap authority
-# is the B5 RegionSetOwner. Mutually exclusive with `unsafe-arena` through
-# dreamvm-term's feature-unification guard while the default composition still
-# retains the legacy collector.
+default = ["term-heap-kernel-migration"]
+# The selected ProcessHeap owns one B5 RegionSetOwner.
 term-heap-kernel-migration = [
     "dreamvm-term/term-heap-kernel-migration",
 ]
@@ -27,42 +19,9 @@ test-observability = ["dreamvm-term/test-observability"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
-rustc-hash = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
 erly-etf = { workspace = true }
 
-[[bench]]
-name = "gc_pause"
-harness = false
-
-# The workspace default is `unsafe_code = "forbid"`. Under `unsafe-arena` this
-# crate compiles the live Cheney collector, an audited
-# `#[allow(unsafe_code)]` module behind the feature gate.
-# A crate cannot both inherit `[lints] workspace = true` and override
-# `unsafe_code`, nor make a `[lints]` entry conditional on a feature, so the
-# workspace rust lints are inlined here with `unsafe_code = "deny"` (the
-# audited-kernel posture established by ADRs 0009 and 0013). `src/lib.rs`
-# tightens that back to `forbid` under
-# `#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]`, so ADR
-# 0009 section 4 holds exactly: a default build cannot contain unsafe code, and
-# `deny` applies only where the arena is actually compiled. The collector module
-# and `ProcessHeap::{young_arena, install_arena}` boundaries are the only
-# locally allowed unsafe code. Keep in sync with `[workspace.lints.rust]` in the
-# root Cargo.toml.
-[lints.rust]
-unsafe_code = "deny"
-missing_docs = "warn"
-unexpected_cfgs = { level = "warn", check-cfg = [
-    'cfg(acceptance)',
-    'cfg(acceptance_strict_perf)',
-    'cfg(loom)',
-] }
-
-# `[lints.rust]` above opts this crate out of `[lints] workspace = true`
-# entirely, so `[workspace.lints.clippy]` needs the same manual mirror. Keep
-# in sync with `[workspace.lints.clippy]` in the root Cargo.toml.
-[lints.clippy]
-missing_errors_doc = "warn"
-missing_panics_doc = "warn"
+[lints]
+workspace = true

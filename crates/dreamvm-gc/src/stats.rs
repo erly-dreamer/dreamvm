@@ -89,10 +89,9 @@ impl GcStats {
     /// out-competing allocation-light processes (OTP's `BUMP_REDS(p, reds)`
     /// after `garbage_collect`).
     ///
-    /// `live_words` is [`total_kept`](Self::total_kept). The arena collector
-    /// counts every moved cons as two words. Process-owned boxes carry their
-    /// allocation generation in the region ledger and contribute their shallow
-    /// BEAM footprint; nested allocations are separate ledger entries.
+    /// `live_words` is [`total_kept`](Self::total_kept). The selected RegionSet
+    /// counts every moved cons as two words and process-owned boxes by their
+    /// shallow BEAM footprint; nested allocations are counted separately.
     /// `resize_words` is 0: DREAM's collector reclaims into a fresh region
     /// rather than performing OTP's separate
     /// `grow_new_heap`/`adjust_after_fullsweep` resize-move, so there is no
@@ -101,7 +100,8 @@ impl GcStats {
     /// most `size_after/100` and never changes the dominant `size_after/10`
     /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
     ///
-    /// Both collectors therefore charge the same physical unit.
+    /// Both the selected RegionSet and inverse-gated snapshot model charge
+    /// the same BEAM-word unit.
     pub fn reduction_cost(&self) -> usize {
         gc_cost(self.total_kept(), 0)
     }

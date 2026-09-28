@@ -14,10 +14,9 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 # Maintainer-only process/message path counters. Runtime owners snapshot the
 # plain per-table counters only after their scheduler drive loops stop.
 test-observability = ["dreamvm-resources/test-observability"]
-# Opt-in arena implementations in the GC, mailbox, and error layers. This is
-# off by default and remains subject to ADR 0009's evidence and audit rules.
+# Legacy arena selectors still forwarded by unconverted process consumers.
+# The GC arena collector has been retired in favor of the selected ProcessHeap.
 unsafe-arena = [
-    "dreamvm-gc/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",
     "dreamvm-error/unsafe-arena",
 ]

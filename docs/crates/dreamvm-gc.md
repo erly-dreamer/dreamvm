@@ -2,12 +2,12 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
-ADR 0049 selects the target C1 heap cutover in this scope. The selected
-migration feature now establishes its lower heap, root, build, and transfer
-boundary: `ProcessHeap` owns the sole B5 `RegionSetOwner`, and stopped
-transactions operate on complete `ExecutionWord` root inventories. The full
-runtime-holder conversion, default collector cutover, and final collection
-switch remain open. Attachment remains an unselected 5c schema opening.
+ADR 0049 selects the C1 heap authority. The default `ProcessHeap` owns one B5
+`RegionSetOwner`; stopped collection consumes complete `ExecutionWord` root
+inventories. The retired arena collector and its feature are deleted. An
+inverse-gated snapshot model remains for native-only tests until their feature
+closure uses the selected process heap. Attachment remains a separate schema
+opening.
 
 ## Purpose
 
@@ -18,31 +18,17 @@ threads. The crate performs no I/O and has no async runtime dependency.
 
 ## Ownership and roots
 
-Each process owns one `ProcessHeap`. Only the scheduler thread running that
-process may allocate into or collect it. In the legacy configuration, a raw
-`Term` backed by the process heap must not enter shared state or a cross-thread
-queue. It must first be copied into the destination process or detached into an
-`OffHeapTerm`.
+Each process owns one `ProcessHeap`. Only its scheduler owner may mutate or
+collect it. Selected collection receives the scheduler's complete mutable
+`ExecutionWord` inventory. The inventory includes registers, stack slots,
+dictionary entries, mailbox and signal payloads, exceptions, continuations,
+and pending runtime terms. `ExecutionWord` is a storage word; the heap and its
+lexical scope remain the sole projection and mutation authority.
 
-Legacy runtime collection receives a `Rootset<'_>` of mutable `Term` slots.
-The arena collector relocates cons cells and rewrites roots and interior
-pointers in place, so copied root values are insufficient. The scheduler
-gathers all heap-bearing process state, including:
-
-- X registers and the Y stack;
-- dictionary keys and values;
-- mailbox messages;
-- caught stacktrace and active exception terms;
-- parked continuations and pending runtime terms;
-- distribution terms retained across a slot boundary.
-
-Identity-only fields such as parent pid and group leader contain no process-heap
-pointers. The scheduler examines the full allocated X and Y storage. It omits
-immediate words from the mutable `Rootset` because integers, atoms, nil, and the
-internal non-value sentinel cannot contain process-heap pointers or require
-rewriting. Every cons and boxed slot remains rooted. Reducing the examined
-storage requires an exact liveness source; guessing from a resume instruction
-has caused omitted roots and use-after-free.
+The scheduler examines the full allocated X and Y storage. It omits immediate
+words from the mutable `Rootset` because they cannot contain process heap
+pointers or require rewriting. Reducing examined storage needs an exact
+liveness source; guessing from a resume instruction has omitted roots before.
 
 Full physical Y-stack scanning does not make a source-proven dead frame live.
 The lowerer records the paired instructions produced by `call_last` and
@@ -190,9 +176,10 @@ Direct and cold descriptor references remain qualified by their owning
 RegionSet and generation state. Full retirement and reuse require a trace of
 every selected root, reachable interior, descriptor child, and retained lease.
 The current lower coordinators prove those transactions for their admitted
-inputs; they do not establish the final all-holder collection graph or switch
-the default collector. Module-literal activation and import are implemented for
-the selected lower boundary. Attachment remains a separate 5c selection.
+inputs. The default collector is selected, while the final all-holder
+collection graph still requires upper-layer integration. Module-literal
+activation and import are implemented for the selected lower boundary.
+Attachment remains a separate 5c selection.
 
 Slice 5b is complete only when every selected runtime holder and producer uses
 this boundary, the complete root inventory drives minor, major, full,
@@ -209,110 +196,16 @@ lands while those documents or the `dreamvm-term` scope disagree.
 
 ## Collector configurations
 
-### Arena collector
+The default collector uses the process's B5 RegionSet. Its root transaction
+prepares the complete inventory before replacing the owner, then rewrites the
+admitted slots and publishes collection statistics. The retired Cheney arena
+collector, its thread-local guard, diagnostics, benchmark, and feature are
+deleted. Git retains their historical evidence.
 
-The `unsafe-arena` feature enables the runtime collector used by the `dreamvm`
-facade and CLI. Cons cells allocate in process-owned bump regions. A minor
-collection evacuates reachable young cells into existing old space and rewrites
-old-to-young edges. A major collection evacuates both generations into fresh
-young space and discards old space. Forwarding marks preserve sharing and
-cycles. Boxed payloads stay at stable addresses while their interior term slots
-are traced.
-
-The audited unsafe code is confined to the arena and collection boundary. ADR
-0009 defines the feature-gate requirements, and ADR 0013 defines the tagged-word
-and pointer-provenance rules. `Cargo.toml` carries `unsafe_code = "deny"`
-because Cargo cannot make a `[lints]` entry conditional on a feature; the crate
-root tightens that to `forbid` under
-`#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]`, so a build
-without the feature cannot contain unsafe code at all.
-
-`benches/gc_pause.rs` measures the snapshot collector in every configuration:
-`gc_minor` and `gc_major` are the value-slice convenience entry points and route
-to the snapshot core regardless of the feature, so rebuilding them with
-`--features unsafe-arena` does not compare the two collectors. The arena path
-still owes ADR 0009 section 5 its measured improvement, on a workload of boxed
-and compound terms.
-
-### Snapshot collector
-
-Without `unsafe-arena`, the heap stores top-level `Term` snapshots in vectors.
-This safe implementation supports focused tests and feature-matrix builds. A
-safe-mode `Term` clone owns independent storage, so the collector treats each
-root occurrence as one allocation claim: one root retains at most one `=:=`
-snapshot candidate. Equal unrooted candidates are collected independently,
-including resource terms, instead of surviving merely because their value
-matches a root.
-
-This is an occurrence-preserving, non-relocating model rather than the
-production runtime collector. It does not expose or infer tagged-pointer
-identity, and it does not replace the arena collector's tracing and root
-rewriting contract.
-
-Because it has no physical region, the snapshot heap denominates occupancy in
-stored values where the arena and C BEAM count heap words, and messages never
-enter its heap accounting (the delivery residency marker is forced off, so
-every message stays a rooted owned value regardless of `message_queue_data`).
-Word-denominated observables therefore diverge on this configuration: a
-`max_heap_size` limit is compared against value counts plus a structural
-mailbox walk, and the `large_heap` system-monitor threshold (which OTP clamps
-to a 16384-word minimum) is out of scale with value counts and cannot fire on
-realistic workloads. The shipped `dreamvm` runtime selects the arena, where
-these observables match C BEAM; the divergence is registered in
-`docs/reference/otp-parity-gaps.md` and pinned by per-configuration
-expectations in the scheduler's kernel tests.
-
-Word denomination has been implemented and measured, and it does not land in
-this crate alone. A word ledger per generation, maintained where the
-generations are mutated and fed by the `heap_word_size` both collectors already
-compute per survivor, is enough to make the observables word-shaped, and it
-makes the snapshot collector substantially faster because its trigger stops
-comparing a value count against a word limit. It also changes the input to two
-calibrations that live elsewhere: the scheduler's `max_heap_size` kill path
-adds a structural inbox walk as its surrogate for OTP's prospective heap block,
-which double-charges the mailbox once heap words include messages, and the
-pinned OTP alloc-pressure cadence differential shifts by one minor collection.
-Closing the register row is a coordinated change across this crate, that kill
-path and cadence calibration, and the `dreamvm-process` residency marker.
-
-Separately, and not fixable by any accounting change here: a clone on this arm
-materialises an independent copy rather than sharing, so the heap genuinely
-holds one copy per reference where the arena and C BEAM hold one. This crate
-cannot observe the difference, because term identity is private to
-`dreamvm-term`.
-
-The selected migration feature instead places the real `RegionSetOwner` in
-`ProcessHeap`, and its `Rootset` receives the scheduler's `ExecutionWord`
-inventory as described above. Earlier conditional algorithm packets do not
-define the current heap, holder, or collection authority. The default snapshot
-and arena collector descriptions in this section remain the separate legacy
-composition; they do not describe collection under the selected feature.
-
-The selected RegionSet has distinct physical and BEAM-semantic sizing views.
-Its physical young and old capacities retain the uniform representation of
-every process-owned graph, including an off-heap mailbox. Its parallel
-max-heap limits instead advance after every selected collection from occupancy
-with only the mailbox-exclusive direct graph removed. The same collection
-report separates mailbox-exclusive refcounted-binary payload so the scheduler
-can remove it from the optional `include_shared_binaries` charge. The scheduler
-supplies the collector's verified contiguous message and live
-sequence-trace-label root range for running and taskless or parked minor and
-full collections. A graph also reached by an ordinary root remains charged.
-Hibernate collection starts only after the scheduler proves the mailbox and
-pending signal set empty, so its physical and semantic occupancy coincide
-while the hibernate rule may still compact below `min_heap_size`.
-
-Computing that exclusion is a staged reachability scan, not a detached mailbox
-layout or a per-entry accounting sidecar. The collector first marks ordinary
-roots, snapshots their direct and binary totals, extends the same mark state
-through the mailbox range, and reports the cumulative delta. A minor
-collection adds implicit old-generation roots only after attribution. The
-extra staging is a correctness cost inside the existing complete traversal;
-relocation and candidate validation still use the resulting unified mark
-state.
-
-The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
-snapshot model. Runtime code uses the corresponding `*_roots` methods.
+With default features disabled, the inverse-gated snapshot model still stores
+top-level `Term` occurrences in young and old vectors. It exists for native-only
+feature closure and is not a second authority in the default runtime. Its
+remaining removal depends on those callers moving to selected C1.
 
 ### Historical migration collector evidence
 
@@ -344,7 +237,7 @@ predicate, so the two cannot disagree. A major collection places all survivors
 in fresh young space, frees old space, and resets the minor counter. Hibernate
 uses the major path, runs resource cleanup, and then shrinks young space to
 `max(INITIAL_HEAP_SIZE, live + 1)`.
-For the arena collector, `live` is physical BEAM-word occupancy rather than
+For the selected RegionSet, `live` is physical BEAM-word occupancy rather than
 the number of cons cells.
 
 The size policy follows the pinned 64-bit OTP reference:
@@ -389,20 +282,15 @@ reconstructs the process limits or floor. `ProcessFlags` therefore carries no
 second `min_bin_vheap_size` field, and process-info reads the floor from the
 same heap observation used for the four live binary-vheap values.
 
-The snapshot collector charges whole values as they are allocated; the arena
-classifies each box at its allocation point and carries the figure in the
-region's allocation ledger, so promotion and reclamation move it for free.
-Those legacy holders express exact usage only for alias-free refcounted-binary
-graphs: they have shared payload identity but no separate owner-local BinRef
-identity. Under the selected migration feature, the B5-backed `ProcessHeap`
-tracks qualified destination leases through the typed Fragment, owned-value,
-mailbox-cohort, and direct-build coordinators. Completing every runtime
-producer, holder, and collection terminal remains part of the integrated
-cutover. `process_info(Pid, garbage_collection_info)` reports both generations
-and both live limits.
+The selected B5-backed `ProcessHeap` tracks qualified destination leases
+through typed Fragment, owned-value, mailbox-cohort, and direct-build
+coordinators. Completing every runtime producer, holder, and collection
+terminal remains part of the integrated cutover.
+`process_info(Pid, garbage_collection_info)` reports both generations and
+both live limits.
 
 Limits are logical collection thresholds rather than Rust allocation
-capacities. The arena uses BEAM heap words throughout: two words per cons cell
+capacities. The selected RegionSet uses BEAM heap words throughout: two words per cons cell
 plus each process-owned box's shallow footprint. Nested allocations register
 separately, so a parent box does not count its children twice. Off-heap and
 literal boxes do not consume a process generation's budget.
@@ -412,9 +300,9 @@ words, and limit on context-in, then clears them on context-out. DREAM keeps the
 Y stack in separate Rust storage, but capacity checks still charge its slots,
 one saved continuation word per Allocate frame, and OTP's one-word heap/stack
 guard against the same logical block. The counter changes only at frame
-boundaries; term allocation reads it in O(1). The arena collector seeds heap
-occupancy from physical words, while the snapshot collector seeds it from its
-reference heap. A combined request that ends exactly at the limit fits.
+boundaries; term allocation reads it in O(1). The selected heap seeds occupancy
+from physical words. The inverse-gated snapshot model uses its reference heap.
+A combined request that ends exactly at the limit fits.
 Crossing the limit requests an early yield so collection can run at the slot
 boundary. The check cannot interrupt one Rust BIF while it builds a large
 result.
@@ -464,39 +352,6 @@ specified in
 they land, a workload that retains a large live set and keeps allocating pays for
 the retained set on every collection.
 
-## Arena boundary
-
-`ProcessHeap::install_arena` is the feature-gated scheduler context-in seam. It
-is explicitly unsafe and returns a guard that restores the prior thread-local
-arena on drop, including during unwinding. The scheduler holds that guard
-through dispatch and slot-boundary collection, then drops it before any exit or
-migration path can reclaim the process heap. Collection replaces the value in
-the move-stable young-region field; it does not install or clear thread-local
-state independently. Arena and allocation-pressure state are one nested RAII
-context: context-out restores both pieces of the previous live context.
-
-The operation cannot be a sound safe borrowing guard in the current runtime.
-Production already expresses slot exclusivity through `RunLease`, which owns
-the exact boxed resident and exclusively borrows `ResidentStore`. A lexical
-`&mut ProcessHeap` held by the arena guard would overlap the process mutation
-and exact root inventory that the same lease must expose, while a guard without
-that borrow cannot prove the resident heap remains alive. `Term` also carries
-no region lifetime. The unsafe contract therefore names the real obligations:
-one exact live lease, same-thread guard drop before lease disposition or heap
-reclamation, and complete Store and `ProcessState` root enumeration for terms
-allocated during the scope. Guards must be nested and dropped in reverse order;
-forgetting one violates the unsafe contract. Each heap also owns a liveness
-token. Heap teardown invalidates a leaked current pointer, and a nested guard
-refuses to restore a previous heap whose token has died. These checks fail
-closed after an integration bug; they do not replace the unsafe obligations.
-Safe callers cannot enter the raw arena.
-
-Code that must copy into a process heap may use `ProcessHeap::young_arena`. It
-is unsafe because a returned `Term` carries no region lifetime. The caller must
-place every copy into the same process's complete root set before collection and
-must not inspect it across collection unless the collector traced and rewrote
-it.
-
 ## Resource cleanup
 
 Before a dead boxed resource is released, the collector calls the optional
@@ -511,19 +366,9 @@ alive. Explicit close remains the preferred path for scarce resources.
 ## Statistics
 
 `GcStats` reports kept and reclaimed machine words per pass, attributed to the
-generation that allocated them. Arena cons cells count as two words. A region
-ledger follows process-owned boxes across minor and major collections by
-allocation identity and shallow size. This makes nested boxes visible without
-recursively counting their children a second time.
-
-On the supported 64-bit targets, each live ledger record stores two `usize`
-values (16 bytes), before spare `Vec` capacity. A collection that reaches boxes
-also retains their addresses in a temporary `Vec` and builds a `HashSet` to
-reconcile those addresses with allocation generations. Pure-cons allocation
-does not append ledger records, and an empty reconciliation set does not
-allocate. This bookkeeping has correctness coverage but no isolated performance
-measurement yet; the box-heavy cost remains a measurement lead rather than a
-claim of negligible overhead.
+generation that allocated them. The selected RegionSet counts cons cells as
+two words and process-owned boxes by their shallow physical footprint.
+Nested boxes are accounted for at their own allocation sites.
 
 `gc_cost` implements OTP's floor, proportional formula, and `INT_MAX` ceiling.
 `GcAccounting` aggregates completed collections and reclaimed words for
@@ -551,8 +396,8 @@ Young and old kept and dropped words have exactly the source-generation and
 shallow BEAM-word meaning of `GcStats`. Minor promoted words are the surviving
 young words transferred to old by a completed minor pass. Major evacuated
 words are all surviving young and old words transferred to the fresh young
-generation by a completed full sweep. With `unsafe-arena`, these are physical
-region words copied by the Cheney collector. In the safe snapshot model there
+generation by a completed full sweep. In the selected RegionSet, these are
+physical region words moved by collection. In the inverse-gated snapshot model there
 are no tagged pointers or physical evacuation: the same counters describe the
 BEAM-word claims of survivor occurrences moved between the model's generation
 vectors. Taking a snapshot resets the calling thread's counters; no term
@@ -583,20 +428,9 @@ composition. Keeping that split in `dreamvm-sched` avoids teaching the collector
 about scheduler-specific root categories and prevents hibernate or taskless
 roots from being mislabeled as running-process roots.
 
-`GcStats::elapsed` is the wall-clock time for the whole pass. The collector
-cores (`gc_minor_arena`, `gc_minor_refs`, `gc_major_arena`, `gc_major_refs`)
-leave it zero and each public entry point fills it, so every one of `gc_minor`,
-`gc_minor_roots`, `gc_major`, `gc_major_roots`, `hibernate`, and
-`hibernate_roots` reports a measured duration. For the hibernating collections
-the measured span includes the compaction to the minimum footprint, which is
-part of what `erlang:hibernate/3` does.
-
-## Diagnostics
-
-`DREAMVM_GC_VERIFY` checks that roots and old-space interiors no longer point
-into reclaimed from-space. `DREAMVM_GC_LEAK_POISON` retains freed ranges long
-enough to attribute stale and foreign pointers. Both are expensive debugging
-aids; neither substitutes for a complete root set.
+`GcStats::elapsed` is the wall-clock time for the whole collection transaction.
+Hibernate's measured span includes compaction to the minimum footprint, part
+of what `erlang:hibernate/3` does.
 
 ## Dependencies and exclusions
 
@@ -614,23 +448,17 @@ This crate does not own:
 
 ## Verification
 
-Run both collector configurations:
+Run the selected default collector and its focused root authority tests:
 
 ```bash
 cargo test -p dreamvm-gc
 cargo test -p dreamvm-gc --doc
-cargo test -p dreamvm-gc --features unsafe-arena
-cargo test -p dreamvm-gc --features unsafe-arena --doc
-cargo test -p dreamvm-gc --features term-heap-kernel-migration \
-  --test process_heap_region_set_authority
+cargo test -p dreamvm-gc --test process_heap_region_set_authority
 ```
 
-Changes to pointer classification, forwarding, rewriting, or reclamation also
-run under Miri:
-
-```bash
-cargo +nightly miri test -p dreamvm-gc --features unsafe-arena collector
-```
+The inverse-gated snapshot model can be exercised directly with
+`cargo test -p dreamvm-gc --no-default-features` while native-only feature
+closure still needs it.
 
 Use `just gate` for runtime integration changes. Relevant references:
 

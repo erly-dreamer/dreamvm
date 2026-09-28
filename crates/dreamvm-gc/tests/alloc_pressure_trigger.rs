@@ -23,8 +23,8 @@
 //! `dreamvm-sched/tests/alloc_pressure_oracle.rs` against a committed fixture.
 //! This file pins the *mechanism* directly through the public trigger API so a
 //! regression in the cap/flag plumbing is caught without the full VM stack, and
-//! so the contract holds under BOTH the default copying collector
-//! (`unsafe-arena`) and the `--no-default-features` snapshot collector.
+//! The inverse-gated snapshot-specific assertion remains available under
+//! `--no-default-features`.
 //!
 //! # OTP citation
 //!
@@ -97,118 +97,11 @@ fn heap_need_checks_include_the_logical_stack() {
     clear_alloc_pressure_cap();
 }
 
-/// Under the default copying collector, building cons cells into the running
-/// process's young `Region` past the armed soft cap trips the pressure flag
-/// mid-slot, and a subsequent collection (which re-arms the cap over the fresh
-/// region) drops it back -- the bound C BEAM enforces at `test_heap`/`HAlloc`.
-#[cfg(feature = "unsafe-arena")]
-#[test]
-#[allow(unsafe_code)]
-fn alloc_past_the_cap_trips_pressure_then_gc_bounds_it() {
-    use dreamvm_gc::{ProcessHeap, Rootset};
-    use dreamvm_term::Term;
-
-    // A small cap so the test allocates a handful of cells, not thousands.
-    const CAP: usize = 9;
-
-    let mut heap = ProcessHeap::with_capacity(CAP);
-    // SAFETY: `heap` outlives the guard, which remains in scope through the
-    // collection and drops before the heap.
-    let arena = unsafe { heap.install_arena() };
-    // Arena context-in arms the cap with this heap's `young_limit`.
-
-    // Build a list one cons at a time into the young region (the in-slot
-    // allocation C BEAM would test_heap-check). No pressure until the cap.
-    let mut list = Term::nil();
-    let mut tripped_at = None;
-    for n in 0..(CAP as i64 * 2) {
-        list = Term::cons(Term::from(n), list);
-        if young_alloc_pressure() && tripped_at.is_none() {
-            tripped_at = Some(n as usize + 1);
-        }
-    }
-
-    let tripped_at = tripped_at.expect("pressure must trip once in-slot cons exceeds the cap");
-    let expected_cells = (CAP - dreamvm_gc::STACK_HEAP_RESERVED_WORDS) / 2;
-    assert_eq!(
-        tripped_at,
-        expected_cells + 1,
-        "an exact fit is usable; pressure starts with the first allocation past it"
-    );
-
-    // The young region grew past the cap mid-slot (this is the unbounded growth
-    // the trigger exists to interrupt): the slot would have kept allocating to
-    // the reduction budget without it.
-    let young_before_gc = heap.young_len();
-    assert!(
-        young_before_gc >= CAP,
-        "young region must hold the in-slot allocations before the bounding GC \
-         (held {young_before_gc}, cap {CAP})"
-    );
-
-    // The collection that the pressure trip drives: the scheduler runs the
-    // slot-boundary GC and re-arms the cap over the fresh young region. Here we
-    // run it directly (the `list` is the sole root) and re-arm as the scheduler
-    // does after the boundary GC.
-    {
-        let mut roots = Rootset::with_capacity(1);
-        roots.push(&mut list);
-        heap.gc_minor_roots(&mut roots, None);
-    }
-    arm_alloc_pressure_cap(heap.young_limit(), heap.young_len());
-
-    assert!(
-        !young_alloc_pressure(),
-        "re-arming over the freshly-collected young region must clear pressure"
-    );
-
-    // The survivor list is intact after the bounding GC (the trigger does not
-    // corrupt the live data -- GC stays transparent, BEAM-compat).
-    let mut cur = list;
-    let mut count = 0;
-    while let Some((_, tl)) = cur.as_cons() {
-        count += 1;
-        let next = tl.clone();
-        cur = next;
-    }
-    assert_eq!(
-        count,
-        CAP * 2,
-        "every consed element must survive the bounding collection"
-    );
-    drop(arena);
-    clear_alloc_pressure_cap();
-}
-
-/// Box allocations consume the same BEAM-word budget as cons cells. A pair of
-/// two-element tuples are six physical words and exactly fill the usable part
-/// of a seven-word block once OTP's guard word is reserved.
-#[cfg(feature = "unsafe-arena")]
-#[test]
-#[allow(unsafe_code)]
-fn boxed_words_participate_in_allocation_pressure() {
-    use dreamvm_gc::ProcessHeap;
-    use dreamvm_term::Term;
-
-    let mut heap = ProcessHeap::with_capacity(7);
-    let arena = unsafe { heap.install_arena() };
-    let _first = Term::tuple(vec![Term::from(1), Term::from(2)]);
-    assert!(!young_alloc_pressure());
-    let _second = Term::tuple(vec![Term::from(3), Term::from(4)]);
-    assert!(!young_alloc_pressure(), "an exact fit remains usable");
-    assert_eq!(heap.young_len(), 6);
-    let _third = Term::tuple(vec![Term::from(5)]);
-    assert!(young_alloc_pressure());
-
-    drop(arena);
-    clear_alloc_pressure_cap();
-}
-
 /// Under the snapshot collector (`--no-default-features`), the scheduler seeds
 /// the reservation counter from the reference heap's existing occupancy. Cons
 /// allocation itself remains outside that reference heap and does not advance
 /// the counter between slot boundaries.
-#[cfg(not(feature = "unsafe-arena"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[test]
 fn snapshot_collector_reservations_include_existing_occupancy() {
     use dreamvm_term::Term;

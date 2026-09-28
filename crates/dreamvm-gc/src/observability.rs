@@ -43,8 +43,8 @@ pub struct GcObservationSnapshot {
     pub minor_promoted_words: u64,
     /// Survivor words evacuated by completed major/full-sweep passes.
     ///
-    /// The arena collector physically copies these words into fresh young
-    /// space. The safe snapshot collector records the corresponding BEAM-word
+    /// The selected RegionSet physically moves these words into fresh young
+    /// space. The inverse-gated snapshot model records the corresponding BEAM-word
     /// claims moved into its fresh young-generation vector; it has no physical
     /// tagged-pointer evacuation.
     pub major_evacuated_words: u64,

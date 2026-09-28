@@ -3,19 +3,14 @@
 //!
 //! # What a root is
 //!
-//! A root is a *mutable location holding a `Term` word* -- not a copy of the
-//! term. This mirrors OTP's `setup_rootset`: a root is a pointer into the live
-//! register / stack array (`Roots{ v: Eterm*, sz }`), so the collector can
-//! rewrite the slot in place after it relocates a cell (the forwarding step).
-//! DREAM's [`Rootset`] holds `&mut Term` slot references for exactly that
-//! reason.
+//! A root is a mutable location holding an `ExecutionWord`, not a copy of its
+//! value. This mirrors OTP's `setup_rootset`: collection rewrites the live
+//! register and stack slots after relocating a cell.
 //!
-//! # Why `&mut` slots, not value clones
+//! # Why mutable slots
 //!
-//! The snapshot collector reads roots for structural liveness. The arena
-//! collector evacuates cons cells and rewrites each root with its relocated
-//! pointer. One mutable-slot shape supports both implementations without
-//! cloning a live term graph merely to describe the roots.
+//! The selected RegionSet collector rewrites each root after relocation. The
+//! inverse-gated snapshot model reads the same slots for structural liveness.
 //!
 //! # Completeness is a correctness invariant
 //!
@@ -43,14 +38,14 @@ use dreamvm_term::Term as RootWord;
 
 /// The complete set of in-place-rewritable term-slot roots for one collection.
 ///
-/// Holds `&mut Term` slot references borrowed from the process's register
-/// file, stack, dictionary, mailbox, and exception state. The lifetime `'a`
+/// Holds mutable word slots borrowed from the process's register file, stack,
+/// dictionary, mailbox, and exception state. The lifetime `'a`
 /// ties the rootset to those borrows: a `Rootset` is built at a GC point,
 /// consumed by the collection, and dropped before the borrows are needed
 /// elsewhere.
 ///
-/// The snapshot collector reads these slots; the arena collector rewrites each
-/// tagged pointer in place after relocating its cell.
+/// The selected collector rewrites these slots after relocating reachable
+/// cells.
 pub struct Rootset<'a> {
     // `Option<&mut RootWord>` has the same pointer-sized representation as
     // `&mut RootWord`. The complete-slot constructor lets the scheduler's typed
@@ -123,12 +118,11 @@ impl<'a> Rootset<'a> {
         self.slots.is_empty()
     }
 
-    /// Iterate the roots as shared `&Term` references.
+    /// Iterate the roots as shared words.
     ///
-    /// The snapshot collector reads roots through this and matches each root
-    /// occurrence to at most one `=:=` candidate; it never needs to mutate the
-    /// slots. The copying collector uses [`slots_mut`][Rootset::slots_mut]
-    /// instead.
+    /// The inverse-gated snapshot model reads roots through this and matches
+    /// each occurrence to at most one `=:=` candidate. Selected collection
+    /// uses [`slots_mut`][Rootset::slots_mut] to rewrite slots.
     ///
     /// # Panics
     ///
@@ -167,12 +161,11 @@ impl<'a> Rootset<'a> {
             .map(|slot| &mut **slot)
     }
 
-    /// Iterate the roots as the `&mut Term` slots they are.
+    /// Iterate the roots as mutable words.
     ///
-    /// This is the in-place-rewrite interface the arena collector uses: after
-    /// evacuating a slot's cell to to-space, the collector overwrites the slot
-    /// with the re-tagged to-space pointer through this `&mut`. The snapshot
-    /// collector only reads roots through [`iter`](Self::iter).
+    /// Selected collection rewrites admitted slots after replacing the
+    /// RegionSet owner. The inverse-gated snapshot model reads roots through
+    /// [`iter`](Self::iter).
     ///
     /// # Panics
     ///

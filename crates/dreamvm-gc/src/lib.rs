@@ -12,31 +12,10 @@
 //! `dreamvm-gc` is for runtime integrations that own exact process roots and a
 //! scheduler collection boundary.
 //!
-//! # Example
+//! # Collection boundary
 //!
-//! A minor collection promotes live terms out of the young generation. With
-//! the snapshot model (the default build) the call needs no live VM:
-//!
-//! ```no_run
-//! use dreamvm_gc::ProcessHeap;
-//! use dreamvm_term::Term;
-//!
-//! let mut heap = ProcessHeap::new();
-//! let keep = Term::cons(Term::from(42_i64), Term::nil());
-//! heap.alloc(keep.clone());
-//! heap.alloc(Term::from(1.0_f64));
-//!
-//! let roots = vec![keep];
-//! let stats = heap.gc_minor(&roots, None);
-//! assert_eq!(stats.young_kept, 2);
-//! assert_eq!(stats.young_dropped, 2);
-//! ```
-//!
-//! The arena collector (the `unsafe-arena` feature, enabled by the `dreamvm`
-//! runtime) evacuates reachable cons cells from per-process bump regions and
-//! rewrites roots in place. Runtime code feeds it a [`Rootset`] of mutable
-//! slots rather than cloned values, so relocated pointers are visible to the
-//! process without a second copy.
+//! The selected runtime gathers a complete [`Rootset`] of mutable execution
+//! words and lends it to the process's sole RegionSet collection transaction.
 //!
 //! # Background
 //!
@@ -67,8 +46,8 @@
 //!
 //! # Related crates
 //!
-//! `dreamvm-term` provides the [`Term`](dreamvm_term::Term) representation,
-//! region allocator, and arena kernel that this crate collects. The `dreamvm`
+//! `dreamvm-term` provides the execution-word and RegionSet storage that this
+//! crate collects. The `dreamvm`
 //! runtime wires [`ProcessHeap`] into the scheduler; `dreamvm-native` exposes
 //! the resulting process model to applications.
 //!
@@ -77,14 +56,9 @@
 //! Sans-I/O and runtime-neutral: the crate takes terms and yields collection
 //! results with no socket, scheduler, or async-runtime dependency.
 //!
-//! The `unsafe-arena` feature compiles the live Cheney collector over
-//! per-process bump regions; without it, a safe snapshot model backs the same
-//! API for focused tests and feature-matrix builds. The audited unsafe code is
-//! confined to the arena and collection boundary.
-//!
-//! `term-heap-kernel-migration` selects the B5-backed [`ProcessHeap`] used by
-//! the selected runtime composition. The default composition retains the
-//! legacy collector until the complete C1 authority switch.
+//! The default `term-heap-kernel-migration` feature selects the B5-backed
+//! [`ProcessHeap`]. The inverse-gated snapshot model remains for native-only
+//! tests pending their selected receive cutover.
 //! `test-observability` exposes caller-thread reset/take operations for exact
 //! collection counters without changing collection policy.
 //!
@@ -92,16 +66,7 @@
 //! VM-level resource caps, concurrent or incremental collection, or JIT stack
 //! maps.
 
-// ADR 0009 section 4: a build without the unsafe feature forbids unsafe code
-// outright, so no future item-level `#[allow(unsafe_code)]` can open a hole in
-// the default build. Cargo cannot make a `[lints]` entry conditional on a
-// feature, so `Cargo.toml` carries the audited-kernel `deny` and this attribute
-// tightens it back to `forbid` wherever the arena is not compiled.
-#![cfg_attr(not(feature = "unsafe-arena"), forbid(unsafe_code))]
-
-#[cfg(feature = "unsafe-arena")]
-#[allow(unsafe_code)]
-mod collector;
+#![forbid(unsafe_code)]
 #[cfg(all(
     test,
     feature = "term-heap-kernel-migration",
@@ -116,10 +81,6 @@ mod observability;
 mod rootset;
 mod stats;
 
-// Region allocation lives in dreamvm-term so term construction does not create
-// an upward dependency on this crate. Re-export it through the GC surface.
-#[cfg(feature = "unsafe-arena")]
-pub use dreamvm_term::arena_kernel::{Region, region_is_empty_via_ptr};
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
 #[doc(hidden)]
 pub use heap::test_arm_process_region_term_build_retirement_incident;
@@ -165,32 +126,10 @@ pub use heap::{
     fanout_replacement_owner_exit_reason,
 };
 
-/// Restores process-arena and allocation-pressure thread-local state on drop.
-///
-/// Created by [`ProcessHeap::install_arena`]. The guard wraps the
-/// `dreamvm-term` arena guard, so it is thread-bound, and carries a liveness
-/// token so leaked and nested contexts fail closed instead of restoring a
-/// reclaimed region.
-#[cfg(feature = "unsafe-arena")]
-#[must_use = "dropping the guard ends the installed process-arena scope"]
-pub struct ProcessArenaGuard {
-    _arena: dreamvm_term::CurrentArenaGuard,
-}
-
-#[cfg(feature = "unsafe-arena")]
-impl ProcessArenaGuard {
-    pub(crate) fn new(arena: dreamvm_term::CurrentArenaGuard) -> Self {
-        Self { _arena: arena }
-    }
-}
-
 /// Clear the calling thread's young-generation allocation-pressure state.
 ///
-/// Arena context-out is owned by the guard returned from the arena collector's
-/// `ProcessHeap::install_arena`, which restores the previous cap together with
-/// the previous arena.
-/// This function remains available for focused pressure-trigger tests and for
-/// callers that arm the mechanism without installing a process arena.
+/// This remains available for focused pressure-trigger tests and callers that
+/// arm the mechanism directly.
 #[inline]
 pub fn clear_alloc_pressure_cap() {
     dreamvm_term::clear_young_alloc_cap();
@@ -198,12 +137,9 @@ pub fn clear_alloc_pressure_cap() {
 
 /// Arm the current process's young-generation allocation-pressure soft cap.
 ///
-/// Arena context-in installs the initial cap. The scheduler calls this again
-/// after a collection changes the current heap's occupancy or limit. Arena cons
-/// allocation trips [`young_alloc_pressure`] past the cap so the interpreter
-/// can yield and let the scheduler collect at the slot boundary. `occupied`
-/// seeds the current physical word count for the arena collector or the
-/// reference snapshot count for the safe collector.
+/// The scheduler calls this after a collection changes the current heap's
+/// occupancy or limit. `occupied` seeds the selected physical word count or
+/// the inverse-gated snapshot count.
 #[inline]
 pub fn arm_alloc_pressure_cap(young_limit: usize, occupied: usize) {
     dreamvm_term::set_young_alloc_cap(young_limit, occupied);
