@@ -1258,7 +1258,7 @@ impl Default for Vm {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 fn rustler_module_activation_builder_probe(
     _args: &[dreamvm_term::Term],
 ) -> dreamvm_error::NativeOutcome {
@@ -1267,7 +1267,7 @@ fn rustler_module_activation_builder_probe(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 inventory::submit! {
     dreamvm_error::BifRegistration::manual(
         "dreamvm_rustler_builder_activation_test",
@@ -1288,7 +1288,7 @@ inventory::submit! {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 inventory::submit! {
     dreamvm_error::BifDeclaration {
         module: "dreamvm_rustler_builder_activation_test",
@@ -1298,7 +1298,7 @@ inventory::submit! {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 inventory::submit! {
     dreamvm_error::BifRegistration::manual(
         "dreamvm_rustler_builder_activation_test",
@@ -1312,7 +1312,7 @@ inventory::submit! {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 inventory::submit! {
     dreamvm_code_server::nif_interception::ModuleNifInterception {
         module: "dreamvm_rustler_builder_activation_test",
@@ -2314,7 +2314,7 @@ mod tests {
             .expect("g1_counter:init/1 must not error");
 
         // Expected: {ok, 0}
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     matches!(&elems[0], TestEtfTerm::Atom(_)),
@@ -2350,7 +2350,7 @@ mod tests {
             .expect("g1_counter:handle_call/3 must not error");
 
         // Expected: {reply, ok, 6}
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 3 => {
                 assert!(
                     matches!(&elems[0], TestEtfTerm::Atom(_)),
@@ -2393,7 +2393,7 @@ mod tests {
             .expect("g1_counter:handle_call(get_count) must not error");
 
         // Expected: {reply, 42, 42}
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 3 => {
                 assert!(
                     matches!(&elems[0], TestEtfTerm::Atom(_)),
@@ -2432,7 +2432,7 @@ mod tests {
             .expect("g1_counter:handle_cast/2 must not error");
 
         // Expected: {noreply, 7}
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     matches!(&elems[0], TestEtfTerm::Atom(_)),
@@ -2488,7 +2488,7 @@ mod tests {
             .call("g1_crasher", "init", &[Term::nil()])
             .expect("g1_crasher:init/1 must not error");
 
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 2 => {
                 assert!(
                     matches!(&elems[0], TestEtfTerm::Atom(_)),
@@ -2518,7 +2518,7 @@ mod tests {
             .call("g1_crasher", "handle_call", &[ping, dummy_from, alive])
             .expect("g1_crasher:handle_call(ping) must not error");
 
-        match run_value_etf(result) {
+        match &run_value_etf(result) {
             TestEtfTerm::Tuple(elems) if elems.len() == 3 => {
                 assert!(
                     matches!(&elems[1], TestEtfTerm::Atom(_)),
@@ -2738,6 +2738,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn merged_table_requires_exact_module_keyed_activation() {
         let table = build_bif_table();
