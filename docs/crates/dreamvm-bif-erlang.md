@@ -103,6 +103,11 @@ The old dirty Rustler VM companion and small-integer `IntFastOp` table belong
 to the owning-`Term` dispatcher only. Selected arithmetic and comparisons
 use lexical providers and destination-owned results; those old direct-call
 helpers are absent from the selected table and exports.
+Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
+`is_record` inspect only the resident lexical class. The bitstring test
+accepts both aligned and partial-byte binary classes; unary `is_record`
+accepts native records only, while tuple record checks belong to its
+separate arity forms.
 
 The selected `dreamvm:build_info/0` leaf reads the immutable executable
 provenance registry and builds its nested maps and ordered application and

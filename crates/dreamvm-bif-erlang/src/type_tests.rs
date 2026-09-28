@@ -17,7 +17,9 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermRef,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
@@ -33,12 +35,48 @@ use erly_symbols::Atom;
 
 /// Return the process-wide cached atom `true` or `false`.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bool_term(v: bool) -> Term {
     if v {
         Term::cached_true()
     } else {
         Term::cached_false()
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_class_test<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    predicate: fn(LexicalTermClass) -> bool,
+) -> NativeOutcome<'call> {
+    let matched = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => predicate(class),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_class_test_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_class_test_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    match call.return_bool(args, matched) {
+        Ok(outcome) => outcome,
+        Err(NativeCallInstallRejection::Allocation)
+        | Err(NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        )) => selected_class_test_exception(call, ExceptionSpec::SystemLimit),
+        Err(_) => selected_class_test_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_class_test_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected type test leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +496,7 @@ fn selected_is_binary_exception<'call>(
         .expect("a rejected is_binary terminal leaves the exception terminal available")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
 pub fn bif_is_pid(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_pid()))
@@ -551,14 +590,34 @@ fn selected_is_reference_exception<'call>(
         .expect("a rejected is_reference terminal leaves the exception terminal available")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]
 pub fn bif_is_port(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_port()))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]
+pub fn bif_is_port_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_class_test(call, args, |class| class == LexicalTermClass::Port)
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 1, cost = 1)]
 pub fn bif_is_function(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_function()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 1, cost = 1)]
+pub fn bif_is_function_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_class_test(call, args, |class| class == LexicalTermClass::Function)
 }
 
 /// `erlang:is_function/2` -- arity-restricted form. Returns `true` only when
@@ -1014,9 +1073,21 @@ fn selected_is_boolean_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
 /// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
 pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_bitstring()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
+pub fn bif_is_bitstring_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_class_test(call, args, |class| {
+        matches!(class, LexicalTermClass::Binary { .. })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1297,10 +1368,22 @@ const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_1`.
 /// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
 pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
     // `true` iff `term` is a native record (OTP 29 typed records).
     Ok(bool_term(term.is_native_record()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
+pub fn bif_is_record_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_class_test(call, args, |class| {
+        matches!(class, LexicalTermClass::NativeRecord { .. })
+    })
 }
 
 // ---------------------------------------------------------------------------
