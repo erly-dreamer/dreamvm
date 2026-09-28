@@ -10881,6 +10881,7 @@ pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
 /// - `'no_integer'` -- empty input or first character not a valid digit.
 /// - `'not_a_list'` -- input is not a list.
 /// - `'badarg'` -- `Base` is not an integer in `2..=36`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "list_to_integer",
@@ -10975,6 +10976,244 @@ pub fn bif_erts_internal_list_to_integer(list: Term, base: Term) -> Result<Term,
 
     let int_term = Term::int(if sign < 0 { -acc } else { acc });
     Ok(Term::tuple(vec![int_term, rest]))
+}
+
+/// Selected lexical provider for OTP's internal small-integer parser.
+///
+/// The real `erlang:list_to_integer/2` wrapper consumes this protocol and
+/// owns `error_info` as well as the big-integer fallback. The helper returns
+/// atoms as values on parse failure; it does not raise `badarg` itself.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "list_to_integer",
+    arity = 2,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn bif_erts_internal_list_to_integer_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(
+        SelectedInternalListToIntegerSeed,
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const INTERNAL_INTEGER_CELLS_PER_SLICE: usize = 4_096;
+
+/// OTP 29 `big.c::digits_per_small_lookup` on its 64-bit word build.
+#[cfg(feature = "term-heap-kernel-migration")]
+const OTP_DIGITS_PER_SMALL: [u8; 35] = [
+    59, 37, 29, 25, 22, 21, 19, 18, 17, 17, 16, 15, 15, 15, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12,
+    12, 12, 12, 12, 12, 11, 11, 11, 11, 11, 11,
+];
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInternalListToIntegerSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedInternalListToIntegerSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [YieldingRootSeed::Argument(0), YieldingRootSeed::Argument(1)]
+            .get(index)
+            .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [cursor, base_root] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedInternalListToInteger {
+            cursor: *cursor,
+            base_root: *base_root,
+            base: None,
+            phase: InternalIntegerPhase::Initial,
+            negative: false,
+            saw_zero: false,
+            digits: 0,
+            magnitude: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum InternalIntegerPhase {
+    Initial,
+    LeadingZeros,
+    Digits,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedInternalListToInteger {
+    cursor: YieldingRootId,
+    base_root: YieldingRootId,
+    base: Option<u32>,
+    phase: InternalIntegerPhase,
+    negative: bool,
+    saw_zero: bool,
+    digits: u8,
+    magnitude: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedInternalListToInteger {
+    fn atom(
+        context: &mut YieldingResumeContext<'_>,
+        name: &'static str,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let atom = builder.atom(erly_symbols::Atom::known(name))?;
+            builder.select_result(atom)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: 0 })
+    }
+
+    fn integer_with_rest(
+        context: &mut YieldingResumeContext<'_>,
+        integer: i64,
+        rest: YieldingRootId,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[rest], move |builder, roots| {
+            let integer = builder.signed_integer(integer)?;
+            let rest = builder.existing(
+                roots
+                    .get(0)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let pair = builder.tuple(&[integer, rest])?;
+            builder.select_result(pair)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions: 0 })
+    }
+
+    fn signed_integer(&self) -> Result<i64, YieldingResumeFailure> {
+        let magnitude =
+            i64::try_from(self.magnitude).map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        Ok(if self.negative { -magnitude } else { magnitude })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedInternalListToInteger {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if matches!(self.phase, InternalIntegerPhase::Initial) {
+            match context.etf_term_class(self.cursor)? {
+                LexicalTermClass::Nil => return Self::atom(context, "no_integer"),
+                LexicalTermClass::ListCell => {}
+                _ => return Self::atom(context, "not_a_list"),
+            }
+            let Some(base) = context.small_integer(self.base_root)? else {
+                return Self::atom(context, "badarg");
+            };
+            if !(2..=36).contains(&base) {
+                return Self::atom(context, "badarg");
+            }
+            self.base = Some(base as u32);
+
+            // Peek at the first head without consuming a non-sign character.
+            let probe = context.retain_root(self.cursor)?;
+            let first = context.pop_list_root(probe)?;
+            let YieldingListCell::Cons { head } = first else {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            };
+            let first = context.small_integer(head)?;
+            context.release_root(head)?;
+            context.release_root(probe)?;
+            if matches!(first, Some(43 | 45)) {
+                self.negative = first == Some(45);
+                let YieldingListCell::Cons { head } = context.pop_list_root(self.cursor)? else {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                };
+                context.release_root(head)?;
+            }
+            self.phase = InternalIntegerPhase::LeadingZeros;
+        }
+
+        let base = self.base.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let threshold = OTP_DIGITS_PER_SMALL[(base - 2) as usize];
+        let mut consumed = 0;
+        while consumed < INTERNAL_INTEGER_CELLS_PER_SLICE {
+            // `big.c` returns the unconsumed cons as Rest on a non-digit.
+            // Retain it before the cursor advances so no owning list adapter
+            // or reconstruction can change its identity or improper tail.
+            match context.etf_term_class(self.cursor)? {
+                LexicalTermClass::ListCell => {}
+                _ if matches!(self.phase, InternalIntegerPhase::LeadingZeros) => {
+                    return if self.saw_zero {
+                        Self::integer_with_rest(context, 0, self.cursor)
+                    } else {
+                        Self::atom(context, "no_integer")
+                    };
+                }
+                _ => {
+                    if self.digits == 0 {
+                        return Self::atom(context, "no_integer");
+                    }
+                    return Self::integer_with_rest(context, self.signed_integer()?, self.cursor);
+                }
+            }
+            let before = context.retain_root(self.cursor)?;
+            let YieldingListCell::Cons { head } = context.pop_list_root(self.cursor)? else {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            };
+            let character = context.small_integer(head)?;
+            context.release_root(head)?;
+            consumed += 1;
+            match self.phase {
+                InternalIntegerPhase::LeadingZeros if character == Some(i64::from(b'0')) => {
+                    self.saw_zero = true;
+                    context.release_root(before)?;
+                }
+                InternalIntegerPhase::LeadingZeros | InternalIntegerPhase::Digits => {
+                    let digit = character.and_then(|value| digit_value(value, base));
+                    let Some(digit) = digit else {
+                        return if matches!(self.phase, InternalIntegerPhase::LeadingZeros) {
+                            if self.saw_zero {
+                                Self::integer_with_rest(context, 0, before)
+                            } else {
+                                Self::atom(context, "no_integer")
+                            }
+                        } else {
+                            Self::integer_with_rest(context, self.signed_integer()?, before)
+                        };
+                    };
+                    context.release_root(before)?;
+                    self.phase = InternalIntegerPhase::Digits;
+                    self.magnitude = self
+                        .magnitude
+                        .checked_mul(u64::from(base))
+                        .and_then(|value| value.checked_add(u64::from(digit)))
+                        .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                    self.digits += 1;
+                    if self.digits > threshold {
+                        return Self::atom(context, "big");
+                    }
+                }
+                InternalIntegerPhase::Initial => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+            }
+        }
+        Ok(YieldingBifStep::Yielded { reductions: 0 })
+    }
 }
 
 fn digit_value(cp: i64, base: u32) -> Option<u32> {

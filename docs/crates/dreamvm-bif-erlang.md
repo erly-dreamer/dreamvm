@@ -1167,6 +1167,16 @@ selected continuation currently charges the former copying rate; its yielding
 destination has no heap free-word query, so the allocation-path charge remains
 a correctness gap before this provider can be accepted as BEAM-compatible.
 
+The selected `erts_internal:list_to_integer/2` provider retains only its
+resident list cursor and base root. It implements OTP's private reply protocol:
+`{Small, Rest}`, `big`, `no_integer`, `not_a_list`, or `badarg`. The real
+`erlang:list_to_integer/2` Erlang wrapper consumes those replies, so its own
+`error_info` and large-integer fallback remain authoritative. The resident
+continuation scans leading zeroes in bounded slices and retains a list root
+before advancing past a candidate digit, preserving the exact unconsumed tail
+in `{Small, Rest}` without rebuilding it. It uses OTP's 64-bit
+`digits_per_small` table from `erts/emulator/beam/big.c`.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:
