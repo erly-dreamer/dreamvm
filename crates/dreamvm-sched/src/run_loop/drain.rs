@@ -504,6 +504,7 @@ fn module_activation_wake_requires_cancel(
 struct ParkedTrapResumeDestination<'kernel> {
     kernel: &'kernel mut crate::process_kernel::ProcessKernel,
     pid: &'kernel DreamPid,
+    port_table: &'kernel dreamvm_port::PortTable,
 }
 
 /// Typed direct-exit cancellation result for one still-pending native trap.
@@ -556,7 +557,7 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
         request: dreamvm_error::LoaderFileResumeRequest,
     ) -> Result<(), dreamvm_error::LoaderFileResumeRejection> {
         self.kernel
-            .install_parked_loader_file_return(self.pid, request)
+            .install_parked_loader_file_return(self.pid, self.port_table, request)
     }
 
     fn install_pg_demonitor_return(
@@ -16517,6 +16518,7 @@ impl Scheduler {
         let mut destination = ParkedTrapResumeDestination {
             kernel: &mut self.kernel,
             pid,
+            port_table: &self.io.port_table,
         };
         let mut context = ResumeContext::new(&mut destination);
         let outcome =

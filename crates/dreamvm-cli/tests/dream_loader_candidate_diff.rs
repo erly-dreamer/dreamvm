@@ -1,0 +1,168 @@
+//! Pinned OTP differential for selected `erl_prim_loader:get_file/1` search
+//! and uncommon-error reporting. The committed fixture invokes real BEAM
+//! call_ext sites; both machines read the same two on-disk candidates.
+
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use dreamvm_test_toolchain::OtpInstallation;
+
+const FIXTURE: &str = "loader_candidate_oracle";
+const EVAL: &str = "R=loader_candidate_oracle:run(),\
+                   io:format(\"RESULT|~s~n\",[binary:encode_hex(term_to_binary(R))]),\
+                   P=loader_candidate_oracle:port_logger(),\
+                   io:format(\"PORT|~s~n\",[binary:encode_hex(term_to_binary(P))]),\
+                   halt().";
+
+fn run(
+    binary: &Path,
+    dream: bool,
+    otp_root: &Path,
+    fixture_dir: &Path,
+    cwd: &Path,
+    candidates: &[PathBuf; 2],
+) -> String {
+    let mut command = Command::new(binary);
+    if dream {
+        command.arg("erl");
+    }
+    command
+        .args(["-noshell", "-pa"])
+        .arg(&candidates[0])
+        .arg("-pa")
+        .arg(&candidates[1])
+        .arg("-pz")
+        .arg(fixture_dir)
+        .args(["-eval", EVAL])
+        .current_dir(cwd)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("DREAM_LOG", "off")
+        .env("RUST_LOG", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn loader oracle");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().expect("poll loader oracle") {
+            let output = child.wait_with_output().expect("collect loader oracle");
+            assert!(
+                status.success(),
+                "loader oracle failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return String::from_utf8(output.stdout).expect("loader oracle stdout is UTF-8");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("reap timed-out loader oracle");
+            panic!(
+                "loader oracle exceeded 15 seconds: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn etf_line(output: &str, marker: &str) -> erly_etf::Term {
+    let hex = output
+        .lines()
+        .find_map(|line| line.strip_prefix(marker))
+        .unwrap_or_else(|| panic!("missing {marker} in {output}"));
+    assert!(hex.len().is_multiple_of(2));
+    let bytes: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("ETF hex byte"))
+        .collect();
+    erly_etf::decode_with_prefix(&bytes).expect("decode loader ETF")
+}
+
+fn fallback_lines(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| {
+            *line == "{erl_prim_loader,file_error}" || line.starts_with("\"File operation error: ")
+        })
+        .collect()
+}
+
+#[test]
+fn loader_candidate_and_logger_terminals_match_pinned_otp() {
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+
+    let fixture_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
+    assert!(fixture_dir.join(format!("{FIXTURE}.beam")).is_file());
+    let target_scratch = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .expect("workspace test scratch must use on-disk TMPDIR");
+    let scratch = tempfile::Builder::new()
+        .prefix("dreamvm-loader-candidates-")
+        .tempdir_in(target_scratch)
+        .expect("create loader candidate directory");
+    for (dir, payload) in [("candidate_a", b"A"), ("candidate_b", b"B")] {
+        let path = scratch.path().join(dir);
+        std::fs::create_dir(&path).expect("create loader path");
+        std::fs::write(path.join("payload.bin"), payload).expect("write candidate payload");
+    }
+
+    let a = scratch.path().join("candidate_a");
+    let b = scratch.path().join("candidate_b");
+    let mut oracle_results = Vec::new();
+    for candidates in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+        let expected = run(
+            &otp.executable("erl").expect("pinned erl"),
+            false,
+            otp.root(),
+            &fixture_dir,
+            scratch.path(),
+            &candidates,
+        );
+        let actual = run(
+            &PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")),
+            true,
+            otp.root(),
+            &fixture_dir,
+            scratch.path(),
+            &candidates,
+        );
+        for marker in ["RESULT|", "PORT|"] {
+            assert_eq!(
+                etf_line(&actual, marker),
+                etf_line(&expected, marker),
+                "{marker} diverged from OTP\nDREAM:\n{actual}\nOTP:\n{expected}"
+            );
+        }
+        let port_result = etf_line(&expected, "PORT|");
+        let erly_etf::Term::Tuple(port_parts) = &port_result else {
+            panic!("OTP port logger oracle returned no tuple: {port_result:?}");
+        };
+        assert!(
+            matches!(port_parts.as_slice(),
+                [erly_etf::Term::Atom(result), erly_etf::Term::Atom(signal), erly_etf::Term::Atom(alive)]
+                if result.as_str() == "error" && signal.as_str() == "badsig" && alive.as_str() == "true"),
+            "OTP port logger contract changed: {port_result:?}"
+        );
+        let fallback = fallback_lines(&expected);
+        assert_eq!(fallback.len(), 2, "OTP fallback shape changed: {expected}");
+        assert_eq!(
+            fallback_lines(&actual),
+            fallback,
+            "absent-logger display diverged\nDREAM:\n{actual}\nOTP:\n{expected}"
+        );
+        oracle_results.push(etf_line(&expected, "RESULT|"));
+    }
+    assert_ne!(
+        oracle_results[0], oracle_results[1],
+        "reversing the loader paths must change the first winner"
+    );
+}

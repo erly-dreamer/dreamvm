@@ -132,6 +132,8 @@ The scheduler resolves the current registered logger and publishes its one
 event before releasing the parked caller. When no logger is registered, it
 prints OTP's fixed label tuple and the Report charlist to stdout in that order
 before releasing the caller.
+For a registered port, the scheduler publishes OTP's `badsig` signal to its
+connected process while leaving the port alive.
 
 The host-file branch of `erl_prim_loader:read_file_info/1` now uses the same
 rooted path collector and dirty-I/O terminal as selected private metadata.

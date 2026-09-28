@@ -2058,6 +2058,11 @@ file read.
 When no logger is registered, the same terminal prints the fixed label tuple
 and Report charlist with OTP's printable-list rules before releasing the
 caller. Write failure is best-effort, as in OTP's `display/1`.
+When `logger` is a registered port, OTP's map event is a malformed port
+message. The terminal prepares and publishes the resulting `badsig` exit to
+the port's connected process after the caller return is installed. The port
+remains open and registered; the caller does not take the absent-logger
+display path.
 
 The explicit code service follows that same boundary. Its selected reply and
 retained `load_binary` purge terminal both move one `TrapCompletion`; named

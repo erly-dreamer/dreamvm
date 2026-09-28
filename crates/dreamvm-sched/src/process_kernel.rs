@@ -40503,6 +40503,7 @@ impl ProcessKernel {
     pub(crate) fn install_parked_loader_file_return(
         &mut self,
         pid: &DreamPid,
+        port_table: &dreamvm_port::PortTable,
         request: dreamvm_error::LoaderFileResumeRequest,
     ) -> Result<(), dreamvm_error::LoaderFileResumeRejection> {
         use dreamvm_error::{
@@ -40546,8 +40547,8 @@ impl ProcessKernel {
         let logger = AtomIndex::pack(erly_symbols::Atom::known("logger"), 0, 0);
         let logger_registration = self.state().whereis_name(&logger);
         let display_fallback = logger_registration.is_none();
-        let delivery = if let Some(RegName::Pid(target)) = logger_registration {
-            let route = match self.state().prepare_resident_delivery_route(&target) {
+        let delivery = if let Some(RegName::Pid(target)) = logger_registration.as_ref() {
+            let route = match self.state().prepare_resident_delivery_route(target) {
                 Ok(Some(route)) => Some(route),
                 Ok(None) => None,
                 Err(()) => return Err(Rejection::retry(request)),
@@ -40613,6 +40614,42 @@ impl ProcessKernel {
         } else {
             None
         };
+        let port_exit = if let Some(RegName::Port(port)) = logger_registration.as_ref() {
+            let owner = match port_table.owner_snapshot(port) {
+                Ok(owner) => owner,
+                Err(dreamvm_port::PortIdentityError::Storage) => {
+                    return Err(Rejection::retry(request));
+                }
+                Err(_) => {
+                    return Err(Rejection::failed(ResumeFailure::new(
+                        ResumeFailureKind::Install,
+                        false,
+                    )));
+                }
+            };
+            if let Some(owner) = owner {
+                // OTP's malformed `logger ! Event` sends a `badsig` port exit
+                // to the connected process without closing the port. The
+                // event is not accepted as port command data.
+                let badsig = OwnedTerm::portable_atom(erly_symbols::Atom::known("badsig"));
+                match self.state().prepare_resident_port_exit(
+                    &owner,
+                    pid,
+                    port,
+                    dreamvm_process::PreparedResidentPortExitReason::Abnormal(&badsig),
+                ) {
+                    dreamvm_process::PreparedResidentPortExit::Ready(delivery) => Some(delivery),
+                    dreamvm_process::PreparedResidentPortExit::Missing => None,
+                    dreamvm_process::PreparedResidentPortExit::Retry => {
+                        return Err(Rejection::retry(request));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
             return match failure.kind() {
                 ResumeFailureKind::RootInventory | ResumeFailureKind::Install => {
@@ -40630,6 +40667,17 @@ impl ProcessKernel {
             });
             if let Err(incident) = publication {
                 crate::host_attachment::retire_panic_contained(incident);
+            }
+        } else if let Some(port_exit) = port_exit {
+            let publication = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_port_exit(owner, port_exit)
+            });
+            match publication {
+                Ok(_commit) => {
+                    // This is an off-slot terminal. The resume handoff wakes
+                    // the caller, so the signal folds before its next slice.
+                }
+                Err(incident) => crate::host_attachment::retire_panic_contained(incident),
             }
         } else if display_fallback {
             let report =
