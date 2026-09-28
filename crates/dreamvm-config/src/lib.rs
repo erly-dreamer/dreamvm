@@ -106,7 +106,7 @@ pub use hosts_erlang::{HostsErlangError, parse_hosts_erlang, read_hosts_erlang};
 pub use releases::{AppEntry, ReleaseEntry, ReleaseStatus, Releases, ReleasesError};
 pub use seed::{
     BadSyncOpt, EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config,
-    extract_kernel_format_depth, extract_kernel_sync_nodes,
+    extract_kernel_sync_nodes,
 };
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{

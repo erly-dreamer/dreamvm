@@ -7,10 +7,9 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::vm_services::VmServices;
-use dreamvm_term::OwnedTerm;
 
 /// Encoding reported by `file:native_name_encoding/0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,21 +65,6 @@ pub enum WarningMapMode {
     Error = 2,
 }
 
-/// Raw `kernel.error_logger_format_depth` state for one VM.
-///
-/// The value is retained rather than normalized because OTP distinguishes the
-/// atom `unlimited`, integers, and every other term at read time. Compound
-/// values retain one detached owner until the VM consumes the setting.
-#[derive(Clone)]
-pub enum ErrorLoggerFormatDepth {
-    /// The application environment does not contain the key.
-    Unset,
-    /// A scalar depth installed by VM construction or a host setting.
-    Integer(i64),
-    /// The exact configured term, including `unlimited` or an invalid value.
-    Value(OwnedTerm),
-}
-
 /// Scalar settings belonging to one VM.
 pub struct VmSettings {
     native_name_encoding: AtomicU8,
@@ -88,7 +72,6 @@ pub struct VmSettings {
     stdio_encoding: AtomicU8,
     printable_range: AtomicU8,
     warning_map: AtomicU8,
-    format_depth: Mutex<ErrorLoggerFormatDepth>,
     /// Whether this VM was constructed with the `dream_extensions` capability.
     ///
     /// Default `false`, so a default VM matches the pinned OTP: every
@@ -118,7 +101,6 @@ impl VmSettings {
             stdio_encoding: AtomicU8::new(StdioEncoding::Latin1 as u8),
             printable_range: AtomicU8::new(PrintableRange::Latin1 as u8),
             warning_map: AtomicU8::new(WarningMapMode::Warning as u8),
-            format_depth: Mutex::new(ErrorLoggerFormatDepth::Unset),
             // OTP-faithful default: DREAM extensions off (ADR 0037).
             dream_extensions: AtomicBool::new(false),
         }
@@ -199,35 +181,6 @@ impl VmSettings {
             2 => WarningMapMode::Error,
             _ => WarningMapMode::Warning,
         }
-    }
-
-    /// Set the configured error logger format depth.
-    pub fn set_format_depth(&self, depth: Option<i64>) {
-        *self
-            .format_depth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = depth.map_or(
-            ErrorLoggerFormatDepth::Unset,
-            ErrorLoggerFormatDepth::Integer,
-        );
-    }
-
-    /// Store an exact detached `error_logger_format_depth` value.
-    pub fn set_format_depth_owned(&self, value: Option<OwnedTerm>) {
-        *self
-            .format_depth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            value.map_or(ErrorLoggerFormatDepth::Unset, ErrorLoggerFormatDepth::Value);
-    }
-
-    #[must_use]
-    /// Return the exact configured format-depth state.
-    pub fn format_depth(&self) -> ErrorLoggerFormatDepth {
-        self.format_depth
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Enable or disable the `dream_extensions` capability for this VM. Set
@@ -460,45 +413,4 @@ fn fallback_ref() -> &'static VmSettings {
     FALLBACK
         .get_or_init(|| Arc::new(VmSettings::new()))
         .as_ref()
-}
-
-// -- Mutex poisoning --------------------------------------------------------
-//
-// A contained panic (BIF, native process, fiber) can land while a scheduler
-// holds one of this module's locks. `resilience.md` ("Mutex poisoning")
-// requires a later acquisition to recover rather than re-raise: these critical
-// sections are plain container operations, so the guarded value still
-// satisfies its own invariants. Resolving the poison with `unwrap` would
-// re-raise the contained panic on whatever thread arrived next, often outside
-// any `catch_unwind`.
-
-#[cfg(test)]
-mod poisoning_tests {
-    use super::*;
-
-    #[test]
-    fn poisoned_format_depth_lock_still_reads_and_writes() {
-        let settings = std::sync::Arc::new(VmSettings::new());
-        settings.set_format_depth(Some(30));
-
-        let owner = std::sync::Arc::clone(&settings);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = owner.format_depth.lock().expect("format-depth lock");
-                panic!("poison the format-depth lock");
-            })
-            .join()
-            .is_err()
-        );
-
-        assert!(matches!(
-            settings.format_depth(),
-            ErrorLoggerFormatDepth::Integer(30)
-        ));
-        settings.set_format_depth(None);
-        assert!(matches!(
-            settings.format_depth(),
-            ErrorLoggerFormatDepth::Unset
-        ));
-    }
 }

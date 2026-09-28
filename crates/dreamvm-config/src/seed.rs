@@ -190,31 +190,6 @@ pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesC
     })
 }
 
-/// Extract the `kernel` application `error_logger_format_depth` env value from
-/// a parsed `sys.config`.
-///
-/// OTP's `error_logger:get_format_depth/0` reads
-/// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
-/// returns `max(10, Depth)` when the value is an integer, returns `unlimited`
-/// for that atom, and raises `case_clause` for every other value. This function
-/// keeps the exact configured term so the reader can make that distinction.
-///
-/// ## OTP reference
-///
-/// `error_logger`'s `get_format_depth/0`.
-pub fn extract_kernel_format_depth(config: &SysConfig) -> Option<erly_etf::Term> {
-    let merged = config.merged_env();
-    let kernel_env = merged
-        .iter()
-        .find(|(app, _)| app.as_str() == "kernel")
-        .map(|(_, env)| env)?;
-
-    kernel_env
-        .iter()
-        .find(|(key, _)| key.as_str() == "error_logger_format_depth")
-        .map(|(_, val)| val.clone())
-}
-
 /// Extract a list of node names from a `sync_nodes_*` ETF term.
 ///
 /// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
@@ -477,63 +452,4 @@ mod tests {
         assert!(sync.mandatory.is_empty());
     }
 
-    // -- extract_kernel_format_depth (L3) -------------------------------------
-    //
-    // OTP `error_logger:get_format_depth/0` reads
-    // `application:get_env(kernel, error_logger_format_depth, unlimited)` and
-    // returns `max(10, Depth)` for an integer, `unlimited` for that atom, and
-    // raises `case_clause` for any other value. The extractor preserves the
-    // raw term; the branching lives in the BIF.
-
-    #[test]
-    fn extract_format_depth_integer_from_kernel_section() {
-        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, 30}]}].").unwrap();
-        // Raw value is returned; the BIF applies max(10, _).
-        assert_eq!(
-            extract_kernel_format_depth(&cfg),
-            Some(erly_etf::Term::SmallInteger(30))
-        );
-    }
-
-    #[test]
-    fn extract_format_depth_small_integer_below_clamp_is_raw() {
-        // A value below 10 is still returned raw; the BIF clamps to 10.
-        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, 3}]}].").unwrap();
-        assert_eq!(
-            extract_kernel_format_depth(&cfg),
-            Some(erly_etf::Term::SmallInteger(3))
-        );
-    }
-
-    #[test]
-    fn extract_format_depth_none_when_unset() {
-        let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 5000}]}].").unwrap();
-        assert_eq!(extract_kernel_format_depth(&cfg), None);
-    }
-
-    #[test]
-    fn extract_format_depth_none_when_no_kernel_section() {
-        let cfg = parse_sys_config(b"[{myapp, [{port, 8080}]}].").unwrap();
-        assert_eq!(extract_kernel_format_depth(&cfg), None);
-    }
-
-    #[test]
-    fn extract_format_depth_preserves_unlimited_atom() {
-        let cfg =
-            parse_sys_config(b"[{kernel, [{error_logger_format_depth, unlimited}]}].").unwrap();
-        assert!(matches!(
-            &extract_kernel_format_depth(&cfg),
-            Some(erly_etf::Term::Atom(atom)) if atom.as_str() == "unlimited"
-        ));
-    }
-
-    #[test]
-    fn extract_format_depth_preserves_invalid_value() {
-        let cfg = parse_sys_config(b"[{kernel, [{error_logger_format_depth, [a,b]}]}].").unwrap();
-        assert!(matches!(
-            &extract_kernel_format_depth(&cfg),
-            Some(erly_etf::Term::List { elements, tail })
-                if elements.len() == 2 && matches!(tail.as_ref(), erly_etf::Term::Nil)
-        ));
-    }
 }

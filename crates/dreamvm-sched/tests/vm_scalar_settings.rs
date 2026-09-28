@@ -45,26 +45,10 @@ fn call_logging_atom(function: &str) -> String {
     atom_result((bif.func)(&[]), &format!("error_logger:{function}/0"))
 }
 
-fn call_depth() -> i64 {
-    let bif = dreamvm_logging::BIF_REGISTRY
-        .iter()
-        .find(|entry| {
-            entry.module == "error_logger"
-                && entry.function == "get_format_depth"
-                && entry.arity == 0
-        })
-        .expect("get_format_depth/0 registered");
-    let NativeOutcome::Return(term) = (bif.func)(&[]) else {
-        panic!("get_format_depth/0 did not return")
-    };
-    term.as_int().expect("configured depth is an integer")
-}
-
 fn assert_a() {
     assert_eq!(call_file_atom("native_name_encoding"), "latin1");
     assert_eq!(call_erlang_atom("io", "printable_range"), "unicode");
     assert_eq!(call_logging_atom("warning_map"), "info");
-    assert_eq!(call_depth(), 30);
     let settings = dreamvm_resources::vm_settings::current_or_fallback();
     assert_eq!(settings.filename_warning_mode(), FilenameWarningMode::Error);
     assert_eq!(settings.stdio_encoding(), StdioEncoding::Unicode);
@@ -74,7 +58,6 @@ fn assert_b() {
     assert_eq!(call_file_atom("native_name_encoding"), "utf8");
     assert_eq!(call_erlang_atom("io", "printable_range"), "latin1");
     assert_eq!(call_logging_atom("warning_map"), "error");
-    assert_eq!(call_depth(), 70);
     let settings = dreamvm_resources::vm_settings::current_or_fallback();
     assert_eq!(
         settings.filename_warning_mode(),
@@ -95,7 +78,6 @@ fn two_schedulers_keep_opposite_scalar_settings_across_alternating_calls() {
     a.vm_settings().set_stdio_encoding(StdioEncoding::Unicode);
     a.vm_settings().set_printable_range(PrintableRange::Unicode);
     a.vm_settings().set_warning_map(WarningMapMode::Info);
-    a.vm_settings().set_format_depth(Some(30));
 
     b.vm_settings()
         .set_native_name_encoding(Some(NativeNameEncoding::Utf8));
@@ -104,7 +86,6 @@ fn two_schedulers_keep_opposite_scalar_settings_across_alternating_calls() {
     b.vm_settings().set_stdio_encoding(StdioEncoding::Latin1);
     b.vm_settings().set_printable_range(PrintableRange::Latin1);
     b.vm_settings().set_warning_map(WarningMapMode::Error);
-    b.vm_settings().set_format_depth(Some(70));
 
     dreamvm_bif_erlang::set_current_vm(a.vm_registries());
     assert_a();

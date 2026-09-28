@@ -4310,31 +4310,6 @@ async fn run_node(
     // warn-and-continue (operator typos must not bring down nodes).
     configure_vm_flags(&mut scheduler, &args, effective_vm_args)?;
 
-    // L3: wire `kernel, error_logger_format_depth` from the effective sys.config
-    // into the `dreamvm-logging` backend so `error_logger:get_format_depth/0`
-    // reports the configured value (the BIF applies OTP's `max(10, _)` clamp).
-    // `None` keeps the OTP default `unlimited`.
-    // OTP source: `lib/kernel/src/error_logger.erl::get_format_depth/0`.
-    let raw_format_depth = extract_format_depth_config(&args, release_layout.as_ref());
-    let format_depth = raw_format_depth
-        .as_ref()
-        .map(|value| dreamvm_etf::etf_to_dream(value, scheduler.atom_table()))
-        .transpose()
-        .map_err(|error| {
-            DaemonError::load(format!(
-                "cannot import kernel.error_logger_format_depth: {error}"
-            ))
-        })?;
-    scheduler
-        .vm_settings()
-        .set_format_depth_term(format_depth.as_ref());
-    if let Some(value) = raw_format_depth {
-        tracing::info!(
-            error_logger_format_depth = ?value,
-            "error_logger_format_depth configured from sys.config"
-        );
-    }
-
     // Task #109: wire the boot mode from VmConfig into the scheduler so the
     // `ModuleNotLoaded` auto-load hook respects Embedded mode (no disk search).
     scheduler.set_boot_mode(config.boot.boot_mode);
@@ -10527,30 +10502,6 @@ fn extract_sync_nodes_config(
 /// ## OTP reference
 ///
 /// `lib/kernel/src/error_logger.erl::get_format_depth/0`.
-fn extract_format_depth_config(
-    args: &DaemonArgs,
-    release_layout: Option<&crate::release_layout::ReleaseLayout>,
-) -> Option<erly_etf::Term> {
-    use dreamvm_config::extract_kernel_format_depth;
-
-    let fallback;
-    let configs = if let Some(configs) = args.loaded_sys_config.as_deref() {
-        configs
-    } else {
-        fallback = load_unprepared_file_sys_configs(args, release_layout).ok()?;
-        &fallback
-    };
-
-    // Last-wins: walk every source and keep the last one that sets the key.
-    let mut depth = None;
-    for loaded in configs {
-        if let Some(value) = extract_kernel_format_depth(&loaded.config) {
-            depth = Some(value);
-        }
-    }
-    depth
-}
-
 /// Wait for `sync_nodes_mandatory` and attempt `sync_nodes_optional` nodes
 /// before the node enters its serve loop.
 ///
@@ -19137,102 +19088,6 @@ mod tests {
         args.erl_flags = vec!["+fnu".to_string()];
         configure_vm_flags(&mut sched, &args, None).expect("+fnu must apply cleanly");
         assert_eq!(report(&sched), "utf8", "+fnu must make the BIF report utf8");
-
-        dreamvm_bif_erlang::clear_current_vm();
-    }
-
-    /// L3: a `sys.config` setting `error_logger_format_depth` drives the boot
-    /// wiring (`extract_format_depth_config` + per-VM settings seed)
-    /// so the registered `error_logger:get_format_depth/0` BIF reports the
-    /// configured (clamped) value instead of the OTP default `unlimited`.
-    ///
-    /// OTP: `error_logger:get_format_depth/0` reads
-    /// `application:get_env(kernel, error_logger_format_depth, unlimited)` and
-    /// returns `max(10, Depth)`; DREAM seeds the depth into the VM settings
-    /// at boot and the BIF applies the clamp. This drives the real BIF through
-    /// its registry after the boot wiring runs.
-    #[test]
-    fn sys_config_error_logger_format_depth_wires_to_get_format_depth_bif() {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        use dreamvm_error::NativeOutcome;
-        use dreamvm_term::ReprView;
-
-        // Read the selected BIF body directly; the legacy build retains its
-        // registry callback path. Both consume the boot-seeded VM setting.
-        let report = || {
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let value = dreamvm_logging::bifs::bif_error_logger_get_format_depth_0_inner()
-                .expect("get_format_depth/0 body succeeds");
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let value = {
-                let bif = dreamvm_logging::BIF_REGISTRY
-                    .iter()
-                    .find(|e| {
-                        e.module == "error_logger"
-                            && e.function == "get_format_depth"
-                            && e.arity == 0
-                    })
-                    .expect("get_format_depth/0 registered");
-                match (bif.func)(&[]) {
-                    NativeOutcome::Return(value) => value,
-                    _ => panic!("expected a Term"),
-                }
-            };
-            match value.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                ReprView::Int(n) => n.to_string(),
-                other => panic!("expected atom or integer, got {other:?}"),
-            }
-        };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg_path = dir.path().join("depth.config");
-        std::fs::write(&cfg_path, b"[{kernel, [{error_logger_format_depth, 30}]}].").unwrap();
-
-        let mut args = bare_daemon_args();
-        args.sys_config = vec![cfg_path];
-        let sched = test_scheduler();
-        let settings = sched.vm_settings();
-        dreamvm_bif_erlang::set_current_vm(sched.vm_registries());
-        let install = |raw: Option<erly_etf::Term>| {
-            let value = raw
-                .as_ref()
-                .map(|term| dreamvm_etf::etf_to_dream(term, sched.atom_table()))
-                .transpose()
-                .unwrap();
-            settings.set_format_depth_term(value.as_ref());
-        };
-
-        // Boot wiring: extract from sys.config + push into the backend.
-        let depth = extract_format_depth_config(&args, None);
-        assert_eq!(
-            depth,
-            Some(erly_etf::Term::SmallInteger(30)),
-            "config value must be extracted"
-        );
-        install(depth);
-        assert_eq!(
-            report(),
-            "30",
-            "BIF must report the configured depth (>=10)"
-        );
-
-        // A value below the OTP floor is clamped to 10 by the BIF.
-        let cfg_lo = dir.path().join("lo.config");
-        std::fs::write(&cfg_lo, b"[{kernel, [{error_logger_format_depth, 3}]}].").unwrap();
-        let mut args_lo = bare_daemon_args();
-        args_lo.sys_config = vec![cfg_lo];
-        install(extract_format_depth_config(&args_lo, None));
-        assert_eq!(report(), "10", "depth below 10 must clamp to the OTP floor");
-
-        // No setting -> backend default `unlimited`.
-        let args_none = bare_daemon_args();
-        install(extract_format_depth_config(&args_none, None));
-        assert_eq!(
-            report(),
-            "unlimited",
-            "absent error_logger_format_depth must leave the OTP default"
-        );
 
         dreamvm_bif_erlang::clear_current_vm();
     }

@@ -159,6 +159,9 @@ which in turn overrides `.app` defaults.
 OTP's `application_controller` owns `ac_tab` and serves
 `application:get_env`, `set_env`, and related calls. This crate does not define
 an alternative application environment or BIF surface.
+`kernel.error_logger_format_depth` follows this ordinary path. The OTP
+`error_logger` bytecode reads it live; no separate boot extractor or VM scalar
+mirror owns that value.
 
 `extract_kernel_sync_nodes` reads `sync_nodes_optional`,
 `sync_nodes_mandatory`, and `sync_nodes_timeout` from the parsed kernel
