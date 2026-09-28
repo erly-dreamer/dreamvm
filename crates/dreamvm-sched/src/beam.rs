@@ -4705,14 +4705,14 @@ impl Scheduler {
         self.kernel.state().max_processes()
     }
 
-    /// Borrow of the `RwLock<EtsRegistry>`.
-    ///
-    /// Callers that mutate the directory (e.g. `set_max_tables`) must acquire
-    /// a write lock; callers that only read (e.g. `get_by_name`) must acquire
-    /// a read lock.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn ets_registry(&self) -> &RwLock<EtsRegistry> {
-        &self.env.ets_registry
+    /// Set the maximum number of tables admitted by this VM's ETS owner.
+    pub fn set_max_ets_tables(&self, limit: u32) {
+        self.env.resident_ets_registry.set_max_tables(limit);
+    }
+
+    /// Return the maximum number of tables admitted by this VM's ETS owner.
+    pub fn max_ets_tables(&self) -> u32 {
+        self.env.resident_ets_registry.max_tables()
     }
 
     /// Drain pending `DOP_MONITOR_P_EXIT(noproc)` replies.

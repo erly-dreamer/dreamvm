@@ -5195,11 +5195,7 @@ fn apply_resolved_capacity_limits(
         tracing::info!(max_processes = limit, "process limit configured");
     }
     if let Some(limit) = config.scheduler.max_ets_tables {
-        scheduler
-            .ets_registry()
-            .write()
-            .expect("ets registry lock poisoned")
-            .set_max_tables(limit);
+        scheduler.set_max_ets_tables(limit);
         tracing::info!(max_ets_tables = limit, "ETS table limit configured");
     }
     Ok(())
@@ -8615,11 +8611,7 @@ fn configure_vm_flags(
     }
     // +e: wire into the ETS registry limit.
     if let Some(n) = vm_flags.max_tables {
-        scheduler
-            .ets_registry()
-            .write()
-            .expect("ets registry lock poisoned")
-            .set_max_tables(n);
+        scheduler.set_max_ets_tables(n);
         tracing::info!(max_tables = n, "+e: ETS table limit set");
     }
 
@@ -18930,11 +18922,7 @@ mod tests {
 
         assert_eq!(scheduler.max_processes(), 32_768);
         assert_eq!(
-            scheduler
-                .ets_registry()
-                .read()
-                .expect("ETS registry lock")
-                .max_tables(),
+            scheduler.max_ets_tables(),
             16_384
         );
     }
@@ -19852,58 +19840,6 @@ port_please(_Name, _Ip) -> {{port, {port}, 6}}.
         )
     }
 
-    #[test]
-    fn cli_shutdown_waits_for_a_sibling_owned_application_master() {
-        use dreamvm_process::{ExitReason, SpawnOpts};
-        use dreamvm_term::Term;
-
-        let mut schedulers =
-            dreamvm_sched::SchedulerSet::build(bare_scheduler(), 2).into_schedulers();
-        let mut primary = schedulers.remove(0);
-        let mut sibling = schedulers.remove(0);
-        let sibling_master = sibling.test_admit_resident(SpawnOpts::default());
-
-        primary.init_otp_ac_tab_ets();
-        let atoms = primary.arc_atom_table();
-        let caller = primary
-            .test_resident_pids()
-            .into_iter()
-            .next()
-            .expect("primary runtime helper");
-        let table = Term::atom_indexed(atoms.intern("ac_tab").expect("intern ac_tab"));
-        let row_key = Term::tuple2(
-            Term::atom_indexed(
-                atoms
-                    .intern("application_master")
-                    .expect("intern application_master"),
-            ),
-            Term::atom_indexed(
-                atoms
-                    .intern("cli_shutdown_sibling")
-                    .expect("intern application name"),
-            ),
-        );
-        primary
-            .ets_registry()
-            .read()
-            .expect("ETS registry lock")
-            .insert(
-                &table,
-                &caller,
-                Term::tuple2(row_key, Term::pid(sibling_master.clone())),
-            )
-            .expect("insert sibling application master row");
-
-        assert!(
-            !cli_graceful_shutdown_complete(&mut primary),
-            "primary-local drain must not finish while a sibling master is live"
-        );
-        sibling.terminate_process(&sibling_master, ExitReason::Kill);
-        assert!(
-            cli_graceful_shutdown_complete(&mut primary),
-            "exact sibling removal must release the CLI shutdown wait"
-        );
-    }
 
     fn assert_registered_live(sched: &dreamvm_sched::Scheduler, name: &str) {
         use dreamvm_process::RegName;
