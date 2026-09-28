@@ -288,13 +288,13 @@ fn fixed_overlength_uses_the_exact_retryable_private_nif_error_terminal() {
     assert!(context.contains("self.terminal = YieldingResumeTerminal::Active;"));
 
     let metadata = ERROR_EXCEPTION
-        .split_once("pub fn crypto_private_nif_error()")
+        .split_once("pub fn crypto_private_nif_error(omit_raise_site_frame: bool)")
         .expect("purpose-specific resident exception metadata")
         .1
         .split_once("pub fn yielding_badarg()")
         .expect("next resident exception metadata")
         .0;
-    assert!(metadata.contains("omit_raise_site_frame: false"));
+    assert!(metadata.contains("omit_raise_site_frame,"));
     assert!(
         metadata.contains("OwnedExceptionTermLayout::new(false, true, false, false, false, false)")
     );
@@ -317,7 +317,7 @@ fn fixed_overlength_uses_the_exact_retryable_private_nif_error_terminal() {
         "kind.reason_id()",
         "kind.message()",
         "builder.tuple(&[reason, module, function, args])",
-        "ResidentExceptionInstallMetadata::crypto_private_nif_error()",
+        "ResidentExceptionInstallMetadata::crypto_private_nif_error(false)",
     ] {
         assert!(
             destination.contains(exact),

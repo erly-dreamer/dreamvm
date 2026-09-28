@@ -230,16 +230,16 @@ impl ResidentExceptionInstallMetadata {
     ///
     /// The atomic transaction supplies the raw reason followed by the exact
     /// private module, function, and original argument list. The synthetic
-    /// frame has empty location information. The yielding intercept has
-    /// already returned from the Erlang stub, so the remaining live frames are
-    /// callers and must remain behind this synthetic private-NIF frame.
+    /// frame has empty location information. A local NIF-start intercept still
+    /// points at the private stub and omits that duplicate raise-site frame;
+    /// an external call retains its Erlang caller behind the synthetic frame.
     #[must_use]
-    pub fn crypto_private_nif_error() -> Self {
+    pub fn crypto_private_nif_error(omit_raise_site_frame: bool) -> Self {
         Self {
             class: Class::Error,
             flags: ExceptionFlags::generic_error(),
             stack_trace: StackTrace::empty(),
-            omit_raise_site_frame: false,
+            omit_raise_site_frame,
             layout: OwnedExceptionTermLayout::new(false, true, false, false, false, false)
                 .expect("a crypto private-NIF synthetic frame cannot conflict"),
         }
@@ -1090,9 +1090,12 @@ mod tests {
 
     #[test]
     fn resident_crypto_private_nif_schema_keeps_exact_original_args_frame() {
-        let metadata = ResidentExceptionInstallMetadata::crypto_private_nif_error();
+        let metadata = ResidentExceptionInstallMetadata::crypto_private_nif_error(false);
         assert_eq!(metadata.term_count(), 4);
         assert!(!metadata.omit_raise_site_frame);
+        assert!(
+            ResidentExceptionInstallMetadata::crypto_private_nif_error(true).omit_raise_site_frame
+        );
         assert_eq!(
             metadata.roles().collect::<Vec<_>>(),
             [

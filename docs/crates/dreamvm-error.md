@@ -33,6 +33,9 @@ The crypto private-NIF schema retains the structured raw reason and exact
 original argument frame. The same four-role installation serves stateless
 pkey calls and yielding hash calls before `crypto.beam` translates their
 source metadata to the public error shape.
+For a local NIF-start intercept, the interpreter's current frame is the
+private stub, so installation omits it behind the synthetic private frame.
+An external call retains its Erlang caller frame.
 
 `ExceptionFlags` preserves OTP's packed class-independent flags and reason
 code index. Named constructors on the install metadata preserve OTP's reason

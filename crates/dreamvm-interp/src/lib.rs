@@ -7202,6 +7202,12 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentStatelessBifRequest {
+    /// Opcode site whose current frame may already be the private NIF stub.
+    #[must_use]
+    pub const fn site(&self) -> ResidentStatelessBifSite {
+        self.site
+    }
+
     /// Exact stateless target selected by the interpreter route.
     #[must_use]
     pub const fn target(&self) -> ResidentBifTarget {

@@ -27422,7 +27422,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let metadata = if is_exit {
                             ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
                         } else if is_crypto_nif {
-                            ResidentExceptionInstallMetadata::crypto_private_nif_error()
+                            ResidentExceptionInstallMetadata::crypto_private_nif_error(
+                                request.site()
+                                    == dreamvm_interp::ResidentStatelessBifSite::NifStartBifIntercept,
+                            )
                         } else {
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                 reason.1,
@@ -28785,7 +28788,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let metadata = if is_exit {
                                 ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
                             } else if is_crypto_nif {
-                                ResidentExceptionInstallMetadata::crypto_private_nif_error()
+                                ResidentExceptionInstallMetadata::crypto_private_nif_error(false)
                             } else {
                                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                     reason.1,
@@ -34308,7 +34311,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         self.install_exception_plan(
             plan,
             &arguments,
-            dreamvm_error::ResidentExceptionInstallMetadata::crypto_private_nif_error(),
+            dreamvm_error::ResidentExceptionInstallMetadata::crypto_private_nif_error(false),
         )
     }
 
