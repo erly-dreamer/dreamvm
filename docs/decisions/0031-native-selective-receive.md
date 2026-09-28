@@ -124,9 +124,11 @@ untouched.
   proofs (save_ptr-undisturbed, watermark,
   wrapped-non-watched-ref non-interference) in
   `dreamvm-process/src/inbox.rs`.
-- The gen-call specialist gate (`dreamvm-sched/tests/gen_call_specialist.rs`)
-  covers a typed resumed reply, monitor cleanup, deadline, trapped-exit
-  interruption, and a continuation-raised exception.
+- The typed gen-call wire and service reply are exercised by
+  `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs`. The selected
+  mailbox-await recipe's reply, monitor cleanup, deadline, interruption, and
+  moving-collection behavior are exercised by the real-BEAM
+  `dreamvm-sched/tests/dreamvm_native_get_state_mailbox_oracle.rs`.
 - The native-boundary reference describes the shipped shape: state on
   `Process`, with `Inbox` in `crates/dreamvm-process/src/inbox.rs`.
 - The JIT `bif` shims deopt to the interpreter on an `AwaitMailbox` return,

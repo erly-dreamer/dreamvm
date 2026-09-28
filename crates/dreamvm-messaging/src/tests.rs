@@ -5,8 +5,10 @@
 //! `ReplyTo::reply_in_env` and `gen_call_send` need an `Env`, so they run against a
 //! recording [`MockProc`] (a `BifProcess` that captures every `send` and mints
 //! a fixed monitor ref) -- the same harness pattern `dreamvm-bif-traits`'s own
-//! `Env` tests use. The end-to-end mailbox-await proof lives on a real
-//! scheduler in `dreamvm-sched/tests/gen_call_specialist.rs`.
+//! `Env` tests use. The typed service wire is exercised by
+//! `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs`; the selected
+//! mailbox-await terminal is exercised by the real-BEAM
+//! `dreamvm-sched/tests/dreamvm_native_get_state_mailbox_oracle.rs`.
 
 use dreamvm_bif_traits::{BifProcess, Env};
 use dreamvm_error::Exception;

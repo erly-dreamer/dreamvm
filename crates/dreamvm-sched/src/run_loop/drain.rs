@@ -16955,13 +16955,13 @@ impl Scheduler {
                         );
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, residents);
                     });
-                    spec.finish(dreamvm_error::MailboxAwaitEvent::Message(message), reply)
+                    reply
                 }
                 dreamvm_process::MailboxAwaitResolution::TimedOut { reply, spec } => {
                     self.kernel.with_resident_ops(|residents| {
                         dreamvm_bif_erlang::process::cleanup_mailbox_await(pid, &spec, residents);
                     });
-                    spec.finish(dreamvm_error::MailboxAwaitEvent::TimedOut, reply)
+                    reply
                 }
                 // StillWaiting (or a self-healed empty state): force-abandon.
                 // `resolve_mailbox_await` left the state installed on
@@ -16982,10 +16982,8 @@ impl Scheduler {
                                 pid, &spec, residents,
                             );
                         });
-                        spec.finish(dreamvm_error::MailboxAwaitEvent::Interrupted, interrupted)
-                    } else {
-                        Ok(interrupted)
                     }
+                    interrupted
                 }
             };
             self.kernel.with_rescheduled_resident_mut(pid, |proc| {
@@ -16995,12 +16993,9 @@ impl Scheduler {
         });
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if let Some(result) = mailbox_result {
-            let _ = self
-                .kernel
-                .with_beam_task_mut(&pid_term, |task| match result {
-                    Ok(result) => task.interp.x_regs[0] = result,
-                    Err(exception) => task.interp.exception = Some(exception),
-                });
+            let _ = self.kernel.with_beam_task_mut(&pid_term, |task| {
+                task.interp.x_regs[0] = result;
+            });
             tracing::trace!(
                 target: "dreamvm_sched::trap_resume",
                 "mailbox_await_interrupted_by_exit_signal",
