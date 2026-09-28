@@ -59,6 +59,8 @@ use dreamvm_term::{ReprView, Term};
 use crate::atoms::{
     atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
 use crate::trap::{trap_blocking_build, trap_io_build};
 
 /// `{ok, Inner}`.
@@ -232,21 +234,6 @@ pub fn bif_getaddr_tm_3(
     resolve_addrs(host, family, /* first_only = */ true)
 }
 
-/// `inet:getaddrs_tm(Host, Family, Timer) -> {ok, [ip_address()]} | {error, posix()}`
-///
-/// The timer-bearing sibling of `getaddrs/2`; `gen_tcp:connect1/4` resolves the
-/// target through `inet_tcp:getaddrs/2` -> `inet:getaddrs_tm/3`, so this is the
-/// path an `ssh:connect`/`gen_tcp:connect` to a literal IP reaches. See
-/// `getaddr_tm/3` for the `Timer`-drop rationale.
-#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
-pub fn bif_getaddrs_tm_3(
-    host: Term,
-    family: Term,
-    _timer: Term,
-) -> Result<NativeOutcome, Exception> {
-    resolve_addrs(host, family, /* first_only = */ false)
-}
-
 fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOutcome, Exception> {
     let want_v6 = family_wants_v6(&family);
     match classify_host(&host) {
@@ -354,7 +341,10 @@ fn build_addrs_result(
     let value = if first_only {
         crate::selected_build::ip(builder, addrs[0])?
     } else {
-        let mut values = Vec::with_capacity(addrs.len());
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(addrs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for address in addrs {
             values.push(crate::selected_build::ip(builder, address)?);
         }
@@ -362,6 +352,269 @@ fn build_addrs_result(
     };
     let result = crate::selected_build::ok_value(builder, value)?;
     builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedForwardHost {
+    Direct(IpAddr),
+    Name(String),
+    Invalid,
+}
+
+/// OTP's tuple clauses precede the `visible_string/1` clause. Only atoms and
+/// proper ASCII-visible lists can reach name resolution; binaries cannot.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_forward_host(
+    host: TermRef<'_>,
+) -> Result<SelectedForwardHost, SelectedReverseAddressFailure> {
+    if selected_reverse_projection(host.tuple_arity())?.is_some() {
+        return selected_reverse_address(host).map(|address| {
+            address.map_or(SelectedForwardHost::Invalid, SelectedForwardHost::Direct)
+        });
+    }
+    if let Some(atom) = selected_reverse_projection(host.as_atom())? {
+        let name = atom.as_str();
+        if !name.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Ok(SelectedForwardHost::Invalid);
+        }
+        let mut copy = String::new();
+        copy.try_reserve_exact(name.len())
+            .map_err(|_| SelectedReverseAddressFailure::SystemLimit)?;
+        copy.push_str(name);
+        return Ok(SelectedForwardHost::Name(copy));
+    }
+    if !matches!(
+        selected_reverse_projection(host.class())?,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return Ok(SelectedForwardHost::Invalid);
+    }
+    let mut bytes = Vec::new();
+    let mut allocation_failed = false;
+    let mut invalid = false;
+    let end = selected_reverse_projection(host.visit_list(usize::MAX, |item| {
+        let TermRefListItem::Element(value) = item else {
+            invalid = true;
+            return false;
+        };
+        match value.as_small() {
+            Some(byte @ 0x21..=0x7e) if bytes.try_reserve(1).is_ok() => {
+                bytes.push(byte as u8);
+                true
+            }
+            Some(0x21..=0x7e) => {
+                allocation_failed = true;
+                false
+            }
+            _ => {
+                invalid = true;
+                false
+            }
+        }
+    }))?;
+    if allocation_failed {
+        return Err(SelectedReverseAddressFailure::SystemLimit);
+    }
+    if invalid || !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Ok(SelectedForwardHost::Invalid);
+    }
+    Ok(SelectedForwardHost::Name(
+        String::from_utf8(bytes).expect("visible ASCII bytes are UTF-8"),
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedAddrsReply {
+    Addresses(Vec<IpAddr>),
+    Nxdomain,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedAddrsResume(SelectedAddrsReply);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedAddrsResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.0 {
+            SelectedAddrsReply::SystemLimit => {
+                context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })
+            }
+            reply => context.return_term(move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                match reply {
+                    SelectedAddrsReply::Addresses(addresses) => {
+                        build_addrs_result(Some(addresses), false, builder)
+                    }
+                    SelectedAddrsReply::Nxdomain => {
+                        crate::selected_build::error_result(builder, atom_nxdomain())
+                    }
+                    SelectedAddrsReply::SystemLimit => unreachable!("handled above"),
+                }
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_addrs_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: SelectedAddrsReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        SelectedAddrsReply::SystemLimit => {
+            selected_hostname_raise(call, ExceptionSpec::SystemLimit)
+        }
+        reply => call
+            .return_built(args, &[], move |builder| match reply {
+                SelectedAddrsReply::Addresses(addresses) => {
+                    build_addrs_result(Some(addresses), false, builder)
+                }
+                SelectedAddrsReply::Nxdomain => {
+                    crate::selected_build::error_result(builder, atom_nxdomain())
+                }
+                SelectedAddrsReply::SystemLimit => unreachable!("handled above"),
+            })
+            .unwrap_or_else(|failure| {
+                selected_hostname_raise(call, selected_hostname_install_exception(failure))
+            }),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_one_address_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    address: IpAddr,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mut addresses = Vec::new();
+    if addresses.try_reserve_exact(1).is_err() {
+        return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+    }
+    addresses.push(address);
+    selected_addrs_terminal(call, args, SelectedAddrsReply::Addresses(addresses))
+}
+
+/// Keep the resolver's address order, including repeated addresses. The
+/// worker owns only Rust IP identities and never constructs a BEAM list.
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn selected_resolve_host(name: String, want_v6: bool) -> SelectedAddrsReply {
+    let lookup = match tokio::net::lookup_host((name.as_str(), 0u16)).await {
+        Ok(lookup) => lookup,
+        Err(_) => return SelectedAddrsReply::Nxdomain,
+    };
+    let mut addresses = Vec::new();
+    for address in lookup.map(|socket| socket.ip()) {
+        if address.is_ipv6() != want_v6 {
+            continue;
+        }
+        if addresses.try_reserve(1).is_err() {
+            return SelectedAddrsReply::SystemLimit;
+        }
+        addresses.push(address);
+    }
+    if addresses.is_empty() {
+        SelectedAddrsReply::Nxdomain
+    } else {
+        SelectedAddrsReply::Addresses(addresses)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_addrs_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reason: erly_symbols::Atom,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        crate::selected_build::error_result(builder, reason)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
+/// `inet:getaddrs_tm/3` is exported, and its private lookup-list path owns
+/// resolver policy. The selected entry keeps only lexical host data across a
+/// trap; the ordered address list is built after owner resume.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
+pub fn bif_getaddrs_tm_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let host = match args.with_term_ref(0, selected_forward_host) {
+        Ok(Ok(host)) => host,
+        Ok(Err(SelectedReverseAddressFailure::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedReverseAddressFailure::Corrupt)) | Err(_) => {
+            return selected_hostname_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let want_v6 = match args.with_term_ref(1, |family| family.as_atom()) {
+        Ok(Ok(Some(family))) => match family.as_str() {
+            "inet" => Some(false),
+            "inet6" => Some(true),
+            _ => None,
+        },
+        Ok(Ok(None)) => None,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_hostname_raise(call, ExceptionSpec::RustPanic),
+    };
+    match host {
+        SelectedForwardHost::Invalid => selected_addrs_error(call, args, atom_einval()),
+        SelectedForwardHost::Direct(address) => {
+            if want_v6 != Some(address.is_ipv6()) {
+                return selected_addrs_error(call, args, atom_eafnosupport());
+            }
+            selected_one_address_terminal(call, args, address)
+        }
+        SelectedForwardHost::Name(name) => {
+            let Some(want_v6) = want_v6 else {
+                return selected_addrs_error(call, args, atom_einval());
+            };
+            let literal = if want_v6 {
+                name.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+            } else {
+                crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
+            };
+            if let Some(address) = literal {
+                return selected_one_address_terminal(call, args, address);
+            }
+            match trap_io(
+                selected_resolve_host(name, want_v6),
+                || SelectedAddrsReply::Nxdomain,
+                |reply| Box::new(SelectedAddrsResume(reply)),
+                || Box::new(SelectedAddrsResume(SelectedAddrsReply::Nxdomain)),
+            ) {
+                Ok(InetTrapAdmission::Immediate(reply)) => {
+                    selected_addrs_terminal(call, args, reply)
+                }
+                Ok(InetTrapAdmission::Trap(future)) => {
+                    dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+                }
+                Err(InetTrapAdmissionError::NoRuntime) => {
+                    selected_hostname_raise(call, ExceptionSpec::NoRuntime)
+                }
+                Err(InetTrapAdmissionError::Storage) => {
+                    selected_hostname_raise(call, ExceptionSpec::SystemLimit)
+                }
+            }
+        }
+    }
 }
 
 /// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
@@ -1396,22 +1649,6 @@ mod tests {
             )),
             "nxdomain"
         ));
-    }
-
-    #[test]
-    fn getaddrs_tm_resolves_literal_ip() {
-        // OTP: inet:getaddrs_tm("127.0.0.1", inet, infinity) => {ok,[{127,0,0,1}]}.
-        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
-        let inner = ok_inner(&term_of(bif_getaddrs_tm_3_inner(
-            charlist("127.0.0.1"),
-            fam("inet"),
-            inf,
-        )));
-        let ReprView::Cons(head, tail) = inner.view() else {
-            panic!("expected a list");
-        };
-        assert_eq!(tuple_ints(head), vec![127, 0, 0, 1]);
-        assert!(matches!(tail.view(), ReprView::Nil));
     }
 
     // -- inet_config's host / domain derivation --------------------------------

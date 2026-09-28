@@ -980,6 +980,10 @@ claims that the behavior is permanently out of scope.
 
 - The classic forward resolver uses `tokio::net::lookup_host`, which can
   collapse duplicate addresses that OTP returns once per socket type.
+- The exported `inet:getaddrs_tm/3` validates address tuples and visible
+  string names under the selected call root. Its timer is opaque to the
+  resolver host, which returns ordered IP identities; the resumed process
+  builds `{ok, [ip_address()]}` under its term owner.
 - Classic reverse lookup covers hosts-file entries and the loopback self-entry,
   in that order, but does not perform a general PTR query. Hosts-file reads are
   deliberately uncached for per-call freshness and run on the bounded blocking
