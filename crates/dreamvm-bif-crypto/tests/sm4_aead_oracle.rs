@@ -126,20 +126,6 @@ fn list_contains_atom(list: &Term, expected: &str) -> bool {
     }
 }
 
-fn map_value<'a>(map: &'a Term, key: &str) -> &'a Term {
-    let ReprView::Map(entries) = map.view() else {
-        panic!("expected map")
-    };
-    entries
-        .as_slice()
-        .iter()
-        .find_map(|(entry_key, value)| {
-            matches!(entry_key.view(), ReprView::Atom(atom) if atom.atom().as_str() == key)
-                .then_some(value)
-        })
-        .unwrap_or_else(|| panic!("map contains {key}"))
-}
-
 #[test]
 fn supports_advertises_only_the_implemented_sm4_aead_modes() {
     let table = BifTable::new();
@@ -147,36 +133,6 @@ fn supports_advertises_only_the_implemented_sm4_aead_modes() {
 
     assert!(list_contains_atom(&ciphers, "sm4_gcm"));
     assert!(list_contains_atom(&ciphers, "sm4_ccm"));
-}
-
-#[test]
-fn cipher_info_describes_sm4_aead_modes_like_otp() {
-    let table = BifTable::new();
-
-    for (cipher, mode) in [("sm4_gcm", "gcm_mode"), ("sm4_ccm", "ccm_mode")] {
-        let info = dispatch(&table, "cipher_info", &[atom(cipher)]).unwrap();
-        assert!(
-            matches!(map_value(&info, "type").view(), ReprView::Atom(value) if value.atom().as_str() == "undefined")
-        );
-        assert!(
-            matches!(map_value(&info, "mode").view(), ReprView::Atom(value) if value.atom().as_str() == mode)
-        );
-        assert!(
-            matches!(map_value(&info, "prop_aead").view(), ReprView::Atom(value) if value.atom().as_str() == "true")
-        );
-        assert!(matches!(
-            map_value(&info, "key_length").view(),
-            ReprView::Int(16)
-        ));
-        assert!(matches!(
-            map_value(&info, "iv_length").view(),
-            ReprView::Int(12)
-        ));
-        assert!(matches!(
-            map_value(&info, "block_size").view(),
-            ReprView::Int(1)
-        ));
-    }
 }
 
 #[test]

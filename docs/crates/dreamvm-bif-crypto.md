@@ -48,6 +48,14 @@ invalid bounds or provider failure. OTP's `rand_uniform/2` wrapper owns signed
 integer normalization and binary sign extension. The retired raw public random
 callbacks no longer bypass those wrappers.
 
+The selected `hash_info/1` and `cipher_info_nif/1` leaves publish the pinned
+algorithm metadata maps. OTP registers `hash_info/1` as a NIF, replacing its
+BEAM body even though that body calls an unregistered `hash_info_nif/1` stub.
+The public `cipher_info/1` remains a BEAM wrapper and owns alias fallback after
+its private leaf raises `badarg`. The old raw public metadata callbacks are
+removed. The real BEAM metadata differential compares every advertised hash
+and cipher against the pinned OTP runtime.
+
 OTP also implements `crypto:bytes_to_integer/1` entirely in BEAM through
 `bin_to_int/1`. No native callback is registered for it; this preserves OTP's
 binary conversion, `undefined` clause, and `function_clause` frame directly.

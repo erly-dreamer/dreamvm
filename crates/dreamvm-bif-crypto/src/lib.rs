@@ -104,6 +104,7 @@ mod generate_key;
 mod hash;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod hash_equals;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod info;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod info_fips;
@@ -141,6 +142,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         hash_equals::bif_hash_equals_nif_2_selected_shim as *const (),
         exor::bif_do_exor_2_selected_shim as *const (),
         info_fips::bif_info_fips_0_selected_shim as *const (),
+        info::bif_cipher_info_nif_1_selected_shim as *const (),
+        info::bif_hash_info_1_selected_shim as *const (),
         rand_selected::bif_strong_rand_bytes_nif_1_selected_shim as *const (),
         rand_selected::bif_strong_rand_range_nif_1_selected_shim as *const (),
         rand_selected::bif_rand_uniform_nif_2_selected_shim as *const (),
