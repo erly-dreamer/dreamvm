@@ -640,6 +640,14 @@ numeric request, flag, protocol, message-flag, and option values under the
 calling process's destination owner. `prim_socket.erl` folds those lists into
 its `persistent_term` tables; the selected host does not store a second copy.
 
+The selected private `prim_socket:nif_open/4` prepares a host descriptor and
+canonical local reference, then publishes the descriptor only after its
+return terminal installs. The selected `nif_close/1` likewise installs its
+terminal before retiring the registry slot, descriptor, and pending selects.
+`nif_finalize_close/1` completes the synchronous close path. These private
+entries follow the ordinary OTP wrappers; the inverse public callbacks remain
+until the rest of the modern socket provider is selected.
+
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection
 copies only the name, and the immediate or resumed result is built under the

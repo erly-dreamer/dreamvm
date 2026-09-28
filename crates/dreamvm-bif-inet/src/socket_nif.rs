@@ -6662,12 +6662,9 @@ pub fn bif_ps_recvmmsg_6(
 /// (no `socket_stop` callback wait).
 ///
 /// OTP: `prim_socket.erl` `close/1` -> `nif_close/1`.
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
-pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
-    let registry =
-        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
+fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefKey>) -> bool {
     let mut notified = false;
-    if let Some(key) = ref_key_in(&registry, &sref)
+    if let Some(key) = key
         && let Some(slot) = registry.remove(&key)
     {
         stop_all_select(&slot.pending_accept, &slot.registry.socket_ref, true);
@@ -6687,9 +6684,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
         // map instead of `badarg`, until the owner exits (`close_owned_by`
         // reclaims it). Only retained when an owner exists, so every snapshot has
         // a reclaim path and cannot orphan-leak past its owner's death.
-        if let Some(key) = ref_key_in(&registry, &sref)
-            && let Some(owner) = slot.owner()
-        {
+        if let Some(owner) = slot.owner() {
             let bound = slot.bound.load(Ordering::Acquire);
             let counters = slot
                 .counters
@@ -6720,6 +6715,14 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
             notified = true;
         }
     }
+    notified
+}
+
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
+pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
+    let registry =
+        current_prim_socket_registry().ok_or_else(Exception::system_limit_no_interner)?;
+    let notified = retire_socket_slot(&registry, ref_key_in(&registry, &sref));
     if notified && async_bif::owning_pid_attribution().is_some() {
         // A following cancel-monitor or enumeration request must enter the
         // registry mailbox after the delete, just as it does after OTP's NIF
@@ -7169,6 +7172,269 @@ fn selected_socket_raise<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise(exception)
         .expect("one selected prim_socket capability BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_open_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    kind: &'static str,
+    reason: &'static str,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let kind = builder.atom(Atom::known(kind))?;
+        let reason = builder.atom(Atom::known(reason))?;
+        let result = builder.tuple(&[kind, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_open_integer_range<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[2], |builder| {
+        let invalid = builder.atom(Atom::known("invalid"))?;
+        let range = builder.atom(Atom::known("integer_range"))?;
+        let value = builder.argument(0)?;
+        let reason = builder.tuple(&[range, value])?;
+        let result = builder.tuple(&[invalid, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_open_use_registry(args: BifArgs<'_>, default: bool) -> Result<bool, ExceptionSpec> {
+    let option = args.with_term_ref(3, |value| {
+        if !matches!(value.class()?, dreamvm_term::LexicalTermClass::Map { .. }) {
+            return Ok(None);
+        }
+        value
+            .atom_map_scalar(&Atom::known("use_registry"), usize::MAX)
+            .map(Some)
+    });
+    match option {
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Ok(Some(Some((Some(atom), _))))) => match atom.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Ok(default),
+        },
+        Ok(Ok(Some(_))) => Ok(default),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// OTP's private open leaf prepares a descriptor, then publishes its ref
+/// registry entry only after the destination result has installed. A rejected
+/// build drops the unregistered descriptor and cannot leak a live socket.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_open",
+    arity = 4,
+    cost = 30,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_open_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let protocol = match args.with_term_ref(2, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+            i32::try_from(value).map_err(|_| ())
+        }
+        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+            .ok()
+            .and_then(|value| i32::try_from(-value).ok())
+            .ok_or(()),
+        Ok(Ok(
+            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+        )) => {
+            return selected_open_integer_range(call, args);
+        }
+        Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let protocol = match protocol {
+        Ok(value) => value,
+        Err(_) => return selected_open_integer_range(call, args),
+    };
+    let use_registry = match selected_open_use_registry(
+        args,
+        registry.default_use_registry.load(Ordering::Acquire),
+    ) {
+        Ok(value) => value,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let domain = match selected_socket_atom_arg(args, 0) {
+        Ok(Some(value)) => match value.as_str() {
+            "inet" => SockDomain::Inet,
+            "inet6" => SockDomain::Inet6,
+            "local" => SockDomain::Local,
+            _ => return selected_open_result(call, args, "invalid", "domain"),
+        },
+        Ok(None) => return selected_open_result(call, args, "invalid", "domain"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let typ = match selected_socket_atom_arg(args, 1) {
+        Ok(Some(value)) => match value.as_str() {
+            "stream" => SockType::Stream,
+            "dgram" => SockType::Dgram,
+            "seqpacket" => SockType::SeqPacket,
+            "raw" => SockType::Raw,
+            _ => return selected_open_result(call, args, "invalid", "type"),
+        },
+        Ok(None) => return selected_open_result(call, args, "invalid", "type"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let s2_type = match typ {
+        SockType::Stream => socket2::Type::STREAM,
+        SockType::Dgram => socket2::Type::DGRAM,
+        SockType::SeqPacket => socket2::Type::SEQPACKET,
+        SockType::Raw => socket2::Type::RAW,
+    };
+    let s2_protocol = (protocol != 0).then(|| socket2::Protocol::from(protocol));
+    #[cfg(test)]
+    HOST_SOCKET_OPEN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+    let socket = match socket2::Socket::new(s2_domain(domain), s2_type, s2_protocol) {
+        Ok(socket) => socket,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+    let reference = registry
+        .identity_domain
+        .mint_ref(words)
+        .expect("socket reference words satisfy OTP bounds");
+    let owner = async_bif::owning_pid_attribution()
+        .filter(|pid| pid.local_parts(&registry.identity_domain).is_some());
+    let inbox = native_message_inbox::current_or_fallback();
+    let effective_protocol = if protocol == 0 {
+        match (domain, typ) {
+            (SockDomain::Local, _) | (_, SockType::Raw) => libc::IPPROTO_IP,
+            (_, SockType::Stream) => libc::IPPROTO_TCP,
+            (_, SockType::Dgram) => libc::IPPROTO_UDP,
+            (_, SockType::SeqPacket) => IPPROTO_SCTP,
+        }
+    } else {
+        protocol
+    };
+    let slot = Arc::new(Slot::new(
+        SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
+        domain,
+        typ,
+        effective_protocol,
+        owner,
+        SockState::Raw(socket),
+    ));
+    let returned = reference.clone();
+    let outcome = match call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let reference = builder.reference(returned)?;
+        let result = builder.tuple(&[ok, reference])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_socket_raise(call, selected_socket_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        registry.insert(words, slot);
+        if use_registry {
+            notify_socket_registry(&inbox, "add", &reference);
+        }
+    }
+    outcome
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_key(
+    args: BifArgs<'_>,
+    registry: &PrimSocketRegistry,
+) -> Result<RefKey, ExceptionSpec> {
+    let key = args.with_term_ref(0, |value| {
+        value.with_ordinary_ref(|reference| {
+            reference.local_parts(&registry.identity_domain)?;
+            let ids = reference.ids();
+            (ids.len() >= 3).then(|| [ids[0], ids[1], ids[2]])
+        })
+    });
+    match key {
+        Ok(Ok(Some(Some(key)))) => Ok(key),
+        Ok(Ok(Some(None) | None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// Close the selected descriptor only after installing its return terminal.
+/// Cancellation before that point leaves the live registry and fd intact.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_close",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_socket_raise(call, selected_socket_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        retire_socket_slot(&registry, Some(key));
+    }
+    outcome
+}
+
+/// The synchronous selected close path has already retired the descriptor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_finalize_close",
+    arity = 1,
+    cost = 2,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_finalize_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
