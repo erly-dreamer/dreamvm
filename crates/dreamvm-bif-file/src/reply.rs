@@ -309,7 +309,7 @@ pub(crate) fn selected_list_dir_reply_in_encoding(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_decode_native_name(
+pub(crate) fn selected_decode_native_name(
     bytes: &[u8],
     encoding: crate::encoding::NativeNameEncoding,
 ) -> Option<FileReply> {
@@ -819,6 +819,31 @@ mod tests {
                 && matches!(chars.as_slice(), [FileReply::Integer(value)]
                     if value == &num_bigint::BigInt::from(255)))
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_loader_full_name_uses_active_filename_encoding() {
+        use crate::encoding::NativeNameEncoding;
+
+        let bytes = [0xc3, 0xa9];
+        let FileReply::List(latin1) =
+            selected_decode_native_name(&bytes, NativeNameEncoding::Latin1).unwrap()
+        else {
+            panic!("Latin-1 filename must decode to a charlist");
+        };
+        assert!(matches!(latin1.as_slice(),
+            [FileReply::Integer(first), FileReply::Integer(second)]
+                if first == &num_bigint::BigInt::from(0xc3)
+                    && second == &num_bigint::BigInt::from(0xa9)));
+
+        let FileReply::List(utf8) =
+            selected_decode_native_name(&bytes, NativeNameEncoding::Utf8).unwrap()
+        else {
+            panic!("UTF-8 filename must decode to a charlist");
+        };
+        assert!(matches!(utf8.as_slice(), [FileReply::Integer(value)]
+            if value == &num_bigint::BigInt::from(0xe9)));
     }
 
     fn all_undefined_file_info() -> FileInfo {

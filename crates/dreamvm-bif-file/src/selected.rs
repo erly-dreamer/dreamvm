@@ -76,6 +76,7 @@ enum PathPolicy {
     Existing,
     SetCwd(crate::NativeNameEncoding),
     Mutation(crate::NativeNameEncoding),
+    LoaderGetFile(crate::NativeNameEncoding),
 }
 
 enum PathPhase {
@@ -120,6 +121,16 @@ impl PathCollector {
             bytes: Vec::new(),
             phase: PathPhase::Classify,
             policy: PathPolicy::Mutation(encoding),
+            binary: false,
+        }
+    }
+
+    fn for_loader_get_file(root: YieldingRootId, encoding: crate::NativeNameEncoding) -> Self {
+        Self {
+            root,
+            bytes: Vec::new(),
+            phase: PathPhase::Classify,
+            policy: PathPolicy::LoaderGetFile(encoding),
             binary: false,
         }
     }
@@ -177,11 +188,28 @@ impl PathCollector {
                             self.phase = PathPhase::Done;
                             return Ok(PathCollection::Invalid);
                         }
-                        let name = atom.as_str().as_bytes();
-                        self.bytes
-                            .try_reserve_exact(name.len())
-                            .map_err(|_| YieldingResumeFailure::Allocation)?;
-                        self.bytes.extend_from_slice(name);
+                        let name = atom.as_str();
+                        if matches!(
+                            self.policy,
+                            PathPolicy::LoaderGetFile(crate::NativeNameEncoding::Latin1)
+                        ) {
+                            self.bytes
+                                .try_reserve_exact(name.chars().count())
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            for character in name.chars() {
+                                let Ok(byte) = u8::try_from(character as u32) else {
+                                    context.release_root(self.root)?;
+                                    self.phase = PathPhase::Done;
+                                    return Ok(PathCollection::Invalid);
+                                };
+                                self.bytes.push(byte);
+                            }
+                        } else {
+                            self.bytes
+                                .try_reserve_exact(name.len())
+                                .map_err(|_| YieldingResumeFailure::Allocation)?;
+                            self.bytes.extend_from_slice(name.as_bytes());
+                        }
                         context.release_root(self.root)?;
                         return Ok(self.finish());
                     }
@@ -237,6 +265,9 @@ impl PathCollector {
                                     self.policy,
                                     PathPolicy::SetCwd(crate::NativeNameEncoding::Latin1)
                                         | PathPolicy::Mutation(crate::NativeNameEncoding::Latin1)
+                                        | PathPolicy::LoaderGetFile(
+                                            crate::NativeNameEncoding::Latin1
+                                        )
                                 ) {
                                     let Ok(byte) = u8::try_from(character as u32) else {
                                         context.release_root(self.root)?;
@@ -389,6 +420,7 @@ enum OnePathKind {
     ReadLink { accept_raw_names: bool },
     ReadFile,
     LoaderReadFile,
+    LoaderGetFile,
     ReadFileInfo,
     ReadLinkInfo,
 }
@@ -418,7 +450,13 @@ impl YieldingBifSeed for OnePathSeed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let path = PathCollector::for_mutation(*path, self.encoding);
+        let path = if matches!(self.kind, OnePathKind::LoaderGetFile) {
+            // erl_prim_loader:get_file/1 converts an atom filename with
+            // atom_to_list/1 before it requests the loader.
+            PathCollector::for_loader_get_file(*path, self.encoding)
+        } else {
+            PathCollector::for_mutation(*path, self.encoding)
+        };
         Ok(Box::new(OnePathContinuation {
             kind: self.kind,
             encoding: self.encoding,
@@ -441,7 +479,10 @@ impl YieldingBifContinuation for OnePathContinuation {
         let path = match self.path.resume(context)? {
             PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             PathCollection::Invalid => {
-                let reply = if matches!(self.kind, OnePathKind::LoaderReadFile) {
+                let reply = if matches!(
+                    self.kind,
+                    OnePathKind::LoaderReadFile | OnePathKind::LoaderGetFile
+                ) {
                     crate::reply::selected_error_atom()
                 } else {
                     FileReply::error_named("badarg")
@@ -499,6 +540,25 @@ impl YieldingBifContinuation for OnePathContinuation {
                             }
                         }
                     }
+                    OnePathKind::LoaderGetFile => {
+                        let full_name = path.as_os_str().as_encoded_bytes();
+                        match crate::ops::blocking_read_file(&path, &token) {
+                            crate::ops::BlockingIo::Ok(bytes) => {
+                                match crate::reply::selected_decode_native_name(full_name, encoding)
+                                {
+                                    Some(name) => FileReply::tuple([
+                                        FileReply::ok(),
+                                        FileReply::binary(bytes),
+                                        name,
+                                    ]),
+                                    None => crate::reply::selected_error_atom(),
+                                }
+                            }
+                            crate::ops::BlockingIo::Posix(_) | crate::ops::BlockingIo::Closed => {
+                                crate::reply::selected_error_atom()
+                            }
+                        }
+                    }
                     OnePathKind::ReadFileInfo => {
                         match erly_file_host_core::fs_ops::read_file_info(
                             &path,
@@ -522,7 +582,10 @@ impl YieldingBifContinuation for OnePathContinuation {
             },
             file_resume_recipe,
             move || {
-                let reply = if matches!(kind, OnePathKind::LoaderReadFile) {
+                let reply = if matches!(
+                    kind,
+                    OnePathKind::LoaderReadFile | OnePathKind::LoaderGetFile
+                ) {
                     crate::reply::selected_error_atom()
                 } else {
                     FileReply::error_named("closed")
@@ -1729,6 +1792,21 @@ pub fn erl_prim_loader_read_file_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::LoaderReadFile)
+}
+
+/// Read one host file and return the loader's full-name tuple.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "get_file",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn erl_prim_loader_get_file_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::LoaderGetFile)
 }
 
 /// Stat one path using OTP's default local-time metadata format.

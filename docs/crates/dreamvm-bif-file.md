@@ -115,6 +115,21 @@ or cancellation, as OTP's `check_file_result/3` specifies. The old owning-term
 callback and static row are gone. The interpreter still serves paths owned by
 the primary or embedded archive before this host BIF is selected.
 
+The host-file branch of `erl_prim_loader:get_file/1` uses the same retained
+filename and worker. Its destination reply is `{ok, Binary, FullName}`, with
+`FullName` built from the host path, or the bare atom `error` on failure. Atom
+filenames are accepted as OTP's `get_file/1` first converts them with
+`atom_to_list/1`. The filename collector and `FullName` reply use the same
+boot-resolved native encoding, including Latin-1. The owning-term callback
+and static row are gone. The interpreter still supplies the primary and
+embedded archive results.
+
+The interpreter's direct host fallback still needs the loader's code-path
+search for a basename and `check_file_result/3` logger event for uncommon
+filesystem errors. Pinned OTP `erl_prim_loader.erl` implements those in
+`efile_get_file_from_port3/3` and `check_file_result/3`; the old callback also
+bypassed them. This file producer does not own the loader path table or logger.
+
 Selected `prim_file:read_file_info/{1,2}` and `read_link_info/{1,2}` retain
 the path as a process root and build `{ok, #file_info{}}` or `{error, Posix}`
 from the dirty-I/O terminal. The `/1` forms use local-time `stat` or `lstat`.
