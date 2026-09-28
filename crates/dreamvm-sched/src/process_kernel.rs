@@ -9876,7 +9876,7 @@ fn due_pending_owner_exit_pid(residents: &mut ResidentStore, now_ms: u64) -> Opt
     None
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum ClaimedSelectedOwnerExitAdvance {
     Prepared,
     Deferred,
@@ -9890,7 +9890,7 @@ enum ClaimedSelectedOwnerExitAdvance {
 /// purpose to prepared containment before invoking startup or host selection,
 /// so unwind on either side of the directory close claim leaves one restorable
 /// persistent state rather than an empty retry index.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn advance_claimed_selected_owner_exit(
     state: &mut ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -10222,7 +10222,7 @@ fn advance_claimed_selected_owner_exit(
 /// The payload moves through rootless, resident-rooted, and immutable-owned
 /// stages. Every fallible boundary precedes the next ownership transition, so
 /// dropping `claim` always restores one complete retry state.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn advance_deferred_owner_exit_override(
     state: &ProcessState,
     host_attachments: &mut HostAttachmentStore,
@@ -39711,7 +39711,7 @@ impl ProcessKernel {
             reason,
             ResidentExitMode::Ordinary,
             None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             None,
         )
     }
@@ -39761,7 +39761,7 @@ impl ProcessKernel {
                 ticket,
             },
             None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             None,
         )?;
         match selected {
@@ -41035,13 +41035,11 @@ impl ProcessKernel {
         }
         #[cfg(not(feature = "beam"))]
         {
-            let _ = pid;
-            return Err(SelectedResidentTerminalPrepareFailure {
-                terminal: selected,
-                lower: None,
-                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Invariant),
+            return self.prepare_native_selected_resident_terminal(
+                selected,
                 preselection_replacement,
-            });
+                containment,
+            );
         }
 
         let now_ms = dreamvm_timer::now_ms();
@@ -41064,6 +41062,148 @@ impl ProcessKernel {
             )
         };
         Ok(None)
+    }
+
+    /// Prepare a native-only owner exit through the same process and heap
+    /// transaction used by the BEAM scheduler. An admitted arrival prefix
+    /// still needs its native drain before this transaction can claim close.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn prepare_native_selected_resident_terminal(
+        &mut self,
+        mut selected: SelectedResidentTerminal,
+        mut preselection_replacement: Option<OwnedTerm>,
+        containment: bool,
+    ) -> Result<Option<PreparedSelectedResidentTerminal>, SelectedResidentTerminalPrepareFailure>
+    {
+        let pid = selected.pid().clone();
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("native owner exit remains on its Store home");
+        let mut lease = residents
+            .lease_pid(&pid)
+            .expect("selected native owner exit retains its resident")
+            .expect("selected native owner exit retains its exact pid");
+        lease.process_mut().seal_running_resident_inbox_admission();
+        if lease.process().has_staged_arrival() {
+            lease.finish_parked();
+            return Err(SelectedResidentTerminalPrepareFailure {
+                terminal: selected,
+                lower: None,
+                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Retry),
+                preselection_replacement,
+            });
+        }
+        if matches!(
+            lease.execution_kind(),
+            ResidentExecutionKind::Fiber | ResidentExecutionKind::PendingSpawn
+        ) && selected
+            .prepared
+            .reproject_selected_holder(&mut lease, host_attachments, fibers)
+            .is_err()
+        {
+            lease.finish_parked();
+            return Err(SelectedResidentTerminalPrepareFailure {
+                terminal: selected,
+                lower: None,
+                forced_disposition: Some(SelectedOwnerExitPrepareDisposition::Invariant),
+                preselection_replacement,
+            });
+        }
+
+        let callback_owned = matches!(
+            &selected.prepared.attachment,
+            PreparedTerminalAttachment::RustHost(host)
+                if host_attachments.callback_exit_waiting(host)
+        );
+        let supplemental = dreamvm_process::SelectedOwnerExitSupplementalRoles::new(
+            lease.body().startup_cleanup.is_some() && !selected.prepared.startup_selected,
+            matches!(
+                &selected.prepared.attachment,
+                PreparedTerminalAttachment::RustHost(host) if host.is_live()
+            ) && !callback_owned,
+            matches!(
+                &selected.prepared.attachment,
+                PreparedTerminalAttachment::RustHost(host) if host.is_live()
+            ),
+        );
+        let mut exit_trace = None;
+        let mut post_close = None;
+        let prepared = prepare_selected_owner_exit_close_on_lease(
+            state,
+            &mut lease,
+            &pid,
+            selected.prepared.directory,
+            selected.halted,
+            &selected.reason,
+            supplemental,
+            &mut exit_trace,
+            &mut preselection_replacement,
+            None,
+            &mut post_close,
+        );
+        if let Err(failure) = prepared {
+            lease.finish_parked();
+            return Err(failure.attach(selected, preselection_replacement));
+        }
+        debug_assert!(exit_trace.is_none(), "native-only has no exit tracer");
+        debug_assert!(preselection_replacement.is_none());
+        let SelectedOwnerExitPostClose {
+            mut owner_exit,
+            closing,
+            was_application_controller,
+        } = post_close.expect("selected owner exit hands off one exact close");
+        let closing_disposition = lease.prepare_closing_disposition(&closing, &owner_exit);
+        let source_retirement =
+            lease.with_prepared_closing_resident(&closing_disposition, |resident, _| {
+                let mut context = ResidentCallbackContext {
+                    state,
+                    residents: ResidentAccess::Current(resident),
+                    current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+                };
+                dreamvm_process::commit_prepared_selected_owner_exit_lifecycle(
+                    &mut context,
+                    &mut owner_exit,
+                )
+            });
+        let mut terminal = PreparedSelectedResidentTerminal {
+            prepared: selected.prepared,
+            owner_exit,
+            closing,
+            was_application_controller,
+            containment,
+            retry: selected.retry.take(),
+            retry_attempt: 0,
+        };
+        terminal.retain_preclose_panic(source_retirement);
+        let selection = terminal.select_supplemental_roles(&mut lease, host_attachments);
+        let selection = match selection {
+            Ok(selection) => selection,
+            Err(_) => {
+                terminal.mark_contained_after_claim();
+                ResidentTerminalSelection::Continue
+            }
+        };
+        if selection == ResidentTerminalSelection::Deferred {
+            park_deferred_selected_owner_exit_on_lease(lease, terminal);
+            return Ok(None);
+        }
+        if terminal
+            .prepared
+            .reproject_selected_holder(&mut lease, host_attachments, fibers)
+            .is_err()
+        {
+            terminal.mark_contained_after_claim();
+        }
+        let closing = lease.prepare_closing_disposition(&terminal.closing, &terminal.owner_exit);
+        lease.finish_parked_closing(closing);
+        Ok(Some(terminal))
     }
 
     /// Park one recoverable selected owner-exit without losing either terminal
@@ -41902,6 +42042,234 @@ impl ProcessKernel {
             Err(DeferredOwnerExitOverrideFailure::Invariant) => Some(
                 PendingSelectedOwnerExitDrive::Contained(claim.commit_override_containment()),
             ),
+        }
+    }
+
+    /// Advance one native-only owner-exit retry under its exact Store claim.
+    /// A claimed arrival prefix stays parked until its native heap-rooted
+    /// drain can publish every admitted message before closing the owner.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn drive_due_native_owner_exit(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<PendingSelectedOwnerExitDrive> {
+        let pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
+        let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+        if claim
+            .lease
+            .as_ref()
+            .expect("a native exit retry retains its resident")
+            .process()
+            .has_staged_arrival()
+        {
+            let attempt = match claim.work.as_ref()? {
+                ClaimedSelectedOwnerExitWork::Prepare { attempt, .. }
+                | ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. } => *attempt,
+                ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
+                | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
+                    unreachable!("a prepared close has no arrival prefix")
+                }
+            };
+            let retry_not_before_ms = now_ms.saturating_add(selected_owner_exit_retry_delay_ms(
+                attempt.saturating_add(1),
+            ));
+            claim.repark_selected(attempt.saturating_add(1), retry_not_before_ms);
+            return Some(PendingSelectedOwnerExitDrive::Reparked {
+                retry_not_before_ms,
+            });
+        }
+        if let Some(
+            ClaimedSelectedOwnerExitWork::Prepare {
+                selected: Some(selected),
+                pending_work_overflow: None,
+                ..
+            }
+            | ClaimedSelectedOwnerExitWork::LivePanic {
+                selected: Some(selected),
+                ..
+            },
+        ) = claim.work.as_mut()
+        {
+            selected.prepared.selected_prefix_drained = true;
+        }
+        if matches!(
+            claim.work.as_ref(),
+            Some(ClaimedSelectedOwnerExitWork::PreparedContainment { .. })
+        ) {
+            let prepared = claim.commit_prepared();
+            return Some(if prepared.requires_containment() {
+                PendingSelectedOwnerExitDrive::Contained(prepared)
+            } else {
+                PendingSelectedOwnerExitDrive::Prepared(prepared)
+            });
+        }
+        if let Some(ClaimedSelectedOwnerExitWork::Prepare {
+            pending_work_overflow: Some(_),
+            attempt,
+            ..
+        }) = claim.work.as_ref()
+        {
+            let next_attempt = attempt.saturating_add(1);
+            let retry_not_before_ms =
+                now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+            claim.repark_selected(next_attempt, retry_not_before_ms);
+            return Some(PendingSelectedOwnerExitDrive::Reparked {
+                retry_not_before_ms,
+            });
+        }
+        if let Some(ClaimedSelectedOwnerExitWork::LivePanic {
+            payload: LivePanicOwnerExitPayload::Rootless(message),
+            ..
+        }) = claim.work.as_ref()
+        {
+            let message = message.clone();
+            match build_live_panic_reason(self.state.term_domain_lease(), message) {
+                Ok(reason) => {
+                    let Some(ClaimedSelectedOwnerExitWork::LivePanic { payload, .. }) =
+                        claim.work.as_mut()
+                    else {
+                        unreachable!("the live panic retains its retry purpose")
+                    };
+                    *payload = LivePanicOwnerExitPayload::Owned {
+                        reason: Some(reason),
+                    };
+                }
+                Err((_, disposition)) => {
+                    if disposition != SelectedOwnerExitPrepareDisposition::Retry {
+                        let Some(ClaimedSelectedOwnerExitWork::LivePanic {
+                            selected: Some(selected),
+                            ..
+                        }) = claim.work.as_mut()
+                        else {
+                            unreachable!("the live panic retains its selected terminal")
+                        };
+                        selected.replace_reason(ExitReason::SystemLimit);
+                    }
+                    let Some(ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. }) =
+                        claim.work.as_ref()
+                    else {
+                        unreachable!("the live panic retains its retry purpose")
+                    };
+                    let next_attempt = attempt.saturating_add(1);
+                    let retry_not_before_ms =
+                        now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                    claim.repark_selected(next_attempt, retry_not_before_ms);
+                    return Some(PendingSelectedOwnerExitDrive::Reparked {
+                        retry_not_before_ms,
+                    });
+                }
+            }
+        }
+        if matches!(
+            claim.work.as_ref(),
+            Some(
+                ClaimedSelectedOwnerExitWork::Prepare { .. }
+                    | ClaimedSelectedOwnerExitWork::LivePanic { .. }
+            )
+        ) {
+            let containment = matches!(
+                claim.work.as_ref(),
+                Some(ClaimedSelectedOwnerExitWork::Prepare {
+                    containment: true,
+                    ..
+                })
+            );
+            let advance = advance_claimed_selected_owner_exit(
+                &mut self.state,
+                &mut self.host_attachments,
+                &mut self.fibers,
+                &mut claim,
+                containment,
+            );
+            return match advance {
+                ClaimedSelectedOwnerExitAdvance::Prepared => Some(
+                    PendingSelectedOwnerExitDrive::Prepared(claim.commit_prepared()),
+                ),
+                ClaimedSelectedOwnerExitAdvance::Contained => Some(
+                    PendingSelectedOwnerExitDrive::Contained(claim.commit_prepared()),
+                ),
+                ClaimedSelectedOwnerExitAdvance::Deferred => {
+                    claim.commit_deferred();
+                    self.host_attachments
+                        .complete_selected_hosted_exit_preparation(&pid);
+                    Some(PendingSelectedOwnerExitDrive::Deferred)
+                }
+                ClaimedSelectedOwnerExitAdvance::Rejected(disposition) => {
+                    let attempt = match claim.work.as_ref() {
+                        Some(ClaimedSelectedOwnerExitWork::Prepare { attempt, .. })
+                        | Some(ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. }) => *attempt,
+                        _ => unreachable!("rejected native fanout retains selected work"),
+                    };
+                    if disposition != SelectedOwnerExitPrepareDisposition::Retry {
+                        let Some(
+                            ClaimedSelectedOwnerExitWork::Prepare {
+                                selected: Some(selected),
+                                ..
+                            }
+                            | ClaimedSelectedOwnerExitWork::LivePanic {
+                                selected: Some(selected),
+                                ..
+                            },
+                        ) = claim.work.as_mut()
+                        else {
+                            unreachable!("native containment retains its selected terminal")
+                        };
+                        selected.replace_reason(ExitReason::SystemLimit);
+                        match advance_claimed_selected_owner_exit(
+                            &mut self.state,
+                            &mut self.host_attachments,
+                            &mut self.fibers,
+                            &mut claim,
+                            true,
+                        ) {
+                            ClaimedSelectedOwnerExitAdvance::Prepared
+                            | ClaimedSelectedOwnerExitAdvance::Contained => {
+                                return Some(PendingSelectedOwnerExitDrive::Contained(
+                                    claim.commit_prepared(),
+                                ));
+                            }
+                            ClaimedSelectedOwnerExitAdvance::Deferred => {
+                                unreachable!("native containment cannot defer")
+                            }
+                            ClaimedSelectedOwnerExitAdvance::Rejected(_) => {}
+                        }
+                    }
+                    let next_attempt = attempt.saturating_add(1);
+                    let retry_not_before_ms =
+                        now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                    claim.repark_selected(next_attempt, retry_not_before_ms);
+                    Some(PendingSelectedOwnerExitDrive::Reparked {
+                        retry_not_before_ms,
+                    })
+                }
+            };
+        }
+        match advance_deferred_owner_exit_override(
+            &self.state,
+            &mut self.host_attachments,
+            &mut self.fibers,
+            &mut claim,
+        ) {
+            Ok(()) => Some(PendingSelectedOwnerExitDrive::Prepared(
+                claim.commit_override().0,
+            )),
+            Err(DeferredOwnerExitOverrideFailure::Invariant) => Some(
+                PendingSelectedOwnerExitDrive::Contained(claim.commit_override_containment()),
+            ),
+            Err(DeferredOwnerExitOverrideFailure::Retry) => {
+                let Some(ClaimedSelectedOwnerExitWork::DeferredOverride { attempt, .. }) =
+                    claim.work.as_ref()
+                else {
+                    unreachable!("the override retains its retry purpose")
+                };
+                let next_attempt = attempt.saturating_add(1);
+                let retry_not_before_ms =
+                    now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                claim.repark_override(next_attempt, retry_not_before_ms);
+                Some(PendingSelectedOwnerExitDrive::Reparked {
+                    retry_not_before_ms,
+                })
+            }
         }
     }
 
@@ -44883,6 +45251,20 @@ impl ProcessKernel {
         progressed |= self.enforce_pending_limits();
         progressed |= self.drain_native_signals();
         progressed |= self.drive_hosts();
+        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        if let Some(work) = self.drive_due_native_owner_exit(dreamvm_timer::now_ms()) {
+            match work {
+                PendingSelectedOwnerExitDrive::Prepared(prepared) => {
+                    self.finish_prepared_selected_resident_terminal(prepared);
+                }
+                PendingSelectedOwnerExitDrive::Contained(prepared) => {
+                    self.finish_contained_prepared_selected_resident_terminal(prepared);
+                }
+                PendingSelectedOwnerExitDrive::Deferred
+                | PendingSelectedOwnerExitDrive::Reparked { .. } => {}
+            }
+            progressed = true;
+        }
         #[cfg(not(feature = "beam"))]
         {
             progressed |= self.drive_fibers();
