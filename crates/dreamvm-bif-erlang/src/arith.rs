@@ -325,7 +325,9 @@ fn apply_selected_binary_arithmetic(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_projection_exception(rejection: RegionSetTermProjectionRejection) -> ExceptionSpec {
+pub(crate) fn selected_projection_exception(
+    rejection: RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
     match rejection {
         RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
         RegionSetTermProjectionRejection::OwnerStorageMalformed
@@ -335,7 +337,7 @@ fn selected_projection_exception(rejection: RegionSetTermProjectionRejection) ->
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
+pub(crate) fn selected_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
     match rejection {
         BifArgAccessRejection::Projection(rejection) => selected_projection_exception(rejection),
         BifArgAccessRejection::OutOfRange { .. }
@@ -345,7 +347,7 @@ fn selected_access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec 
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+pub(crate) fn selected_install_exception(rejection: NativeCallInstallRejection) -> ExceptionSpec {
     match rejection {
         NativeCallInstallRejection::Allocation
         | NativeCallInstallRejection::Build(

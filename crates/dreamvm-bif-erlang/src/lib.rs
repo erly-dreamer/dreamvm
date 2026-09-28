@@ -171,7 +171,10 @@ pub mod lifecycle;
 mod magic_ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod math_constants_selected;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod math_mod;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod math_selected;
 pub mod msacc;
 mod native_errors;
 mod numeric;
@@ -251,6 +254,30 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         time_units_selected::bif_erts_internal_time_unit_selected_shim as *const (),
         math_constants_selected::bif_math_pi_selected_shim as *const (),
         math_constants_selected::bif_math_tau_selected_shim as *const (),
+        math_selected::bif_math_sin_selected_shim as *const (),
+        math_selected::bif_math_cos_selected_shim as *const (),
+        math_selected::bif_math_tan_selected_shim as *const (),
+        math_selected::bif_math_asin_selected_shim as *const (),
+        math_selected::bif_math_acos_selected_shim as *const (),
+        math_selected::bif_math_atan_selected_shim as *const (),
+        math_selected::bif_math_atan2_selected_shim as *const (),
+        math_selected::bif_math_sinh_selected_shim as *const (),
+        math_selected::bif_math_cosh_selected_shim as *const (),
+        math_selected::bif_math_tanh_selected_shim as *const (),
+        math_selected::bif_math_asinh_selected_shim as *const (),
+        math_selected::bif_math_acosh_selected_shim as *const (),
+        math_selected::bif_math_atanh_selected_shim as *const (),
+        math_selected::bif_math_exp_selected_shim as *const (),
+        math_selected::bif_math_log_selected_shim as *const (),
+        math_selected::bif_math_log2_selected_shim as *const (),
+        math_selected::bif_math_log10_selected_shim as *const (),
+        math_selected::bif_math_pow_selected_shim as *const (),
+        math_selected::bif_math_sqrt_selected_shim as *const (),
+        math_selected::bif_math_erf_selected_shim as *const (),
+        math_selected::bif_math_erfc_selected_shim as *const (),
+        math_selected::bif_math_ceil_selected_shim as *const (),
+        math_selected::bif_math_floor_selected_shim as *const (),
+        math_selected::bif_math_fmod_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
         dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),

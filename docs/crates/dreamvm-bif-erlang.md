@@ -105,6 +105,14 @@ provenance registry and builds its nested maps and ordered application and
 native lists directly in the destination transaction. A plain executable
 still returns `generated => false`, undefined provenance fields, and empty
 lists; an assembled executable keeps manifest order in both lists.
+
+The selected `math` NIF family projects numeric arguments from execution
+words, performs the operation on detached `f64` values, and builds the float
+result in the destination transaction. Big integers outside the finite double
+range and nonfinite results raise `badarith`; other nonnumeric arguments raise
+`badarg`, following OTP's `erl_math.c`. The existing host libm rounding gap for
+`erfc` remains a parity issue to resolve before accepting the C1 default.
+
 The selected `dreamvm:blocking_pool_info/0` process row reads the same
 VM-local blocking-pool accounting as the ordinary row and constructs its
 two-field map in the caller's destination transaction.

@@ -36,6 +36,10 @@
     fdiv_ok/0,
     math_pi/0,
     math_tau/0,
+    math_sin_zero/1,
+    math_pow_2_8/2,
+    math_sqrt_domain/1,
+    math_sin_badarg/1,
     ftrunc/0,
     ftrunc_neg/0,
     fround_half_even_2/0,
@@ -79,6 +83,10 @@ fdiv_ok() -> (7.0 / 2.0) =:= 3.5.
 %% OTP math.erl defines both constants as ordinary BEAM functions.
 math_pi() -> math:pi() =:= 3.1415926535897932.
 math_tau() -> math:tau() =:= 6.2831853071795864.
+math_sin_zero(X) -> math:sin(X) =:= 0.0.
+math_pow_2_8(X, Y) -> math:pow(X, Y) =:= 256.0.
+math_sqrt_domain(X) -> math:sqrt(X).
+math_sin_badarg(X) -> math:sin(X).
 
 %% trunc/1 on a float returns an integer.
 ftrunc() -> trunc(3.7).
