@@ -237,6 +237,16 @@ is requeued at the tail of its priority class before its following instruction
 can run. Dynamic `Apply` and `ApplyLast` targets resolve through the same typed
 ProcessBIF row.
 
+`dreamvm_native:get_state/1,2` use lexical process-BIF rows and one move-only
+mailbox resume recipe. Both arities validate a PID; `/2` also accepts a
+non-negative millisecond timeout or `infinity`, while `/1` uses five seconds.
+The scheduler owns monitor, reply alias, timer, system-message publication,
+and exact cleanup. A successful `{ok, State}` returns `State`, a target error
+remains a value, timeout returns `'$busy'`, and a dead target returns
+`undefined`. The recipe retains the matched message until destination
+settlement, so retry and moving collection preserve it without an owning
+callback or result event. Caller exit drops the recipe and late replies.
+
 Selected `erlang:process_flag/2` is also a lexical process-table row. It
 supports `async_dist`, `error_handler`, `priority`, `trap_exit`,
 `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `max_heap_size`,

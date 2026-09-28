@@ -17,7 +17,7 @@ use dreamvm_bif_traits::NativeSpawnError;
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeExitBuild, NativeOutcome};
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{MailboxAwait, NativeOutcome};
+use dreamvm_error::NativeOutcome;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
@@ -28,7 +28,7 @@ use dreamvm_process::ProcessTable;
 use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
 };
-use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
+use dreamvm_term::{OffHeapTerm, Pid, Term};
 use erly_symbols::Atom;
 
 /// An untabled, content-addressed atom term from a first-party name. No interner
@@ -187,26 +187,6 @@ impl MailboxResumeRecipe for SelectedGetStateMailboxRecipe {
 /// unrelated mailbox message.
 ///
 /// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm_native",
-    name = "get_state",
-    arity = 1,
-    cost = 3,
-    wants_process = true
-)]
-pub fn bif_dreamvm_native_get_state_1(
-    caller: &Pid,
-    target: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let original_args = vec![target.clone()];
-    get_state(caller, target, Some(5_000), original_args, table)
-}
-
-/// Selected resident implementation of `dreamvm_native:get_state/1`.
-///
-/// stability: experimental
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm_native",
@@ -244,34 +224,9 @@ pub fn bif_dreamvm_native_get_state_1_selected<'call>(
     ))
 }
 
-/// `dreamvm_native:get_state/2` -- [`bif_dreamvm_native_get_state_1`] with an
-/// explicit timeout in milliseconds or `infinity`.
-///
-/// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm_native",
-    name = "get_state",
-    arity = 2,
-    cost = 3,
-    wants_process = true
-)]
-pub fn bif_dreamvm_native_get_state_2(
-    caller: &Pid,
-    target: Term,
-    timeout: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let original_args = vec![target.clone(), timeout.clone()];
-    let timeout = match timeout.view() {
-        ReprView::Int(milliseconds) if milliseconds >= 0 => Some(milliseconds as u64),
-        ReprView::Atom(value) if value.atom().as_str() == "infinity" => None,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    get_state(caller, target, timeout, original_args, table)
-}
-
-/// Selected resident implementation of `dreamvm_native:get_state/2`.
+/// `dreamvm_native:get_state/2` uses the same process-owned mailbox recipe as
+/// `get_state/1`, with an explicit non-negative timeout in milliseconds or
+/// `infinity`.
 ///
 /// stability: experimental
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -317,57 +272,6 @@ pub fn bif_dreamvm_native_get_state_2_selected<'call>(
         timeout,
         Box::new(SelectedGetStateMailboxRecipe),
     ))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn get_state(
-    caller: &Pid,
-    target: Term,
-    timeout: Option<u64>,
-    original_args: Vec<Term>,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let target_pid = target
-        .as_pid()
-        .ok_or_else(Exception::badarg_no_interner)?
-        .clone();
-    if target_pid == *caller {
-        let mut args = Term::nil();
-        for argument in original_args.into_iter().rev() {
-            args = Term::cons(argument, args);
-        }
-        let mfa = Term::tuple(vec![atom("dreamvm_native"), atom("get_state"), args]);
-        return Err(Exception::exit(Term::tuple2(atom("calling_self"), mfa)));
-    }
-    let monitor =
-        crate::process::monitor_setup(caller, atom("process"), target.clone(), None, table)?;
-    let ReprView::Ref(monitor) = monitor.view() else {
-        unreachable!("a process monitor always returns a reference")
-    };
-    let monitor = monitor.clone();
-    let counter = dreamvm_term::next_ref_counter();
-    let words = dreamvm_term::ref_counter_words(counter);
-    let alias = table
-        .identity_domain()
-        .mint_ref(words)
-        .expect("a three-word alias ref is valid");
-    caller
-        .local_parts(table.identity_domain())
-        .ok_or_else(Exception::badarg_no_interner)?;
-    let caller_key = caller.clone();
-    assert!(
-        table.insert_alias(alias.clone(), caller.clone()),
-        "fresh local alias and caller must share the process table identity domain"
-    );
-
-    let tag = Term::cons(atom("alias"), Term::reference(alias.clone()));
-    let from = Term::tuple2(Term::pid(caller.clone()), tag);
-    let envelope = Term::tuple(vec![atom("system"), from, atom("get_state")]);
-    let _ = table.deliver_send(&caller_key, &target, &envelope, true);
-
-    Ok(NativeOutcome::AwaitMailbox(MailboxAwait::get_state(
-        alias, monitor, target_pid, timeout,
-    )))
 }
 
 /// `dreamvm:resource_info/0` -- a map `#{ResourceName => LiveCount}` over every
