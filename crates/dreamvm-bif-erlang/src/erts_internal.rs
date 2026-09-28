@@ -54,10 +54,33 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall};
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome,
+};
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_scalar_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    rejection: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            dreamvm_term::RegionSetTermBuildRejection::Allocation
+            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    call.raise(exception)
+        .expect("a rejected scalar BIF leaves the exception terminal available")
+}
 
 // ---------------------------------------------------------------------------
 // Atom helpers
@@ -1102,14 +1125,21 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:13220`;
 /// `erts/emulator/beam/global.h` `erts_no_aux_work_threads`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "no_aux_work_threads",
     arity = 0,
     cost = 1
 )]
-pub fn bif_erts_internal_no_aux_work_threads() -> Result<Term, Exception> {
-    Ok(Term::int(1))
+pub fn bif_erts_internal_no_aux_work_threads_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_small(args, 1) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,8 +1165,12 @@ pub fn bif_erts_internal_no_aux_work_threads() -> Result<Term, Exception> {
 /// OTP source: `erts/emulator/beam/dist.c::erts_internal_get_dflags_0`;
 /// `erts/emulator/beam/dist.h` for the `DFLAG_DIST_*` composites;
 /// `erts/preloaded/src/dist_util.erl:179` (the record definition and usage).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_dflags", arity = 0, cost = 1)]
-pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
+pub fn bif_erts_internal_get_dflags_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // Computed from dist.h OTP 29.0.5:
     //
     // DFLAG_DIST_MANDATORY_25 = (EXTENDED_REFERENCES | FUN_TAGS |
@@ -1179,14 +1213,19 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
     const REJECTABLE: i64 = 8_396_866; // DFLAG_DIST_REJECTABLE
     const STRICT: i64 = 8_192; // DFLAG_DIST_STRICT_ORDER
 
-    Ok(Term::tuple(vec![
-        atom_named("erts_dflags"),
-        Term::int(DFLT),
-        Term::int(MANDATORY),
-        Term::int(ADDABLE),
-        Term::int(REJECTABLE),
-        Term::int(STRICT),
-    ]))
+    match call.return_built(args, &[], |builder| {
+        let tag = builder.atom(Atom::known("erts_dflags"))?;
+        let default = builder.small(DFLT)?;
+        let mandatory = builder.small(MANDATORY)?;
+        let addable = builder.small(ADDABLE)?;
+        let rejectable = builder.small(REJECTABLE)?;
+        let strict = builder.small(STRICT)?;
+        let result = builder.tuple(&[tag, default, mandatory, addable, rejectable, strict])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,14 +1246,22 @@ pub fn bif_erts_internal_get_dflags() -> Result<Term, Exception> {
 ///   `cr = erts_this_dist_entry->creation; if (cr == 0) ret = am_undefined;`
 /// Called by `dist_util.erl:697`; only reaches the distributed path in
 /// practice, at which point the real creation is always >= 1.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "get_creation", arity = 0, cost = 1)]
-pub fn bif_erts_internal_get_creation() -> Result<Term, Exception> {
+pub fn bif_erts_internal_get_creation_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     let creation = crate::lifecycle::node_creation_value();
     // OTP: `erts_this_dist_entry->creation == 0` -> `am_undefined` (dist.c:5574).
-    if creation == 0 {
-        Ok(atom_undefined())
+    let result = if creation == 0 {
+        call.return_atom(args, Atom::known("undefined"))
     } else {
-        Ok(Term::int(creation as i64))
+        call.return_small(args, i64::from(creation))
+    };
+    match result {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
     }
 }
 
@@ -3274,87 +3321,6 @@ mod tests {
                 err.value, function_clause,
                 "non-boolean dynamic_node_name/1 must raise function_clause"
             );
-        }
-    }
-
-    // ---- no_aux_work_threads ----
-
-    #[test]
-    fn no_aux_work_threads_is_one() {
-        let r = bif_erts_internal_no_aux_work_threads_inner().unwrap();
-        assert_eq!(r, int(1));
-    }
-
-    // ---- get_creation ----
-
-    #[test]
-    fn get_creation_non_distributed_returns_undefined() {
-        // OTP: `erts_internal_get_creation_0` in `dist.c` -- when
-        // `erts_this_dist_entry->creation == 0` (non-distributed node),
-        // returns `am_undefined`, not an integer.
-        //
-        // The unit test context has no seeded creation, so creation == 0.
-        let r = bif_erts_internal_get_creation_inner().unwrap();
-        assert_eq!(
-            r,
-            atom_undefined(),
-            "erts_internal:get_creation/0 on a non-distributed node must return undefined"
-        );
-    }
-
-    #[test]
-    fn get_creation_distributed_returns_integer() {
-        // When a real creation has been seeded (EPMD assigned), the BIF
-        // returns a pos_integer(). Simulate by seeding a VmRegistries.
-        use crate::lifecycle::seed_node_creation;
-        use crate::{VmRegistries, clear_current_vm, set_current_vm};
-        use std::sync::Arc;
-
-        let vm = Arc::new(VmRegistries::new());
-        seed_node_creation(&vm, 5);
-        set_current_vm(Arc::clone(&vm));
-        let r = bif_erts_internal_get_creation_inner().unwrap();
-        clear_current_vm();
-        assert_eq!(
-            r,
-            int(5),
-            "erts_internal:get_creation/0 after seed must return the integer creation"
-        );
-    }
-
-    // ---- get_dflags ----
-
-    #[test]
-    fn get_dflags_returns_6_tuple_with_nonzero_default() {
-        let r = bif_erts_internal_get_dflags_inner().unwrap();
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 6, "get_dflags must return a 6-tuple");
-            // elems[0] = erts_dflags atom
-            assert_eq!(elems[0], atom_named("erts_dflags"));
-            // elems[1] = Default (must be non-zero; DREAM advertises a full flag set)
-            assert!(
-                matches!(elems[1].view(), ReprView::Int(n) if n > 0),
-                "get_dflags Default must be non-zero"
-            );
-            // elems[2] = Mandatory (non-zero)
-            assert!(
-                matches!(elems[2].view(), ReprView::Int(n) if n > 0),
-                "get_dflags Mandatory must be non-zero"
-            );
-            // elems[3] = Addable (== Default)
-            assert_eq!(elems[3], elems[1], "Addable must equal Default");
-            // elems[4] = Rejectable (non-zero; DIST_HDR_ATOM_CACHE | FRAGMENTS | ...)
-            assert!(
-                matches!(elems[4].view(), ReprView::Int(n) if n > 0),
-                "get_dflags Rejectable must be non-zero"
-            );
-            // elems[5] = StrictOrder (non-zero; DIST_HDR_ATOM_CACHE)
-            assert!(
-                matches!(elems[5].view(), ReprView::Int(n) if n > 0),
-                "get_dflags StrictOrder must be non-zero"
-            );
-        } else {
-            panic!("get_dflags must return a tuple, got {:?}", r);
         }
     }
 

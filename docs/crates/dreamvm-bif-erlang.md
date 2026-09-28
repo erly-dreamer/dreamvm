@@ -133,6 +133,10 @@ The selected `erts_internal:time_unit/0` and `perf_counter_unit/0`
 providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
+Selected `erts_internal:no_aux_work_threads/0`, `get_dflags/0`, and
+`get_creation/0` similarly return the runtime's fixed worker count,
+distribution flags, and current node creation through lexical terminals.
+The old owning-term callbacks for these queries are removed.
 
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame
