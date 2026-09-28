@@ -54,39 +54,11 @@ loom = { workspace = true, optional = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-criterion = { workspace = true }
 tempfile = { workspace = true }
-
-[[bench]]
-name = "arith_jit"
-harness = false
-
-# Live-path A/B (S7): the op_call SEAM end-to-end, interp vs JIT on one workload.
-[[bench]]
-name = "live_jit"
-harness = false
-
-# S3a inter-function inlining: a hot head calling K leaves, region vs interp,
-# K swept. The ADR-0009 gate for whether inlining amortises the seam re-entry.
-[[bench]]
-name = "s3a_region"
-harness = false
-
-# S3d caller-fold: a JIT'd outer native-calls the head, so the seam entry is paid
-# once, not per head call. The K=1 rescue A/B (region-vs-interp, K swept).
-[[bench]]
-name = "s3d_region"
-harness = false
-
-# S3d native-call vs the budget-bump (inline-N-copies) stopgap, swept by HEAD
-# SIZE -- the honest kill-criterion A/B (does native-call win at realistic sizes?).
-[[bench]]
-name = "s3d_budget_ab"
-harness = false
 
 [[example]]
 name = "register_storage_tournament_packet"
-required-features = ["register-storage-tournament"]
+required-features = ["register-storage-tournament", "term-heap-kernel-migration"]
 
 [[example]]
 name = "code_lifetime_tournament_packet"
@@ -97,22 +69,18 @@ name = "compact_authority_tournament_packet"
 required-features = ["code-lifetime-tournament"]
 
 [features]
-# Enable actual JIT execution (unsafe: requires transmute for function pointer
-# and raw pointer operations). Off by default for this crate on its own, per
-# ADR 0009's opt-in posture. ADR 0024 recorded that the evidence gate is met
-# and flipped it ON in `dreamvm-cli`'s default feature set, so the shipped
-# binary executes native code and the flag's remaining role there is opt-OUT.
-# The JIT *compilation* path (Cranelift IR generation) is always safe; only
-# the *execution* step (calling the generated native code) requires this gate.
-# Enables the interpreter's S7 live-wiring seam so `CraneliftLeafJit` can
-# implement `dreamvm_interp::LeafJitHook`.
+# The production C1 runtime uses the selected term and interpreter authority.
+# Native lowering and object inspection remain available without a generated
+# execution entry until their resident binding is replaced.
+default = ["term-heap-kernel-migration"]
+
+# The older owning-term generated execution entry uses raw frame pointers.
+# It requires an explicit legacy profile and cannot be combined with the
+# default selected term heap. Safe lowering does not require this feature.
 unsafe-jit = ["dep:stacker", "dreamvm-interp/unsafe-jit"]
 
-# Forwards the refcounting-arena flip (arc A) down to `dreamvm-term` so this
-# crate's arena-sensitive tests can exercise the atomic/non-atomic boxed-term
-# distinction in isolation (`-p dreamvm-jit-cranelift --features
-# unsafe-jit,unsafe-arena`). The workspace/default build turns this on
-# transitively via `dreamvm-cli`. Mirrors `dreamvm-interp`'s forwarding.
+# The older owning-term profile can exercise its arena-sensitive tests with
+# this explicit forwarding. It cannot be combined with the selected heap.
 unsafe-arena = ["dreamvm-interp/unsafe-arena"]
 
 # Preserve safe lowering and AOT object inspection while selecting the

@@ -242,13 +242,13 @@ impl MaterializationStore {
             return Ok(());
         }
 
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let _ = owner;
             return Err(MaterialBindingError::ResidentAuthorityUnavailable);
         }
 
-        #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         {
             let mut literals = Vec::new();
             literals

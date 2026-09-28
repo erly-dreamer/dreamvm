@@ -44,6 +44,8 @@
 //! the Cranelift lowering of any of them would have been silent before this
 //! suite existed.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

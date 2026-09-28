@@ -1,16 +1,16 @@
 //! Compile hot BEAM instruction sequences to native code with Cranelift.
 //!
-//! This crate is an optional execution tier behind the interpreter. It lowers
-//! supported `dreamvm_ir::DreamModule` regions to machine code and runs them
-//! natively; unsupported instructions, guard misses, tracing, and recoverable
-//! compiler failures all return to the interpreter, which stays the canonical
-//! semantic path.
+//! This crate lowers supported `dreamvm_ir::DreamModule` regions with
+//! Cranelift. The default selected term profile permits safe lowering, object
+//! emission, and artifact inspection. Generated execution awaits a resident
+//! binding for the selected runtime.
 //!
 //! ## Quick start
 //!
-//! Applications do not call this crate directly. The VM registers a leaf-JIT
-//! hook at startup, and the interpreter reaches compiled regions as hot
-//! functions warm up. Enable native execution with the `unsafe-jit` feature:
+//! Applications do not call this crate directly. Runtime tooling can inspect
+//! generated objects through [`emit_static_module_artifact`] and
+//! [`project_static_module_aot`]. The older owning-term profile supports a
+//! leaf-JIT hook with its explicit `unsafe-jit` feature:
 //!
 //! ```ignore
 //! // Built once per scheduler thread; the interpreter drives it as functions
@@ -19,11 +19,9 @@
 //! dreamvm_interp::register_leaf_jit_factory(move || hook);
 //! ```
 //!
-//! In the default term profile, standalone compile-and-run tests can use
-//! `run_or_interpret` to drive one function through the cache and fall back to
-//! the interpreter on any failure. The selected term heap profile omits this
-//! schedulerless owning-term route while retaining lowering and artifact
-//! inspection.
+//! The older owning-term profile also offers `run_or_interpret` for standalone
+//! compile-and-run tests. The default selected profile omits this
+//! schedulerless route.
 //!
 //! ## How the JIT relates to the interpreter
 //!
@@ -53,8 +51,8 @@
 //!
 //! ## Main entry points
 //!
-//! - In the default term profile, `run_or_interpret` compiles (if needed) and
-//!   runs one function, falling back to the interpreter on any failure.
+//! - In the older owning-term profile, `run_or_interpret` compiles (if needed)
+//!   and runs one function, falling back to the interpreter on any failure.
 // `leaf_jit_factory` is re-exported only under `unsafe-jit`. Linking it
 // unconditionally makes `cargo doc` on the default feature set emit
 // "unresolved link to `leaf_jit_factory`", so the bullet carries the link in
@@ -100,13 +98,12 @@
 //!
 //! ## Runtime stance and safety
 //!
-//! Without `unsafe-jit`, the default term profile forbids unsafe code and
-//! `run_or_interpret` stays an interpreter path. The selected term heap profile
-//! removes that schedulerless owning-term entry while preserving safe lowering
-//! and artifact inspection. The `unsafe-jit` feature enables raw register
-//! access and transfer of control to generated machine code. Generated code
-//! trusts validated IR and runtime-owned frame invariants; it is not a
-//! hostile-code sandbox.
+//! The default selected term profile forbids unsafe code and keeps only safe
+//! lowering and artifact inspection. The older owning-term profile can enable
+//! `unsafe-jit` for raw register access and transfer of control to generated
+//! machine code. That feature cannot be combined with the selected profile.
+//! Generated code trusts validated IR and runtime-owned frame invariants; it
+//! is not a hostile-code sandbox.
 
 // Per ADR 0009 section 4: forbid unsafe_code in the default build.
 // The `unsafe-jit` feature enables the unsafe shim implementations in

@@ -20,6 +20,8 @@
 //! Y-register `swap` is a register-allocator artifact not forceable from Erlang
 //! source, so it is exercised by constructed IR (X<->Y and Y<->Y).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_bif_erlang::BifTable;

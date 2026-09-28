@@ -31,6 +31,8 @@
 //! 5. `compile_function_not_found_returns_error` -- `FunctionNotFound` is
 //!    returned for a name/arity absent from the module.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
