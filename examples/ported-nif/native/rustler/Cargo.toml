@@ -7,15 +7,12 @@ edition = "2024"
 rust-version = "1.91"
 publish = false
 
-# `cdylib` is the stock-BEAM NIF `.so`; `rlib` lets DREAM link the SAME crate
-# into an assembled executable (through the `[patch] rustler = <shim>`). The
-# source in `src/lib.rs` is byte-identical across both runtimes.
+# The stock-BEAM NIF is the retained OTP comparison oracle.
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["cdylib"]
 
 [dependencies]
-# `big_integer` enables Rustler's `BigInt`; the DREAM shim declares the same
-# feature so this resolves through the build's `[patch] rustler = <shim>`.
+# `big_integer` enables Rustler's `BigInt` for the stock OTP corpus.
 rustler = { version = "=0.37.4", features = ["big_integer", "serde"] }
 rustler_logger = "=0.4.3"
 serde = { version = "=1.0.228", features = ["derive"] }

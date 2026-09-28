@@ -15,12 +15,12 @@ end
 
 defmodule PortedNif do
   @moduledoc """
-  A small corpus shared by the Rustler and DREAM-native implementations.
+  The stock OTP/Rustler corpus retained as an independent NIF oracle.
   """
 
   alias PortedNif.Native
 
-  # Construct this while compiling the fixture. At runtime every leg receives
+  # Construct this while compiling the fixture. At runtime the NIF receives
   # the same ordinary BEAM binary literal, so the oracle measures
   # binary_to_term rather than binary:copy.
   @deep_tuple_prefix :binary.copy(<<104, 1>>, 1_025)
