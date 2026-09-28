@@ -61,13 +61,10 @@ impl rustler::Resource for SemanticDestructor {
         assert!(trusted.is_atom());
         let unsupported =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decoded.to_binary()));
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(
             unsupported.is_err(),
             "a selected callback must reject unsupported raw-term operations instead of mixing arenas"
         );
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert!(unsupported.is_ok());
         env.send(
             &target,
             (
@@ -284,7 +281,6 @@ struct TestCallbackEnv {
     domain: dreamvm_bif_traits::LocalPidDomain,
     local_node: erly_symbols::Atom,
     sends: usize,
-    #[cfg(feature = "term-heap-kernel-migration")]
     selected_sends: Vec<Arc<dreamvm_bif_traits::NifCallTermDocument>>,
 }
 
@@ -303,7 +299,6 @@ impl TestCallbackEnv {
             identity_domain,
             local_node,
             sends: 0,
-            #[cfg(feature = "term-heap-kernel-migration")]
             selected_sends: Vec::new(),
         }
     }
@@ -338,28 +333,11 @@ impl dreamvm_resources::NativeResourceProcessLiveness for TestResourceLiveness {
     }
 }
 
-impl dreamvm_bif_traits::NifReferenceMint for TestCallbackEnv {
+impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.identity_domain.mint_ref([9, 0, 0]).unwrap()
     }
-}
 
-impl dreamvm_bif_traits::NifExternalTermDecoder for TestCallbackEnv {
-    fn decode_nif_external_term(
-        &mut self,
-        data: &[u8],
-        safe: bool,
-    ) -> Option<(dreamvm_term::Term, usize)> {
-        dreamvm_bif_erlang::decode_nif_external_term(
-            data,
-            safe,
-            &self.atoms,
-            None,
-            &self.identity_domain,
-        )
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn decode_nif_external_term_selected(
         &mut self,
         data: &[u8],
@@ -373,9 +351,7 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for TestCallbackEnv {
             &self.identity_domain,
         )
     }
-}
 
-impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
     fn local_node(&self) -> erly_symbols::Atom {
         self.local_node.clone()
     }
@@ -388,21 +364,24 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
         self.identity_domain.clone()
     }
 
-    fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         self.atoms
             .intern(name)
-            .map(dreamvm_term::Term::atom_indexed)
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn intern_atom_latin1(
         &mut self,
         bytes: &[u8],
-    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         self.atoms
             .intern_latin1(bytes)
             .map(|atom| atom.atom().clone())
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
@@ -425,15 +404,6 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for TestCallbackEnv {
             .then(|| self.identity_domain.mint_pid(42, 0).unwrap())
     }
 
-    fn nif_send(&mut self, target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
-        if target.local_parts(&self.identity_domain).is_none() {
-            return false;
-        }
-        self.sends += 1;
-        true
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn nif_send_selected(
         &mut self,
         target: &dreamvm_term::Pid,
@@ -486,7 +456,6 @@ fn final_owner_queues_callback_then_runs_ordinary_drop_once() {
     assert_eq!(domain.drain_finalizers(&mut callback_env, 64), 1);
     assert_eq!(&*events.lock().unwrap(), &["callback", "drop"]);
     assert_eq!(callback_env.sends, 1);
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let message = &callback_env.selected_sends[0];
         assert_eq!(message.binary_bytes(), Some(b"finalized".as_slice()));
@@ -526,7 +495,6 @@ fn destructor_uses_one_selected_document_arena_for_the_callback_profile() {
     assert_eq!(domain.drain_finalizers(&mut callback_env, 64), 1);
     assert_eq!(&*events.lock().unwrap(), &["semantic-callback"]);
     assert_eq!(callback_env.sends, 1);
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let message = &callback_env.selected_sends[0];
         assert_eq!(message.tuple_arity(), Some(7));
@@ -629,7 +597,6 @@ fn resource_down_runs_in_the_same_selected_document_arena_without_a_caller() {
     );
     assert_eq!(&*events.lock().unwrap(), &["down"]);
     assert_eq!(callback_env.sends, 1);
-    #[cfg(feature = "term-heap-kernel-migration")]
     {
         let message = &callback_env.selected_sends[0];
         assert_eq!(message.tuple_arity(), Some(7));
@@ -1130,25 +1097,21 @@ impl Default for TestLoadProcess {
     }
 }
 
-impl rustler::__private::bif_traits::NifExternalTermDecoder for TestLoadProcess {
-    fn decode_nif_external_term(
-        &mut self,
-        _data: &[u8],
-        _safe: bool,
-    ) -> Option<(rustler::__private::term::Term, usize)> {
-        None
-    }
-}
-
-impl rustler::__private::bif_traits::NifReferenceMint for TestLoadProcess {
+impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.identity_domain
             .mint_ref([1, 0, 0])
             .expect("test initialization reference")
     }
-}
 
-impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
+    fn decode_nif_external_term_selected(
+        &mut self,
+        _data: &[u8],
+        _safe: bool,
+    ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        None
+    }
+
     fn self_pid(&self) -> dreamvm_term::Pid {
         self.caller.clone()
     }
@@ -1157,18 +1120,20 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
         self.domain.clone()
     }
 
-    fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         erly_symbols::Atom::from_utf8(name.as_bytes())
-            .map(dreamvm_term::Term::atom)
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn intern_atom_latin1(
         &mut self,
         bytes: &[u8],
-    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         erly_symbols::Atom::from_latin1(bytes)
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn existing_atom_latin1(&mut self, _bytes: &[u8]) -> Option<erly_symbols::Atom> {
@@ -1188,8 +1153,32 @@ impl rustler::__private::bif_traits::NifLoadProcessEnv for TestLoadProcess {
         None
     }
 
-    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
+    fn nif_send_selected(
+        &mut self,
+        _target: &dreamvm_term::Pid,
+        _msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+    ) -> bool {
         false
+    }
+}
+
+fn nil_load_info() -> dreamvm_bif_traits::NifLoadTermDocument {
+    use dreamvm_bif_traits::{NifLoadTermDocumentProgress, NifLoadTermDocumentSession};
+
+    let mut session = NifLoadTermDocumentSession::new(dreamvm_term::OwnedTerm::portable_nil());
+    loop {
+        match session.resume(8) {
+            NifLoadTermDocumentProgress::Pending {
+                session: pending, ..
+            } => session = pending,
+            NifLoadTermDocumentProgress::NeedCapacity { .. } => {
+                panic!("nil document needs no capacity retry")
+            }
+            NifLoadTermDocumentProgress::Ready { document, .. } => return document,
+            NifLoadTermDocumentProgress::Failed { rejection, .. } => {
+                panic!("nil document rejected: {rejection:?}")
+            }
+        }
     }
 }
 
@@ -1200,12 +1189,12 @@ fn manual_registration_accepts_destructor_down_and_drop_only_types() {
     let mut transaction = NativeResourceTransaction::new("module", "owner");
     let mut timeslice = TestTimeslice;
     let mut process = TestLoadProcess::default();
-    let loaded = rustler::__private::run_init_callback(
+    let loaded = rustler::__private::run_selected_init_callback(
         &mut transaction,
         &std::sync::Arc::new(dreamvm_resources::NativeResourceDomain::new()),
         &mut timeslice,
         &mut process,
-        rustler::__private::term::Term::nil(),
+        nil_load_info(),
         |env, _load_info| {
             callback_errors_seen.set(
                 usize::from(env.register::<ManualDestructor>().is_err())

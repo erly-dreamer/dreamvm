@@ -719,6 +719,10 @@ impl<'call> Env<'call> {
             return self.intern_atom_latin1(&latin1[..len]);
         }
 
+        if self.term_backend == CallTermBackend::Selected && self.vm.is_none() {
+            return self.process_capability().intern_atom_utf8(atom.as_str());
+        }
+
         match self.intern_atom(atom.as_str())?.view() {
             dreamvm_term::ReprView::Atom(admitted) => Ok(admitted.atom().clone()),
             _ => Err(()),
@@ -1081,6 +1085,10 @@ trait ProcessCapability: ReferenceCapability {
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain;
     fn whereis(&self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid>;
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()>;
+    fn intern_atom_utf8(&self, name: &str) -> Result<erly_symbols::Atom, ()> {
+        let admitted = self.intern_atom(name)?;
+        admitted.as_atom().map(|atom| atom.atom().clone()).ok_or(())
+    }
     fn intern_atom_latin1(&self, bytes: &[u8]) -> Result<erly_symbols::Atom, ()>;
     fn existing_atom_latin1(&self, bytes: &[u8]) -> Option<erly_symbols::Atom>;
     fn canonical_local_pid(&self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid>;
@@ -1320,13 +1328,10 @@ impl TimesliceCapability for ResourceCallbackCapabilities<'_> {
         panic!("Rustler resource callback environments have no caller timeslice")
     }
 
-    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
-        self.capability
-            .borrow_mut()
-            .decode_nif_external_term(data, safe)
+    fn decode_external_term(&self, _data: &[u8], _safe: bool) -> Option<(RawTerm, usize)> {
+        panic!("selected Rustler resource callbacks cannot create owning terms")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn decode_external_term_selected(
         &self,
         data: &[u8],
@@ -1358,9 +1363,14 @@ impl ProcessCapability for ResourceCallbackCapabilities<'_> {
     }
 
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
+        let _ = name;
+        panic!("selected Rustler resource callbacks cannot create owning atoms")
+    }
+
+    fn intern_atom_utf8(&self, name: &str) -> Result<erly_symbols::Atom, ()> {
         self.capability
             .borrow_mut()
-            .intern_atom(name)
+            .intern_atom_utf8(name)
             .map_err(|_| ())
     }
 
@@ -1389,11 +1399,10 @@ impl SendCapability for ResourceCallbackCapabilities<'_> {
         self.capability.borrow_mut().local_pid_domain()
     }
 
-    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
-        self.capability.borrow_mut().nif_send(target, msg)
+    fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
+        panic!("selected Rustler resource callbacks cannot send owning terms")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn nif_send_selected(&self, target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
         self.capability.borrow_mut().nif_send_selected(target, msg)
     }
@@ -1406,13 +1415,10 @@ impl TimesliceCapability for InitTimeslice<'_> {
     }
 
     #[inline]
-    fn decode_external_term(&self, data: &[u8], safe: bool) -> Option<(RawTerm, usize)> {
-        self.process
-            .borrow_mut()
-            .decode_nif_external_term(data, safe)
+    fn decode_external_term(&self, _data: &[u8], _safe: bool) -> Option<(RawTerm, usize)> {
+        panic!("selected Rustler load callbacks cannot create owning terms")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[inline]
     fn decode_external_term_selected(
         &self,
@@ -1450,7 +1456,16 @@ impl ProcessCapability for InitTimeslice<'_> {
 
     #[inline]
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
-        self.process.borrow_mut().intern_atom(name).map_err(|_| ())
+        let _ = name;
+        panic!("selected Rustler load callbacks cannot create owning atoms")
+    }
+
+    #[inline]
+    fn intern_atom_utf8(&self, name: &str) -> Result<erly_symbols::Atom, ()> {
+        self.process
+            .borrow_mut()
+            .intern_atom_utf8(name)
+            .map_err(|_| ())
     }
 
     #[inline]
@@ -1484,11 +1499,10 @@ impl SendCapability for InitTimeslice<'_> {
     }
 
     #[inline]
-    fn nif_send(&self, target: &dreamvm_term::Pid, msg: RawTerm) -> bool {
-        self.process.borrow_mut().nif_send(target, msg)
+    fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
+        panic!("selected Rustler load callbacks cannot send owning terms")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[inline]
     fn nif_send_selected(&self, target: &dreamvm_term::Pid, msg: Arc<SelectedCallTerm>) -> bool {
         self.process.borrow_mut().nif_send_selected(target, msg)
@@ -2811,11 +2825,7 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: if cfg!(feature = "term-heap-kernel-migration") {
-                                super::CallTermBackend::Selected
-                            } else {
-                                super::CallTermBackend::Legacy
-                            },
+                            term_backend: super::CallTermBackend::Selected,
                             process_caller: false,
                             call_id: std::marker::PhantomData,
                         };
@@ -2863,11 +2873,7 @@ pub mod __private {
                             send: Some(&callback_capabilities),
                             resource_binary_domain: None,
                             scope: Some(scope),
-                            term_backend: if cfg!(feature = "term-heap-kernel-migration") {
-                                super::CallTermBackend::Selected
-                            } else {
-                                super::CallTermBackend::Legacy
-                            },
+                            term_backend: super::CallTermBackend::Selected,
                             process_caller: false,
                             call_id: std::marker::PhantomData,
                         };

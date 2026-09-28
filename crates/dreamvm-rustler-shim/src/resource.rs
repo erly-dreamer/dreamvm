@@ -580,25 +580,21 @@ mod tests {
         liveness: Arc<MonitorLiveness>,
     }
 
-    impl dreamvm_bif_traits::NifReferenceMint for MonitorCallbackEnv {
+    impl dreamvm_bif_traits::NifResourceCallbackEnv for MonitorCallbackEnv {
         fn make_ref(&mut self) -> dreamvm_term::Ref {
             self.identity_domain
                 .mint_ref([91, 0, 0])
                 .expect("callback test reference")
         }
-    }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for MonitorCallbackEnv {
-        fn decode_nif_external_term(
+        fn decode_nif_external_term_selected(
             &mut self,
             _data: &[u8],
             _safe: bool,
-        ) -> Option<(RawTerm, usize)> {
+        ) -> Option<(Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
             None
         }
-    }
 
-    impl dreamvm_bif_traits::NifResourceCallbackEnv for MonitorCallbackEnv {
         fn local_node(&self) -> erly_symbols::Atom {
             self.node.clone()
         }
@@ -611,21 +607,26 @@ mod tests {
             self.identity_domain.clone()
         }
 
-        fn intern_atom(&mut self, name: &str) -> Result<RawTerm, dreamvm_error::Exception> {
+        fn intern_atom_utf8(
+            &mut self,
+            name: &str,
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             self.atoms
                 .intern(name)
-                .map(RawTerm::atom_indexed)
-                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+                .map(|atom| atom.atom().clone())
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
         }
 
         fn intern_atom_latin1(
             &mut self,
             bytes: &[u8],
-        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             self.atoms
                 .intern_latin1(bytes)
                 .map(|atom| atom.atom().clone())
-                .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+                .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
         }
 
         fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
@@ -646,7 +647,11 @@ mod tests {
             None
         }
 
-        fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
+        fn nif_send_selected(
+            &mut self,
+            _target: &dreamvm_term::Pid,
+            _msg: Arc<dreamvm_bif_traits::NifCallTermDocument>,
+        ) -> bool {
             false
         }
     }

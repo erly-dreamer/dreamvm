@@ -74,17 +74,15 @@ share one descriptor constructor. It propagates the final
 for scheduler-owned execution. Ordinary Rust `Drop` uses the same auxiliary
 lane.
 
-Each destructor and `down` callback receives a fresh no-caller `Env`. The
-default backend keeps the existing legacy term behavior. Under
-`term-heap-kernel-migration`, callbacks instead root one immutable semantic
-document arena. The selected callback profile supports atoms, booleans,
+Each destructor and `down` callback receives a fresh no-caller `Env` with one
+immutable semantic document arena. The callback profile supports atoms, booleans,
 integers, finite floats, unit and typed tuples, UTF-8 strings, whole binaries,
 local pids, references, decoded ETF subtrees, dynamic predicates, semantic
 comparison and Rust hashing, and resource-backed binaries. It also supports
 same-VM local-pid lookup, liveness, and delivery. List and map codecs and
 helpers, raw tuple helpers, resource-reference codecs, `Term::to_binary`, the
-Rustler term-hash methods, and checked sub-binary construction remain
-legacy-only and panic before a mixed-backend term can be created or inspected.
+Rustler term-hash methods, and checked sub-binary construction are outside the
+callback profile and reject before a second term owner can be created.
 The callback has no caller identity or timeslice authority.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
