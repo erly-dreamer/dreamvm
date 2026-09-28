@@ -18,14 +18,12 @@
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ExecutionWord;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::{AtomIndex, Pid, Port, Ref};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{ResidentInboxMsgToken, ResidentSeqTraceToken};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::process::{MsgToken, SeqTraceToken};
+
 use crate::signals::ExitReason;
 
 /// Opaque resident slot retained by one accepted process signal.
@@ -106,17 +104,6 @@ impl MonitorObject {
             Self::Name { name, node } => {
                 let _: &AtomIndex = name;
                 let _: &AtomIndex = node;
-            }
-        }
-    }
-
-    /// Convert the stored monitor object into its BEAM term shape.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn into_term(self) -> Term {
-        match self {
-            Self::Pid(pid) => Term::pid(pid),
-            Self::Name { name, node } => {
-                Term::tuple2(Term::atom_indexed(name), Term::atom_indexed(node))
             }
         }
     }
@@ -233,16 +220,7 @@ pub enum Signal {
         link_exit: bool,
         /// The `ERTS_SIG_LNK_X_FLAG_NORMAL_KILLS` flag.
         normal_kills: bool,
-        /// Seq-trace token carried from `DOP_EXIT_TT` / `DOP_EXIT2_TT` (op 13 / 18).
-        ///
-        /// `Some` only for cross-node exit signals arriving with a `_TT` opcode;
-        /// `None` for all local exits and non-TT dist exits. When the process
-        /// traps exits and the signal is converted to a `{'EXIT', From, Reason}`
-        /// message, this token is attached to the message envelope via
-        /// `push_with_token`, matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
-        /// `DOP_EXIT_TT`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        trace_token: Option<SeqTraceToken>,
+
         /// Resident sequential-trace token installed in the receiver heap.
         #[cfg(feature = "term-heap-kernel-migration")]
         trace_token: Option<ResidentSeqTraceToken>,
@@ -294,9 +272,7 @@ pub enum Signal {
         ref_id: Ref,
         /// The creation-time monitor object.
         object: MonitorObject,
-        /// The exit reason of the monitored process.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: Term,
+
         /// Resident monitor-down reason.
         #[cfg(feature = "term-heap-kernel-migration")]
         reason: ResidentSignalRoot,
@@ -404,9 +380,6 @@ pub enum Signal {
     /// OTP: `erts_proc_sig_send_rpc_request` and the `request_system_task/3,4`
     /// entry point in `erts_internal`.
     SystemTask {
-        /// The request identifier (an opaque term, usually a `Ref`).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        request_id: Term,
         /// Resident opaque request identifier.
         #[cfg(feature = "term-heap-kernel-migration")]
         request_id: ResidentSignalRoot,
@@ -523,17 +496,11 @@ pub enum Signal {
         /// The alias reference the message was sent to. Re-checked against the
         /// node-global alias table at drain to decide convert-or-drop.
         alias: dreamvm_term::Ref,
-        /// The message term to deliver if the alias is still active.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: Term,
+
         /// Resident alias message payload.
         #[cfg(feature = "term-heap-kernel-migration")]
         msg: ResidentSignalRoot,
-        /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
-        /// applied to the converted mailbox message exactly as the resident
-        /// mailbox push would have (`MsgToken::from_user_send`).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        token: MsgToken,
+
         /// Resident three-state token installed beside the payload.
         #[cfg(feature = "term-heap-kernel-migration")]
         token: ResidentInboxMsgToken,
@@ -601,8 +568,7 @@ impl Signal {
                 let _: &ExitReason = reason;
                 let _: &bool = link_exit;
                 let _: &bool = normal_kills;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Option<SeqTraceToken> = trace_token;
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &Option<ResidentSeqTraceToken> = trace_token;
                 let _: &bool = priority;
@@ -620,8 +586,7 @@ impl Signal {
             } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Term = reason;
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = reason;
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -654,8 +619,6 @@ impl Signal {
                 requester,
                 kind,
             } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Term = request_id;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = request_id;
                 let _: &Pid = requester;
@@ -701,12 +664,10 @@ impl Signal {
                 priority,
             } => {
                 let _: &Ref = alias;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Term = msg;
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = msg;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &MsgToken = token;
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentInboxMsgToken = token;
                 let _: &bool = priority;
@@ -720,12 +681,9 @@ impl Signal {
             }
         }
         let _: fn(&ExitReason) = ExitReason::assert_gc_field_contract;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
+
         let _: fn(&MonitorObject) = MonitorObject::assert_gc_field_contract;
         let _: fn(&SystemTaskKind) = SystemTaskKind::assert_gc_field_contract;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&MsgToken) = MsgToken::assert_gc_field_contract;
     }
 
     /// Count every resident execution-word role owned by this signal.
@@ -841,78 +799,6 @@ impl Signal {
             | Self::DeferredMessage { .. }
             | Self::ResidentSignalFold { .. } => {}
         }
-    }
-
-    /// Detach every term payload before the signal enters cross-thread storage.
-    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
-    pub(crate) fn detach_for_transfer(&mut self) {
-        fn detach(term: &mut Term) {
-            *term = dreamvm_term::OffHeapTerm::detach(term).into_term();
-        }
-        fn detach_token(token: &mut SeqTraceToken) {
-            detach(&mut token.label);
-        }
-        fn detach_msg_token(token: &mut MsgToken) {
-            if let MsgToken::Token(token) = token {
-                detach_token(token);
-            }
-        }
-
-        match self {
-            Signal::Exit {
-                reason,
-                trace_token,
-                ..
-            } => {
-                if let ExitReason::Abnormal(term) = reason {
-                    detach(term);
-                }
-                if let Some(token) = trace_token {
-                    detach_token(token);
-                }
-            }
-            Signal::PortExit { reason, .. } => {
-                if let ExitReason::Abnormal(term) = reason {
-                    detach(term);
-                }
-            }
-            Signal::Down { reason, .. } => detach(reason),
-            Signal::SystemTask { request_id, .. } => {
-                detach(request_id);
-            }
-            Signal::AliasMsg { msg, token, .. } => {
-                detach(msg);
-                detach_msg_token(token);
-            }
-            Signal::Monitor { .. }
-            | Signal::Demonitor { .. }
-            | Signal::Link { .. }
-            | Signal::Unlink { .. }
-            | Signal::UnlinkAck { .. }
-            | Signal::SetGroupLeader { .. }
-            | Signal::DeferredMessage { .. } => {}
-        }
-    }
-
-    /// C4 copying-collector flip (design section 3 / 9.10 gap 2): detach every
-    /// `Term` this signal carries from the SENDER's collectable arena into the
-    /// heap-independent off-heap `Box`-RAII form.
-    ///
-    /// A signal crosses the process boundary -- its reason / request-id term is
-    /// arena-resident in the *sender's* young/old `Region`, but it is enqueued
-    /// into the *receiver's* `signal_queue` and held there across an unbounded
-    /// number of the receiver's (and the sender's) GCs until the receiver drains
-    /// it. Neither heap roots the other's signal-queue entries, so a shared
-    /// arena pointer would dangle once either heap collects (the exact UAF the
-    /// boot/code-server differential surfaced: an `Exit`/`Down` reason term
-    /// reachable only from a parked process's signal queue points at a
-    /// bulk-reclaimed from-space cell). Detaching off-heap at enqueue makes the
-    /// term heap-independent -- the same cross-boundary escape the message-send
-    /// (`push_with_token`), ETS, and exception boundaries already use. Idempotent
-    /// (off-heap copy of an already-off-heap term is a no-op-shaped deep copy).
-    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
-    pub fn detach_terms(&mut self) {
-        self.detach_for_transfer();
     }
 }
 
@@ -1123,267 +1009,4 @@ pub(crate) fn is_high_priority(signal: &Signal) -> bool {
             ..
         }
     )
-}
-
-// ---------------------------------------------------------------------------
-// Helper: build a DOWN term from a Signal::Down
-// ---------------------------------------------------------------------------
-
-/// Build a `{'DOWN', Ref, process, Pid, Reason}` `Term` from the components
-/// carried in a `Signal::Down`.
-///
-/// OTP builds the DOWN message as `TUPLE5(hp, am_DOWN, s_ref, from_type,
-/// s_from, s_reason)` where `from_type = am_process`.
-///
-/// Called by the interpreter's signal-drain loop when it converts a
-/// `Signal::Down` into a mailbox message.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn down_message(
-    ref_id: &Ref,
-    pid: &Pid,
-    reason: Term,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Term {
-    down_message_with_object(ref_id, Term::pid(pid.clone()), reason, atom_table)
-}
-
-/// Build a `{'DOWN', Ref, process, Object, Reason}` message with an explicit
-/// `Object` term.
-///
-/// The general form behind [`down_message`] (which passes the monitored pid as
-/// the object). A name-target monitor passes `{Name, node()}` as `object` so
-/// the DOWN names the registered name rather than the resolved pid. Use
-/// [`name_node_object`] to build the `{Name, node()}` tuple.
-///
-/// OTP builds `TUPLE5(am_DOWN, s_ref, am_process, object, s_reason)`:
-/// `object` is the pid for a pid-target monitor or `{Name, Node}` for a
-/// name-target one.
-///
-/// # Panics
-///
-/// Panics if interning the `DOWN` atom returns
-/// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded).
-/// `DOWN` is a fixed short literal, so this can only happen if `atom_table`'s
-/// per-VM cap is already exhausted by unrelated dynamic-atom creation --
-/// a real, if rare, exhaustion condition rather than a caller-controlled
-/// contract violation. Note that `AtomTableError::CapExceeded`'s own doc
-/// says DREAM is meant to report this bound to the runtime caller as
-/// `system_limit` rather than abort; this call site does not yet do that
-/// (see the inline comment at the `intern` call).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn down_message_with_object(
-    ref_id: &Ref,
-    object: Term,
-    reason: Term,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Term {
-    // NOTE(doc-sweep): this `expect` turns a legitimate, documented
-    // `AtomTableError::CapExceeded` into a panic instead of the
-    // `system_limit` surfacing the error type's own doc comment says DREAM
-    // should give the runtime caller. `DOWN` is a fixed literal so this is
-    // reachable only under atom-table exhaustion, not caller misuse, but it
-    // is a real resource condition, not an internal invariant. Flagged, not
-    // fixed, per the doc-sweep's stay-in-scope rule.
-    let down_idx = atom_table.intern("DOWN").expect("atom table cap exceeded");
-    down_message_with_object_tagged(
-        ref_id,
-        Term::atom_indexed(down_idx),
-        object,
-        reason,
-        atom_table,
-    )
-}
-
-/// Build a DOWN message with an explicit first-element `tag` (OTP 24+
-/// `monitor/3` `{tag, T}`): `{Tag, Ref, process, Object, Reason}`. The
-/// default-`'DOWN'` form is [`down_message_with_object`]; a tagged monitor
-/// passes its stored `Tag` (looked up in `ProcessTable::monitor_tags` by the
-/// DOWN-build site).
-///
-/// OTP: `erl_proc_sig_queue.c` builds `TUPLE5(tag, ...)` where `tag` is the
-/// monitor's `tag` term (`am_DOWN` when none was given).
-///
-/// # Panics
-///
-/// Panics if interning the `process` atom returns
-/// [`AtomTableError::CapExceeded`](dreamvm_atom_table::AtomTableError::CapExceeded),
-/// under the same atom-table-exhaustion condition documented on
-/// [`down_message_with_object`] (see that function's `# Panics` for the
-/// full explanation, which applies here unchanged).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn down_message_with_object_tagged(
-    ref_id: &Ref,
-    tag: Term,
-    object: Term,
-    reason: Term,
-    atom_table: &dreamvm_atom_table::AtomTable,
-) -> Term {
-    // NOTE(doc-sweep): same `system_limit`-vs-panic gap as
-    // `down_message_with_object`'s `DOWN` intern above; see its comment.
-    let process_idx = atom_table
-        .intern("process")
-        .expect("atom table cap exceeded");
-    Term::tuple(vec![
-        tag,
-        Term::reference(ref_id.clone()),
-        Term::atom_indexed(process_idx),
-        object,
-        reason,
-    ])
-}
-
-/// Build the `{Name, node()}` 2-tuple a name-target monitor's DOWN carries as
-/// its `Object`.
-///
-/// `name` is the registered name atom (already interned, as an `AtomIndex`);
-/// `node` is the live node name atom. OTP delivers this exact 2-tuple as the
-/// DOWN object for `monitor(process, RegisteredName)`
-/// (`erl_proc_sig_queue.c::handle_monitor_down`, the `mdp->u.name` branch),
-/// both on the synchronous noproc DOWN (unregistered name) and on the DOWN
-/// fired when the resolved pid later exits.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn name_node_object(name: &AtomIndex, node: &erly_symbols::Atom) -> Term {
-    let node_idx = AtomIndex::pack(node.clone(), 0, 0);
-    Term::tuple(vec![
-        Term::atom_indexed(name.clone()),
-        Term::atom_indexed(node_idx),
-    ])
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_term::{ReprOwned, ReprView, Term};
-    use erly_symbols::Atom;
-
-    fn identity_domain() -> &'static dreamvm_term::VmIdentityDomain {
-        use std::sync::OnceLock;
-        static DOMAIN: OnceLock<dreamvm_term::VmIdentityDomain> = OnceLock::new();
-        DOMAIN.get_or_init(dreamvm_term::VmIdentityDomain::new)
-    }
-
-    fn make_ref(n: u32) -> Ref {
-        identity_domain()
-            .mint_ref_words(&[n])
-            .expect("valid local ref")
-    }
-
-    fn make_pid() -> Pid {
-        let node = "nonode@nohost".parse::<Atom>().expect("valid atom");
-        identity_domain()
-            .classify_pid(erly_symbols::Pid::new(node, 1, 0, 0), None)
-            .expect("valid local pid")
-    }
-
-    // -----------------------------------------------------------------------
-    // down_message construction
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn down_message_has_correct_shape() {
-        let at = AtomTable::default();
-        let r = make_ref(42);
-        let pid = make_pid();
-        let reason = Term::atom_indexed(at.intern("normal").expect("intern"));
-        let msg = down_message(&r, &pid, reason.clone(), &at);
-
-        // Expect a 5-tuple {'DOWN', Ref, process, Pid, Reason}.
-        let ReprOwned::Tuple(elems) = msg.into_repr_owned() else {
-            panic!("down_message must return a tuple");
-        };
-        assert_eq!(elems.len(), 5);
-        let down_idx = at.intern("DOWN").expect("intern");
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a == &down_idx),
-            "first element must be 'DOWN'"
-        );
-        assert!(
-            matches!(elems[1].view(), ReprView::Ref(_)),
-            "second element must be a ref"
-        );
-        let process_idx = at.intern("process").expect("intern");
-        assert!(
-            matches!(elems[2].view(), ReprView::Atom(a) if a == &process_idx),
-            "third element must be 'process'"
-        );
-        assert!(
-            matches!(elems[3].view(), ReprView::Pid(_)),
-            "fourth element must be a pid"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Signal variants are Debug / Clone
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn signal_variants_are_clone_and_debug() {
-        let pid = make_pid();
-        let r = make_ref(1);
-        let signals = vec![
-            Signal::Exit {
-                from: pid.clone(),
-                reason: ExitReason::Normal,
-                link_exit: false,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            },
-            Signal::Down {
-                ref_id: r.clone(),
-                object: MonitorObject::Pid(pid.clone()),
-                reason: Term::nil(),
-            },
-            Signal::Monitor {
-                ref_id: r.clone(),
-                by: pid.clone(),
-                registered_name: None,
-            },
-            Signal::Link { from: pid.clone() },
-            Signal::Unlink {
-                from: pid.clone(),
-                id: 1,
-            },
-            Signal::UnlinkAck {
-                from: pid.clone(),
-                id: 1,
-            },
-            Signal::SystemTask {
-                request_id: Term::int(1),
-                requester: pid.clone(),
-                kind: SystemTaskKind::GarbageCollect {
-                    mode: crate::GcRequest::Major,
-                },
-            },
-        ];
-        for sig in &signals {
-            let _ = format!("{:?}", sig); // Debug
-            let _ = sig.clone(); // Clone
-        }
-    }
-
-    #[test]
-    fn exit_kill_variant() {
-        let pid = make_pid();
-        let sig = Signal::Exit {
-            from: pid.clone(),
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        };
-        assert!(matches!(
-            sig,
-            Signal::Exit {
-                reason: ExitReason::Kill,
-                ..
-            }
-        ));
-    }
 }

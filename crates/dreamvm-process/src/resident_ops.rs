@@ -17,15 +17,9 @@
 //! changing process-aware BIF signatures. Backend dispatch is one borrowed
 //! private vtable with no selector, allocation, or retained backend state.
 //!
-//! The migration-selected mailbox and signal preparation methods below are
-//! the only process-layer resident publication precursors. Operations which
-//! still accept or return `Term`, `OffHeapTerm`, or `MsgToken` exist only in
-//! the unselected implementation. Selected upper layers must join the exact
-//! process term scope and complete root inventory around the purpose-specific
-//! prepare, install, and publish sequence instead of entering through a
-//! compatibility callback.
-//! The unselected `Term` bridge remains an explicit paired scheduler conversion boundary
-//! until that producer and consumer move together.
+//! Mailbox and signal publication joins the exact process term scope and
+//! complete root inventory around each purpose-specific prepare, install,
+//! and publish sequence.
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::cell::RefCell;
@@ -35,12 +29,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use dreamvm_bif_traits::{ExportLookup, TraceCodeBarrier, TraceMatchSpecValidator};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_mailbox::SweepAction;
+
 use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{
-    AtomIndex, OffHeapTerm, Pid, Port as DreamPort, Ref as DreamRef, Term, VmIdentityDomain,
-};
+use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     ExecutionWord, OwnedBitstringBytes, OwnedTerm, OwnedTermCohort,
@@ -66,11 +57,7 @@ use crate::{
     PortMonitorOut, Process, ProcessPriority, ProcessStatus, RegName, Signal, SignalDispatch,
     SpawnOpts,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::{
-    ExitDelivery, ExitReason, FastSend, MailboxAwaitResolution, MailboxAwaitState, MsgToken,
-    PreparedNifSend, SendError, SeqTraceToken, SpawnIntent, SpawnLimitError,
-};
+
 use crate::{FreshPidReservation, LocalPidKey, ProcessTable};
 
 #[doc(hidden)]
@@ -96,9 +83,6 @@ pub type TraceMatchSpecValidatorCallback<C> = fn(&C) -> Option<TraceMatchSpecVal
 #[doc(hidden)]
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type NativeSpawnerCallback<C> =
-    for<'context> fn(&'context C) -> Option<&'context Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub type TakeNativeMailboxMessageOwned<C> = for<'heap> fn(
@@ -199,20 +183,14 @@ declare_resident_semantic_callbacks! {
         fn registered_names() -> Vec<AtomIndex>;
         fn resolve_alias(alias: &DreamRef) -> Option<Pid>;
         fn is_priority_alias(alias: &DreamRef) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn stage_prepared_nif_send_trace(
-            prepared: &PreparedNifSend,
-            tracer: &Pid,
-            event: &Term
-        ) -> bool;
+
         fn record_dist_spawn_cleanup(
             requester: Pid,
             request_ref: DreamRef,
             state: DistSpawnCleanupState
         ) -> bool;
         fn inbox_directory_installed() -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn route_cross_sched(signal: CrossSchedSignal) -> bool;
+
         fn resident_pids() -> Vec<Pid>;
         fn resident_count() -> usize;
         fn process_limit() -> u32;
@@ -238,17 +216,10 @@ declare_resident_semantic_callbacks! {
         fn route_control_to_home(home: usize, signal: CrossSchedSignal) -> bool;
         fn has_due_timer() -> bool;
         fn has_pending_trap_candidates() -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn has_pending_wakeups() -> bool;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         fn has_pending_resident_actions() -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn route_or_deliver_introspect_reply(
-            requester: &Pid,
-            request_ref: &DreamRef,
-            result: Term,
-            reply: &dreamvm_resources::cross_sched::IntrospectReply
-        ) -> ();
+
     }
     mutable {
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -263,50 +234,19 @@ declare_resident_semantic_callbacks! {
         fn insert_alias(alias: DreamRef, owner: Pid) -> bool;
         fn insert_priority_alias(alias: DreamRef, owner: Pid) -> bool;
         fn remove_alias(alias: &DreamRef) -> Option<Pid>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_send(
-            caller: &Pid,
-            to: &Term,
-            msg: &Term,
-            wake_target_on_success: bool
-        ) -> Result<Option<Pid>, SendError>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_send_prio(
-            caller: &Pid,
-            to: &Term,
-            msg: &Term,
-            wake_target_on_success: bool,
-            priority: bool
-        ) -> Result<Option<Pid>, SendError>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn send(target: &Pid, msg: Term) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_routed(target: &Pid, msg: Term) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_external(target: &Pid, msg: Term) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_exit_reset(target: &Pid, msg: Term) -> Option<Pid>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn try_deliver_local_pid_user_fast(caller: &Pid, target: &Pid, msg: &Term) -> FastSend;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn prepare_nif_send(caller: &Pid, target: &Pid) -> Option<PreparedNifSend>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn prepare_nif_callback_send(target: &Pid) -> Option<PreparedNifSend>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn commit_nif_send(prepared: PreparedNifSend, msg: &Term) -> ();
+
+
+
+
+
+
+
+
+
+
         fn publish_runtime_mailbox(pid: &Pid, reservation: FreshPidReservation) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn try_spawn_beam_from(
-            parent: &Pid,
-            opts: SpawnOpts,
-            intent: SpawnIntent
-        ) -> Result<Pid, SpawnLimitError>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn try_spawn_beam_link(
-            parent: &Pid,
-            opts: SpawnOpts,
-            intent: SpawnIntent
-        ) -> Result<Option<Pid>, SpawnLimitError>;
+
+
         fn link(left: &Pid, right: &Pid) -> bool;
         fn unlink(left: &Pid, right: &Pid) -> bool;
         fn mark_link_priority(linker: &Pid, peer: &Pid) -> ();
@@ -317,28 +257,10 @@ declare_resident_semantic_callbacks! {
             registered_name: Option<AtomIndex>
         ) -> Option<MonitorRef>;
         fn mark_monitor_priority(observer: &Pid, monitor_ref: &DreamRef) -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn demonitor(
-            observer: &Pid,
-            target: &Pid,
-            monitor_ref: &MonitorRef,
-            flush: bool
-        ) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn demonitor_without_pid(
-            observer: &Pid,
-            monitor_ref: &MonitorRef,
-            flush: bool
-        ) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn flush_down(observer: &Pid, monitor_ref: &DreamRef) -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_immediate_named_down(
-            observer: &Pid,
-            monitor_ref: &DreamRef,
-            name: &AtomIndex,
-            reason: &str
-        ) -> ();
+
+
+
+
         fn suspend_target(suspender: &Pid, target: &Pid) -> u32;
         fn resume_target(suspender: &Pid, target: &Pid) -> Option<u32>;
         fn record_dist_spawn_reply_state(
@@ -352,21 +274,12 @@ declare_resident_semantic_callbacks! {
         ) -> Option<DistSpawnReplyState>;
         fn queue_dist_spawn_request(request: PendingDistSpawnRequest) -> ();
         fn cancel_queued_dist_spawn_request(requester: &Pid, request_ref: &DreamRef) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn clear_all_seq_trace_tokens() -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn ingest(pid: &Pid) -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn seal_ingress_and_ingest(pid: &Pid) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn ingest_and_has_signals(pid: &Pid, current_key: Option<&LocalPidKey>) -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn sweep_self_mailbox(
-            pid: &Pid,
-            decide: &mut dyn FnMut(&Term) -> SweepAction<Pid>
-        ) -> (usize, usize);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn push_pending_introspect(pid: &Pid, request: crate::PendingIntrospect) -> bool;
+
+
+
+
+
+
         #[cfg(feature = "term-heap-kernel-migration")]
         fn admit_next_selected_introspect(
             pid: &Pid
@@ -385,37 +298,20 @@ declare_resident_semantic_callbacks! {
         ) -> Result<dreamvm_resources::ProcessLivenessWait, ()>;
         #[cfg(feature = "term-heap-kernel-migration")]
         fn publish_hard_purge_kills(residents: &[Pid]) -> Result<bool, ()>;
-        fn insert_monitor_tag(monitor_ref: DreamRef, tag: OffHeapTerm) -> ();
-        fn take_monitor_tag(monitor_ref: &DreamRef) -> Option<OffHeapTerm>;
-        fn take_monitor_tag_of(
-            observer: &Pid,
-            monitor_ref: &DreamRef
-        ) -> Option<OffHeapTerm>;
-        fn remove_monitor_tag(monitor_ref: &DreamRef) -> ();
         fn subscribe_signal(pid: Pid, signal: &str) -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn arm_native_timer(
-            destination: &Term,
-            delay_ms: u64,
-            message: Term,
-            wrapped: bool
-        ) -> Result<DreamRef, SendError>;
+
         fn access_native_timer(timer_ref: &DreamRef, cancel: bool) -> Option<u64>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn deliver_port_badsig(port: &DreamPort, owner: &Pid, sender: &Pid) -> ();
+
         fn cancel_receive_timer_ref(timer_ref: &DreamRef) -> ();
-        fn prepare_receive_trace(target: &Pid) -> Option<PreparedReceiveTrace>;
         fn take_pending_self_gc() -> bool;
         fn take_pending_self_system_task() -> bool;
         fn take_pending_self_signal_drain() -> bool;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn take_pending_wakeups() -> Vec<Pid>;
+
         fn clear_slot_entry_one_shots() -> ();
         fn arm_pending_self_gc() -> ();
         fn arm_pending_self_system_task() -> ();
         fn arm_pending_self_signal_drain() -> ();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn queue_wakeups(wakeups: &mut dyn Iterator<Item = Pid>) -> ();
+
         fn queue_dist_monitor(pending: PendingDistMonitor) -> ();
         fn queue_dist_demonitor(pending: PendingDistDemonitor) -> ();
         fn queue_dist_link(pending: PendingDistLink) -> ();
@@ -423,21 +319,8 @@ declare_resident_semantic_callbacks! {
         fn queue_dist_exit(pending: PendingDistExit) -> ();
         fn queue_dist_relationship_noproc(pending: PendingDistRelationshipNoproc) -> ();
         fn access_local_timer(timer_ref: &DreamRef, now: u64, cancel: bool) -> Option<u64>;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn start_timer(
-            now: u64,
-            delay: u64,
-            destination: OffHeapTerm,
-            message: OffHeapTerm,
-            delivery: dreamvm_timer::DeliveryKind
-        ) -> DreamRef;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        fn start_timer_abs(
-            deadline: u64,
-            destination: OffHeapTerm,
-            message: OffHeapTerm,
-            delivery: dreamvm_timer::DeliveryKind
-        ) -> DreamRef;
+
+
     }
 }
 
@@ -459,8 +342,7 @@ pub struct ResidentCallbacks<C> {
     export_lookup: ExportLookupCallback<C>,
     trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
     trace_code_barrier: TraceCodeBarrierCallback<C>,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    native_spawner: NativeSpawnerCallback<C>,
+
     #[cfg(feature = "term-heap-kernel-migration")]
     take_native_mailbox_message_owned: Option<TakeNativeMailboxMessageOwned<C>>,
     #[cfg(feature = "test-observability")]
@@ -487,9 +369,7 @@ impl<C> ResidentCallbacks<C> {
         export_lookup: ExportLookupCallback<C>,
         trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
         trace_code_barrier: TraceCodeBarrierCallback<C>,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] native_spawner: NativeSpawnerCallback<
-            C,
-        >,
+
         semantics: ResidentSemanticCallbacks<C>,
     ) -> Self {
         Self {
@@ -503,8 +383,7 @@ impl<C> ResidentCallbacks<C> {
             export_lookup,
             trace_match_spec_validator,
             trace_code_barrier,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            native_spawner,
+
             #[cfg(feature = "term-heap-kernel-migration")]
             take_native_mailbox_message_owned: None,
             #[cfg(feature = "test-observability")]
@@ -585,9 +464,6 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator>;
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier>;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>>;
 
     #[cfg(feature = "term-heap-kernel-migration")]
     fn take_native_mailbox_message_owned(
@@ -700,11 +576,6 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
         (self.callbacks.trace_code_barrier)(self.context)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
-        (self.callbacks.native_spawner)(self.context)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -858,11 +729,6 @@ impl ResidentBackend for ProcessTable {
         crate::ProcessState::trace_code_barrier(self)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn native_spawner(&self) -> Option<&Arc<dyn dreamvm_bif_traits::NativeSpawner>> {
-        ProcessTable::native_spawner(self)
-    }
-
     #[cfg(feature = "test-observability")]
     fn record_selective_receive_scan(&mut self, found: bool) {
         ProcessTable::record_selective_receive_scan(self, found);
@@ -918,16 +784,6 @@ impl ResidentSemanticBackend for ProcessTable {
         crate::ProcessState::is_priority_alias(self, alias)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn stage_prepared_nif_send_trace(
-        &self,
-        prepared: &PreparedNifSend,
-        tracer: &Pid,
-        event: &Term,
-    ) -> bool {
-        ProcessTable::stage_prepared_nif_send_trace(self, prepared, tracer, event)
-    }
-
     fn record_dist_spawn_cleanup(
         &self,
         requester: Pid,
@@ -941,11 +797,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn inbox_directory_installed(&self) -> bool {
         ProcessTable::inbox_directory_installed(self)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn route_cross_sched(&self, signal: CrossSchedSignal) -> bool {
-        ProcessTable::try_route_cross_sched(self, signal)
     }
 
     fn resident_pids(&self) -> Vec<Pid> {
@@ -1051,23 +902,6 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::has_pending_trap_candidates(self)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn route_or_deliver_introspect_reply(
-        &self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-        result: Term,
-        reply: &dreamvm_resources::cross_sched::IntrospectReply,
-    ) {
-        ProcessTable::route_or_deliver_introspect_reply(
-            self,
-            requester,
-            request_ref,
-            result,
-            reply,
-        );
-    }
-
     fn register_name(&mut self, name: AtomIndex, pid: Pid) -> Result<(), NameRegError> {
         ProcessTable::register_name(self, name, pid)
     }
@@ -1105,87 +939,13 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::remove_alias(self, alias)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_send(
-        &mut self,
-        caller: &Pid,
-        to: &Term,
-        msg: &Term,
-        wake_target_on_success: bool,
-    ) -> Result<Option<Pid>, SendError> {
-        ProcessTable::deliver_send(self, caller, to, msg, wake_target_on_success)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_send_prio(
-        &mut self,
-        caller: &Pid,
-        to: &Term,
-        msg: &Term,
-        wake_target_on_success: bool,
-        priority: bool,
-    ) -> Result<Option<Pid>, SendError> {
-        ProcessTable::deliver_send_prio(self, caller, to, msg, wake_target_on_success, priority)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn send(&mut self, target: &Pid, msg: Term) -> bool {
-        ProcessTable::send(self, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_routed(&mut self, target: &Pid, msg: Term) -> bool {
-        ProcessTable::deliver_routed(self, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
-        ProcessTable::deliver_external(self, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_exit_reset(&mut self, target: &Pid, msg: Term) -> Option<Pid> {
-        ProcessTable::deliver_exit_reset(self, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_deliver_local_pid_user_fast(
-        &mut self,
-        caller: &Pid,
-        target: &Pid,
-        msg: &Term,
-    ) -> FastSend {
-        ProcessTable::try_deliver_local_pid_user_fast(self, caller, target, msg)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn prepare_nif_send(&mut self, caller: &Pid, target: &Pid) -> Option<PreparedNifSend> {
-        ProcessTable::prepare_nif_send(self, caller, target)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
-        ProcessTable::prepare_nif_callback_send(self, target)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
-        ProcessTable::commit_nif_send(self, prepared, msg);
-    }
-
     fn publish_runtime_mailbox(&mut self, pid: &Pid, reservation: FreshPidReservation) -> bool {
         if ProcessTable::owns(self, pid) {
             drop(reservation);
             return false;
         }
         let defaults = ProcessTable::spawn_defaults(self).get();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let process = Process::new_with_defaults(
-            ProcessTable::identity_domain(self).clone(),
-            pid.clone(),
-            SpawnOpts::default(),
-            &defaults,
-        );
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let process = Process::new_with_defaults_in_term_domain(
             ProcessTable::identity_domain(self).clone(),
@@ -1201,26 +961,6 @@ impl ResidentSemanticBackend for ProcessTable {
         };
         ProcessTable::install_reserved_process(self, process, reservation);
         true
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_spawn_beam_from(
-        &mut self,
-        parent: &Pid,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Pid, SpawnLimitError> {
-        ProcessTable::try_spawn_beam_from(self, parent, opts, intent)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_spawn_beam_link(
-        &mut self,
-        parent: &Pid,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Option<Pid>, SpawnLimitError> {
-        ProcessTable::try_spawn_beam_link(self, parent, opts, intent)
     }
 
     fn link(&mut self, left: &Pid, right: &Pid) -> bool {
@@ -1253,43 +993,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
         ProcessTable::mark_monitor_priority(self, observer, monitor_ref);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn demonitor(
-        &mut self,
-        observer: &Pid,
-        target: &Pid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        ProcessTable::demonitor(self, observer, target, monitor_ref, flush)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn demonitor_without_pid(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        ProcessTable::demonitor_without_pid(self, observer, monitor_ref, flush)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn flush_down(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
-        ProcessTable::flush_down(self, observer, monitor_ref);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_immediate_named_down(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &DreamRef,
-        name: &AtomIndex,
-        reason: &str,
-    ) {
-        ProcessTable::deliver_immediate_named_down(self, observer, monitor_ref, name, reason);
     }
 
     fn suspend_target(&mut self, suspender: &Pid, target: &Pid) -> u32 {
@@ -1327,44 +1030,6 @@ impl ResidentSemanticBackend for ProcessTable {
         request_ref: &DreamRef,
     ) -> bool {
         crate::ProcessState::cancel_queued_dist_spawn_request(self, requester, request_ref)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn clear_all_seq_trace_tokens(&mut self) {
-        ProcessTable::clear_all_seq_trace_tokens(self);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn ingest(&mut self, pid: &Pid) {
-        ProcessTable::ingest(self, pid);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn seal_ingress_and_ingest(&mut self, pid: &Pid) -> bool {
-        ProcessTable::close_inbox_and_ingest(self, pid)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn ingest_and_has_signals(&mut self, pid: &Pid, current_key: Option<&LocalPidKey>) -> bool {
-        if let Some(key) = current_key {
-            ProcessTable::ingest_by_local_key_and_check(self, key)
-        } else {
-            ProcessTable::ingest_and_check(self, pid)
-        }
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn sweep_self_mailbox(
-        &mut self,
-        pid: &Pid,
-        decide: &mut dyn FnMut(&Term) -> SweepAction<Pid>,
-    ) -> (usize, usize) {
-        ProcessTable::sweep_self_mailbox(self, pid, decide)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn push_pending_introspect(&mut self, pid: &Pid, request: crate::PendingIntrospect) -> bool {
-        ProcessTable::push_pending_introspect(self, pid, request)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1458,65 +1123,16 @@ impl ResidentSemanticBackend for ProcessTable {
         Ok(retirement_incident)
     }
 
-    fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.monitor_tags.insert(monitor_ref, tag);
-    }
-
-    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.monitor_tags.remove(monitor_ref)
-    }
-
-    fn take_monitor_tag_of(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &DreamRef,
-    ) -> Option<OffHeapTerm> {
-        // One scheduler-global map: the ref alone identifies the tag.
-        let _ = observer;
-        self.monitor_tags.remove(monitor_ref)
-    }
-
-    fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.monitor_tags.remove(monitor_ref);
-    }
-
     fn subscribe_signal(&mut self, pid: Pid, signal: &str) {
         ProcessTable::subscribe_signal(self, pid, signal);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn arm_native_timer(
-        &mut self,
-        destination: &Term,
-        delay_ms: u64,
-        message: Term,
-        wrapped: bool,
-    ) -> Result<DreamRef, SendError> {
-        // As in `is_priority_alias`: the state half owns the body, and naming
-        // `ProcessTable` would resolve back to this trait method.
-        crate::ProcessState::arm_native_timer(self, destination, delay_ms, message, wrapped)
     }
 
     fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
         ProcessTable::access_native_timer(self, timer_ref, cancel)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
-        ProcessTable::deliver_port_badsig(self, port, owner, sender);
-    }
-
     fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         ProcessTable::cancel_receive_timer_ref(self, timer_ref);
-    }
-
-    fn prepare_receive_trace(&mut self, target: &Pid) -> Option<PreparedReceiveTrace> {
-        ProcessTable::prepare_receive_trace(self, target)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn has_pending_wakeups(&self) -> bool {
-        !self.pending_wakeups.is_empty()
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1536,11 +1152,6 @@ impl ResidentSemanticBackend for ProcessTable {
         ProcessTable::take_pending_self_signal_drain(self)
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        ProcessTable::take_pending_wakeups(self)
-    }
-
     fn clear_slot_entry_one_shots(&mut self) {
         self.pending_self_gc = false;
         self.pending_self_system_task = false;
@@ -1557,13 +1168,6 @@ impl ResidentSemanticBackend for ProcessTable {
 
     fn arm_pending_self_signal_drain(&mut self) {
         self.pending_self_signal_drain = true;
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn queue_wakeups(&mut self, wakeups: &mut dyn Iterator<Item = Pid>) {
-        for wake in wakeups {
-            self.pending_wakeups.push(wake);
-        }
     }
 
     fn queue_dist_monitor(&mut self, pending: PendingDistMonitor) {
@@ -1597,29 +1201,6 @@ impl ResidentSemanticBackend for ProcessTable {
             ProcessTable::timers_mut(self).read(timer_ref, now)
         }
     }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn start_timer(
-        &mut self,
-        now: u64,
-        delay: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        ProcessTable::timers_mut(self).start(now, delay, destination, message, delivery)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn start_timer_abs(
-        &mut self,
-        deadline: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        ProcessTable::timers_mut(self).start_abs(deadline, destination, message, delivery)
-    }
 }
 
 /// Exact identity of the process executing the current scheduler call.
@@ -1630,45 +1211,6 @@ impl ResidentSemanticBackend for ProcessTable {
 pub struct CurrentResident<'a> {
     pid: &'a Pid,
     key: &'a LocalPidKey,
-}
-
-/// Exact current-resident authority for one native child request.
-///
-/// Only [`ResidentOps`] constructs this value. The host runtime consumes it
-/// into the scheduler's generation-bound child request and cannot reconstruct
-/// it from visible PID fields.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub struct NativeSpawnAuthority {
-    pid: Pid,
-    key: LocalPidKey,
-    generation: crate::DirectoryGeneration,
-    route: Option<crate::ResolvedPidRoute>,
-    directory: Arc<crate::PidDirectory>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl NativeSpawnAuthority {
-    /// Consume the authority into its exact retained route and VM directory.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn into_parts(
-        self,
-    ) -> (
-        Pid,
-        LocalPidKey,
-        crate::DirectoryGeneration,
-        Option<crate::ResolvedPidRoute>,
-        Arc<crate::PidDirectory>,
-    ) {
-        (
-            self.pid,
-            self.key,
-            self.generation,
-            self.route,
-            self.directory,
-        )
-    }
 }
 
 /// Boolean component of a process sequential-trace token.
@@ -1686,80 +1228,6 @@ pub enum SeqTraceFlag {
     MonotonicTimestamp,
     /// Attach a strict monotonic timestamp.
     StrictMonotonicTimestamp,
-}
-
-/// Owned process-control observation used by `process_info`.
-///
-/// This is a value snapshot, not a resident or collection capability. It lets
-/// the BIF format OTP terms after the process-store borrow has ended and will
-/// remain valid when the resident itself moves into scheduler-local storage.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone)]
-pub struct ResidentInfoSnapshot {
-    /// Whether sensitive payloads must be scrubbed.
-    pub sensitive: bool,
-    /// Arrival-ordered message payloads.
-    pub messages: Vec<Term>,
-    /// Stable sorted link identities.
-    pub links: Vec<Pid>,
-    /// Outgoing process-monitor objects.
-    pub monitors: Vec<OutgoingMonitorTarget>,
-    /// Outgoing port-monitor objects.
-    pub port_monitors: Vec<PortMonitorOut>,
-    /// Current scheduler priority.
-    pub priority: ProcessPriority,
-    /// Whether exit signals are trapped.
-    pub trap_exit: bool,
-    /// Current lifecycle status.
-    pub status: ProcessStatus,
-    /// Message queue length, including sensitive residents.
-    pub message_queue_len: usize,
-    /// Young-generation capacity.
-    pub heap_size: usize,
-    /// Young plus old-generation capacity.
-    pub total_heap_size: usize,
-    /// Cumulative reductions at the last owner boundary.
-    pub reductions: u64,
-    /// Approximate resident memory footprint.
-    pub memory_bytes: usize,
-    /// Minor collections since the last major collection.
-    pub minor_gcs: u16,
-    /// Major-collection threshold.
-    pub fullsweep_after: u16,
-    /// Configured minimum heap size.
-    pub min_heap_size: usize,
-    /// Configured binary virtual-heap floor.
-    pub min_bin_vheap_size: usize,
-    /// Configured maximum heap size, if any.
-    pub max_heap_size: Option<usize>,
-    /// Maximum-heap kill policy.
-    pub max_heap_size_kill: bool,
-    /// Maximum-heap logging policy.
-    pub max_heap_size_error_logger: bool,
-    /// Process-specific error-handler module.
-    pub error_handler: Option<AtomIndex>,
-    /// Original spawn MFA.
-    pub initial_call: Option<(AtomIndex, AtomIndex, u32)>,
-    /// Incoming monitor observer identities.
-    pub monitored_by: Vec<Pid>,
-    /// Whether saved-call recording is enabled.
-    pub save_calls_enabled: bool,
-    /// Saved external calls, oldest first.
-    pub last_calls: Vec<(AtomIndex, AtomIndex, u32)>,
-    /// Explicit group leader, or `None` for self.
-    pub group_leader: Option<Pid>,
-    /// Raw process trace flags.
-    pub trace_flags: u32,
-    /// Active sequential-trace token.
-    pub seq_trace_token: Option<SeqTraceToken>,
-    /// Spawning parent.
-    pub parent: Option<Pid>,
-    /// Async-distribution behavior flag.
-    pub async_dist: bool,
-    /// Off-heap message-queue policy flag.
-    pub message_queue_data_off_heap: bool,
-    /// Detailed GC counters.
-    pub gc_info: GcInfoSnapshot,
 }
 
 /// Owned native-process metadata for DREAM-only diagnostics.
@@ -1782,40 +1250,6 @@ pub struct ResidentExecutionSnapshot {
     pub gc_info: GcInfoSnapshot,
     /// Whether diagnostics must scrub sensitive state.
     pub sensitive: bool,
-}
-
-/// Owned mailbox cursor state for optional alias diagnostics.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone)]
-pub struct AliasReceiveSnapshot {
-    /// Current selective-receive save position.
-    pub save_ptr: usize,
-    /// Message at the save position, if any.
-    pub current_message: Option<Term>,
-    /// Physical inbox entry count, including signal entries.
-    pub entry_count: usize,
-    /// Active monitor aliases held by the resident.
-    pub held_aliases: Vec<DreamRef>,
-}
-
-/// Result of applying one exit signal to its exact resident.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub enum ResidentExitSignalOutcome {
-    /// The resident disappeared after the signal was dequeued.
-    Missing,
-    /// The signal was stale or absorbed without a mailbox message.
-    Discard,
-    /// A trapping resident converted the exit into a mailbox message.
-    Convert {
-        /// Trapped `{'EXIT', From, Reason}` message.
-        message: Term,
-        /// Sequential-trace token attached to the exit.
-        token: MsgToken,
-        /// Whether the message belongs in the priority prefix.
-        priority: bool,
-    },
-    /// The resident died and execution must unwind with this reason.
-    Died(Term),
 }
 
 /// Owned semantic probe for waiting until selected residents have exited.
@@ -3220,18 +2654,16 @@ impl<'scope> ProcessTermContext<'scope> {
             process,
             self,
             lease,
-            NativeMailboxTakeMode::Refs { refs, strict_gen_call },
+            NativeMailboxTakeMode::Refs {
+                refs,
+                strict_gen_call,
+            },
         )
         .map(|matched| {
             matched.map(|(message, token, selected)| {
-                let (watched_index, kind) = selected
-                    .expect("one ref-selected message retains its matched ordinal");
-                (
-                    message,
-                    watched_index,
-                    kind,
-                    token,
-                )
+                let (watched_index, kind) =
+                    selected.expect("one ref-selected message retains its matched ordinal");
+                (message, watched_index, kind, token)
             })
         })
     }
@@ -4184,7 +3616,11 @@ pub enum ResidentNativeMailboxTakeFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentNativeMailboxCandidate {
     Any(ResidentReceiveCandidate),
-    Refs(ResidentMailboxAwaitCandidate, usize, ResidentFiberReceiveMatchKind),
+    Refs(
+        ResidentMailboxAwaitCandidate,
+        usize,
+        ResidentFiberReceiveMatchKind,
+    ),
 }
 
 /// Exact process-owned slot generation for one bounded native mailbox take.
@@ -6153,31 +5589,10 @@ impl ResidentNativeMailboxTermScope<'_> {
 #[derive(Clone, Copy)]
 enum NativeMailboxTakeMode<'refs> {
     Any,
-    Refs { refs: &'refs [DreamRef], strict_gen_call: bool },
-}
-
-/// One receive-trace hook resolved against an exact live resident.
-///
-/// Resolution belongs to the physical resident backend. Invocation belongs to
-/// the already-bound [`ResidentOps`] facade so a current process retains its
-/// exact heap controller through trace re-entry.
-#[doc(hidden)]
-pub struct PreparedReceiveTrace {
-    hook: crate::table::ReceiveTraceHook,
-    target: Pid,
-}
-
-impl PreparedReceiveTrace {
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn new(hook: crate::table::ReceiveTraceHook, target: Pid) -> Self {
-        Self { hook, target }
-    }
-
-    #[doc(hidden)]
-    pub fn invoke(self, residents: &mut ResidentOps<'_>, message: &Term) {
-        (self.hook)(residents, &self.target, message);
-    }
+    Refs {
+        refs: &'refs [DreamRef],
+        strict_gen_call: bool,
+    },
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6245,7 +5660,10 @@ fn take_native_mailbox_message_owned_from(
                         live_token,
                     )
                 }
-                NativeMailboxTakeMode::Refs { refs, strict_gen_call } => {
+                NativeMailboxTakeMode::Refs {
+                    refs,
+                    strict_gen_call,
+                } => {
                     let Some(candidate) = process.next_selected_native_ref_candidate()? else {
                         return Ok(None);
                     };
@@ -6268,9 +5686,7 @@ fn take_native_mailbox_message_owned_from(
                                 else {
                                     return Ok(None);
                                 };
-                                if strict_gen_call
-                                    && kind == ResidentFiberReceiveMatchKind::Other
-                                {
+                                if strict_gen_call && kind == ResidentFiberReceiveMatchKind::Other {
                                     return Ok(None);
                                 }
                                 let live_token = live_trace.is_some();
@@ -7058,117 +6474,17 @@ impl<'a> ResidentOps<'a> {
         self.backend.remove_alias(alias)
     }
 
-    /// Deliver a BEAM send through the canonical resolver.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] when the destination is not a valid send target
-    /// or its exact local admission cannot be acquired.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_send(
-        &mut self,
-        caller: &Pid,
-        to: &Term,
-        msg: &Term,
-        wake_target_on_success: bool,
-    ) -> Result<Option<Pid>, SendError> {
-        self.backend
-            .deliver_send(caller, to, msg, wake_target_on_success)
-    }
-
-    /// Deliver a priority-aware BEAM send through the canonical resolver.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] when the destination is not a valid send target
-    /// or its exact local admission cannot be acquired.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_send_prio(
-        &mut self,
-        caller: &Pid,
-        to: &Term,
-        msg: &Term,
-        wake_target_on_success: bool,
-        priority: bool,
-    ) -> Result<Option<Pid>, SendError> {
-        self.backend
-            .deliver_send_prio(caller, to, msg, wake_target_on_success, priority)
-    }
-
-    /// Deliver a resident-local message without exposing the receiver.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send(&mut self, target: &Pid, msg: Term) -> bool {
-        self.backend.send(target, msg)
-    }
-
-    /// Deliver an already-routed message.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_routed(&mut self, target: &Pid, msg: Term) -> bool {
-        self.backend.deliver_routed(target, msg)
-    }
-
-    /// Deliver an external message and publish its wake obligation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_external(&mut self, target: &Pid, msg: Term) -> bool {
-        self.backend.deliver_external(target, msg)
-    }
-
-    /// Deliver the NIL-token exit message produced by a closing port.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_exit_reset(&mut self, target: &Pid, msg: Term) -> Option<Pid> {
-        self.backend.deliver_exit_reset(target, msg)
-    }
-
     /// Attempt the no-observability resident-local send fast path.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn try_deliver_local_pid_user_fast(
-        &mut self,
-        caller: &Pid,
-        target: &Pid,
-        msg: &Term,
-    ) -> FastSend {
-        self.backend
-            .try_deliver_local_pid_user_fast(caller, target, msg)
-    }
 
     /// Reserve a Rustler-compatible NIF send.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn prepare_nif_send(&mut self, caller: &Pid, target: &Pid) -> Option<PreparedNifSend> {
-        self.backend.prepare_nif_send(caller, target)
-    }
 
     /// Stage the trace half of a prepared NIF send.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn stage_prepared_nif_send_trace(
-        &self,
-        prepared: &PreparedNifSend,
-        tracer: &Pid,
-        event: &Term,
-    ) -> bool {
-        self.backend
-            .stage_prepared_nif_send_trace(prepared, tracer, event)
-    }
 
     /// Commit a previously admitted NIF send.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn commit_nif_send(&mut self, prepared: PreparedNifSend, msg: &Term) {
-        self.backend.commit_nif_send(prepared, msg);
-    }
-
-    /// Reserve a send from a process-independent native callback.
-    ///
-    /// OTP runs a resource destructor in a no-process NIF environment, so this
-    /// admits the target exactly as [`Self::prepare_nif_send`] does but asks no
-    /// caller-liveness question and stages no sender trace. Pair it with
-    /// [`Self::commit_nif_send`].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn prepare_nif_callback_send(&mut self, target: &Pid) -> Option<PreparedNifSend> {
-        self.backend.prepare_nif_callback_send(target)
-    }
 
     /// Seat one already reserved runtime mailbox as a taskless resident.
     ///
@@ -7208,38 +6524,6 @@ impl<'a> ResidentOps<'a> {
     #[must_use]
     pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
         self.backend.trace_code_barrier()
-    }
-
-    /// Admit an unlinked BEAM child carrying its pending execution intent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpawnLimitError`] when the VM process limit rejects the
-    /// child reservation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn try_spawn_beam_from(
-        &mut self,
-        parent: &Pid,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Pid, SpawnLimitError> {
-        self.backend.try_spawn_beam_from(parent, opts, intent)
-    }
-
-    /// Admit a linked BEAM child carrying its pending execution intent.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SpawnLimitError`] when the VM process limit rejects the
-    /// child reservation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn try_spawn_beam_link(
-        &mut self,
-        parent: &Pid,
-        opts: SpawnOpts,
-        intent: SpawnIntent,
-    ) -> Result<Option<Pid>, SpawnLimitError> {
-        self.backend.try_spawn_beam_link(parent, opts, intent)
     }
 
     /// Establish a co-resident process link.
@@ -7282,99 +6566,6 @@ impl<'a> ResidentOps<'a> {
     /// Mark an outgoing monitor as priority.
     pub fn mark_monitor_priority(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
         self.backend.mark_monitor_priority(observer, monitor_ref);
-    }
-
-    /// Remove a co-resident process monitor.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn demonitor(
-        &mut self,
-        observer: &Pid,
-        target: &Pid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        self.backend.demonitor(observer, target, monitor_ref, flush)
-    }
-
-    /// Remove an outgoing monitor whose target has no local process pid.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn demonitor_without_pid(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        self.backend
-            .demonitor_without_pid(observer, monitor_ref, flush)
-    }
-
-    /// Cancel one typed outgoing monitor target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn demonitor_target(
-        &mut self,
-        observer: &Pid,
-        target: &OutgoingMonitorTarget,
-        monitor_ref: &MonitorRef,
-        flush: bool,
-    ) -> bool {
-        match target.process_pid() {
-            Some(target) => self.demonitor(observer, target, monitor_ref, flush),
-            None => self.demonitor_without_pid(observer, monitor_ref, flush),
-        }
-    }
-
-    /// Remove a matching DOWN from an observer's mailbox and signal queue.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn flush_down(&mut self, observer: &Pid, monitor_ref: &DreamRef) {
-        self.backend.flush_down(observer, monitor_ref);
-    }
-
-    /// Deliver a synchronous registered-name DOWN.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_immediate_named_down(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &DreamRef,
-        name: &AtomIndex,
-        reason: &str,
-    ) {
-        self.backend
-            .deliver_immediate_named_down(observer, monitor_ref, name, reason);
-    }
-
-    /// Deliver a synchronous process DOWN, consuming its custom tag.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_immediate_process_down(
-        &mut self,
-        observer: &Pid,
-        monitor_ref: &DreamRef,
-        target: Term,
-        reason: AtomIndex,
-        default_tag: Term,
-    ) {
-        let tag = self
-            .backend
-            .take_monitor_tag_of(observer, monitor_ref)
-            .map(OffHeapTerm::into_term)
-            .unwrap_or(default_tag);
-        self.write_process(observer, |process| {
-            let Some(process) = process else {
-                return;
-            };
-            process.push_with_token(
-                Term::tuple(vec![
-                    tag,
-                    Term::reference(monitor_ref.clone()),
-                    Term::atom(erly_symbols::Atom::known("process")),
-                    target,
-                    Term::atom_indexed(reason),
-                ]),
-                None,
-            );
-            if process.status == ProcessStatus::Waiting {
-                process.status = ProcessStatus::Runnable;
-            }
-        });
     }
 
     /// Suspend a co-resident target on behalf of a process.
@@ -7439,22 +6630,10 @@ impl<'a> ResidentOps<'a> {
             .cancel_queued_dist_spawn_request(requester, request_ref)
     }
 
-    /// Clear every resident sequential-trace token.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn clear_all_seq_trace_tokens(&mut self) {
-        self.backend.clear_all_seq_trace_tokens();
-    }
-
     /// Whether staged cross-scheduler delivery is installed.
     #[must_use]
     pub fn inbox_directory_installed(&self) -> bool {
         self.backend.inbox_directory_installed()
-    }
-
-    /// Fold staged arrivals into a resident inbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn ingest(&mut self, pid: &Pid) {
-        self.backend.ingest(pid);
     }
 
     /// Seal one exact resident's ingress and fold every entry admitted first.
@@ -7463,20 +6642,6 @@ impl<'a> ResidentOps<'a> {
     /// result means no later sender can publish relationship or message work
     /// behind the exit snapshot.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn seal_exit_ingress(&mut self, pid: &Pid) -> bool {
-        self.backend.seal_ingress_and_ingest(pid)
-    }
-
-    /// Fold staged arrivals and report whether the resident has signals.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn ingest_and_has_signals(&mut self, pid: &Pid) -> bool {
-        let current_key = self
-            .current
-            .filter(|_| self.addresses_current(pid))
-            .map(|current| current.key);
-        self.backend.ingest_and_has_signals(pid, current_key)
-    }
 
     /// Take the next process signal, preferring an untrappable priority exit.
     pub fn take_next_signal(&mut self, pid: &Pid) -> Option<(Option<usize>, Signal)> {
@@ -7525,60 +6690,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Apply an exit signal without exposing the resident or its link trees.
     #[allow(clippy::too_many_arguments)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn classify_exit_signal(
-        &mut self,
-        pid: &Pid,
-        from: &Pid,
-        reason: ExitReason,
-        link_exit: bool,
-        normal_kills: bool,
-        trace_token: Option<SeqTraceToken>,
-        alias_priority: bool,
-    ) -> ResidentExitSignalOutcome {
-        let reason_term = if reason.is_kill() && link_exit {
-            Term::atom(erly_symbols::Atom::known("kill"))
-        } else {
-            reason.term_clone(self.backend.atom_table())
-        };
-        let atom_table = self.backend.atom_table_handle();
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return ResidentExitSignalOutcome::Missing;
-            };
-            let mut link_priority = false;
-            if link_exit {
-                let unlinking = process
-                    .rare_opt()
-                    .is_some_and(|rare| rare.links_unlinking.contains_key(from));
-                let had_link = process.rare_mut().links.remove(from);
-                link_priority = process.rare_mut().priority_links.remove(from);
-                if !had_link || unlinking {
-                    if let Some(rare) = process.rare_opt_mut() {
-                        rare.links_unlinking.remove(from);
-                    }
-                    return ResidentExitSignalOutcome::Discard;
-                }
-            }
-            match SignalDispatch::classify_exit_signal(
-                process,
-                from,
-                reason,
-                link_exit,
-                normal_kills,
-                &atom_table,
-                trace_token,
-            ) {
-                ExitDelivery::Died => ResidentExitSignalOutcome::Died(reason_term),
-                ExitDelivery::Trapped { msg, token } => ResidentExitSignalOutcome::Convert {
-                    message: msg,
-                    token,
-                    priority: link_priority || alias_priority,
-                },
-                ExitDelivery::Absorbed => ResidentExitSignalOutcome::Discard,
-            }
-        })
-    }
 
     /// Whether an outgoing process monitor still owns this reference.
     #[must_use]
@@ -7600,13 +6711,6 @@ impl<'a> ResidentOps<'a> {
             #[cfg(feature = "term-heap-kernel-migration")]
             {
                 process?.take_io_reply_waiter_for_resident_down(monitor_ref)
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                process?
-                    .rare_opt_mut()?
-                    .io_reply_waiters
-                    .remove(monitor_ref)
             }
         })
     }
@@ -7642,10 +6746,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Peek the message at a resident's selective-receive save position.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn peek_current_message(&self, pid: &Pid) -> Option<Term> {
-        self.read_process(pid, |process| process?.inbox.peek_current().cloned())
-    }
 
     /// Install the exact current selected receive candidate into one already
     /// reserved interpreter root slot.
@@ -7774,21 +6874,6 @@ impl<'a> ResidentOps<'a> {
         });
     }
 
-    /// Remove the current message from a native resident's mailbox.
-    ///
-    /// The returned term and three-state sequential-trace token come from the
-    /// same inbox entry. The caller must apply the token's native receive
-    /// semantics through this capability before dispatching the term.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_native_mailbox_message(&mut self, pid: &Pid) -> Option<(Term, crate::MsgToken)> {
-        self.write_process(pid, |process| {
-            let process = process?;
-            let message = process.inbox.peek_current()?.clone();
-            let token = process.consume_current_msg_token();
-            Some((message, token))
-        })
-    }
-
     /// Detach and remove one exact current native-resident mailbox message.
     ///
     /// The payload and optional live sequential-trace label become immutable
@@ -7848,61 +6933,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Capture the mailbox state consumed only by optional alias diagnostics.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn alias_receive_snapshot(&self, pid: &Pid) -> Option<AliasReceiveSnapshot> {
-        self.read_process(pid, |process| {
-            let process = process?;
-            let rare = process.rare_opt()?;
-            if rare.alias_monitors_out.is_empty() {
-                return None;
-            }
-            Some(AliasReceiveSnapshot {
-                save_ptr: process.inbox.save_ptr(),
-                current_message: process.inbox.peek_current().cloned(),
-                entry_count: process.inbox.entry_count(),
-                held_aliases: rare.alias_monitors_out.keys().cloned().collect(),
-            })
-        })
-    }
-
-    /// Consume the current message token and disarm its receive timer.
-    ///
-    /// The message itself was already selected by the interpreter. This
-    /// operation keeps token application and timer ownership in one resident
-    /// borrow so neither authority can escape the call.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn consume_current_message_state(
-        &mut self,
-        pid: &Pid,
-    ) -> Option<(Option<SeqTraceToken>, Option<DreamRef>)> {
-        self.write_process(pid, |process| {
-            let process = process?;
-            let token = match process.consume_current_msg_token() {
-                crate::MsgToken::Undefined => None,
-                crate::MsgToken::Nil => {
-                    process.reset_seq_trace_token();
-                    None
-                }
-                crate::MsgToken::Token(token) => {
-                    let arrived = (*token).clone();
-                    process.apply_inbound_seq_trace_token(*token);
-                    Some(arrived)
-                }
-            };
-            let armed_timer = process.take_armed_receive_timer();
-            Some((token, armed_timer))
-        })
-    }
-
-    /// Drain selected messages from a resident's own mailbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn sweep_self_mailbox<D>(&mut self, pid: &Pid, decide: D) -> (usize, usize)
-    where
-        D: FnMut(&Term) -> SweepAction<Pid>,
-    {
-        let mut decide = decide;
-        self.backend.sweep_self_mailbox(pid, &mut decide)
-    }
 
     /// Whether one resident owns unfinished deferred message builders.
     #[must_use]
@@ -7966,16 +6996,6 @@ impl<'a> ResidentOps<'a> {
         self.write_process(pid, |process| {
             Some(process?.drain_pending_system_code_checks())
         })
-    }
-
-    /// Admit one parked process-introspection request.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_pending_introspect(
-        &mut self,
-        pid: &Pid,
-        request: crate::PendingIntrospect,
-    ) -> bool {
-        self.backend.push_pending_introspect(pid, request)
     }
 
     /// Prepare both pending holders before taking the boxed request signal.
@@ -8082,19 +7102,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.publish_hard_purge_kills(residents)
     }
 
-    /// Deliver an introspection result to its exact requester transport.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_or_deliver_introspect_reply(
-        &self,
-        requester: &Pid,
-        request_ref: &DreamRef,
-        result: Term,
-        reply: &dreamvm_resources::cross_sched::IntrospectReply,
-    ) {
-        self.backend
-            .route_or_deliver_introspect_reply(requester, request_ref, result, reply);
-    }
-
     /// Whether one resident owns a parked purge scan.
     #[must_use]
     pub fn has_pending_purge_scan(&self, pid: &Pid) -> bool {
@@ -8138,74 +7145,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Deliver untrappable hard-purge exits to selected old-code holders.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn kill_old_code_holders(&mut self, residents: &[Pid]) {
-        let from_atom = erly_symbols::Atom::known("nonode@nohost");
-        let from_pid = Pid::external(erly_symbols::Pid::new(from_atom, 0, 0, 0));
-        let kill_term = Term::atom(erly_symbols::Atom::known("kill"));
-
-        for pid in residents {
-            if pid.local_parts(self.backend.identity_domain()).is_none() {
-                continue;
-            }
-            if self.backend.route_cross_sched(CrossSchedSignal::Exit {
-                target: pid.clone(),
-                from: from_pid.clone(),
-                reason: OffHeapTerm::detach(&kill_term),
-                link_exit: false,
-                priority: false,
-            }) {
-                continue;
-            }
-            self.write_process(pid, |process| {
-                if let Some(process) = process {
-                    process.push_signal(crate::Signal::Exit {
-                        from: from_pid.clone(),
-                        reason: crate::ExitReason::Kill,
-                        link_exit: false,
-                        normal_kills: false,
-                        trace_token: None,
-                        priority: false,
-                    });
-                }
-            });
-        }
-    }
-
-    /// Resolve one process-owned native mailbox await.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn resolve_mailbox_await(&mut self, pid: &Pid) -> Option<MailboxAwaitResolution> {
-        self.write_process(pid, |process| process?.resolve_mailbox_await())
-    }
-
-    /// Install one scheduler-owned native mailbox await on an exact resident.
-    ///
-    /// The scheduler prepares the optional detached timer-wheel entry in the
-    /// same resident operation scope, then publishes this process-owned scan
-    /// state before the fiber parks.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn install_mailbox_await(
-        &mut self,
-        pid: &Pid,
-        spec: dreamvm_error::MailboxAwait,
-        timeout_ref: Option<DreamRef>,
-    ) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.mailbox_await = Some(Box::new(MailboxAwaitState {
-                spec,
-                watermark: 0,
-                removals_snapshot: process.inbox.removals(),
-                timed_out: false,
-                timeout_ref,
-            }));
-            true
-        })
-    }
-
     /// Apply one exact receive-after expiry and publish its wake obligation.
     pub fn fire_receive_timeout(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
         let wake = self.write_process(pid, |process| {
@@ -8223,32 +7162,9 @@ impl<'a> ResidentOps<'a> {
         let Some(wake) = wake else {
             return false;
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.backend.queue_wakeups(&mut std::iter::once(wake));
+
         #[cfg(feature = "term-heap-kernel-migration")]
         drop(wake);
-        true
-    }
-
-    /// Apply one exact native mailbox-await expiry and publish its wake.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn fire_await_timeout(&mut self, pid: &Pid, timer_ref: &DreamRef) -> bool {
-        let wake = self.write_process(pid, |process| {
-            let process = process?;
-            let state = process.mailbox_await.as_mut()?;
-            if state.timeout_ref.as_ref() != Some(timer_ref) {
-                return None;
-            }
-            state.timed_out = true;
-            if process.wake_eligible() {
-                process.status = ProcessStatus::Runnable;
-            }
-            Some(process.pid.clone())
-        });
-        let Some(wake) = wake else {
-            return false;
-        };
-        self.backend.queue_wakeups(&mut std::iter::once(wake));
         true
     }
 
@@ -8265,17 +7181,6 @@ impl<'a> ResidentOps<'a> {
             process.flags.is_fiber && process.pending_trap.is_some()
         });
         accepted && self.backend.publish_pending_trap(pid)
-    }
-
-    /// Remove one still-parked native mailbox await after interruption.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn interrupt_mailbox_await(&mut self, pid: &Pid) -> Option<dreamvm_error::MailboxAwait> {
-        self.write_process(pid, |process| {
-            let process = process?;
-            let state = process.mailbox_await.take();
-            process.trap_wants_mailbox = false;
-            state.map(|state| state.spec)
-        })
     }
 
     /// Return a process's owned group-leader identity.
@@ -8309,42 +7214,9 @@ impl<'a> ResidentOps<'a> {
 
     /// Return one stored process-local I/O option.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn io_option(&self, pid: &Pid, key: &AtomIndex) -> Option<Term> {
-        self.read_process(pid, |process| {
-            process?.rare_opt()?.io_opts.get(key).cloned()
-        })
-    }
 
     /// Return an owned snapshot of a process's I/O options.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn io_options(&self, pid: &Pid) -> Vec<(AtomIndex, Term)> {
-        self.read_process(pid, |process| {
-            process
-                .and_then(Process::rare_opt)
-                .map(|rare| {
-                    rare.io_opts
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.clone()))
-                        .collect()
-                })
-                .unwrap_or_default()
-        })
-    }
-
-    /// Merge validated process-local I/O options.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_io_options(&mut self, pid: &Pid, options: Vec<(AtomIndex, Term)>) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            let io_opts = &mut process.rare_mut().io_opts;
-            io_opts.extend(options);
-            true
-        })
-    }
 
     /// Register a one-shot I/O reply completion slot on a process.
     pub fn register_io_reply_waiter(
@@ -8405,92 +7277,8 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Queue a process-dictionary write for the interpreter boundary.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn queue_process_dictionary_write(&mut self, pid: &Pid, key: Term, value: Term) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.pending_pdict_writes_mut().push((key, value));
-            true
-        })
-    }
-
     /// Read an owned copy of a process's sequential-trace token.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn seq_trace_token(&self, pid: &Pid) -> Option<SeqTraceToken> {
-        self.read_process(pid, |process| process?.flags.seq_trace_token.clone())
-    }
-
-    /// Replace a process's sequential-trace token.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_seq_trace_token(&mut self, pid: &Pid, token: Option<SeqTraceToken>) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.flags.seq_trace_token = token;
-            true
-        })
-    }
-
-    /// Replace the label of an installed or newly materialized token.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_seq_trace_label(&mut self, pid: &Pid, label: Term) -> Option<Term> {
-        self.write_process(pid, |process| {
-            let token = process?.ensure_seq_trace_token();
-            Some(std::mem::replace(&mut token.label, label))
-        })
-    }
-
-    /// Replace a token's serial pair and process-local counters.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_seq_trace_serial(
-        &mut self,
-        pid: &Pid,
-        lastcnt: i64,
-        clock: i64,
-    ) -> Option<(i64, i64)> {
-        self.write_process(pid, |process| {
-            Some(process?.set_seq_trace_serial(lastcnt, clock))
-        })
-    }
-
-    /// Replace one boolean component of an installed or new token.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_seq_trace_flag(
-        &mut self,
-        pid: &Pid,
-        flag: SeqTraceFlag,
-        value: bool,
-    ) -> Option<bool> {
-        self.write_process(pid, |process| {
-            let token = process?.ensure_seq_trace_token();
-            let slot = match flag {
-                SeqTraceFlag::Send => &mut token.send,
-                SeqTraceFlag::Receive => &mut token.recv,
-                SeqTraceFlag::Print => &mut token.print,
-                SeqTraceFlag::Timestamp => &mut token.timestamp,
-                SeqTraceFlag::MonotonicTimestamp => &mut token.monotonic_timestamp,
-                SeqTraceFlag::StrictMonotonicTimestamp => &mut token.strict_monotonic_timestamp,
-            };
-            Some(std::mem::replace(slot, value))
-        })
-    }
-
-    /// Take a process's sequential-trace token.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_seq_trace_token(&mut self, pid: &Pid) -> Option<SeqTraceToken> {
-        self.write_process(pid, |process| process?.flags.seq_trace_token.take())
-    }
-
-    /// Advance an installed token for send and return the updated copy.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn advance_seq_trace_for_send(&mut self, pid: &Pid) -> Option<SeqTraceToken> {
-        self.write_process(pid, |process| process?.advance_seq_trace_for_send())
-    }
 
     /// Reset a process's sequential-trace token.
     pub fn reset_seq_trace_token(&mut self, pid: &Pid) -> bool {
@@ -8499,18 +7287,6 @@ impl<'a> ResidentOps<'a> {
                 return false;
             };
             process.reset_seq_trace_token();
-            true
-        })
-    }
-
-    /// Apply an inbound sequential-trace token to a process.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn apply_inbound_seq_trace_token(&mut self, pid: &Pid, token: SeqTraceToken) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.apply_inbound_seq_trace_token(token);
             true
         })
     }
@@ -8721,8 +7497,7 @@ impl<'a> ResidentOps<'a> {
                     _ => return None,
                 }
             };
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let awaiting = process.mailbox_await.is_some();
+
             #[cfg(feature = "term-heap-kernel-migration")]
             let awaiting = false;
             let pending = if awaiting || (process.flags.is_fiber && process.fiber_park().is_some())
@@ -8810,56 +7585,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Return the native child types installed for this VM.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn native_types(&self) -> Vec<String> {
-        self.backend
-            .native_spawner()
-            .map_or_else(Vec::new, |spawner| spawner.types())
-    }
-
-    /// Issue one native child spawn from the exact current resident.
-    ///
-    /// # Errors
-    ///
-    /// Returns the exact pre-issuance native-spawn error when the current
-    /// generation has closed or the VM has no native child spawner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn request_native_spawn(
-        &self,
-        ty: &str,
-        init_args: OffHeapTerm,
-        name: Option<erly_symbols::Atom>,
-    ) -> Result<dreamvm_bif_traits::NativeSpawnFuture, dreamvm_bif_traits::NativeSpawnError> {
-        let spawner = self
-            .backend
-            .native_spawner()
-            .ok_or(dreamvm_bif_traits::NativeSpawnError::NotSupported)?;
-        let current = self
-            .current
-            .ok_or(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)?;
-        let directory = self.backend.pid_directory_handle();
-        let generation = directory
-            .directory_generation(current.pid)
-            .ok_or(dreamvm_bif_traits::NativeSpawnError::SchedulerGone)?;
-        let route = match directory.resolve_route(current.pid) {
-            Ok(route) => Some(route),
-            Err(crate::PidMigrationError::RoutesDisabled) => None,
-            Err(_) => return Err(dreamvm_bif_traits::NativeSpawnError::SchedulerGone),
-        };
-        let authority = NativeSpawnAuthority {
-            pid: current.pid.clone(),
-            key: current.key.clone(),
-            generation,
-            route,
-            directory,
-        };
-        spawner.request_spawn(
-            dreamvm_bif_traits::NativeSpawnOrigin::erase(authority),
-            ty,
-            init_args,
-            name,
-        )
-    }
 
     /// Return an owned snapshot of VM spawn defaults.
     #[must_use]
@@ -8872,45 +7597,14 @@ impl<'a> ResidentOps<'a> {
         self.backend.subscribe_signal(pid, signal);
     }
 
-    /// Arm a native relative timer.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SendError`] when the destination cannot be represented by
-    /// the scheduler-local timer delivery path.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn arm_native_timer(
-        &mut self,
-        destination: &Term,
-        delay_ms: u64,
-        message: &Term,
-        wrapped: bool,
-    ) -> Result<DreamRef, SendError> {
-        self.backend
-            .arm_native_timer(destination, delay_ms, message.clone(), wrapped)
-    }
-
     /// Read or cancel a native timer.
     pub fn access_native_timer(&mut self, timer_ref: &DreamRef, cancel: bool) -> Option<u64> {
         self.backend.access_native_timer(timer_ref, cancel)
     }
 
-    /// Deliver a port bad-signal diagnostic to its owner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_port_badsig(&mut self, port: &DreamPort, owner: &Pid, sender: &Pid) {
-        self.backend.deliver_port_badsig(port, owner, sender);
-    }
-
     /// Cancel an exact receive timer reference.
     pub fn cancel_receive_timer_ref(&mut self, timer_ref: &DreamRef) {
         self.backend.cancel_receive_timer_ref(timer_ref);
-    }
-
-    /// Record that a trace message entered a resident inbox.
-    pub fn trace_message_enqueued(&mut self, target: &Pid, message: &Term) {
-        if let Some(prepared) = self.backend.prepare_receive_trace(target) {
-            prepared.invoke(self, message);
-        }
     }
 
     /// Record one selective-receive scan when observability is enabled.
@@ -8941,10 +7635,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Whether this scheduler has staged wake obligations.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn has_pending_wakeups(&self) -> bool {
-        self.backend.has_pending_wakeups()
-    }
 
     /// Whether this scheduler has exact resident owner actions to settle.
     #[must_use]
@@ -8984,12 +7674,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.take_pending_self_signal_drain()
     }
 
-    /// Drain table-produced wake obligations.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn take_pending_wakeups(&mut self) -> Vec<Pid> {
-        self.backend.take_pending_wakeups()
-    }
-
     /// Clear slot-local one-shot yield obligations before a resident runs.
     pub fn clear_slot_entry_one_shots(&mut self) {
         self.backend.clear_slot_entry_one_shots();
@@ -8998,16 +7682,6 @@ impl<'a> ResidentOps<'a> {
     /// Arm the immediate system-task yield obligation.
     pub fn arm_pending_self_system_task(&mut self) {
         self.backend.arm_pending_self_system_task();
-    }
-
-    /// Drain deferred process-dictionary writes produced by one BIF call.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn drain_pending_pdict_writes(&mut self, pid: &Pid) -> Vec<(Term, Term)> {
-        self.write_process(pid, |process| {
-            process
-                .map(Process::drain_pending_pdict_writes)
-                .unwrap_or_default()
-        })
     }
 
     /// Discard deferred process-dictionary writes after a failed BIF call.
@@ -9021,58 +7695,6 @@ impl<'a> ResidentOps<'a> {
 
     /// Capture the process-control fields needed by `process_info`.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn resident_info(&self, pid: &Pid) -> Option<ResidentInfoSnapshot> {
-        let heap = self.process_heap_observation(pid)?;
-        self.read_process(pid, |process| {
-            let process = process?;
-            let rare = process.rare_opt();
-            Some(ResidentInfoSnapshot {
-                sensitive: process.flags.sensitive,
-                messages: process.inbox.peek_all(),
-                links: rare
-                    .map(|state| state.links.sorted_values())
-                    .unwrap_or_default(),
-                monitors: rare
-                    .map(|state| state.monitors_out.values().cloned().collect())
-                    .unwrap_or_default(),
-                port_monitors: rare
-                    .map(|state| state.port_monitors_out.values().cloned().collect())
-                    .unwrap_or_default(),
-                priority: process.flags.priority,
-                trap_exit: process.flags.trap_exit,
-                status: process.status.clone(),
-                message_queue_len: process.inbox.message_len(),
-                heap_size: heap.heap_size,
-                total_heap_size: heap.total_heap_size,
-                reductions: process.reductions,
-                memory_bytes: heap.heap_bytes + process.inbox.message_len() * 8,
-                minor_gcs: heap.minor_gcs,
-                fullsweep_after: heap.fullsweep_after,
-                min_heap_size: process.flags.min_heap_size,
-                min_bin_vheap_size: heap.min_bin_vheap_size,
-                max_heap_size: process.flags.max_heap_size,
-                max_heap_size_kill: process.flags.max_heap_size_kill,
-                max_heap_size_error_logger: process.flags.max_heap_size_error_logger,
-                error_handler: process.flags.error_handler.clone(),
-                initial_call: process.initial_call.clone(),
-                monitored_by: rare
-                    .map(|state| state.monitors_in.values().cloned().collect())
-                    .unwrap_or_default(),
-                save_calls_enabled: process.flags.save_calls_depth.is_some(),
-                last_calls: rare
-                    .map(|state| state.last_calls.iter().cloned().collect())
-                    .unwrap_or_default(),
-                group_leader: process.group_leader.clone(),
-                trace_flags: process.flags.trace_flags,
-                seq_trace_token: process.flags.seq_trace_token.clone(),
-                parent: process.parent.clone(),
-                async_dist: process.flags.async_dist,
-                message_queue_data_off_heap: process.flags.message_queue_data_off_heap,
-                gc_info: heap.gc_info,
-            })
-        })
-    }
 
     /// Capture the layer-6 fields combined with live interpreter state.
     #[must_use]
@@ -9168,40 +7790,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Remove matching monitor messages from one resident inbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn flush_monitor_messages(
-        &mut self,
-        owner: &Pid,
-        monitor_ref: &DreamRef,
-        drain_all: bool,
-    ) -> bool {
-        use dreamvm_mailbox::RecvResult;
-
-        self.write_process(owner, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            let is_match = |message: &Term| {
-                matches!(message.view(), dreamvm_term::ReprView::Tuple(elements)
-                    if elements.len() == 5
-                        && matches!(elements[1].view(), dreamvm_term::ReprView::Ref(reference)
-                            if reference == monitor_ref))
-            };
-            let mut removed = false;
-            while let RecvResult::Consumed(_) =
-                process.inbox.try_receive(|message| is_match(message))
-            {
-                removed = true;
-                if !drain_all {
-                    break;
-                }
-            }
-            process.inbox.reset_save();
-            removed
-        })
-    }
-
     /// Record the process-owned half of a port monitor.
     pub fn record_port_monitor(
         &mut self,
@@ -9288,20 +7876,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Extend the table-owned wake obligation list.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn queue_wakeups(&mut self, wakeups: impl IntoIterator<Item = Pid>) {
-        let mut wakeups = wakeups.into_iter();
-        self.backend.queue_wakeups(&mut wakeups);
-    }
-
-    /// Queue one wake obligation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn queue_wakeup(&mut self, pid: Pid) {
-        let mut wakeups = std::iter::once(pid);
-        self.backend.queue_wakeups(&mut wakeups);
-    }
-
     /// Whether a timer's encoded arming home differs from this scheduler.
     #[must_use]
     pub fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
@@ -9318,60 +7892,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.access_local_timer(timer_ref, now, cancel)
     }
 
-    /// Arm one relative scheduler-local timer.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn start_timer(
-        &mut self,
-        now: u64,
-        delay: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        self.backend
-            .start_timer(now, delay, destination, message, delivery)
-    }
-
-    /// Arm one absolute scheduler-local timer.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn start_timer_abs(
-        &mut self,
-        deadline: u64,
-        destination: OffHeapTerm,
-        message: OffHeapTerm,
-        delivery: dreamvm_timer::DeliveryKind,
-    ) -> DreamRef {
-        self.backend
-            .start_timer_abs(deadline, destination, message, delivery)
-    }
-
-    /// Route a timer access to its exact arming scheduler.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn route_sibling_timer_access(
-        &self,
-        arming_home: usize,
-        timer_ref: DreamRef,
-        requester: Pid,
-        request_ref: DreamRef,
-        cancel: bool,
-        async_mode: bool,
-        info: bool,
-    ) -> bool {
-        self.backend.route_control_to_home(
-            arming_home,
-            CrossSchedSignal::AccessTimer {
-                arming_home,
-                timer_ref,
-                requester,
-                req_ref: request_ref,
-                cancel,
-                async_mode,
-                info,
-            },
-        )
-    }
-
     /// Whether a resident is currently waiting.
     #[must_use]
     pub fn is_waiting(&self, pid: &Pid) -> bool {
@@ -9386,69 +7906,6 @@ impl<'a> ResidentOps<'a> {
         self.read_process(target, |process| {
             process.is_some_and(|process| process.is_suspended_by(suspender))
         })
-    }
-
-    /// Deliver a reply directly to the executing resident's inbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn deliver_self_reply(&mut self, pid: &Pid, reply: Term) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.push_with_token(reply, None);
-            true
-        })
-    }
-
-    /// Queue one system task locally or route it to a sibling owner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn queue_system_task(
-        &mut self,
-        target: &Pid,
-        requester: Pid,
-        request_id: Term,
-        kind: crate::SystemTaskKind,
-    ) -> bool {
-        let transport_kind = match &kind {
-            crate::SystemTaskKind::GarbageCollect { mode } => {
-                dreamvm_resources::CrossSchedSystemTask::GarbageCollect {
-                    major: matches!(mode, crate::GcRequest::Major),
-                }
-            }
-            crate::SystemTaskKind::CheckProcessCode { module } => {
-                dreamvm_resources::CrossSchedSystemTask::CheckProcessCode {
-                    module: module.clone(),
-                }
-            }
-        };
-        if self
-            .backend
-            .route_cross_sched(CrossSchedSignal::SystemTask {
-                target: target.clone(),
-                requester: requester.clone(),
-                request_id: OffHeapTerm::detach(&request_id),
-                task: transport_kind,
-            })
-        {
-            return true;
-        }
-        let delivered = self.write_process(target, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process.push_signal(crate::Signal::SystemTask {
-                request_id,
-                requester,
-                kind,
-            });
-            true
-        });
-        if delivered {
-            let mut wakeups = std::iter::once(target.clone());
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            self.backend.queue_wakeups(&mut wakeups);
-        }
-        delivered
     }
 
     /// Replace `trap_exit` and return its prior value.
@@ -9793,165 +8250,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.queue_dist_relationship_noproc(pending);
     }
 
-    /// Route a link request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_link(&mut self, target: Pid, from: Pid) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::Link { target, from })
-    }
-
-    /// Route an unlink request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_unlink(&mut self, target: Pid, from: Pid, id: u64) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::Unlink { target, from, id })
-    }
-
-    /// Route an exit request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_exit(
-        &mut self,
-        target: Pid,
-        from: Pid,
-        reason: OffHeapTerm,
-        link_exit: bool,
-        priority: bool,
-    ) -> bool {
-        self.backend.route_cross_sched(CrossSchedSignal::Exit {
-            target,
-            from,
-            reason,
-            link_exit,
-            priority,
-        })
-    }
-
-    /// Route a monitor request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_monitor(
-        &mut self,
-        target: Pid,
-        from: Pid,
-        monitor_ref: DreamRef,
-        registered_name: Option<AtomIndex>,
-    ) -> bool {
-        self.backend.route_cross_sched(CrossSchedSignal::Monitor {
-            target,
-            from,
-            mref: monitor_ref,
-            registered_name,
-        })
-    }
-
-    /// Route one process-introspection request to a sibling owner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_introspect(
-        &self,
-        target: Pid,
-        requester: Pid,
-        request_ref: DreamRef,
-        items: dreamvm_resources::cross_sched::IntrospectItems,
-    ) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::IntrospectRequest {
-                target,
-                requester,
-                req_ref: request_ref,
-                items,
-            })
-    }
-
-    /// Route one process-code check to a sibling owner.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_code_check(
-        &self,
-        target: Pid,
-        requester: Pid,
-        request_ref: DreamRef,
-        module: OffHeapTerm,
-    ) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::CheckProcessCode {
-                target,
-                requester,
-                req_ref: request_ref,
-                module,
-            })
-    }
-
-    /// Route a demonitor request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_demonitor(&mut self, target: Pid, monitor_ref: DreamRef) -> bool {
-        self.backend.route_cross_sched(CrossSchedSignal::Demonitor {
-            target,
-            mref: monitor_ref,
-        })
-    }
-
-    /// Route a trace-flag update to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_trace_update(
-        &mut self,
-        target: Pid,
-        flags: u32,
-        tracer: Pid,
-        enable: bool,
-    ) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::SetTraceFlags {
-                target,
-                flags,
-                tracer,
-                how: enable,
-            })
-    }
-
-    /// Route a group-leader update to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_group_leader(&self, target: Pid, leader: Pid) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::GroupLeader {
-                target,
-                group_leader: leader,
-            })
-    }
-
-    /// Route a suspend request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_suspend(
-        &self,
-        target: Pid,
-        requester: Pid,
-        request_ref: DreamRef,
-        unless_suspending: bool,
-    ) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::SuspendProcess {
-                target,
-                requester,
-                req_ref: request_ref,
-                unless_suspending,
-            })
-    }
-
-    /// Route a resume request to a sibling-owned target.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_resume(&self, target: Pid, requester: Pid, request_ref: DreamRef) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::ResumeProcess {
-                target,
-                requester,
-                req_ref: request_ref,
-            })
-    }
-
-    /// Release every suspend held by one exiting sibling on `target`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_release_suspend(&self, target: Pid, suspender: Pid) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::ReleaseSuspend { target, suspender })
-    }
-
     /// Record that one process may hold a suspend on a sibling resident.
     pub fn record_sibling_suspend(&mut self, owner: &Pid, target: Pid) -> bool {
         self.write_process(owner, |process| {
@@ -10002,39 +8300,10 @@ impl<'a> ResidentOps<'a> {
         }) else {
             return false;
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if wake {
-            let mut wakeups = std::iter::once(target.clone());
-            self.backend.queue_wakeups(&mut wakeups);
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _ = wake;
         true
-    }
-
-    /// Install the trapping caller's half-link and synthetic dead-peer exit.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn enqueue_dead_link_exit(&mut self, caller: &Pid, peer: Pid, reason: Term) -> bool {
-        self.write_process(caller, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            let rare = process.rare_mut();
-            rare.links.insert(peer.clone());
-            rare.links_unlinking.remove(&peer);
-            process.push_signal(crate::Signal::Exit {
-                from: peer,
-                reason: crate::ExitReason::Abnormal(reason),
-                link_exit: true,
-                normal_kills: false,
-                trace_token: None,
-                priority: false,
-            });
-            if process.status == ProcessStatus::Waiting {
-                process.status = ProcessStatus::Runnable;
-            }
-            true
-        })
     }
 
     /// Enqueue one direct exit signal on a resident.
@@ -10135,92 +8404,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.arm_pending_self_signal_drain();
     }
 
-    /// Enqueue one link-propagated exit and publish its wake obligation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn enqueue_link_exit_signal(
-        &mut self,
-        target: &Pid,
-        from: Pid,
-        reason: crate::ExitReason,
-        trace_token: Option<crate::SeqTraceToken>,
-    ) -> bool {
-        let Some(wake) = self.write_process(target, |process| {
-            let process = process?;
-            process.push_signal(crate::Signal::Exit {
-                from,
-                reason,
-                link_exit: true,
-                normal_kills: false,
-                trace_token,
-                priority: false,
-            });
-            let wake = process.wake_eligible();
-            if wake {
-                process.status = ProcessStatus::Runnable;
-            }
-            Some(
-                (wake || process.status == ProcessStatus::TrapWaiting).then(|| process.pid.clone()),
-            )
-        }) else {
-            return false;
-        };
-        if let Some(wake) = wake {
-            self.backend.queue_wakeups(&mut std::iter::once(wake));
-        }
-        true
-    }
-
-    /// Enqueue one monitor DOWN and publish its exact wake obligation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn enqueue_monitor_down(
-        &mut self,
-        target: &Pid,
-        monitor_ref: DreamRef,
-        object: crate::MonitorObject,
-        reason: Term,
-    ) -> bool {
-        let Some(wake) = self.write_process(target, |process| {
-            let process = process?;
-            process.settle_io_reply_on_down(&monitor_ref);
-            process.push_signal(crate::Signal::Down {
-                ref_id: monitor_ref,
-                object,
-                reason,
-            });
-            let wake = process.wake_eligible();
-            if wake {
-                process.status = ProcessStatus::Runnable;
-            }
-            Some(
-                (wake || process.status == ProcessStatus::TrapWaiting).then(|| process.pid.clone()),
-            )
-        }) else {
-            return false;
-        };
-        if let Some(wake) = wake {
-            self.backend.queue_wakeups(&mut std::iter::once(wake));
-        }
-        true
-    }
-
-    /// Route one monitor DOWN to a sibling-owned observer.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_monitor_down(
-        &mut self,
-        target: Pid,
-        monitor_ref: DreamRef,
-        object: crate::MonitorObject,
-        reason: OffHeapTerm,
-    ) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::MonitorDown {
-                target,
-                mref: monitor_ref,
-                object: object.into(),
-                reason,
-            })
-    }
-
     /// Fully release an exiting resident's suspend hold on one local target.
     pub fn release_suspend_of(&mut self, suspender: &Pid, target: &Pid) -> bool {
         let Some(wake) = self.write_process(target, |process| {
@@ -10240,8 +8423,6 @@ impl<'a> ResidentOps<'a> {
             return false;
         };
         if let Some(wake) = wake {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            self.backend.queue_wakeups(&mut std::iter::once(wake));
             #[cfg(feature = "term-heap-kernel-migration")]
             drop(wake);
         }
@@ -10331,13 +8512,6 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
-    /// Route an unlink acknowledgement to a sibling-owned initiator.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn route_sibling_unlink_ack(&self, target: Pid, from: Pid, id: u64) -> bool {
-        self.backend
-            .route_cross_sched(CrossSchedSignal::UnlinkAck { target, from, id })
-    }
-
     /// Enqueue a local unlink acknowledgement and report whether it needs wake.
     pub fn enqueue_unlink_ack(&mut self, target: &Pid, from: Pid, id: u64) -> bool {
         self.write_process(target, |process| {
@@ -10366,42 +8540,6 @@ impl<'a> ResidentOps<'a> {
             rare.links_unlinking.remove(from);
             rare.priority_links.remove(from);
         });
-    }
-
-    /// Accept one process-owned scheduler system task.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn accept_system_task(
-        &mut self,
-        pid: &Pid,
-        requester: Pid,
-        request_id: OffHeapTerm,
-        kind: crate::SystemTaskKind,
-    ) {
-        let accepted = self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            match kind {
-                crate::SystemTaskKind::GarbageCollect { mode } => {
-                    process.request_gc(mode);
-                    process.push_pending_system_gc(crate::PendingSystemGc {
-                        requester,
-                        request_id,
-                    });
-                }
-                crate::SystemTaskKind::CheckProcessCode { module } => {
-                    process.push_pending_system_code_check(crate::PendingSystemCodeCheck {
-                        requester,
-                        request_id,
-                        module,
-                    });
-                }
-            }
-            true
-        });
-        if accepted {
-            self.backend.arm_pending_self_system_task();
-        }
     }
 
     /// Accept one resident-rooted scheduler system task.
@@ -10441,16 +8579,6 @@ impl<'a> ResidentOps<'a> {
         }
     }
 
-    /// Resume one bounded deferred-message build slice.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn resume_deferred_message_builder(
-        &mut self,
-        pid: &Pid,
-        id: u64,
-    ) -> Option<dreamvm_error::DeferredMessageBuildStep> {
-        self.write_process(pid, |process| process?.resume_deferred_message_builder(id))
-    }
-
     /// Charge reductions built by one taskless deferred-message slice.
     pub fn charge_reductions(&mut self, pid: &Pid, reductions: u32) {
         self.write_process(pid, |process| {
@@ -10471,67 +8599,6 @@ impl<'a> ResidentOps<'a> {
         });
     }
 
-    /// Finish and release one deferred-message builder.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn finish_deferred_message_builder(&mut self, pid: &Pid, id: u64) {
-        self.write_process(pid, |process| {
-            if let Some(process) = process {
-                process.finish_deferred_message_builder(id);
-            }
-        });
-    }
-
-    /// Settle one signal slot as a converted mailbox message.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn settle_signal_message(
-        &mut self,
-        pid: &Pid,
-        index: Option<usize>,
-        message: Term,
-        token: MsgToken,
-        priority: bool,
-    ) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            if priority {
-                if let Some(index) = index {
-                    process.discard_signal_slot(index);
-                }
-                process.push_priority_msg_token(message, token);
-            } else {
-                match index {
-                    Some(index) => {
-                        process.convert_signal_in_place_with_token(index, message, token)
-                    }
-                    None => process.push_msg_token(message, token),
-                }
-            }
-            true
-        })
-    }
-
-    /// Settle one signal slot as adjacent ordinary mailbox messages.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn settle_signal_messages(
-        &mut self,
-        pid: &Pid,
-        index: usize,
-        messages: Vec<Term>,
-        off_heap: bool,
-    ) -> bool {
-        self.write_process(pid, |process| {
-            let Some(process) = process else {
-                return false;
-            };
-            process
-                .inbox
-                .convert_signal_in_place_many(index, messages, off_heap);
-            true
-        })
-    }
-
     /// Discard one already-drained arrival slot.
     pub fn discard_signal_slot(&mut self, pid: &Pid, index: usize) {
         self.write_process(pid, |process| {
@@ -10549,21 +8616,6 @@ impl<'a> ResidentOps<'a> {
     /// Record an outbound distribution demonitor.
     pub fn queue_dist_demonitor(&mut self, pending: PendingDistDemonitor) {
         self.backend.queue_dist_demonitor(pending);
-    }
-
-    /// Install a custom monitor tag.
-    pub fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.backend.insert_monitor_tag(monitor_ref, tag);
-    }
-
-    /// Remove and return a custom monitor tag.
-    pub fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.backend.take_monitor_tag(monitor_ref)
-    }
-
-    /// Remove a custom monitor tag without returning it.
-    pub fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.backend.remove_monitor_tag(monitor_ref);
     }
 }
 
@@ -10677,8 +8729,6 @@ mod tests {
             ProcessTable::export_lookup,
             ProcessTable::trace_match_spec_validator,
             ProcessTable::trace_code_barrier,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ProcessTable::native_spawner,
             ResidentSemanticCallbacks::for_process_table_test(),
         );
         #[cfg(feature = "test-observability")]
@@ -10692,15 +8742,13 @@ mod tests {
     #[test]
     fn callback_backend_matches_table_addressing_and_semantics() {
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let current = table.spawn(SpawnOpts::default());
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let current = table
             .reserve_direct_process(SpawnOpts::default())
             .expect("reserve current callback fixture")
             .publish(&mut table);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let peer = table.spawn(SpawnOpts::default());
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let peer = table
             .reserve_direct_process(SpawnOpts::default())
@@ -10735,220 +8783,6 @@ mod tests {
         assert_eq!(PID_READS.load(Ordering::Relaxed), 1);
         assert_eq!(PID_WRITES.load(Ordering::Relaxed), 1);
         assert!(table.get(&peer).unwrap().flags.trap_exit);
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod legacy_tests {
-    use super::tests::table_callbacks;
-    use super::*;
-    use dreamvm_atom_table::AtomTable;
-
-    #[test]
-    fn callback_backend_holds_waiting_target_until_last_resume() {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let suspender = table.spawn(SpawnOpts::default());
-        let target = table.spawn(SpawnOpts::default());
-        table.get_mut(&target).unwrap().status = ProcessStatus::Waiting;
-        let current_key = table.local_pid_key(&suspender).unwrap();
-        let callbacks = table_callbacks();
-
-        ResidentOps::with_callbacks(
-            &mut table,
-            &callbacks,
-            Some(CurrentResident::new(&suspender, &current_key)),
-            |ops| {
-                assert_eq!(ops.suspend_target(&suspender, &target), 1);
-                assert_eq!(ops.suspend_target(&suspender, &target), 2);
-                assert!(ops.send(&target, Term::from(1_i64)));
-                assert!(ops.send(&target, Term::from(2_i64)));
-                assert_eq!(
-                    ops.read_process(&target, |process| process.unwrap().status.clone()),
-                    ProcessStatus::Suspended
-                );
-                assert_eq!(
-                    ops.read_process(&target, |process| process.unwrap().inbox.peek_all()),
-                    vec![Term::from(1_i64), Term::from(2_i64)]
-                );
-                assert!(ops.take_pending_wakeups().is_empty());
-
-                assert_eq!(ops.resume_target(&suspender, &target), Some(1));
-                assert_eq!(
-                    ops.read_process(&target, |process| process.unwrap().status.clone()),
-                    ProcessStatus::Suspended
-                );
-                assert!(ops.take_pending_wakeups().is_empty());
-
-                assert_eq!(ops.resume_target(&suspender, &target), Some(0));
-                assert_eq!(
-                    ops.read_process(&target, |process| process.unwrap().status.clone()),
-                    ProcessStatus::Runnable
-                );
-                assert_eq!(ops.take_pending_wakeups(), vec![target.clone()]);
-            },
-        );
-    }
-
-    #[test]
-    fn callback_backend_rejects_a_mismatched_current_before_running() {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let first = table.spawn(SpawnOpts::default());
-        let second = table.spawn(SpawnOpts::default());
-        let second_key = table.local_pid_key(&second).unwrap();
-        let callbacks = table_callbacks();
-        let mut ran = false;
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ResidentOps::with_callbacks(
-                &mut table,
-                &callbacks,
-                Some(CurrentResident::new(&first, &second_key)),
-                |ops| {
-                    ran = true;
-                    assert_eq!(ops.set_trap_exit(&first, true), Some(false));
-                    assert_eq!(ops.set_trap_exit(&second, true), Some(false));
-                },
-            );
-        }));
-
-        assert!(result.is_err());
-        assert!(!ran, "current-resident validation must precede the scope");
-        assert!(!table.get(&first).unwrap().flags.trap_exit);
-        assert!(!table.get(&second).unwrap().flags.trap_exit);
-    }
-
-    fn skip_process_visit(
-        _table: &ProcessTable,
-        _pid: &Pid,
-        _visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-    }
-
-    fn repeat_process_visit(
-        table: &ProcessTable,
-        pid: &Pid,
-        visit: &mut dyn for<'resident> FnMut(Option<&'resident Process>),
-    ) {
-        let process = table.get(pid);
-        visit(process);
-        visit(process);
-    }
-
-    #[test]
-    fn callback_backend_requires_exactly_one_visitor_completion() {
-        let atoms = Arc::new(AtomTable::default());
-        for invalid in [
-            skip_process_visit as VisitProcess<ProcessTable>,
-            repeat_process_visit,
-        ] {
-            let mut table = ProcessTable::new(Arc::clone(&atoms));
-            let pid = table.spawn(SpawnOpts::default());
-            let mut callbacks = table_callbacks();
-            callbacks.visit_process = invalid;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                ResidentOps::with_callbacks(&mut table, &callbacks, None, |ops| {
-                    let _ = ops.is_waiting(&pid);
-                });
-            }));
-            assert!(result.is_err());
-        }
-    }
-
-    #[test]
-    fn backend_dispatch_is_borrowed_stack_state_only() {
-        assert_eq!(
-            std::mem::size_of::<CallbackBackend<'static, 'static, ProcessTable>>(),
-            std::mem::size_of::<&mut ProcessTable>()
-                + std::mem::size_of::<&ResidentCallbacks<ProcessTable>>()
-        );
-        assert_eq!(
-            std::mem::size_of::<ResidentOps<'static>>(),
-            std::mem::size_of::<&mut dyn ResidentBackend>()
-                + std::mem::size_of::<Option<CurrentResident<'static>>>()
-        );
-        assert!(!std::mem::needs_drop::<
-            CallbackBackend<'static, 'static, ProcessTable>,
-        >());
-        assert!(!std::mem::needs_drop::<ResidentOps<'static>>());
-    }
-
-    #[test]
-    fn source_erased_wire_equal_pid_cannot_select_the_current_resident() {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let pid = table.spawn(SpawnOpts::default());
-        table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
-        let key = table.local_pid_key(&pid).unwrap();
-        let external = Pid::external(pid.to_erly());
-        assert_eq!(external, pid, "the source-erased pid is wire-equal");
-        table
-            .get_mut(&pid)
-            .unwrap()
-            .push_signal(Signal::DeferredMessage { id: 17 });
-
-        {
-            let mut ops = ResidentOps::bind(&mut table, Some(CurrentResident::new(&pid, &key)));
-            assert!(ops.is_waiting(&pid));
-            assert!(
-                !ops.is_waiting(&external),
-                "wire equality cannot grant current-resident observation"
-            );
-            assert_eq!(
-                ops.set_trap_exit(&external, true),
-                None,
-                "wire equality cannot grant current-resident mutation"
-            );
-            assert!(
-                !ops.ingest_and_has_signals(&external),
-                "wire equality cannot grant current-resident mailbox access"
-            );
-            assert!(ops.ingest_and_has_signals(&pid));
-        }
-
-        assert!(
-            !table.get(&pid).unwrap().flags.trap_exit,
-            "the rejected external identity cannot change resident state"
-        );
-    }
-
-    #[test]
-    fn bind_rejects_a_pid_and_key_for_different_residents() {
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let first = table.spawn(SpawnOpts::default());
-        let second = table.spawn(SpawnOpts::default());
-        let second_key = table.local_pid_key(&second).unwrap();
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(ResidentOps::bind(
-                &mut table,
-                Some(CurrentResident::new(&first, &second_key)),
-            ));
-        }));
-        assert!(result.is_err());
-        assert!(table.contains(&first));
-        assert!(table.contains(&second));
-    }
-
-    #[test]
-    fn bind_rejects_a_current_key_from_a_sibling_table() {
-        let atoms = Arc::new(AtomTable::default());
-        let mut owner = ProcessTable::new(Arc::clone(&atoms));
-        let mut sibling = ProcessTable::with_pid_directory_in_domain(
-            owner.pid_directory_handle(),
-            atoms,
-            owner.identity_domain().clone(),
-        );
-        let pid = owner.spawn(SpawnOpts::default());
-        let key = owner.local_pid_key(&pid).unwrap();
-
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(ResidentOps::bind(
-                &mut sibling,
-                Some(CurrentResident::new(&pid, &key)),
-            ));
-        }));
-        assert!(result.is_err());
-        assert!(owner.contains(&pid));
-        assert!(!sibling.contains(&pid));
     }
 }
 
@@ -11882,40 +9716,41 @@ mod native_mailbox_tests {
         plan: PreparedTermBuildPlan,
     ) -> ExecutionWord {
         let root_count = process.execution_root_counts().total();
-        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(
-            root_count, Box::new([]),
-        )
-        .expect("complete fixture root map");
+        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(root_count, Box::new([]))
+            .expect("complete fixture root map");
         let commit = heap
             .with_term_scope(|mut scope| {
-                scope.prepare_term_build(
-                    lease,
-                    plan,
-                    root_map,
-                    |atom| {
-                        Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom))
-                    },
-                    |admission| {
-                        let mut roots = Rootset::with_capacity(root_count);
-                        let mut rejection = None;
-                        let authority = process.visit_execution_roots_mut(|_, slot| {
-                            if rejection.is_none() {
-                                if let Err(error) = admission.admit(*slot) {
-                                    rejection = Some(error);
-                                } else {
-                                    roots.push(slot);
+                scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        root_map,
+                        |atom| {
+                            Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(
+                                &atom,
+                            ))
+                        },
+                        |admission| {
+                            let mut roots = Rootset::with_capacity(root_count);
+                            let mut rejection = None;
+                            let authority = process.visit_execution_roots_mut(|_, slot| {
+                                if rejection.is_none() {
+                                    if let Err(error) = admission.admit(*slot) {
+                                        rejection = Some(error);
+                                    } else {
+                                        roots.push(slot);
+                                    }
                                 }
+                            });
+                            authority.retain_selected();
+                            if let Some(error) = rejection {
+                                return Err(error);
                             }
-                        });
-                        authority.retain_selected();
-                        if let Some(error) = rejection {
-                            return Err(error);
-                        }
-                        Ok(roots)
-                    },
-                )
-                .expect("fixture build preparation with complete process roots")
-                .build()
+                            Ok(roots)
+                        },
+                    )
+                    .expect("fixture build preparation with complete process roots")
+                    .build()
             })
             .expect("fixture build with complete process roots");
         let mut output = heap.with_term_scope(|scope| scope.nil());
@@ -13027,18 +10862,34 @@ mod native_mailbox_tests {
             .identity_domain()
             .mint_ref([92, 0, 0])
             .expect("fixture watched ref");
-        let other = install_non_gen_call_ref_tuple(
-            &mut heap, table.term_domain_lease(), watched.clone(),
+        let other =
+            install_non_gen_call_ref_tuple(&mut heap, table.term_domain_lease(), watched.clone());
+        publish_message(
+            &mut process,
+            other,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
         );
-        publish_message(&mut process, other, None, InboxMessageTokenPurpose::Preserve, false);
         let reply = install_fiber_reply_with_process_roots(
-            &mut process, &mut heap, table.term_domain_lease(), watched.clone(),
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            watched.clone(),
         );
-        publish_message(&mut process, reply, None, InboxMessageTokenPurpose::Preserve, false);
+        publish_message(
+            &mut process,
+            reply,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
         let mut selected = None;
         for _ in 0..128 {
             match take_gen_call_refs_step(
-                &mut process, &mut heap, table.term_domain_lease(),
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
                 std::slice::from_ref(&watched),
             ) {
                 Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}

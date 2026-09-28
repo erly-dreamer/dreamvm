@@ -19,8 +19,7 @@ use std::sync::{Arc, RwLock};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
+
 use dreamvm_term::{Pid, Ref, VmIdentityDomain};
 
 /// The shared handle every sibling `ProcessTable` holds. Cloning it is a cheap
@@ -81,9 +80,6 @@ pub fn new_shared(domain: VmIdentityDomain) -> SharedAliasRegistry {
 /// behind an `Arc<RwLock<_>>` ([`SharedAliasRegistry`]); the reply channels this
 /// wraps (e.g. `tokio::sync::oneshot::Sender`) are themselves `Send + Sync`.
 pub struct CompletionSender {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    send:
-        Box<dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync>,
     #[cfg(feature = "term-heap-kernel-migration")]
     send: SelectedCompletionRoute,
     /// Local call-monitor bookkeeping. Keeping the target beside its one-shot
@@ -93,35 +89,16 @@ pub struct CompletionSender {
 
 impl CompletionSender {
     /// Compile-time ownership contract for the opaque one-shot route.
-    /// The public result boundary is `OffHeapTerm`; closure captures remain an
-    /// owning-value contract until a non-owning term representation exists.
+    /// The completion route owns its result until the target consumes it.
     fn assert_opaque_owner_contract(&self) {
         let Self {
             send,
             monitor_target,
         } = self;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: *const Box<
-            dyn FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>) + Send + Sync,
-        > = send;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &SelectedCompletionRoute = send;
         let _: &Option<Pid> = monitor_target;
-    }
-
-    /// Wrap a non-blocking, one-shot send closure. The scheduler / host layer
-    /// builds this around its reply channel (e.g. `tokio::sync::oneshot::Sender`)
-    /// so the runtime dependency never reaches this crate.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new(send: impl FnOnce(dreamvm_term::OffHeapTerm) + Send + Sync + 'static) -> Self {
-        Self {
-            send: Box::new(move |result| {
-                if let Ok(reply) = result {
-                    send(reply);
-                }
-            }),
-            monitor_target: None,
-        }
     }
 
     /// Wrap a selected one-shot destination-owned completion route.
@@ -146,26 +123,6 @@ impl CompletionSender {
         }
     }
 
-    /// Wrap a one-shot sender that distinguishes an ordinary reply from the
-    /// exact reason reported when a monitored process exits.
-    ///
-    /// This is the off-VM equivalent of a BEAM caller receiving either
-    /// `{Tag, Reply}` or `{'DOWN', MonitorRef, process, Server, Reason}`. Eval
-    /// routes use [`Self::new`] because their transient runner owns a different
-    /// outcome protocol and cannot produce a server-down completion.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new_monitored(
-        send: impl FnOnce(Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>)
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        Self {
-            send: Box::new(send),
-            monitor_target: None,
-        }
-    }
-
     /// Wrap a selected monitored completion route with exact owned outcomes.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn new_monitored_owned(
@@ -175,14 +132,6 @@ impl CompletionSender {
             send: SelectedCompletionRoute::Message(Box::new(send)),
             monitor_target: None,
         }
-    }
-
-    /// Hand the reply term to the channel. Non-blocking; a dropped receiver (the
-    /// caller gave up) is a silent no-op, matching BEAM's drop of a reply to a
-    /// departed process.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn send(self, term: Term) {
-        (self.send)(Ok(dreamvm_term::OffHeapTerm::detach(&term)))
     }
 
     /// Hand one selected owned reply to the destination route.
@@ -212,12 +161,6 @@ impl CompletionSender {
                 SelectedEvalCompletion::SystemLimit => drop(send),
             },
         }
-    }
-
-    /// Complete a monitored off-VM call with the server's BEAM exit reason.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn server_down(self, reason: Term) {
-        (self.send)(Err(dreamvm_term::OffHeapTerm::detach(&reason)))
     }
 
     /// Complete a selected monitored route with one exact owned reason.
@@ -1167,77 +1110,13 @@ mod tests {
     /// liveness path) skips it, so no BEAM code can observe or route to it -- yet
     /// it is still a live alias entry.
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn channel_alias_is_not_a_pid_target() {
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let a = alias_ref(&domain, 1);
-        reg.insert_channel(a.clone(), CompletionSender::new(|_term| {}));
-        assert_eq!(
-            reg.get(&a),
-            None,
-            "a channel alias must not resolve as a pid"
-        );
-        assert!(!reg.is_empty(), "but it is a live alias");
-    }
 
     /// (b) A reply sent to a channel alias reaches the channel, and taking the
     /// sender unregisters the alias in the same step.
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn channel_alias_receives_term_and_unregisters() {
-        let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let a = alias_ref(&domain, 2);
-
-        let sink_w = Arc::clone(&sink);
-        reg.insert_channel(
-            a.clone(),
-            CompletionSender::new(move |term| sink_w.lock().expect("sink lock").push(term)),
-        );
-        assert_eq!(reg.len(), 1);
-
-        let sender = reg.take_channel(&a).expect("a channel alias resolves once");
-        sender.send(Term::from(42i64));
-
-        assert_eq!(
-            *sink.lock().expect("sink lock"),
-            vec![dreamvm_term::OffHeapTerm::detach(&Term::from(42i64))],
-            "the reply term reached the channel"
-        );
-        assert!(reg.is_empty(), "taking the sender unregistered the alias");
-        assert_eq!(reg.get(&a), None);
-    }
 
     /// (c) A late second reply to a spent channel alias finds nothing and drops.
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn late_reply_to_spent_channel_alias_drops_silently() {
-        let sink: Arc<Mutex<Vec<dreamvm_term::OffHeapTerm>>> = Arc::new(Mutex::new(Vec::new()));
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let a = alias_ref(&domain, 3);
-
-        let sink_w = Arc::clone(&sink);
-        reg.insert_channel(
-            a.clone(),
-            CompletionSender::new(move |term| sink_w.lock().expect("sink lock").push(term)),
-        );
-
-        reg.take_channel(&a)
-            .expect("first reply resolves")
-            .send(Term::from(1i64));
-        assert!(
-            reg.take_channel(&a).is_none(),
-            "a spent channel alias resolves to nothing"
-        );
-        assert_eq!(
-            sink.lock().expect("sink lock").len(),
-            1,
-            "only the first reply was delivered"
-        );
-    }
 
     /// `take_channel` leaves a live *process* alias untouched -- the hot BEAM
     /// send path never disturbs a pid alias through the channel arm.
@@ -1261,98 +1140,9 @@ mod tests {
     /// Process exit sweeps only pid aliases; a channel alias has no owning
     /// process and survives `remove_owned_by`.
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn remove_owned_by_leaves_channel_aliases() {
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let pid_alias = alias_ref(&domain, 5);
-        let chan_alias = alias_ref(&domain, 6);
-        reg.insert(pid_alias.clone(), pid(&domain, 20));
-        reg.insert_channel(chan_alias.clone(), CompletionSender::new(|_| {}));
-
-        reg.remove_owned_by(&pid(&domain, 20));
-
-        assert_eq!(reg.get(&pid_alias), None, "the owner's pid alias was swept");
-        assert!(
-            reg.take_channel(&chan_alias).is_some(),
-            "the channel alias survived the owner's exit"
-        );
-    }
-
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn monitored_channel_reply_removes_monitor_index() {
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let alias = alias_ref(&domain, 7);
-        let target = pid(&domain, 30);
-        reg.insert_monitored_channel(
-            alias.clone(),
-            target.clone(),
-            CompletionSender::new_monitored(|_| {}),
-        );
-
-        reg.take_channel(&alias)
-            .expect("reply wins")
-            .send(Term::from(1));
-
-        assert!(reg.channel_monitors_by_target.is_empty());
-        assert!(reg.take_channel_monitors(&target).is_empty());
-    }
-
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn monitored_channel_target_exit_wins_once_with_exact_reason() {
-        let sink: Arc<Mutex<Vec<Result<dreamvm_term::OffHeapTerm, dreamvm_term::OffHeapTerm>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let alias = alias_ref(&domain, 8);
-        let target = pid(&domain, 31);
-        let sink_w = Arc::clone(&sink);
-        reg.insert_monitored_channel(
-            alias.clone(),
-            target.clone(),
-            CompletionSender::new_monitored(move |result| {
-                sink_w.lock().expect("sink lock").push(result)
-            }),
-        );
-
-        let mut senders = reg.take_channel_monitors(&target);
-        assert_eq!(senders.len(), 1);
-        senders
-            .pop()
-            .expect("one monitor")
-            .server_down(Term::atom(erly_symbols::Atom::known("boom")));
-
-        let results = sink.lock().expect("sink lock");
-        assert_eq!(results.len(), 1);
-        assert!(results[0].is_err());
-        assert!(reg.take_channel(&alias).is_none(), "late reply is dropped");
-        assert!(reg.take_channel_monitors(&target).is_empty());
-        assert!(reg.channel_monitors_by_target.is_empty());
-    }
-
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn replacing_monitored_channel_removes_old_target_index() {
-        let domain = VmIdentityDomain::new();
-        let mut reg = AliasRegistry::new(domain.clone());
-        let alias = alias_ref(&domain, 9);
-        let old_target = pid(&domain, 32);
-        reg.insert_monitored_channel(
-            alias.clone(),
-            old_target.clone(),
-            CompletionSender::new_monitored(|_| {}),
-        );
-
-        reg.insert(alias.clone(), pid(&domain, 33));
-
-        assert!(reg.take_channel_monitors(&old_target).is_empty());
-        assert_eq!(reg.get(&alias), Some(pid(&domain, 33)));
-        assert!(reg.channel_monitors_by_target.is_empty());
-    }
-
     #[test]
     #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_channel_alias_delivers_owned_reply_once() {

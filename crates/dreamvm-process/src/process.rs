@@ -21,10 +21,7 @@
 //! - `status`: current lifecycle state.
 
 use std::collections::{HashMap, VecDeque};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::future::Future;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::pin::Pin;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -32,8 +29,7 @@ use arc_swap::ArcSwap;
 
 use dreamvm_bif_traits::KernelMask;
 use dreamvm_error::DeferredMessageBuilder;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::PreparedDeferredMessageBuild;
 use dreamvm_gc::ProcessHeap;
@@ -45,19 +41,14 @@ use dreamvm_term::{
     DetachedTerm, ExecutionWord, OwnedTerm, PreparedTermBuildPlan, RegionSetOwnerBuildRejection,
     RegionSetTermBuildRejection, SchedulerTermLease,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
+
 use erly_symbols::Pid as ErlPid;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 type ProcessHeapBuildRejection = RegionSetOwnerBuildRejection;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type ProcessHeapBuildRejection = std::convert::Infallible;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 type ProcessBuild = ProcessAdmission;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type ProcessBuild = Process;
 
 use crate::inbox::Inbox;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -83,74 +74,6 @@ use crate::signals::ExitReason;
 // ---------------------------------------------------------------------------
 // MailboxAwaitState -- the native selective-receive park state
 // ---------------------------------------------------------------------------
-
-/// The per-process state a native selective receive
-/// (`NativeOutcome::AwaitMailbox`) parks on, installed on
-/// [`Process::mailbox_await`].
-///
-/// The `watermark` lives HERE, outside the [`Inbox`], on purpose: the inbox's
-/// `remove_entry` shift-adjusts the selective-receive `save_ptr` when it removes
-/// an entry below it, and the await scan must NOT disturb that (a plain
-/// selective receive in progress keeps its position across an await). Keeping
-/// the watermark on the state means a removal below it does not silently shift
-/// it; the `removals` snapshot instead triggers a conservative full re-scan when
-/// it moved, which is correct regardless of where the removal landed.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-pub struct MailboxAwaitState {
-    /// The watched refs + optional deadline (the request as the native body
-    /// produced it).
-    pub spec: dreamvm_error::MailboxAwait,
-    /// Physical inbox index the next scan starts from -- messages before it were
-    /// already scanned and did not match. Reset to 0 (full re-scan) whenever the
-    /// inbox's `removals` counter moved since `removals_snapshot`.
-    pub watermark: usize,
-    /// The inbox `removals` counter as of the last scan. A move means an entry
-    /// was removed (a concurrent selective receive, a signal drain) and the
-    /// watermark's physical index may no longer address the same logical
-    /// position, so the next scan restarts from 0.
-    pub removals_snapshot: u64,
-    /// Set by an `AwaitTimeout` wheel fire (`expire_timers`) when this exact
-    /// timer's deadline elapses with the await still parked. Slot-entry
-    /// resolution reads it to resolve with the atom `timeout`.
-    pub timed_out: bool,
-    /// The armed `DeliveryKind::AwaitTimeout` wheel ref, or `None` for an
-    /// `infinity` await. The `expire_timers` stale-ref guard fires the timeout
-    /// ONLY when the still-parked await carries this exact ref, so a stale
-    /// tombstone from a resolved earlier await never corrupts a later one.
-    pub timeout_ref: Option<DreamRef>,
-}
-
-/// The outcome of one mailbox-await resolution scan
-/// ([`Process::resolve_mailbox_await`]).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-pub enum MailboxAwaitResolution {
-    /// A watched message matched and was removed from the inbox. `message` and
-    /// `token` are retained so the caller can apply the same seq-trace semantics
-    /// as the interpreter's `remove_message` opcode. Ordinary receive tracing
-    /// already happened when the message entered the mailbox.
-    Matched {
-        /// The raw result returned for a matched message.
-        reply: Term,
-        /// The bare consumed message, retained for sequential trace events.
-        message: Term,
-        /// The three-state seq-trace token attached to the consumed entry.
-        token: MsgToken,
-        /// The completed await, including protocol cleanup.
-        spec: dreamvm_error::MailboxAwait,
-    },
-    /// The deadline fired with no match.
-    TimedOut {
-        /// The value to return to the native caller.
-        reply: Term,
-        /// The completed await, including protocol cleanup.
-        spec: dreamvm_error::MailboxAwait,
-    },
-    /// No match and no timeout yet (a spurious arrival wake): the caller must
-    /// re-park `TrapWaiting`, leaving the state installed.
-    StillWaiting,
-}
 
 /// Stable phase of one selected process-owned native mailbox await.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -547,11 +470,6 @@ impl OutgoingMonitorTarget {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn static_atom(name: &str) -> Term {
-    Term::atom(erly_symbols::Atom::known(name))
-}
-
 // ---------------------------------------------------------------------------
 // FiberPark -- what a suspended fiber waits on across trap polls
 // ---------------------------------------------------------------------------
@@ -687,40 +605,6 @@ pub enum FiberPark {
     /// resume on the next poll with the carried outcome (`self_pid`, a
     /// completed `send`, or a `call` that could not even monitor its server).
     Deliver(FiberDeliver),
-    /// `multi_call`: the poller's scatter/gather accumulator. The scatter wired
-    /// out one gen_call per server and armed the reference wait for each one;
-    /// each poll drains one more matched reply / `DOWN` off that await into
-    /// `replies` / `failed`, re-arming on the shrinking `pending` set, until it
-    /// is empty (or the shared deadline fires -- the remaining `pending` then all
-    /// fail). Replies are held detached off-heap so they survive the multi-slot
-    /// gather regardless of GC.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    MultiCall {
-        /// Input servers in caller order. Repeated pids retain separate slots.
-        servers: Vec<Pid>,
-        /// Slots still awaited, by input index, correlation ref, and server.
-        pending: Vec<(usize, DreamRef, Pid)>,
-        /// Answered slots and their detached bare reply terms.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        replies: Vec<(usize, dreamvm_term::OffHeapTerm)>,
-        /// Move-only answers awaiting destination installation.
-        #[cfg(feature = "term-heap-kernel-migration")]
-        replies: Vec<(usize, OwnedTerm)>,
-        /// Slots whose server monitor produced an exact `DOWN` reason.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        server_down: Vec<(usize, dreamvm_term::OffHeapTerm)>,
-        /// Move-only monitor reasons awaiting destination installation.
-        #[cfg(feature = "term-heap-kernel-migration")]
-        server_down: Vec<(usize, OwnedTerm)>,
-        /// Slots whose destinations could not be routed by this runtime.
-        unroutable: Vec<usize>,
-        /// Slots still pending when the shared deadline elapsed.
-        timed_out: Vec<usize>,
-        /// Absolute monotonic-ms deadline shared by the whole gather, or `None`
-        /// for `infinity`. Checked per poll (like [`RecvAny`](Self::RecvAny)); on
-        /// expiry every still-`pending` server fails.
-        deadline_abs: Option<u64>,
-    },
 }
 
 /// The resolved outcome of a non-await fiber effect, carried by
@@ -746,21 +630,9 @@ pub enum FiberDeliver {
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<erly_symbols::NodeName>),
     /// A crash-isolated eval returned normally.
-    EvalReturn(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] dreamvm_term::OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    EvalReturn(#[cfg(feature = "term-heap-kernel-migration")] OwnedTerm),
     /// A crash-isolated eval raised with its exception parts preserved.
     EvalRaised {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        /// Whether the runner raised an `error`, `exit`, or `throw`.
-        class: dreamvm_error::Class,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        /// The detached exception reason.
-        reason: dreamvm_term::OffHeapTerm,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        /// The detached captured stacktrace.
-        stacktrace: dreamvm_term::OffHeapTerm,
         /// Exact canonical exception class.
         #[cfg(feature = "term-heap-kernel-migration")]
         class: dreamvm_error::Class,
@@ -811,18 +683,10 @@ impl FiberDeliver {
                 let _: &Vec<erly_symbols::NodeName> = nodes;
             }
             Self::EvalReturn(value) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_term::OffHeapTerm = value;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = value;
             }
             Self::EvalRaised {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                class,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                reason,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                stacktrace,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 class,
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -830,12 +694,6 @@ impl FiberDeliver {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 stacktrace,
             } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_error::Class = class;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_term::OffHeapTerm = reason;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_term::OffHeapTerm = stacktrace;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &dreamvm_error::Class = class;
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -880,24 +738,6 @@ impl FiberPark {
             Self::Deliver(delivery) => {
                 let _: &FiberDeliver = delivery;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::MultiCall {
-                servers,
-                pending,
-                replies,
-                server_down,
-                unroutable,
-                timed_out,
-                deadline_abs,
-            } => {
-                let _: &Vec<Pid> = servers;
-                let _: &Vec<(usize, DreamRef, Pid)> = pending;
-                let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = replies;
-                let _: &Vec<(usize, dreamvm_term::OffHeapTerm)> = server_down;
-                let _: &Vec<usize> = unroutable;
-                let _: &Vec<usize> = timed_out;
-                let _: &Option<u64> = deadline_abs;
-            }
         }
         let _: fn(&FiberCallTarget) = FiberCallTarget::assert_gc_field_contract;
         let _: fn(&FiberDeliver) = FiberDeliver::assert_gc_field_contract;
@@ -908,15 +748,6 @@ impl FiberPark {
 // TrapFuture -- the per-process async-BIF completion slot
 // ---------------------------------------------------------------------------
 
-/// A BIF future parked on a process while its async work is in flight.
-///
-/// The trap's future lives on [`Process::pending_trap`]; the scheduler polls it
-/// at slot entry (`resume_completed_traps`) using a no-op `Waker`.
-///
-/// The `Result<Term, Exception>` resolution lets an async BIF inject an
-/// exception at resume, which a plain term channel could not express.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type TrapFuture = Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use dreamvm_error::TrapFuture;
 
@@ -962,49 +793,6 @@ pub struct PendingApplyFun {
     /// instruction following the HO BIF call site in the outer function).
     /// Set by the scheduler from `InterpError::ApplyFunRequested::resume_ip`.
     pub resume_ip: usize,
-    /// Whether the higher-order call consumed its outer raise-site frame.
-    /// This rootless fact remains stable across every callback iteration.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub omit_raise_site_frame: bool,
-}
-
-impl PendingApplyFun {
-    /// Exact immutable count of slots visited by
-    /// [`Self::visit_term_roots_mut`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the continuation's combined retained collections cannot be
-    /// represented by a `usize`.
-    pub fn term_root_count(&self) -> usize {
-        let execution = match &self.execution {
-            dreamvm_error::ApplyFunExecution::AdmissionPending { args, .. } => 1 + args.len(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_error::ApplyFunExecution::ExternalMfaPending { args, .. }
-            | dreamvm_error::ApplyFunExecution::ExternalAutoloadPending { args, .. } => {
-                1 + args.len()
-            }
-            _ => 0,
-        };
-        self.continuation
-            .term_root_count()
-            .saturating_add(execution)
-    }
-
-    /// Visit every mutable collectable `Term` slot the parked HO-BIF
-    /// continuation holds, so a copying GC can trace and rewrite them in
-    /// place. A parked continuation outlives the slot that installed it; its
-    /// accumulator and input-snapshot cons spines would be reclaimed by a
-    /// collection between park and resume unless the trace reaches them here.
-    /// OTP roots NIF/BIF trap state the same way (`erl_gc.c`
-    /// `setup_rootset` -> `erts_setup_nif_export_rootset`).
-    pub fn visit_term_roots_mut<'a>(
-        &'a mut self,
-        mut visit: impl FnMut(&'a mut dreamvm_term::Term),
-    ) {
-        self.continuation.visit_term_roots_mut(&mut visit);
-        self.execution.visit_term_roots_mut(visit);
-    }
 }
 
 /// One admitted introspection request at its target serve point.
@@ -1023,21 +811,9 @@ impl PendingApplyFun {
 /// owner exit selects the dead-target fallback.
 #[derive(Debug)]
 pub struct PendingIntrospect {
-    /// The process that gets the reply (the trapped requester). Carried for the
-    /// N>1 reply-routing (mailbox `{req_ref, Result}` via `table.send`); unused
-    /// on the N=1 fast path, where `reply` is the transport.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub requester: Pid,
-    /// Correlates the reply to the requester's trapped `process_info` BIF (the
-    /// N>1 mailbox `{req_ref, Result}` tag; the N=1 path resolves via `reply`).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub req_ref: dreamvm_term::Ref,
     /// Which snapshot keys to compute.
     pub items: dreamvm_resources::cross_sched::IntrospectItems,
-    /// The on-scheduler-thread reply transport. The trapped requester holds a
-    /// clone and polls it; the serve point fills it via `reply.deliver(result)`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub reply: dreamvm_resources::cross_sched::IntrospectReply,
+
     /// Allocation-complete selected caller reply retained by the target.
     ///
     /// The fence defaults to OTP's `undefined` dead-target result. Successful
@@ -1103,31 +879,20 @@ impl PendingIntrospect {
     /// The reply cell's payload is detached by its owning transport type.
     fn assert_gc_field_contract(&self) {
         let Self {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            requester,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            req_ref,
             items,
             reply,
             #[cfg(feature = "term-heap-kernel-migration")]
             observed_status,
         } = self;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &Pid = requester;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &DreamRef = req_ref;
+
         let _: &dreamvm_resources::cross_sched::IntrospectItems = items;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &dreamvm_resources::cross_sched::IntrospectReply = reply;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &crate::PreparedResidentSignalDelivery = reply;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ProcessStatus> = observed_status;
         let _: fn(&dreamvm_resources::cross_sched::IntrospectItems) =
             dreamvm_resources::cross_sched::IntrospectItems::assert_detached_root_contract;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&dreamvm_resources::cross_sched::IntrospectReply) =
-            dreamvm_resources::cross_sched::IntrospectReply::assert_detached_root_contract;
     }
 }
 
@@ -1168,9 +933,7 @@ impl GcRequest {
 pub struct PendingSystemGc {
     /// Process that receives `{garbage_collect, RequestId, Result}`.
     pub requester: Pid,
-    /// Opaque caller-provided correlation value, detached from process heaps.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub request_id: dreamvm_term::OffHeapTerm,
+
     /// Resident request identifier retained through collection completion.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub request_id: ResidentSignalRoot,
@@ -1184,8 +947,7 @@ impl PendingSystemGc {
             request_id,
         } = self;
         let _: &Pid = requester;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &dreamvm_term::OffHeapTerm = request_id;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &ResidentSignalRoot = request_id;
     }
@@ -1196,9 +958,7 @@ impl PendingSystemGc {
 pub struct PendingSystemCodeCheck {
     /// Process that receives `{check_process_code, RequestId, Result}`.
     pub requester: Pid,
-    /// Opaque caller-provided correlation value, detached from process heaps.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub request_id: dreamvm_term::OffHeapTerm,
+
     /// Resident request identifier retained through code-state inspection.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub request_id: ResidentSignalRoot,
@@ -1249,8 +1009,7 @@ impl PendingSystemCodeCheck {
             module,
         } = self;
         let _: &Pid = requester;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &dreamvm_term::OffHeapTerm = request_id;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &ResidentSignalRoot = request_id;
         let _: &AtomIndex = module;
@@ -1315,12 +1074,7 @@ pub struct PendingPurgeScan {
     /// it can be re-observed; `erts_code_purger:purge/1`'s `WasOld` element
     /// reports it.
     pub had_old: bool,
-    /// One `(pid, reply-cell)` per candidate process the scan was fanned out to.
-    /// Each cell is filled with the target's detached boolean result. The
-    /// trapped purge BIF resumes once every cell is filled and installs the
-    /// verdicts in its exact destination heap.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub replies: Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)>,
+
     /// Shared rootless selected wait handles for the exact candidate cohort.
     ///
     /// Clones observe one stable caller-ingress completion. The target request
@@ -1352,16 +1106,12 @@ impl PendingPurgeScan {
         let _: &bool = is_hard;
         let _: &PendingPurgePurpose = purpose;
         let _: &bool = had_old;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &Vec<(Pid, dreamvm_resources::cross_sched::IntrospectReply)> = replies;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Vec<(Pid, dreamvm_resources::ProcessLivenessWait)> = replies;
         let _: &Option<PendingPurgeCompletion> = completion;
         let _: fn(&PendingPurgePurpose) = PendingPurgePurpose::assert_gc_field_contract;
         let _: fn(&PendingPurgeCompletion) = PendingPurgeCompletion::assert_gc_field_contract;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&dreamvm_resources::cross_sched::IntrospectReply) =
-            dreamvm_resources::cross_sched::IntrospectReply::assert_detached_root_contract;
     }
 }
 
@@ -2271,20 +2021,6 @@ pub struct ProcessFlags {
     /// OTP: `ERTS_STC_FLG_SYSTEM_PROC` and `erts_internal_is_system_process_1`.
     pub system_process: bool,
 
-    /// Per-process seq_trace token snapshot.
-    ///
-    /// `None` means no token is set; `seq_trace_info/1` returns `[]` for the
-    /// queried component in that state. `Some(token)` carries the live token
-    /// state set via `seq_trace/2`. The token is propagated through local-node
-    /// send/receive automatically (see the resident delivery path and
-    /// `Process::apply_inbound_seq_trace_token`). The serial pair is the most
-    /// recent event/wire snapshot; the counters that produce the next snapshot
-    /// live separately in the process-owned cold state, matching OTP's process
-    /// record.
-    ///
-    /// OTP: `SEQ_TRACE_TOKEN(c_p)` and `seq_trace_2`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub seq_trace_token: Option<SeqTraceToken>,
     /// Active resident token. Its arbitrary label is one exact process-heap
     /// word visited only through the process root authority.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2330,249 +2066,6 @@ pub struct ProcessFlags {
 ///
 /// OTP: the `SEQ_TRACE_TOKEN_*` macros, `seq_trace_2`, and `seq_trace_info_1`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct SeqTraceToken {
-    /// `label`, an arbitrary term (OTP 21+ allows any term, not just an
-    /// integer). OTP stores `SEQ_TRACE_TOKEN_LABEL(p) = arg2` verbatim
-    /// (`erts_seq_trace`), so the label rides the events and the dist wire as
-    /// whatever term the caller set. The default token's label is the small
-    /// integer `0` (`new_seq_trace_token` seeds `make_small(0)`).
-    ///
-    /// When this token is embedded in a message and crosses into a receiver's
-    /// arena (or to the system seq tracer), the label term is detached
-    /// off-heap alongside the message in `Process::push_with_token`, so a
-    /// heap-resident label never dangles after the sender GCs.
-    pub label: Term,
-
-    /// `LastCnt` value in the `{LastCnt, Serial}` pair.
-    ///
-    /// OTP field: `SEQ_TRACE_TOKEN_LASTCNT`. A send stamps the sending
-    /// process's unchanged `seq_trace_lastcnt` into this snapshot.
-    pub serial_prev: i64,
-    /// `Serial` value in the `{LastCnt, Serial}` pair.
-    ///
-    /// OTP field: `SEQ_TRACE_TOKEN_SERIAL`. A send increments the process's
-    /// `seq_trace_clock` and stamps the result into this snapshot.
-    pub serial_curr: i64,
-
-    /// `send` flag: when set, send operations emit a seq_trace SEND event.
-    pub send: bool,
-    /// `receive` flag: when set, receive operations emit a seq_trace RECV event.
-    pub recv: bool,
-    /// `print` flag: when set, `seq_trace_print/{1,2}` would emit a PRINT event.
-    pub print: bool,
-    /// `timestamp` flag: include monotonic timestamp in events.
-    pub timestamp: bool,
-    /// `monotonic_timestamp` flag: emit monotonic timestamps explicitly.
-    pub monotonic_timestamp: bool,
-    /// `strict_monotonic_timestamp` flag: emit strict monotonic timestamps.
-    pub strict_monotonic_timestamp: bool,
-
-    /// The token's sender pid (`SEQ_TRACE_TOKEN_SENDER`).
-    ///
-    /// OTP sets this to the sending process's pid on every send
-    /// (`seq_trace_update_serial`: `SEQ_TRACE_TOKEN_SENDER(p) = p->common.id`)
-    /// and carries it across the dist wire (index 3 of the 5-tuple). It is the
-    /// `Sender` slot of every `{seq_trace, Label, {Type, Serial, Sender,
-    /// Receiver, Msg}}` event. `None` until the token's first send -- a freshly
-    /// `seq_trace(label, ...)`-set token has no sender until something is sent.
-    pub sender: Option<Pid>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Default for SeqTraceToken {
-    /// The fresh-token defaults OTP's `new_seq_trace_token` seeds: a small
-    /// integer `0` label, zero serial pair, all flags clear, no sender.
-    fn default() -> Self {
-        Self {
-            label: Term::int(0),
-            serial_prev: 0,
-            serial_curr: 0,
-            send: false,
-            recv: false,
-            print: false,
-            timestamp: false,
-            monotonic_timestamp: false,
-            strict_monotonic_timestamp: false,
-            sender: None,
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl SeqTraceToken {
-    /// Compile-time tripwire for the token's process-heap ownership.
-    ///
-    /// The label is the token's only arbitrary term. Every other field is
-    /// scalar or process identity. An added field must be classified here
-    /// before the active-token root authority can compile again.
-    pub(crate) fn assert_gc_field_contract(&self) {
-        let Self {
-            label,
-            serial_prev,
-            serial_curr,
-            send,
-            recv,
-            print,
-            timestamp,
-            monotonic_timestamp,
-            strict_monotonic_timestamp,
-            sender,
-        } = self;
-        let _: &Term = label;
-        let _: &i64 = serial_prev;
-        let _: &i64 = serial_curr;
-        let _: &bool = send;
-        let _: &bool = recv;
-        let _: &bool = print;
-        let _: &bool = timestamp;
-        let _: &bool = monotonic_timestamp;
-        let _: &bool = strict_monotonic_timestamp;
-        let _: &Option<Pid> = sender;
-    }
-
-    /// Detach this token's `label` term off-heap so the token survives
-    /// independently of the process arena it was captured from.
-    ///
-    /// The `label` is an arbitrary term (OTP 21+) that may be heap-resident in
-    /// a source process's arena. When a token is captured OUT of a process that
-    /// then GCs or dies. The spawn-inheritance copy into a child and the
-    /// exit-signal capture out of a dying process must not use a bare `clone`,
-    /// which word-copies the
-    /// source-heap label cells, which dangle once that arena is freed. This is
-    /// the same ownership escape a sent token's label takes in
-    /// `Process::copy_message_home`; here the destination is the heap-
-    /// independent off-heap arena because the captured token outlives its source.
-    /// Serial / flag / sender fields are immediates and need no copy.
-    ///
-    /// `OffHeapTerm` keeps the ownership transition visible in the type, even
-    /// when the selected collector would make an ordinary clone sufficient.
-    pub fn detach_label_off_heap(&mut self) {
-        self.label = self.label.copy_into(&mut dreamvm_term::Arena::off_heap());
-    }
-
-    /// Encode the token as the BEAM `{Flags, Label, Serial, Sender, LastCnt}`
-    /// 5-tuple, the single canonical term form OTP stores in
-    /// `SEQ_TRACE_TOKEN(p)`.
-    ///
-    /// Two callers share this one shape because OTP uses one object for both:
-    /// it is the 5-tuple embedded in `DOP_SEND_TT` / `DOP_SEND_SENDER_TT` /
-    /// `DOP_REG_SEND_TT` control messages on the Erlang distribution wire, AND
-    /// the value `process_info(P, sequential_trace_token)` /
-    /// `seq_trace:get_token/0` reports (a `copy_struct` of
-    /// `rp->seq_trace_token` verbatim).
-    ///
-    /// OTP's encoder writes the sender's `p->common.id` into position 4
-    /// (`SEQ_TRACE_TOKEN_SENDER`). `owner_pid` is the fallback for a token that
-    /// has not yet recorded a sender: `new_seq_trace_token` stamps the owning
-    /// process's own pid as the initial `From`, so a freshly
-    /// `seq_trace(label, ...)`-set token reads `From = self()`.
-    ///
-    /// Flag bit layout:
-    /// - bit 0 (`0x01`): `SEQ_TRACE_SEND`
-    /// - bit 1 (`0x02`): `SEQ_TRACE_RECEIVE`
-    /// - bit 2 (`0x04`): `SEQ_TRACE_PRINT`
-    /// - bits 3-5: timestamp type field (`ERTS_SEQ_TRACE_FLAGS_TS_TYPE_SHIFT = 3`):
-    ///   `0x08` = `SEQ_TRACE_NOW_TS` (wall-clock), `0x10` = `SEQ_TRACE_STRICT_MON_TS`,
-    ///   `0x20` = `SEQ_TRACE_MON_TS` (monotonic). These are mutually exclusive
-    ///   values in the 3-bit field; each is `ERTS_TRACE_FLG_* << 3`.
-    ///
-    /// OTP: the `SEQ_TRACE_T_*` accessor macros, the `ERTS_TRACE_FLG_*` base
-    /// values, and the `_TT` opcode emit path on the distribution wire.
-    pub fn to_token_tuple(&self, owner_pid: &Pid) -> dreamvm_term::Term {
-        let ts_bits: i64 = if self.timestamp {
-            0x08 // SEQ_TRACE_NOW_TS
-        } else if self.strict_monotonic_timestamp {
-            0x10 // SEQ_TRACE_STRICT_MON_TS
-        } else if self.monotonic_timestamp {
-            0x20 // SEQ_TRACE_MON_TS
-        } else {
-            0
-        };
-        let flags: i64 = (if self.send { 0x01 } else { 0 })
-            | (if self.recv { 0x02 } else { 0 })
-            | (if self.print { 0x04 } else { 0 })
-            | ts_bits;
-        // Prefer the token's own sender field (stamped when the owning process
-        // advances its seq-trace clock); fall back to the owner's pid for a
-        // token that has not yet recorded a sender (OTP's
-        // `new_seq_trace_token` initial `From = p->common.id`).
-        let sender = self.sender.clone().unwrap_or_else(|| owner_pid.clone());
-        dreamvm_term::Term::tuple(vec![
-            dreamvm_term::Term::int(flags),
-            self.label.clone(),
-            dreamvm_term::Term::int(self.serial_curr),
-            dreamvm_term::Term::pid(sender),
-            dreamvm_term::Term::int(self.serial_prev),
-        ])
-    }
-
-    /// Decode from the BEAM distribution wire tuple `{Flags, Label, Serial, Sender, LastCnt}`.
-    ///
-    /// Mirrors OTP's inbound decode for `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`:
-    /// `token = tuple[4]`, then `erts_queue_dist_message` stores the raw token
-    /// in the message's `ERL_MESSAGE_TOKEN` slot. The receiver installs it on
-    /// `remove_message` (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`).
-    ///
-    /// We decode the numeric fields and retain the `Sender` pid at index 4.
-    /// The receiver stamps itself as the sender when its process-local clock
-    /// next advances.
-    ///
-    /// Returns `None` if the term is not a well-formed 5-tuple with integer
-    /// fields at positions 1-3 and 5 (malformed tokens are silently dropped
-    /// per the resilience policy for user-supplied bytecode: the token is
-    /// optional tracing metadata, not message content).
-    ///
-    /// OTP: the `SEQ_TRACE_T_*` accessor macros and the flag-bit layout.
-    pub fn try_from_dist_term(term: &dreamvm_term::Term) -> Option<SeqTraceToken> {
-        let ReprView::Tuple(fields) = term.view() else {
-            return None;
-        };
-        if fields.len() != 5 {
-            return None;
-        }
-        let flags = match fields[0].view() {
-            ReprView::Int(v) => v,
-            _ => return None,
-        };
-        // The label is any term (OTP 21+). Carry it through verbatim; the
-        // caller detaches it off the wire-decode arena alongside the message.
-        let label = fields[1].clone();
-        let serial_curr = match fields[2].view() {
-            ReprView::Int(v) => v,
-            _ => return None,
-        };
-        // fields[3] is the sender pid (`SEQ_TRACE_TOKEN_SENDER`): decode it so
-        // the receive event on this node reports the originating process. A
-        // non-pid sender slot (malformed) decodes to `None`.
-        let sender = match fields[3].view() {
-            ReprView::Pid(p) => Some(p.clone()),
-            _ => None,
-        };
-        let serial_prev = match fields[4].view() {
-            ReprView::Int(v) => v,
-            _ => return None,
-        };
-        // Timestamp-type field occupies bits 3-5 as a 3-bit value:
-        //   0x08 = SEQ_TRACE_NOW_TS (wall clock)
-        //   0x10 = SEQ_TRACE_STRICT_MON_TS
-        //   0x20 = SEQ_TRACE_MON_TS
-        // These are mutually exclusive; decode the field value, not individual bits.
-        let ts_field = flags & 0x38; // mask bits 3-5
-        Some(SeqTraceToken {
-            label,
-            serial_prev,
-            serial_curr,
-            send: (flags & 0x01) != 0,
-            recv: (flags & 0x02) != 0,
-            print: (flags & 0x04) != 0,
-            timestamp: ts_field == 0x08,
-            strict_monotonic_timestamp: ts_field == 0x10,
-            monotonic_timestamp: ts_field == 0x20,
-            sender,
-        })
-    }
-}
 
 /// Three-state seq_trace token carried on an inbox message, mirroring OTP's
 /// tri-state `ERL_MESSAGE_TOKEN`: a message's token is one of
@@ -2600,15 +2093,6 @@ impl SeqTraceToken {
 /// inbox dominated by tokenless messages keeps a thin per-entry footprint (the
 /// same reason the prior `Option<Box<SeqTraceToken>>` boxed its payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub enum MsgToken {
-    /// `am_undefined`: preserve the receiver's active token on receive.
-    Undefined,
-    /// `NIL`: reset the receiver's active token to `[]` on receive.
-    Nil,
-    /// A live token tuple: install it (and emit the RECEIVE event) on receive.
-    Token(Box<SeqTraceToken>),
-}
 
 /// Result of admitting one exact message into a resident process.
 ///
@@ -2699,8 +2183,6 @@ impl ResidentIoReply {
 /// The legacy cell retains the established heap-independent reply while the
 /// waiting trap is parked.
 #[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type IoReplyCell = Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>;
 
 /// One synchronous I/O reply rendezvous cell.
 ///
@@ -2714,8 +2196,6 @@ pub type IoReplyCell = Arc<Mutex<Option<ResidentIoReply>>>;
 
 /// One cross-scheduler introspection reply rendezvous cell.
 #[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type IntrospectReplyCell = Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>;
 
 /// One selected sibling-control reply rendezvous cell.
 ///
@@ -2726,142 +2206,6 @@ pub type IntrospectReplyCell = Arc<Mutex<Option<dreamvm_term::OffHeapTerm>>>;
 #[doc(hidden)]
 #[cfg(feature = "term-heap-kernel-migration")]
 pub type IntrospectReplyCell = Arc<Mutex<Option<OwnedTerm>>>;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl MsgToken {
-    /// Compile-time ownership contract for the three-state inbox token.
-    pub(crate) fn assert_gc_field_contract(&self) {
-        match self {
-            Self::Undefined | Self::Nil => {}
-            Self::Token(token) => {
-                let _: *const Box<SeqTraceToken> = token;
-            }
-        }
-        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
-    }
-
-    /// Classify a plain / system message's optional token. A tokenless such
-    /// message carries `am_undefined` (PRESERVE) -- the receiver's active token
-    /// is untouched. This is the mapping the historical two-state
-    /// `push_with_token(_, None)` callers keep.
-    pub fn from_opt(token: Option<SeqTraceToken>) -> Self {
-        match token {
-            Some(t) => MsgToken::Token(Box::new(t)),
-            None => MsgToken::Undefined,
-        }
-    }
-
-    /// Boxed-input variant of [`Self::from_opt`], for the cross-scheduler
-    /// staging buffer which already boxes its token.
-    pub fn from_opt_boxed(token: Option<Box<SeqTraceToken>>) -> Self {
-        match token {
-            Some(t) => MsgToken::Token(t),
-            None => MsgToken::Undefined,
-        }
-    }
-
-    /// Classify an EXIT signal's optional token. Unlike a plain send, an exit
-    /// signal never carries `am_undefined`: OTP's `send_gen_exit_signal` sets the
-    /// message token to the sender's token, which is either a live tuple
-    /// (INSTALL) or `NIL` (RESET) -- there is no PRESERVE state for an exit hop.
-    /// A tokenless exit (a tokenless `exit/2`, a port exit) therefore RESETS.
-    pub fn from_exit_token(token: Option<SeqTraceToken>) -> Self {
-        match token {
-            Some(t) => MsgToken::Token(Box::new(t)),
-            None => MsgToken::Nil,
-        }
-    }
-
-    /// Classify a plain USER send's (`!` / `erlang:send`) optional token. OTP's
-    /// `erts_send_message` initialises the message token to `NIL` and
-    /// overwrites it with the sender's live token only when the sender HAS one,
-    /// so a tokenless `!` attaches `NIL`: the receiver RESETS its active token to `[]` on receive. This is the intent-carrying
-    /// counterpart of [`Self::from_opt`]: a user send RESETS when tokenless,
-    /// whereas a system delivery (`erts_queue_message`, `am_undefined`)
-    /// PRESERVES. The tri-state mapping happens to coincide with
-    /// [`Self::from_exit_token`] (both model "reset when tokenless"), but the two
-    /// name distinct OTP source functions so a reader tracing DREAM -> OTP lands
-    /// on the right one.
-    pub fn from_user_send(token: Option<SeqTraceToken>) -> Self {
-        match token {
-            Some(t) => MsgToken::Token(Box::new(t)),
-            None => MsgToken::Nil,
-        }
-    }
-
-    /// Consume the token and return only an installable tuple.
-    ///
-    /// This is a deliberately lossy projection: both `Undefined` and `Nil`
-    /// become `None`. Cross-scheduler routing must use [`Self::into_staged`]
-    /// instead, which preserves all three states.
-    pub fn into_installable_boxed(self) -> Option<Box<SeqTraceToken>> {
-        match self {
-            MsgToken::Token(t) => Some(t),
-            MsgToken::Undefined | MsgToken::Nil => None,
-        }
-    }
-
-    /// The installable token (the `Token` tuple), or `None` for the two nullary
-    /// states. Projects the three-state token back onto the historical
-    /// two-state shape for callers that only care about "is there a token to
-    /// install" (`process_info`, the system-tracer RECEIVE path).
-    pub fn installable(&self) -> Option<&SeqTraceToken> {
-        match self {
-            MsgToken::Token(t) => Some(t),
-            MsgToken::Undefined | MsgToken::Nil => None,
-        }
-    }
-
-    /// Consume the token, yielding the installable tuple (owned) or `None`.
-    pub fn into_installable(self) -> Option<SeqTraceToken> {
-        match self {
-            MsgToken::Token(t) => Some(*t),
-            MsgToken::Undefined | MsgToken::Nil => None,
-        }
-    }
-
-    /// Project this three-state token onto the layer-4 cross-scheduler transport
-    /// shape ([`dreamvm_resources::StagedToken`]).
-    ///
-    /// The cross-scheduler [`dreamvm_resources::CrossSchedSignal::Send`] envelope
-    /// cannot name `MsgToken` (that would invert the layer DAG -- `dreamvm-process`
-    /// is layer-6, `dreamvm-resources` layer-5), so a routed send carries the
-    /// token in the layer-4 `StagedToken` form and this converts at the routing
-    /// site. `Undefined` -> `Preserve`, `Nil` -> `Reset`, and `Token` encodes to
-    /// its canonical 5-tuple wire term, off-heap-detached so it survives the
-    /// scheduler-thread hop independently of the sender's arena (the same
-    /// contract the `Send` `msg` term already honours). `fallback_owner` is the
-    /// `From` slot used only for a token that has not yet recorded a sender (a
-    /// post-send token always has one, so it is unused in practice).
-    pub fn into_staged(self, fallback_owner: &Pid) -> dreamvm_resources::StagedToken {
-        use dreamvm_resources::StagedToken;
-        match self {
-            MsgToken::Undefined => StagedToken::Preserve,
-            MsgToken::Nil => StagedToken::Reset,
-            MsgToken::Token(t) => {
-                let tuple = t.to_token_tuple(fallback_owner);
-                StagedToken::Install(dreamvm_term::OffHeapTerm::detach(&tuple))
-            }
-        }
-    }
-
-    /// Reconstruct a [`MsgToken`] from the layer-4 cross-scheduler transport
-    /// shape at the drain site. The inverse of [`Self::into_staged`]:
-    /// `Preserve` -> `Undefined`, `Reset` -> `Nil`, `Install(term)` decodes the
-    /// 5-tuple via [`SeqTraceToken::try_from_dist_term`] and installs it (a
-    /// malformed tuple collapses to `Nil` -- a reset -- via [`Self::from_user_send`],
-    /// never a spurious preserve, since a routed user send never preserves).
-    pub fn from_staged(staged: dreamvm_resources::StagedToken) -> Self {
-        use dreamvm_resources::StagedToken;
-        match staged {
-            StagedToken::Preserve => MsgToken::Undefined,
-            StagedToken::Reset => MsgToken::Nil,
-            StagedToken::Install(term) => {
-                MsgToken::from_user_send(SeqTraceToken::try_from_dist_term(term.as_term()))
-            }
-        }
-    }
-}
 
 impl Default for ProcessFlags {
     fn default() -> Self {
@@ -2950,8 +2294,7 @@ impl ProcessFlags {
         let _: &Option<GcRequest> = gc_request;
         let _: &Option<usize> = save_calls_depth;
         let _: &bool = system_process;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &Option<SeqTraceToken> = seq_trace_token;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentSeqTraceToken> = seq_trace_token;
         let _: &bool = msgq_mon_high;
@@ -2960,8 +2303,6 @@ impl ProcessFlags {
         let _: fn(&ProcessPriority) = ProcessPriority::assert_gc_field_contract;
         let _: fn(&MonitorNodesOpts) = MonitorNodesOpts::assert_gc_field_contract;
         let _: fn(&GcRequest) = GcRequest::assert_gc_field_contract;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&SeqTraceToken) = SeqTraceToken::assert_gc_field_contract;
     }
 
     /// The trace flags in effect after honoring the `sensitive` process flag.
@@ -3641,7 +2982,6 @@ pub fn set_time_warp_mode(name: &str) -> bool {
 /// `ProcessTable` reference backend retains the same value on `Process` until
 /// its direct pending-intent drain runs.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum SpawnIntent {
     /// Direct module-function-args dispatch: child enters
     /// `module:function(args)` on its first scheduling slot. The primary
@@ -3652,9 +2992,7 @@ pub enum SpawnIntent {
         module: dreamvm_term::AtomIndex,
         /// Target function name atom.
         function: dreamvm_term::AtomIndex,
-        /// Positional arguments. Arity is derived from `args.len()`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        args: Vec<dreamvm_term::OffHeapTerm>,
+
         /// Canonical cross-owner arguments in call order.
         ///
         /// An exact vector is used here because a valid MFA may have arity
@@ -3672,10 +3010,6 @@ pub enum SpawnIntent {
     /// erlang, apply, [F, []], O)` lowering without depending on the
     /// `erlang:apply/2` BIF being resolvable at the time of spawn.
     BadArityFun {
-        /// The original fun term; surfaces as the first element of the
-        /// inner badarity tuple `{Fun, []}`.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        closure: dreamvm_term::OffHeapTerm,
         /// Shared immutable fun value awaiting child installation.
         #[cfg(feature = "term-heap-kernel-migration")]
         closure: OwnedTerm,
@@ -3696,10 +3030,6 @@ pub enum SpawnIntent {
     /// resolvable-but-mismatching target tripped the `try_case` debug-assert
     /// (a host panic on user bytecode).
     BadFunTuple {
-        /// The original `{M, F}` 2-tuple; surfaces as the `badfun` payload
-        /// (`{badfun, {M, F}}`).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        tuple: dreamvm_term::OffHeapTerm,
         /// Shared immutable tuple awaiting child installation.
         #[cfg(feature = "term-heap-kernel-migration")]
         tuple: OwnedTerm,
@@ -3718,20 +3048,15 @@ impl SpawnIntent {
             } => {
                 let _: &AtomIndex = module;
                 let _: &AtomIndex = function;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Vec<dreamvm_term::OffHeapTerm> = args;
+
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &Vec<OwnedTerm> = args;
             }
             Self::BadArityFun { closure } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_term::OffHeapTerm = closure;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = closure;
             }
             Self::BadFunTuple { tuple } => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &dreamvm_term::OffHeapTerm = tuple;
                 #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = tuple;
             }
@@ -3770,41 +3095,6 @@ impl SpawnIntent {
         Self::BadFunTuple { tuple }
     }
 
-    /// Build an [`SpawnIntent::Mfa`], DETACHING each argument into the
-    /// heap-independent off-heap (`Box`-RAII) cons form.
-    ///
-    /// This is a cross-process boundary (the args are built in the SPAWNING
-    /// process's young arena, but the intent outlives the spawner's slot and
-    /// is installed into the CHILD's registers later by `drain_spawn_intents`).
-    /// With the arena collector, the spawner's
-    /// slot-boundary GC runs BEFORE the spawn-intent drain, so an arg left
-    /// pointing into the spawner's young `Region` is relocated / bulk-reclaimed
-    /// out from under the still-pending intent -- a use-after-free the child
-    /// then reads as a dangling or forwarded (`TAG_MOVED`) word. Detaching
-    /// off-heap at construction makes the args immortal `Box`-RAII cons cells
-    /// that no process GC ever relocates, exactly the boundary discipline ETS /
-    /// `persistent_term` and message sends follow. This mirrors OTP's
-    /// `erl_create_process`, which `copy_struct`s the spawn args into the new
-    /// process rather than aliasing the spawner's heap (`erl_process.c`).
-    ///
-    /// With the snapshot collector, `copy_into` is behaviorally a clone.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn mfa(
-        module: dreamvm_term::AtomIndex,
-        function: dreamvm_term::AtomIndex,
-        args: Vec<dreamvm_term::Term>,
-    ) -> SpawnIntent {
-        let args = args
-            .into_iter()
-            .map(|arg| dreamvm_term::OffHeapTerm::detach(&arg))
-            .collect();
-        SpawnIntent::Mfa {
-            module,
-            function,
-            args,
-        }
-    }
-
     /// Build the bad-arity child-exit intent with a heap-independent copy of
     /// the original fun.
     ///
@@ -3813,22 +3103,10 @@ impl SpawnIntent {
     /// the raw word would let the parent's next collection reclaim the fun
     /// before the child constructs its `badarity` reason.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn bad_arity_fun(closure: &dreamvm_term::Term) -> SpawnIntent {
-        SpawnIntent::BadArityFun {
-            closure: dreamvm_term::OffHeapTerm::detach(closure),
-        }
-    }
 
     /// Build the legacy bad-fun child-exit intent with a heap-independent copy
     /// of the original `{Module, Function}` tuple.
     #[must_use]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn bad_fun_tuple(tuple: &dreamvm_term::Term) -> SpawnIntent {
-        SpawnIntent::BadFunTuple {
-            tuple: dreamvm_term::OffHeapTerm::detach(tuple),
-        }
-    }
 
     /// The module atom this intent targets (when one applies). Used by
     /// the code server's purge orchestration to find processes pending
@@ -4830,21 +4108,10 @@ pub struct ProcessRareState {
     /// resume sites.
     pub dist_busy_ports: PortRegistrySet,
 
-    /// Per-process IO-server option storage for `io:setopts/{1,2}` /
-    /// `io:getopts/{0,1}`. Stored on the calling process as a divergence from
-    /// OTP (opts live on the io_server).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub io_opts: HashMap<AtomIndex, Term>,
     /// Resident I/O option values, indexed by canonical atom identity.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) io_opts: HashMap<AtomIndex, ExecutionWord>,
 
-    /// Pending `io_reply` waiters registered by the synchronous
-    /// `io:format` round-trip (Phase B). Keyed by the minted ref; the shared
-    /// slot is filled when `{io_reply, Ref, Reply}` arrives. OTP:
-    /// `lib/stdlib/src/io.erl::execute_request/3`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub io_reply_waiters: RefRegistryMap<IoReplyCell>,
     /// Move-only detached replies waiting for destination-heap installation.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) io_reply_waiters: RefRegistryMap<IoReplyCell>,
@@ -4867,14 +4134,6 @@ pub struct ProcessRareState {
     /// length encodes the algorithm family (4 or 18 words).
     pub rand_state: Option<Box<[u64]>>,
 
-    /// Deferred pdict writes produced by `rand:*` BIFs.
-    ///
-    /// Empty at scheduling boundaries and only populated by rare `rand:*`
-    /// calls, so it lives with the cold cluster. The interpreter drains and
-    /// clears it through non-materialising `Process` helpers so the usual
-    /// process-BIF dispatch path does not allocate this box.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub pending_pdict_writes: Vec<(Term, Term)>,
     /// Resident process-dictionary writes awaiting the exact slot terminal.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) pending_pdict_writes: Vec<(ExecutionWord, ExecutionWord)>,
@@ -5048,20 +4307,17 @@ impl ProcessRareState {
         let _: &PidRegistrySet = suspending;
         let _: &PidRegistrySet = suspending_remote;
         let _: &PortRegistrySet = dist_busy_ports;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &HashMap<AtomIndex, Term> = io_opts;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &HashMap<AtomIndex, ExecutionWord> = io_opts;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &RefRegistryMap<IoReplyCell> = io_reply_waiters;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &RefRegistryMap<IoReplyCell> = io_reply_waiters;
         let _: &RefRegistryMap<IntrospectReplyCell> = introspect_reply_waiters;
         let _: &Option<PendingPurgeScan> = pending_purge_scan;
         let _: &VecDeque<(AtomIndex, AtomIndex, u32)> = last_calls;
         let _: &Option<Box<[u64]>> = rand_state;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &Vec<(Term, Term)> = pending_pdict_writes;
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Vec<(ExecutionWord, ExecutionWord)> = pending_pdict_writes;
         let _: &Vec<PendingIntrospect> = pending_introspect;
@@ -5281,10 +4537,6 @@ pub struct Process {
     /// The spawning process's canonical PID. `None` for the root process.
     pub parent: Option<Pid>,
 
-    /// Per-process generational heap.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub heap: ProcessHeap,
-
     /// Per-process unified inbound queue: messages AND non-high-priority
     /// signals in one arrival-ordered deque (BEAM selective-receive semantics
     /// over the message entries), plus the separate high-priority kill queue.
@@ -5441,8 +4693,7 @@ pub struct Process {
     /// polls only the futures on processes it owns, with no cross-scheduler
     /// lock.
     ///
-    /// The `Result<Term, Exception>` lets an async BIF inject an exception at
-    /// resume (the old `TrapResult = Term` channel could only return a value).
+    /// The trap result can carry an exception to the resumed process.
     pub pending_trap: Option<TrapFuture>,
 
     /// Exact reason parked while the scheduler retries selected owner-exit
@@ -5462,29 +4713,6 @@ pub struct Process {
     /// ordinary message and monitor arrivals until its future completes.
     /// Cleared whenever the await or fiber park resolves.
     pub trap_wants_mailbox: bool,
-
-    /// The native selective-receive (`NativeOutcome::AwaitMailbox`) state this
-    /// process is parked on, or `None`.
-    ///
-    /// `Some` iff the process parked `TrapWaiting` with `trap_wants_mailbox`
-    /// set after a native body returned `NativeOutcome::AwaitMailbox`. It carries
-    /// the watched refs + optional deadline (the `MailboxAwait` spec), the scan
-    /// WATERMARK (a physical inbox index, kept OUTSIDE the `Inbox` so
-    /// `remove_entry`'s save-pointer shift-adjust does not reach it), the
-    /// `removals` snapshot that triggers a conservative full re-scan on any
-    /// concurrent removal, the `timed_out` flag an `AwaitTimeout` fire sets, and
-    /// the armed timer's ref (for the stale-ref guard). Cleared on resolution.
-    ///
-    /// The migration build omits this legacy holder. Its selected replacement
-    /// lives in `ProcessRareState`, owns a rootless destination-scoped recipe,
-    /// and inventories one matched resident message through a named root.
-    ///
-    /// BOXED so the (rare) await state costs the hot `Process` record only an
-    /// 8-byte `Option<Box<..>>` slot -- the state is allocated at most once per
-    /// parked native await, off the per-spawn hot path (the
-    /// `process_hot_record_stays_compact` guard).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub mailbox_await: Option<Box<MailboxAwaitState>>,
 
     // `rand_state` (per-process PRNG state for `rand:*`) lives on
     // `ProcessRareState`; reach it via [`Process::rare_mut`].
@@ -5531,14 +4759,6 @@ pub struct Process {
     // `last_calls` (the `save_calls` ring buffer) lives on
     // `ProcessRareState`; reach it via [`Process::rare_mut`] /
     // [`Process::rare_opt`].
-    /// Lazily-allocated cold-state cluster (`suspend` / `busy_dist_port` /
-    /// async-unlink / io / introspect / introspect-reply / purge /
-    /// `save_calls` / `rand` / deferred-pdict-write
-    /// machinery). `None` until the first cold-field access, so a process that
-    /// never touches a rare feature pays nothing for the cluster at spawn, per
-    /// slot, or exit. See `ProcessRareState` and [`Process::rare_mut`].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub rare: Option<Box<ProcessRareState>>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) rare: Option<ProcessRareStateBox>,
 }
@@ -5578,24 +4798,6 @@ impl ProcessAdmission {
     }
 }
 
-/// Process fields borrowed by the scheduler's single GC root inventory.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub struct ProcessGcRootParts<'roots> {
-    /// Process heap collected while the remaining fields are borrowed.
-    pub heap: &'roots mut ProcessHeap,
-    /// Arrival-ordered inbox whose on-heap entries are mutable roots.
-    pub inbox: &'roots mut Inbox,
-    /// Active sequential-trace token, when its label is process-owned.
-    pub active_seq_trace_token: &'roots mut Option<SeqTraceToken>,
-    /// Lazily materialized cold state containing rare root-bearing fields.
-    pub rare: &'roots mut Option<Box<ProcessRareState>>,
-    /// Owner view of opaque parked futures and native mailbox awaits.
-    pub opaque: OpaqueProcessRootAuthority<'roots>,
-    /// Proof for the record's detached and identity-only fields.
-    pub detached: DetachedProcessRootAuthority,
-}
-
 /// Owner-minted proof for process fields whose payloads are detached or
 /// identity-only at a collection boundary.
 ///
@@ -5603,17 +4805,6 @@ pub struct ProcessGcRootParts<'roots> {
 /// only after exhaustively classifying the process record and the cold-state
 /// record, so the scheduler cannot fabricate an empty process segment.
 #[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct DetachedProcessRootAuthority {
-    _private: (),
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl DetachedProcessRootAuthority {
-    /// Retain the owner-minted proof through the inventory boundary.
-    #[doc(hidden)]
-    pub fn retain(&self) {}
-}
 
 /// Process-owned execution-word root roles outside interpreter registers.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -5799,49 +4990,6 @@ impl ProcessSelectedExecutionRootCensus {
     }
 }
 
-/// Compile-time tripwire for opaque captures before a non-owning `Term` cut.
-///
-/// Current trap futures and mailbox-await records retain owning,
-/// heap-independent values. Rust cannot inspect an arbitrary future's capture
-/// graph, so this is intentionally not a claim that closures already provide
-/// a future precise-root map. Before `Term` becomes non-owning, producer APIs
-/// must require detached ownership, a selected call or fragment owner, or an
-/// explicit native statepoint root at construction time.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct OpaqueCaptureMigrationRequiresCompileProof {
-    _private: (),
-}
-
-/// Sealed owner view of the two opaque parked process fields.
-///
-/// Holding the actual field borrows ties the zero-root classification to the
-/// process owner. The named migration obligation above records why this
-/// current owning-term contract is not sufficient for a future raw-word
-/// representation.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct OpaqueProcessRootAuthority<'roots> {
-    pending_trap: &'roots mut Option<TrapFuture>,
-    mailbox_await: &'roots mut Option<Box<MailboxAwaitState>>,
-    _migration_proof: std::marker::PhantomData<fn() -> OpaqueCaptureMigrationRequiresCompileProof>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl OpaqueProcessRootAuthority<'_> {
-    /// Retain the owner view after classifying both current opaque slots.
-    #[doc(hidden)]
-    pub fn retain_current_owning_contract(&self) {
-        let Self {
-            pending_trap,
-            mailbox_await,
-            _migration_proof: _,
-        } = self;
-        let _ = pending_trap;
-        let _ = mailbox_await;
-    }
-}
-
 /// A per-process canary pin onto the OLD generation of a module.
 ///
 /// See [`Process::pinned_code_gen`]. Holding only the module atom is sufficient:
@@ -5866,123 +5014,10 @@ impl CodePin {
 /// Reversible parent-side state for one still-private child admission.
 #[doc(hidden)]
 #[must_use = "a prepared spawn parent must be applied or discarded"]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct PreparedSpawnParent {
-    parent: Pid,
-    child: Pid,
-    group_leader: Pid,
-    inherited_token: Option<SeqTraceToken>,
-    updated_parent_token: Option<SeqTraceToken>,
-    prior_token: Option<SeqTraceToken>,
-    prior_clock: i64,
-    prior_lastcnt: i64,
-    rare_was_absent: bool,
-    linked: bool,
-    link_existed: bool,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl PreparedSpawnParent {
-    /// Configure the still-private child without changing its parent.
-    #[doc(hidden)]
-    pub fn configure_child(&self, child: &mut Process) {
-        assert_eq!(
-            child.pid, self.child,
-            "a prepared spawn configures its exact child"
-        );
-        child.parent = Some(self.parent.clone());
-        child.group_leader = Some(self.group_leader.clone());
-        if let Some(token) = self.inherited_token.clone() {
-            child.inherit_seq_trace_token(token);
-        }
-        if self.linked {
-            let inserted = child.rare_mut().links.insert(self.parent.clone());
-            assert!(inserted, "a fresh child has no prior parent link");
-        }
-    }
-
-    /// Apply the preflighted parent mutation under an automatic rollback guard.
-    #[doc(hidden)]
-    pub fn apply(self, parent: &mut Process) -> AppliedSpawnParent<'_> {
-        assert_eq!(
-            parent.pid, self.parent,
-            "a prepared spawn retains its exact parent"
-        );
-        if let Some(updated) = self.updated_parent_token.clone() {
-            let rare = parent.rare_mut();
-            rare.seq_trace_clock = updated.serial_curr;
-            rare.seq_trace_lastcnt = self.prior_lastcnt;
-            parent.flags.seq_trace_token = Some(updated);
-        }
-        if self.linked && !self.link_existed {
-            let inserted = parent.rare_mut().links.insert(self.child.clone());
-            assert!(inserted, "a fresh child has no prior parent backlink");
-        }
-        AppliedSpawnParent {
-            parent,
-            prepared: Some(self),
-        }
-    }
-
-    /// Undo the only preflight-visible change when later seat preparation
-    /// rejects the still-private child.
-    #[doc(hidden)]
-    pub fn discard(self, parent: &mut Process) {
-        assert_eq!(
-            parent.pid, self.parent,
-            "a prepared spawn retains its exact parent"
-        );
-        if self.rare_was_absent {
-            parent.rare = None;
-        }
-    }
-}
 
 /// Applied parent mutation that rolls back until child publication commits.
 #[doc(hidden)]
 #[must_use = "an applied spawn parent must commit with child publication"]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct AppliedSpawnParent<'parent> {
-    parent: &'parent mut Process,
-    prepared: Option<PreparedSpawnParent>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl AppliedSpawnParent<'_> {
-    /// Disarm rollback after the exact child PID becomes live.
-    #[doc(hidden)]
-    pub fn commit(mut self) {
-        self.prepared = None;
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Drop for AppliedSpawnParent<'_> {
-    fn drop(&mut self) {
-        let Some(prepared) = self.prepared.take() else {
-            return;
-        };
-        if prepared.linked && !prepared.link_existed {
-            let removed = self.parent.rare_mut().links.remove(&prepared.child);
-            assert!(
-                removed,
-                "an armed spawn rollback retains its parent backlink"
-            );
-        }
-        self.parent.flags.seq_trace_token = prepared.prior_token;
-        if prepared.rare_was_absent {
-            self.parent.rare = None;
-        } else {
-            let rare = self
-                .parent
-                .rare
-                .as_deref_mut()
-                .expect("a preexisting rare parent state remains materialized");
-            rare.seq_trace_clock = prepared.prior_clock;
-            rare.seq_trace_lastcnt = prepared.prior_lastcnt;
-        }
-    }
-}
 
 /// One selected sequence-trace exit hop prepared without source mutation.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6535,35 +5570,14 @@ impl Process {
 
     /// Seal cross-scheduler ingress and take every entry admitted first.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn close_inbox_and_take_staged(&self) -> Vec<crate::StagedEntry> {
-        self.inbox.close_and_take_staged()
-    }
 
     /// Atomically preflight exit-signal capture, close ingress, and take the
     /// exact staged batch which won admission first.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn prepare_exit_ingress(
-        &mut self,
-    ) -> Result<
-        (Vec<crate::StagedEntry>, crate::inbox::PreparedExitSignals),
-        crate::inbox::PrepareExitError,
-    > {
-        self.inbox.prepare_exit_and_close()
-    }
 
     /// Fill an allocation-complete exit-signal snapshot after staged work was
     /// folded into the inner arrival queue.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn capture_exit_signals(
-        &self,
-        mut prepared: crate::inbox::PreparedExitSignals,
-    ) -> crate::inbox::PreparedExitSignals {
-        prepared.capture(&self.inbox);
-        prepared
-    }
 
     /// Preflight the parent half of one private child admission.
     ///
@@ -6573,57 +5587,6 @@ impl Process {
     /// made visible. The child remains private while the scheduler prepares
     /// its concrete resident seat.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn prepare_spawn_parent(
-        &mut self,
-        child: &Pid,
-        linked: bool,
-    ) -> Result<PreparedSpawnParent, std::collections::TryReserveError> {
-        let rare_was_absent = self.rare.is_none();
-        if linked && let Err(error) = self.rare_mut().links.try_reserve(1) {
-            if rare_was_absent {
-                self.rare = None;
-            }
-            return Err(error);
-        }
-
-        let prior_token = self.flags.seq_trace_token.clone();
-        if prior_token.is_some() && self.rare.is_none() {
-            let _ = self.rare_mut();
-        }
-        let (prior_clock, prior_lastcnt) = self.rare_opt().map_or((0, 0), |rare| {
-            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
-        });
-        let mut updated_parent_token = prior_token.clone();
-        if let Some(token) = updated_parent_token.as_mut() {
-            token.serial_curr = prior_clock.saturating_add(1);
-            token.serial_prev = prior_lastcnt;
-            token.sender = Some(self.pid.clone());
-        }
-        let mut inherited_token = updated_parent_token.clone();
-        if let Some(token) = inherited_token.as_mut() {
-            token.detach_label_off_heap();
-        }
-        let link_existed = self
-            .rare_opt()
-            .is_some_and(|rare| rare.links.contains(child));
-        Ok(PreparedSpawnParent {
-            parent: self.pid.clone(),
-            child: child.clone(),
-            group_leader: self
-                .group_leader
-                .clone()
-                .unwrap_or_else(|| self.pid.clone()),
-            inherited_token,
-            updated_parent_token,
-            prior_token,
-            prior_clock,
-            prior_lastcnt,
-            rare_was_absent,
-            linked,
-            link_existed,
-        })
-    }
 
     /// Retain capacity for one link inserted after a sibling state owner has
     /// atomically staged the peer half.
@@ -6637,72 +5600,6 @@ impl Process {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Split the process into its heap and the fields admitted to root
-    /// inventory construction.
-    ///
-    /// The exhaustive process pattern is the lifecycle-record tripwire. A new
-    /// field cannot silently bypass GC classification: this method stops
-    /// compiling until the field is either exposed as a root or accepted as a
-    /// detached or identity-only boundary. The matching cold-state tripwire is
-    /// referenced here without scanning its collections.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[doc(hidden)]
-    pub fn split_gc_roots(&mut self) -> ProcessGcRootParts<'_> {
-        let Self {
-            pid,
-            identity_domain,
-            parent,
-            heap,
-            inbox,
-            unlink_id_counter,
-            flags,
-            status,
-            spawn_intent,
-            receive_timer,
-            receive_timeout_ip,
-            receive_timed_out,
-            pinned_code_gen,
-            group_leader,
-            pending_trap,
-            trap_wants_mailbox,
-            mailbox_await,
-            initial_call,
-            reductions,
-            rare,
-        } = self;
-        let _: &Pid = pid;
-        let _: &VmIdentityDomain = identity_domain;
-        let _: &Option<Pid> = parent;
-        let _: &AtomicU64 = unlink_id_counter;
-        let _: &ProcessStatus = status;
-        let _: &Option<SpawnIntent> = spawn_intent;
-        let _: &Option<DreamRef> = receive_timer;
-        let _: &Option<usize> = receive_timeout_ip;
-        let _: &Option<usize> = receive_timed_out;
-        let _: &Option<CodePin> = pinned_code_gen;
-        let _: &Option<Pid> = group_leader;
-        let _: &bool = trap_wants_mailbox;
-        let _: &Option<(AtomIndex, AtomIndex, u32)> = initial_call;
-        let _: &u64 = reductions;
-        let _: fn(&ProcessFlags) = ProcessFlags::assert_gc_field_contract;
-        let _: fn(&ProcessStatus) = ProcessStatus::assert_gc_field_contract;
-        let _: fn(&SpawnIntent) = SpawnIntent::assert_gc_field_contract;
-        let _: fn(&CodePin) = CodePin::assert_gc_field_contract;
-        let _: fn(&ProcessRareState) = ProcessRareState::assert_gc_field_contract;
-        ProcessGcRootParts {
-            heap,
-            inbox,
-            active_seq_trace_token: &mut flags.seq_trace_token,
-            rare,
-            opaque: OpaqueProcessRootAuthority {
-                pending_trap,
-                mailbox_await,
-                _migration_proof: std::marker::PhantomData,
-            },
-            detached: DetachedProcessRootAuthority { _private: () },
-        }
     }
 
     /// Count the process-owned execution-word holders selected in this slice.
@@ -7732,73 +6629,6 @@ impl Process {
             .expect("a pending owner-exit attachment retains its exact reason")
     }
 
-    /// Materialize the default sequential-trace token without changing the
-    /// process counters.
-    ///
-    /// OTP seeds a new token with `Serial = 0` and `LastCnt` copied from the
-    /// process-local `seq_trace_lastcnt`; clearing only the token therefore
-    /// differs from the global `reset_seq_trace` operation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn ensure_seq_trace_token(&mut self) -> &mut SeqTraceToken {
-        let lastcnt = self.rare_opt().map_or(0, |rare| rare.seq_trace_lastcnt);
-        // A process that starts using seq_trace owns its counters from this
-        // point onward, even before the first send.
-        let _ = self.rare_mut();
-        self.flags
-            .seq_trace_token
-            .get_or_insert_with(|| SeqTraceToken {
-                serial_prev: lastcnt,
-                ..SeqTraceToken::default()
-            })
-    }
-
-    /// Advance this process's seq-trace clock and return the resulting token
-    /// snapshot for an event, mailbox entry, or distribution frame.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn advance_seq_trace_for_send(&mut self) -> Option<SeqTraceToken> {
-        self.flags.seq_trace_token.as_ref()?;
-        let sender = self.pid.clone();
-        let (clock, lastcnt) = {
-            let rare = self.rare_mut();
-            rare.seq_trace_clock = rare.seq_trace_clock.saturating_add(1);
-            (rare.seq_trace_clock, rare.seq_trace_lastcnt)
-        };
-        let token = self.flags.seq_trace_token.as_mut()?;
-        token.serial_curr = clock;
-        token.serial_prev = lastcnt;
-        token.sender = Some(sender);
-        Some(token.clone())
-    }
-
-    /// Set the token snapshot and its two process-local counters as one
-    /// `seq_trace:set_token(serial, ...)` operation, returning the old snapshot.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn set_seq_trace_serial(&mut self, lastcnt: i64, clock: i64) -> (i64, i64) {
-        let prior = {
-            let token = self.ensure_seq_trace_token();
-            let prior = (token.serial_prev, token.serial_curr);
-            token.serial_prev = lastcnt;
-            token.serial_curr = clock;
-            prior
-        };
-        let rare = self.rare_mut();
-        rare.seq_trace_lastcnt = lastcnt;
-        rare.seq_trace_clock = clock;
-        prior
-    }
-
-    /// Install an inherited token and initialize the child's counters as OTP's
-    /// process-spawn receive does: both begin at the inherited `Serial`, while
-    /// the copied token retains its parent's `LastCnt` snapshot.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn inherit_seq_trace_token(&mut self, token: SeqTraceToken) {
-        let serial = token.serial_curr;
-        let rare = self.rare_mut();
-        rare.seq_trace_clock = serial;
-        rare.seq_trace_lastcnt = serial;
-        self.flags.seq_trace_token = Some(token);
-    }
-
     /// Clear the active token and both process counters.
     ///
     /// This is the process-local part of VM-wide reset; the table owner
@@ -7819,8 +6649,6 @@ impl Process {
     /// through a stale default producer or selected ingress route retained by a
     /// sibling scheduler.
     pub fn transition_to_exiting(&mut self, reason: ExitStatusReason) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.inbox.close_admission();
         #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(claim) = self.arrival_owner.as_mut() {
             claim.seal_admission();
@@ -7830,30 +6658,11 @@ impl Process {
 
     /// Complete process exit, preserving the admission-closed invariant.
     pub fn transition_to_exited(&mut self) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.inbox.close_admission();
         #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(claim) = self.arrival_owner.as_mut() {
             claim.seal_admission();
         }
         self.status = ProcessStatus::Exited;
-    }
-
-    /// Approximate total bytes this process holds, the heap arenas plus the
-    /// message queue, matching `process_info(Pid, memory)`
-    /// (`ERTS_PI_IX_MEMORY` -> `erts_process_memory`).
-    ///
-    /// DREAM's approximation: `(young_limit + old_limit)` heap words plus the
-    /// message-queue length, each at the OTP 64-bit slot size (8 bytes). The
-    /// value is opaque observability metadata (`process_info`, `observer_cli`,
-    /// `memsup:get_memory_data/0`'s worst-process scan); no caller uses it as a
-    /// hard control-flow signal. Single source of truth for the two consumers.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn memory_bytes(&self) -> usize {
-        const WORD_BYTES: usize = 8;
-        let heap_bytes = (self.heap.young_limit() + self.heap.old_limit()) * WORD_BYTES;
-        let mailbox_bytes = self.inbox.message_len() * WORD_BYTES;
-        heap_bytes + mailbox_bytes
     }
 
     /// Whether a message / signal / DOWN / timer arrival should wake this
@@ -7884,49 +6693,6 @@ impl Process {
             || (matches!(self.status, ProcessStatus::TrapWaiting) && self.trap_wants_mailbox)
     }
 
-    /// Settle a pending synchronous io_request whose io-server has just died,
-    /// keyed by the monitor ref the request armed.
-    ///
-    /// Returns `true` when a waiter matched and was filled with
-    /// `{error, terminated}`.
-    ///
-    /// # Why this cannot wait for the signal drain
-    ///
-    /// `send_io_request_to_pid` monitors the io-server with the SAME ref it
-    /// uses as the request's `ReplyAs`, exactly as OTP's
-    /// `io.erl::execute_request/3` does, so that a device which dies before
-    /// replying resolves the caller with `terminated` instead of stranding it.
-    /// OTP collects that DOWN in an ordinary `receive`. DREAM's caller is not
-    /// in a `receive`: it is parked `TrapWaiting` on the reply slot, and a
-    /// trap-parked process is deliberately NOT woken by an arriving signal
-    /// (only its trap completing resumes it). The `Signal::Down` therefore sat
-    /// in a queue nobody would ever drain, and the caller waited forever --
-    /// one io-server crash wedged every later write to that device.
-    ///
-    /// Filling the slot here, at the point the DOWN is produced, is the same
-    /// short-circuit the `{io_reply, Ref, _}` intercept in
-    /// the resident delivery path already performs for success: the reply
-    /// rendezvous is the trap slot, not the mailbox, so both outcomes have to
-    /// reach it there. The standalone ProcessTable reference backend preserves
-    /// the same rule in `send_msg_token_prio`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn settle_io_reply_on_down(&mut self, monitor_ref: &DreamRef) -> bool {
-        let Some(slot) = self
-            .rare_opt_mut()
-            .and_then(|rare| rare.io_reply_waiters.remove(monitor_ref))
-        else {
-            return false;
-        };
-        // The same `{error, terminated}` OTP's `execute_request/3` returns from
-        // its `{'DOWN', Mref, _, _, _}` clause; `io.erl::conv_reason/1` maps it
-        // to the `terminated` the caller raises.
-        let terminated = Term::tuple2(static_atom("error"), static_atom("terminated"));
-        if let Ok(mut guard) = slot.lock() {
-            *guard = Some(dreamvm_term::OffHeapTerm::detach(&terminated));
-        }
-        true
-    }
-
     /// Take the exact unresolved I/O reply cell when its device monitor goes
     /// down.
     ///
@@ -7942,94 +6708,6 @@ impl Process {
     ) -> Option<IoReplyCell> {
         self.rare_opt_mut()
             .and_then(|rare| rare.io_reply_waiters.remove(monitor_ref))
-    }
-
-    /// Resolve this process's native selective-receive
-    /// ([`Self::mailbox_await`]) at slot entry.
-    ///
-    /// Returns `None` when no await is installed. Otherwise folds any staged
-    /// cross-scheduler arrivals and scans the inbox from the await's watermark
-    /// (a full re-scan first if the inbox `removals` counter moved since the last
-    /// scan):
-    ///
-    /// - [`MailboxAwaitResolution::Matched`] -- a watched message matched and was
-    ///   removed; the await state and `trap_wants_mailbox` are CLEARED, and the
-    ///   returned `{ok, Msg}` term is built in the running process's own arena
-    ///   (installed by the scheduler at slot entry). The armed `AwaitTimeout`
-    ///   wheel entry is left to the stale-ref guard in `expire_timers`: it fires
-    ///   late, finds no matching await, and no-ops.
-    /// - [`MailboxAwaitResolution::TimedOut`] -- no match but the deadline fired
-    ///   (`timed_out` set by the `AwaitTimeout` wheel arm); state + flag CLEARED.
-    /// - [`MailboxAwaitResolution::StillWaiting`] -- no match, no timeout (a
-    ///   spurious arrival wake); the state is left installed for a re-park.
-    ///
-    /// The scan never repositions `save_ptr` (it removes through
-    /// [`Inbox::take_matching`] -> `Inbox::remove_entry`, whose only pointer
-    /// effect is a shift-adjust), so a plain selective receive in progress keeps
-    /// its position across an await.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn resolve_mailbox_await(&mut self) -> Option<MailboxAwaitResolution> {
-        let mut state = self.mailbox_await.take()?;
-        // Fold staged cross-scheduler arrivals so the scan sees them (the same
-        // ingest a bytecode `receive` runs before scanning). An uninitialized
-        // producer slot bypasses `InboxProducer::take_staged`; once initialized,
-        // an empty producer performs one Acquire load and avoids its mutex.
-        self.inbox.ingest();
-        let removals_now = self.inbox.removals();
-        // A removal below the watermark shifted the entry it addresses; restart
-        // from 0 conservatively. Steady state (no removals) resumes at the
-        // watermark -- O(new arrivals).
-        let watermark = if removals_now == state.removals_snapshot {
-            state.watermark
-        } else {
-            0
-        };
-        match self.inbox.take_matching(&state.spec.refs, watermark) {
-            crate::inbox::TakeMatching::Matched { term: msg, token } => {
-                self.trap_wants_mailbox = false;
-                // `state` dropped (not restored) -> `mailbox_await` stays None.
-                let reply = Term::tuple2(static_atom("ok"), msg.clone());
-                Some(MailboxAwaitResolution::Matched {
-                    reply,
-                    message: msg,
-                    token,
-                    spec: state.spec,
-                })
-            }
-            crate::inbox::TakeMatching::NoMatch { new_watermark } => {
-                state.watermark = new_watermark;
-                state.removals_snapshot = self.inbox.removals();
-                if state.timed_out {
-                    self.trap_wants_mailbox = false;
-                    let reply = static_atom("timeout");
-                    Some(MailboxAwaitResolution::TimedOut {
-                        reply,
-                        spec: state.spec,
-                    })
-                } else {
-                    self.mailbox_await = Some(state);
-                    Some(MailboxAwaitResolution::StillWaiting)
-                }
-            }
-        }
-    }
-
-    /// Allocate a new process in `Created` state with empty mailbox and empty
-    /// link/monitor sets.
-    ///
-    /// The caller is responsible for:
-    /// 1. Setting `parent` if this is a spawned process.
-    /// 2. Adding a link entry if spawned via `spawn_link`.
-    /// 3. Transitioning status to `Runnable` and enqueuing on the scheduler.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `pid` carries local parts from a different VM identity
-    /// domain than `identity_domain`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new(identity_domain: VmIdentityDomain, pid: Pid, opts: SpawnOpts) -> Self {
-        Self::new_with_defaults_inner(identity_domain, pid, opts, &SpawnDefaults::default(), None)
-            .expect("legacy process heap construction is infallible")
     }
 
     /// Allocate a new process under the owning scheduler's term domain.
@@ -8048,31 +6726,6 @@ impl Process {
             &SpawnDefaults::default(),
             term_domain_lease,
         )
-    }
-
-    /// Allocate a process using a snapshot from its owning VM.
-    ///
-    /// Runtime process creation receives the current snapshot from its VM's
-    /// [`SpawnDefaultsStore`] before ResidentStore admission. Standalone
-    /// ProcessTable reference backends supply the same snapshot.
-    /// [`Self::new`] remains useful for constructed processes and applies the
-    /// ordinary OTP defaults.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `pid` carries local parts from a different VM identity
-    /// domain than `identity_domain`. Every pid a spawn path constructs a
-    /// process for is minted by that same domain, so a mismatch indicates a
-    /// caller bug upstream, not a reachable runtime condition.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new_with_defaults(
-        identity_domain: VmIdentityDomain,
-        pid: Pid,
-        opts: SpawnOpts,
-        defaults: &SpawnDefaults,
-    ) -> Self {
-        Self::new_with_defaults_inner(identity_domain, pid, opts, defaults, None)
-            .expect("legacy process heap construction is infallible")
     }
 
     /// Allocate a process using VM defaults and the owning scheduler's term
@@ -8103,7 +6756,6 @@ impl Process {
         #[cfg(feature = "term-heap-kernel-migration")] term_domain_lease: Option<
             &SchedulerTermLease,
         >,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] _term_domain_lease: Option<&()>,
     ) -> Result<ProcessBuild, ProcessHeapBuildRejection> {
         pid.local_parts(&identity_domain)
             .expect("a resident process pid belongs to its supplied VM domain");
@@ -8136,12 +6788,7 @@ impl Process {
         let requested_min_bin_vheap_size = opts
             .min_bin_vheap_size
             .unwrap_or(defaults.min_bin_vheap_size);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size(
-            initial_heap,
-            requested_min_bin_vheap_size,
-            defaults.min_bin_vheap_size,
-        );
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let mut heap = ProcessHeap::with_capacity_and_min_bin_vheap_size_in_term_domain(
             term_domain_lease.expect("migration process construction carries its scheduler lease"),
@@ -8152,12 +6799,7 @@ impl Process {
         if let Some(fsa) = effective_fsa {
             heap.set_max_minor_gcs(fsa.min(u16::MAX as u32) as u16);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let rare = pending_work_limits.map(|pending_work_limits| {
-            let mut rare = ProcessRareState::new(identity_domain.clone());
-            rare.pending_work_limits = Some(pending_work_limits);
-            Box::new(rare)
-        });
+
         #[cfg(feature = "term-heap-kernel-migration")]
         let rare = if let Some(pending_work_limits) = pending_work_limits {
             let mut rare = ProcessRareStateBox::try_new(identity_domain.clone())
@@ -8171,8 +6813,7 @@ impl Process {
             pid,
             identity_domain: identity_domain.clone(),
             parent: None,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            heap,
+
             inbox: Inbox::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             arrival_owner: None,
@@ -8220,8 +6861,7 @@ impl Process {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_owner_exit_reason: None,
             trap_wants_mailbox: false,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            mailbox_await: None,
+
             initial_call: None,
             reductions: 0,
             // An unconstrained process policy is the common case and keeps the
@@ -8232,10 +6872,6 @@ impl Process {
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             Ok(ProcessAdmission { process, heap })
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            Ok(process)
         }
     }
 
@@ -8253,11 +6889,7 @@ impl Process {
     #[inline]
     pub fn rare_mut(&mut self) -> &mut ProcessRareState {
         let identity_domain = self.identity_domain.clone();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.rare
-                .get_or_insert_with(|| Box::new(ProcessRareState::new(identity_domain)))
-        }
+
         #[cfg(feature = "term-heap-kernel-migration")]
         {
             self.rare.get_or_insert_with(|| {
@@ -8983,24 +7615,6 @@ impl Process {
         resident
     }
 
-    /// Reserve an arrival-ordered inbox slot for a process-heap message build.
-    ///
-    /// The raw builder state stays on this lifecycle record and is dropped with
-    /// it on exit. Its signal placeholder prevents later messages from
-    /// overtaking a payload whose charlist is still being constructed.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_deferred_message_builder(&mut self, builder: Box<dyn DeferredMessageBuilder>) {
-        let rare = self.rare_mut();
-        let id = rare.next_deferred_message_id;
-        rare.next_deferred_message_id = rare.next_deferred_message_id.wrapping_add(1);
-        let replaced = rare.deferred_message_builders.insert(id, builder);
-        debug_assert!(
-            replaced.is_none(),
-            "deferred message ids do not repeat while live"
-        );
-        self.push_signal(Signal::DeferredMessage { id });
-    }
-
     /// Install one selected deferred builder only after its exact placeholder
     /// and cold-map seats are available.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -9094,26 +7708,6 @@ impl Process {
             .is_some_and(|rare| !rare.deferred_message_builders.is_empty())
     }
 
-    /// Resume the builder named by an inbox placeholder.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn resume_deferred_message_builder(
-        &mut self,
-        id: u64,
-    ) -> Option<dreamvm_error::DeferredMessageBuildStep> {
-        self.rare_opt_mut()?
-            .deferred_message_builders
-            .get_mut(&id)
-            .map(|builder| builder.resume())
-    }
-
-    /// Drop a completed builder after its placeholder has converted.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn finish_deferred_message_builder(&mut self, id: u64) {
-        if let Some(rare) = self.rare_opt_mut() {
-            rare.deferred_message_builders.remove(&id);
-        }
-    }
-
     /// Non-materialising mutable access to the cold-state cluster.
     ///
     /// Use for in-place mutation of fields that are already known to be
@@ -9129,10 +7723,6 @@ impl Process {
     /// Mutable access to the deferred pdict-write queue, materialising the cold
     /// cluster on first real producer use (`rand:*`).
     #[inline]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn pending_pdict_writes_mut(&mut self) -> &mut Vec<(Term, Term)> {
-        &mut self.rare_mut().pending_pdict_writes
-    }
 
     /// The fiber park state, without materialising the cold cluster.
     /// `None` for every non-fiber process (and for a fiber not currently
@@ -9179,19 +7769,6 @@ impl Process {
     /// Read-only view of deferred pdict writes without materialising the cold
     /// cluster.
     #[inline]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn pending_pdict_writes(&self) -> &[(Term, Term)] {
-        self.rare_opt()
-            .map_or(&[], |r| r.pending_pdict_writes.as_slice())
-    }
-
-    /// Drain deferred pdict writes without materialising the cold cluster when
-    /// none were ever queued.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn drain_pending_pdict_writes(&mut self) -> Vec<(Term, Term)> {
-        self.rare_opt_mut()
-            .map_or_else(Vec::new, |r| r.pending_pdict_writes.drain(..).collect())
-    }
 
     /// Clear deferred pdict writes without materialising the cold cluster.
     #[inline]
@@ -9459,7 +8036,10 @@ impl Process {
                 resolved_local_pid: Some(resolved_local_pid),
             },
         );
-        assert!(displaced.is_none(), "a fresh local name monitor cannot displace an origin");
+        assert!(
+            displaced.is_none(),
+            "a fresh local name monitor cannot displace an origin"
+        );
     }
 
     /// Remove one selected PID-monitor origin after its target cleanup commits.
@@ -9940,10 +8520,6 @@ impl Process {
             {
                 public || !r.pending_internal_system_code_checks.is_empty()
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                public
-            }
         })
     }
 
@@ -10144,15 +8720,6 @@ impl Process {
     /// OTP: signal enqueue corresponds to `erts_proc_sig_send_*` family
     /// in `erl_proc_sig_queue.c` (outer-queue insertion path).
     pub fn push_signal(&mut self, signal: Signal) {
-        // Detach the signal's reason or request-id term off-heap so it
-        // survives in the receiver's queue independent of either process's GC
-        // (see `Signal::detach_terms`).
-        #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
-        let signal = {
-            let mut signal = signal;
-            signal.detach_terms();
-            signal
-        };
         self.inbox.push_signal(signal);
     }
 
@@ -10234,10 +8801,6 @@ impl Process {
         {
             self.inbox.has_pending_process_liveness_barrier()
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            false
-        }
     }
 
     /// Whether a queued exit signal would TERMINATE this process at its next
@@ -10254,20 +8817,6 @@ impl Process {
     /// its continuation. See [`crate::inbox::Inbox::pending_fatal_exit`].
     pub fn has_pending_fatal_exit(&self) -> bool {
         self.inbox.pending_fatal_exit(self.flags.trap_exit)
-    }
-
-    /// Snapshot the layer-6 GC counters for
-    /// `process_info(Pid, garbage_collection_info)`.
-    ///
-    /// Gathers the heap-derived values from this process's [`ProcessHeap`],
-    /// including both binary virtual-heap generations and their limits. The
-    /// interp threads `y_top` alongside for the one element (`stack_size`) that
-    /// lives at layer 7, then builds the OTP-ordered 11-key proplist. See
-    /// [`GcInfoSnapshot`] for the per-key OTP mapping and the documented
-    /// approximations.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn gc_info_snapshot(&self) -> GcInfoSnapshot {
-        GcInfoSnapshot::from_heap(&self.heap)
     }
 
     /// Push an external call entry onto the `last_calls` ring buffer.
@@ -10294,56 +8843,6 @@ impl Process {
         buf.push_back((module, function, arity));
     }
 
-    /// Push a message + optional seq_trace token into the process mailbox.
-    ///
-    /// This is the primary mailbox-write entry point for all send paths that
-    /// may carry a seq_trace token. The `token` argument is the sender's token
-    /// snapshot **after** `seq_trace_update_serial` has been applied (i.e.
-    /// `serial_curr` has already been incremented on the sender's side before
-    /// this call).
-    ///
-    /// A `None` token is pushed for messages that carry no seq_trace context
-    /// (remote sends, system messages, timer messages, etc.).
-    ///
-    /// OTP analogue: `erts_queue_message` attaches `ERL_MESSAGE_TOKEN(mp)` to
-    /// the `ErlMessage` struct; DREAM uses a parallel `VecDeque` for the same
-    /// purpose.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
-        self.push_msg_token(msg, MsgToken::from_opt(token));
-    }
-
-    /// Insert a *priority message* (EEP-76) ahead of ordinary mailbox traffic,
-    /// carrying an explicit three-state [`MsgToken`].
-    ///
-    /// The counterpart of [`Self::push_msg_token`] for a message sent via
-    /// `erlang:send(PriorityAlias, Msg, [priority])`. It copies the term (and any
-    /// token label) into this process's arena exactly as an ordinary push does,
-    /// then inserts it at the tail of the priority prefix rather than the mailbox
-    /// tail (`Inbox::push_priority_message`). Ordinary FIFO is unaffected. A
-    /// tokenless priority USER send arrives as [`MsgToken::Nil`] (RESET): OTP's
-    /// `erts_proc_sig_send_altact_msg` attaches `NIL` for a tokenless priority
-    /// send exactly as the ordinary send path does.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_priority_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
-        self.push_priority_msg_token_ref(&msg, token);
-    }
-
-    /// Borrowing form of [`Self::push_priority_msg_token`] for the SENDER-side
-    /// delivery seam, where the message stays live in the sender's registers.
-    /// `copy_message_home` deep-copies the payload into THIS process (a fresh box
-    /// / arena copy), so it only ever borrows -- taking `&Term` lets `op_send` /
-    /// the `erlang:send` BIF pass the register message directly instead of a
-    /// bump-then-drop `Rc` clone (the message-payload twin of lane W's caller-pid
-    /// borrow). See `docs/perf/runs/msgcopy-alloc-2026-07-10.md` sub-lever A.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_priority_msg_token_ref(&mut self, msg: &dreamvm_term::Term, token: MsgToken) {
-        let off_heap = self.message_stored_off_heap();
-        let (msg, token) = self.copy_message_home(msg, token);
-        self.inbox
-            .push_priority_message_with_residency(msg, token, off_heap);
-    }
-
     /// Admit one message while retaining the exact I/O-reply intercept and
     /// receive-trace classification.
     ///
@@ -10351,45 +8850,6 @@ impl Process {
     /// the resident body before touching a peer. This prevents a nested
     /// resident operation from reentering an active body visitor.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn admit_resident_message(
-        &mut self,
-        msg: &Term,
-        token: MsgToken,
-        priority: bool,
-    ) -> ResidentMessageAdmission {
-        if self
-            .rare_opt()
-            .is_some_and(|rare| !rare.io_reply_waiters.is_empty())
-            && let ReprView::Tuple(fields) = msg.view()
-            && fields.len() == 3
-            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "io_reply")
-            && let ReprView::Ref(reply_as) = fields[1].view()
-            && let Some(slot) = self
-                .rare_opt_mut()
-                .and_then(|rare| rare.io_reply_waiters.remove(reply_as))
-        {
-            let reply = dreamvm_term::OffHeapTerm::detach(&fields[2]);
-            if let Ok(mut guard) = slot.lock() {
-                *guard = Some(reply);
-            }
-            let target = self
-                .rare_opt()
-                .and_then(|rare| rare.monitors_out.get(reply_as).cloned());
-            return ResidentMessageAdmission::IoReply {
-                observer: self.pid.clone(),
-                monitor_ref: reply_as.clone(),
-                target,
-            };
-        }
-        let trace_receive = self.flags.trace_flags != 0;
-        if priority {
-            self.push_priority_msg_token_ref(msg, token);
-        } else {
-            self.push_msg_token_ref(msg, token);
-        }
-        ResidentMessageAdmission::Mailbox { trace_receive }
-    }
 
     /// Try to consume one complete classified batch into an I/O reply waiter.
     ///
@@ -10455,35 +8915,6 @@ impl Process {
         self.message_stored_off_heap()
     }
 
-    /// Enqueue a message carrying a `NIL` seq_trace token (reset semantics).
-    ///
-    /// On receive, the receiver's active token is reset to `[]` -- OTP's
-    /// `remove_message` `NIL` branch (`SEQ_TRACE_TOKEN(c_p) = NIL`). Used for the
-    /// exit-signal / port-exit hops whose OTP token is hard-coded `NIL`. No
-    /// seq_trace RECEIVE event is emitted for the reset.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_with_nil_token(&mut self, msg: dreamvm_term::Term) {
-        self.push_msg_token(msg, MsgToken::Nil);
-    }
-
-    /// Core message enqueue: copy the message (and any token label) into this
-    /// process's arena, then append it to the inbox tail with its three-state
-    /// [`MsgToken`]. The public [`Self::push_with_token`] /
-    /// [`Self::push_with_nil_token`] wrappers classify the token state.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
-        self.push_msg_token_ref(&msg, token);
-    }
-
-    /// Borrowing form of [`Self::push_msg_token`] for the SENDER-side delivery
-    /// seam. See [`Self::push_priority_msg_token_ref`] for the rationale.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn push_msg_token_ref(&mut self, msg: &dreamvm_term::Term, token: MsgToken) {
-        let off_heap = self.message_stored_off_heap();
-        let (msg, token) = self.copy_message_home(msg, token);
-        self.inbox.push_message_with_residency(msg, token, off_heap);
-    }
-
     /// Copy a message term and its optional seq_trace token into THIS process's
     /// message-home arena, returning the homed term and boxed token.
     ///
@@ -10513,64 +8944,6 @@ impl Process {
     /// value, preserving the same ownership boundary.
     #[inline]
     #[cfg_attr(feature = "unsafe-arena", allow(unsafe_code))]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn copy_message_home(
-        &mut self,
-        msg: &dreamvm_term::Term,
-        token: MsgToken,
-    ) -> (dreamvm_term::Term, MsgToken) {
-        #[cfg(feature = "unsafe-arena")]
-        let mut dest = if self.flags.message_queue_data_off_heap {
-            dreamvm_term::Arena::off_heap()
-        } else {
-            // SAFETY: every caller immediately installs both returned values in
-            // this process's inbox before this parked process can collect. The
-            // inbox and live seq-trace token are part of this heap's GC root set,
-            // so collection rewrites them before reclaiming the young region.
-            unsafe { self.heap.young_arena() }
-        };
-        #[cfg(not(feature = "unsafe-arena"))]
-        let mut dest = dreamvm_term::Arena::current();
-        let msg = msg.copy_into(&mut dest);
-        // Only a live token tuple carries a heap term: its `label` is an
-        // arbitrary term (OTP 21+); when it is a heap term it lives in the
-        // SENDER's arena, so it must be copied into the same `dest` as the
-        // message or it would dangle once the sender GCs (the escape every
-        // other cross-process term takes). The serial / flag / sender fields are
-        // immediates and need no copy. The `Undefined` / `Nil` states carry no
-        // term. With the snapshot collector, `copy_into` is a clone.
-        let token = match token {
-            MsgToken::Token(mut t) => {
-                t.label = t.label.copy_into(&mut dest);
-                MsgToken::Token(t)
-            }
-            nullary @ (MsgToken::Undefined | MsgToken::Nil) => nullary,
-        };
-        (msg, token)
-    }
-
-    /// Fold a drained signal's converted Exit/Down message into the inbox at
-    /// the signal's own arrival slot (`index`), instead of the tail.
-    ///
-    /// The receive-time counterpart of [`Process::push_with_token`]: the
-    /// message takes the same C4 copy path (`Process::copy_message_home`, so
-    /// it is heap-independent of the producer) but lands at `index` -- the slot
-    /// [`Process::take_next_queued_signal`] vacated -- so a converted message
-    /// keeps its arrival position relative to surrounding messages, matching OTP
-    /// `convert_to_msg`. See `docs/design/otp-surface/signal-message-arrival-ordering.md`
-    /// section D.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn convert_signal_in_place_with_token(
-        &mut self,
-        index: usize,
-        msg: dreamvm_term::Term,
-        token: MsgToken,
-    ) {
-        let off_heap = self.message_stored_off_heap();
-        let (msg, token) = self.copy_message_home(&msg, token);
-        self.inbox
-            .convert_signal_in_place_with_residency(index, msg, token, off_heap);
-    }
 
     /// Pop the next high-priority signal (a direct kill) for the receive-time
     /// drain. See [`Inbox::pop_high_prio_signal`].
@@ -10589,56 +8962,6 @@ impl Process {
     /// [`Inbox::discard_signal_slot`].
     pub fn discard_signal_slot(&mut self, index: usize) {
         self.inbox.discard_signal_slot(index);
-    }
-
-    /// Consume the matched message at the save pointer together with its
-    /// seq_trace token.
-    ///
-    /// This is the receive-path counterpart of [`Process::push_with_token`]:
-    /// it removes the current candidate message (the first message entry at or
-    /// after the inbox save pointer -- where a selective receive matched) and
-    /// returns the token that rode that entry (if any).
-    ///
-    /// # Token rides the message entry
-    ///
-    /// A selective receive that skips K non-matching messages leaves the save
-    /// pointer at the K-th message, so the matched message -- and its token --
-    /// is `InboxEntry::Message` at that arrival slot, not the queue head. The
-    /// token is folded into the entry, so consuming the message excises the
-    /// token with it; there is no parallel queue to read at a separate index
-    /// and no desync to guard against (the prior `mailbox_tokens` lockstep
-    /// footgun is retired).
-    ///
-    /// # OTP semantics
-    ///
-    /// OTP's `remove_message` peeks the matched message at the save pointer
-    /// (`msgp = erts_msgq_peek_msg(c_p)` -> `*c_p->sig_qs.save`) and reads the
-    /// token from *that* message (`SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp)`):
-    /// the token is inline on the `ERL_MESSAGE` at the save pointer, never the
-    /// queue head. DREAM's `InboxEntry::Message` carries the token inline the
-    /// same way.
-    ///
-    /// Returns `None` when there is no current message.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn consume_current_message_token(&mut self) -> Option<SeqTraceToken> {
-        // Projection of the three-state token onto the historical two-state
-        // shape: only an installable token tuple yields `Some`; the `Undefined`
-        // and `Nil` states both project to `None` (as the pre-three-state
-        // `Option::None` did). Callers that must distinguish `Nil` (reset) from
-        // `Undefined` (preserve) use [`Self::consume_current_msg_token`].
-        self.consume_current_msg_token().into_installable()
-    }
-
-    /// Three-state counterpart of [`Self::consume_current_message_token`]: remove
-    /// the current candidate message and return its full [`MsgToken`] state so
-    /// the receive path can PRESERVE (`Undefined`), RESET (`Nil`), or INSTALL
-    /// (`Token`) the receiver's active token per OTP `remove_message`. Returns
-    /// `Undefined` (a no-op preserve) when there is no current message.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn consume_current_msg_token(&mut self) -> MsgToken {
-        self.inbox
-            .consume_current_message()
-            .unwrap_or(MsgToken::Undefined)
     }
 
     /// Reset this process's active seq_trace token to `[]` (OTP
@@ -10660,41 +8983,6 @@ impl Process {
         self.receive_timeout_ip = None;
         self.receive_timed_out = None;
         self.receive_timer.take()
-    }
-
-    /// Apply a received seq_trace token to this process's own token state.
-    ///
-    /// Called on the receive side after a token arrives in a message. This
-    /// mirrors OTP's `remove_message` token-install logic:
-    ///
-    /// 1. The receiver's seq_trace token is replaced by the inbound token.
-    /// 2. The process-local last-count is set to the token's `serial_curr`
-    ///    (OTP: `c_p->seq_trace_lastcnt =
-    ///    unsigned_val(SEQ_TRACE_TOKEN_SERIAL(c_p))`). The token snapshot is
-    ///    not rewritten.
-    /// 3. If the token's `serial_curr` exceeds the receiver's process-local
-    ///    clock, that clock is advanced (OTP:
-    ///    `if (c_p->seq_trace_clock < ...) c_p->seq_trace_clock = ...`).
-    ///
-    /// OTP: the `remove_message` instruction's token-install logic.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn apply_inbound_seq_trace_token(&mut self, token: SeqTraceToken) {
-        // OTP `msg_instrs.tab:195`: the process counter, not the token's
-        // LastCnt snapshot, becomes the arriving Serial.
-        let arriving_serial = token.serial_curr;
-        {
-            let rare = self.rare_mut();
-            rare.seq_trace_lastcnt = arriving_serial;
-
-            // OTP `msg_instrs.tab:196-198`: advance the process clock only when
-            // the arriving serial is newer. Keep the token itself byte-for-byte
-            // as the receive event/wire snapshot.
-            if arriving_serial > rare.seq_trace_clock {
-                rare.seq_trace_clock = arriving_serial;
-            }
-        }
-
-        self.flags.seq_trace_token = Some(token);
     }
 }
 
@@ -11744,667 +10032,6 @@ mod migration_tests {
             authored_targets
                 .iter()
                 .all(|target| target.as_portable_small() == Some(99))
-        );
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use crate::pid_gen::PidGenerator;
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn external_autoload_pending_counts_and_visits_fun_then_arguments() {
-        let mut pending = PendingApplyFun {
-            continuation: dreamvm_error::ApplyFunContinuation::MapsUpdateWith3 {
-                pairs: vec![(Term::int(1), Term::int(2))],
-                key: Term::int(3),
-                idx: 0,
-            },
-            execution: dreamvm_error::ApplyFunExecution::ExternalAutoloadPending {
-                target_module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
-                fun_term: Term::int(41),
-                args: vec![Term::int(42), Term::int(43)],
-            },
-            resume_ip: 7,
-            omit_raise_site_frame: true,
-        };
-        assert_eq!(pending.term_root_count(), 6);
-        let mut roots = Vec::new();
-        pending.visit_term_roots_mut(|root| {
-            roots.push(root.as_int().expect("fixture roots are small integers"));
-        });
-        assert_eq!(roots.len(), pending.term_root_count());
-        assert_eq!(&roots[roots.len() - 3..], &[41, 42, 43]);
-        assert!(pending.omit_raise_site_frame);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn external_mfa_pending_counts_and_visits_fun_then_ordered_arguments() {
-        let mut pending = PendingApplyFun {
-            continuation: dreamvm_error::ApplyFunContinuation::MapsUpdateWith3 {
-                pairs: vec![(Term::int(1), Term::int(2))],
-                key: Term::int(3),
-                idx: 0,
-            },
-            execution: dreamvm_error::ApplyFunExecution::ExternalMfaPending {
-                module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
-                function: AtomIndex::pack(erly_symbols::Atom::known("callback"), 2, 0),
-                fun_term: Term::int(41),
-                args: vec![Term::int(42), Term::int(43)],
-            },
-            resume_ip: 7,
-            omit_raise_site_frame: true,
-        };
-        assert_eq!(pending.term_root_count(), 6);
-        let mut roots = Vec::new();
-        pending.visit_term_roots_mut(|root| {
-            roots.push(root.as_int().expect("fixture roots are small integers"));
-        });
-        assert_eq!(roots.len(), pending.term_root_count());
-        assert_eq!(&roots[roots.len() - 3..], &[41, 42, 43]);
-    }
-
-    #[test]
-    fn ref_registry_separates_exact_visible_external_from_local_authority() {
-        let domain = VmIdentityDomain::new();
-        let local = domain.mint_ref([17, 0, 0]).expect("valid local ref");
-        let exact_visible_external = DreamRef::external(local.to_erly());
-        let mut registry = RefRegistryMap::new(domain);
-        registry.insert(local.clone(), 1_u8);
-
-        assert_eq!(registry.get(&local), Some(&1));
-        assert_eq!(registry.get(&exact_visible_external), None);
-    }
-
-    #[test]
-    fn ref_registry_matches_equivalent_external_monitor_refs() {
-        let domain = VmIdentityDomain::new();
-        let canonical =
-            erly_symbols::Ref::new(erly_symbols::Atom::known("peer@localhost"), 3, &[19, 0, 0])
-                .expect("valid external ref");
-        let first = DreamRef::external(canonical.clone());
-        let equivalent = DreamRef::external(canonical);
-        let mut registry = RefRegistryMap::new(domain);
-        registry.insert(first, 2_u8);
-
-        assert_eq!(registry.get(&equivalent), Some(&2));
-    }
-
-    fn make_pid() -> Pid {
-        let pid = PidGenerator::new().next();
-        test_identity_domain()
-            .mint_pid(pid.id, pid.serial)
-            .expect("generated local pid is valid")
-    }
-
-    fn test_identity_domain() -> &'static VmIdentityDomain {
-        use std::sync::OnceLock;
-        static DOMAIN: OnceLock<VmIdentityDomain> = OnceLock::new();
-        DOMAIN.get_or_init(VmIdentityDomain::new)
-    }
-
-    fn make_process(opts: SpawnOpts) -> Process {
-        Process::new(test_identity_domain().clone(), make_pid(), opts)
-    }
-
-    fn make_process_with_defaults(opts: SpawnOpts, defaults: &SpawnDefaults) -> Process {
-        Process::new_with_defaults(test_identity_domain().clone(), make_pid(), opts, defaults)
-    }
-
-    /// A spawn intent outlives the spawning process's scheduler slot. Its
-    /// payload therefore cannot retain a pointer into that process's young
-    /// region, even for the bad-arity child-exit path.
-    #[cfg(feature = "unsafe-arena")]
-    #[test]
-    #[allow(unsafe_code)]
-    fn bad_arity_spawn_intent_payload_is_heap_independent() {
-        let mut source_heap = ProcessHeap::new();
-        let _installed = unsafe { source_heap.install_arena() };
-        let parent_term = Term::cons(Term::int(1), Term::nil());
-        assert!(parent_term.first_arena_resident().is_some());
-
-        let intent = SpawnIntent::bad_arity_fun(&parent_term);
-        let SpawnIntent::BadArityFun { closure } = intent else {
-            unreachable!("constructed bad-arity intent")
-        };
-        closure
-            .as_term()
-            .debug_assert_off_heap("bad-arity spawn intent");
-    }
-
-    #[cfg(all(feature = "unsafe-arena", not(feature = "term-heap-kernel-migration")))]
-    #[test]
-    #[allow(unsafe_code)]
-    fn external_mfa_pending_detaches_every_owned_callback_root() {
-        let mut source_heap = ProcessHeap::new();
-        let _installed = unsafe { source_heap.install_arena() };
-        let fun_term = Term::cons(Term::int(1), Term::nil());
-        let argument = Term::cons(Term::int(2), Term::nil());
-        assert!(fun_term.first_arena_resident().is_some());
-        assert!(argument.first_arena_resident().is_some());
-        let mut execution = dreamvm_error::ApplyFunExecution::ExternalMfaPending {
-            module: AtomIndex::pack(erly_symbols::Atom::known("rooted_external"), 1, 0),
-            function: AtomIndex::pack(erly_symbols::Atom::known("callback"), 2, 0),
-            fun_term,
-            args: vec![argument],
-        };
-
-        execution.detach_off_heap();
-
-        let dreamvm_error::ApplyFunExecution::ExternalMfaPending { fun_term, args, .. } = execution
-        else {
-            unreachable!("fixture constructs the exact carrier")
-        };
-        fun_term.debug_assert_off_heap("external MFA fun root");
-        args[0].debug_assert_off_heap("external MFA argument root");
-    }
-
-    #[test]
-    fn seq_trace_sends_advance_clock_without_moving_lastcnt() {
-        let mut process = make_process(SpawnOpts::default());
-        process.flags.seq_trace_token = Some(SeqTraceToken::default());
-        assert_eq!(process.set_seq_trace_serial(7, 11), (0, 0));
-
-        for expected_serial in 12..=14 {
-            let snapshot = process
-                .advance_seq_trace_for_send()
-                .expect("active token produces a snapshot");
-            assert_eq!(snapshot.serial_prev, 7, "send preserves LastCnt");
-            assert_eq!(snapshot.serial_curr, expected_serial);
-            assert_eq!(snapshot.sender.as_ref(), Some(&process.pid));
-        }
-    }
-
-    #[test]
-    fn seq_trace_receive_installs_exact_snapshot_and_updates_counters() {
-        let mut process = make_process(SpawnOpts::default());
-        process.flags.seq_trace_token = Some(SeqTraceToken::default());
-        process.set_seq_trace_serial(3, 20);
-        let arrived = SeqTraceToken {
-            label: Term::int(9),
-            serial_prev: 4,
-            serial_curr: 8,
-            ..SeqTraceToken::default()
-        };
-
-        process.apply_inbound_seq_trace_token(arrived.clone());
-        assert_eq!(process.flags.seq_trace_token.as_ref(), Some(&arrived));
-
-        let next = process
-            .advance_seq_trace_for_send()
-            .expect("installed token remains active");
-        assert_eq!(next.serial_prev, 8, "receive moves process LastCnt");
-        assert_eq!(
-            next.serial_curr, 21,
-            "an older arrival does not lower clock"
-        );
-    }
-
-    #[test]
-    fn token_clear_preserves_counters_but_global_reset_zeroes_them() {
-        let mut process = make_process(SpawnOpts::default());
-        process.flags.seq_trace_token = Some(SeqTraceToken::default());
-        process.set_seq_trace_serial(7, 11);
-
-        process.reset_seq_trace_token();
-        assert_eq!(process.ensure_seq_trace_token().serial_prev, 7);
-        assert_eq!(process.ensure_seq_trace_token().serial_curr, 0);
-
-        process.reset_seq_trace_state();
-        assert_eq!(process.ensure_seq_trace_token().serial_prev, 0);
-        assert_eq!(process.ensure_seq_trace_token().serial_curr, 0);
-    }
-
-    #[test]
-    fn new_process_has_empty_mailbox() {
-        let p = make_process(SpawnOpts::default());
-        assert!(
-            p.inbox.message_is_empty(),
-            "fresh process must have empty mailbox"
-        );
-    }
-
-    #[test]
-    fn new_process_has_empty_link_set() {
-        let p = make_process(SpawnOpts::default());
-        // A fresh process never touches a monitor/link field, so the rare
-        // cluster stays unmaterialised (`rare_opt() == None`) -- stronger
-        // than "empty", and the per-spawn / per-exit win the hoist targets.
-        assert!(
-            p.rare_opt().is_none(),
-            "fresh process must have no materialised rare state (links live there)"
-        );
-    }
-
-    #[test]
-    fn only_finite_queue_constraints_materialise_rare_state() {
-        let inherited = make_process(SpawnOpts {
-            pending_work_limits: PendingWorkLimits::new(),
-            ..SpawnOpts::default()
-        });
-        assert!(inherited.rare_opt().is_none());
-
-        let process_limits = PendingWorkLimits::new().with_pending_messages(
-            crate::PendingWorkLimit::new(10).expect("valid test queue limit"),
-        );
-        let constrained = make_process(SpawnOpts {
-            pending_work_limits: process_limits,
-            ..SpawnOpts::default()
-        });
-        assert_eq!(constrained.pending_work_limits(), process_limits);
-    }
-
-    #[test]
-    fn new_process_has_empty_monitor_tables() {
-        let p = make_process(SpawnOpts::default());
-        assert!(
-            p.rare_opt().is_none(),
-            "fresh process must have no materialised rare state (monitors live there)"
-        );
-    }
-
-    #[test]
-    fn take_armed_receive_timer_clears_bookkeeping_and_yields_ref() {
-        // Mirror an armed `receive ... after T`: the resident owner sets all
-        // three fields in lockstep.
-        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
-        let timer = test_identity_domain()
-            .classify_ref(
-                erly_symbols::Ref::new(node, 0, &[7, 0, 0]).expect("valid ref"),
-                None,
-            )
-            .expect("valid local ref");
-        let mut p = make_process(SpawnOpts::default());
-        p.receive_timer = Some(timer.clone());
-        p.receive_timeout_ip = Some(42);
-        p.receive_timed_out = Some(42);
-
-        // The interp's consolidated `remove_message` relies on this returning the
-        // armed ref (so it can cancel the wheel entry) AND clearing every field,
-        // so a later sweep cannot resume the process a second time.
-        assert_eq!(p.take_armed_receive_timer(), Some(timer));
-        assert!(p.receive_timer.is_none());
-        assert!(p.receive_timeout_ip.is_none());
-        assert!(p.receive_timed_out.is_none());
-
-        // Idempotent: a second call on a disarmed process is a no-op yielding None.
-        assert_eq!(p.take_armed_receive_timer(), None);
-    }
-
-    #[test]
-    fn new_process_status_is_created() {
-        let p = make_process(SpawnOpts::default());
-        assert_eq!(p.status, ProcessStatus::Created);
-    }
-
-    #[test]
-    fn new_process_trap_exit_is_false() {
-        let p = make_process(SpawnOpts::default());
-        assert!(!p.flags.trap_exit, "trap_exit must default to false");
-    }
-
-    #[test]
-    fn spawn_opts_min_heap_size_is_honoured() {
-        let opts = SpawnOpts {
-            min_heap_size: Some(512),
-            ..Default::default()
-        };
-        let p = make_process(opts);
-        assert_eq!(p.flags.min_heap_size, 512);
-    }
-
-    #[test]
-    fn spawn_opts_min_bin_vheap_size_rounds_and_initializes_both_limits() {
-        let opts = SpawnOpts {
-            min_bin_vheap_size: Some(50_000),
-            ..Default::default()
-        };
-        let p = make_process(opts);
-        assert_eq!(p.heap.observation().min_bin_vheap_size, 75_113);
-        assert_eq!(p.heap.bin_vheap_size(), 75_113);
-        assert_eq!(p.heap.bin_old_vheap_size(), 75_113);
-    }
-
-    #[test]
-    fn spawn_min_bin_vheap_size_uses_the_vm_local_floor() {
-        let defaults = SpawnDefaults {
-            min_bin_vheap_size: 376,
-            ..SpawnDefaults::default()
-        };
-
-        let inherited = make_process_with_defaults(SpawnOpts::default(), &defaults);
-        assert_eq!(inherited.heap.observation().min_bin_vheap_size, 376);
-        assert_eq!(inherited.heap.bin_vheap_size(), 376);
-        assert_eq!(inherited.heap.bin_old_vheap_size(), 376);
-
-        let clamped = make_process_with_defaults(
-            SpawnOpts {
-                min_bin_vheap_size: Some(100),
-                ..SpawnOpts::default()
-            },
-            &defaults,
-        );
-        assert_eq!(clamped.heap.observation().min_bin_vheap_size, 376);
-    }
-
-    #[test]
-    fn spawn_opts_priority_is_honoured() {
-        let opts = SpawnOpts {
-            priority: Some(ProcessPriority::High),
-            ..Default::default()
-        };
-        let p = make_process(opts);
-        assert_eq!(p.flags.priority, ProcessPriority::High);
-    }
-
-    // -----------------------------------------------------------------------
-    // SpawnDefaults: VM-wide spawn default inheritance
-    // -----------------------------------------------------------------------
-
-    /// `SpawnDefaults::default()` starts at the OTP-compatible values.
-    #[test]
-    fn spawn_defaults_start_at_otp_compatible_values() {
-        let d = SpawnDefaults::default();
-        assert_eq!(
-            d.fullsweep_after,
-            u16::MAX as u32,
-            "default fullsweep_after must be u16::MAX (OTP MAX_GEN_GCS)"
-        );
-        assert_eq!(
-            d.min_heap_size,
-            dreamvm_gc::INITIAL_HEAP_SIZE,
-            "default min_heap_size must be INITIAL_HEAP_SIZE (233)"
-        );
-        assert_eq!(
-            d.min_bin_vheap_size, 46_422,
-            "default min_bin_vheap_size must be 46 422 (OTP H_DEFAULT_MIN_BIN_VHEAP_SIZE)"
-        );
-        assert_eq!(
-            d.backtrace_depth, 8,
-            "default backtrace_depth must be 8 (OTP DEFAULT_BACKTRACE_SIZE)"
-        );
-    }
-
-    /// Store mutation publishes a new snapshot and returns the closure result.
-    #[test]
-    fn spawn_defaults_with_mut_and_get_round_trip() {
-        let store = SpawnDefaultsStore::new();
-        let original = store.get();
-
-        let returned = store.with_mut(|d| {
-            let old = d.min_heap_size;
-            d.min_heap_size = 1024;
-            old
-        });
-        assert_eq!(
-            returned, original.min_heap_size,
-            "with_mut must return the old value"
-        );
-        let after = store.get();
-        assert_eq!(
-            after.min_heap_size, 1024,
-            "get must reflect the mutated value"
-        );
-    }
-
-    /// Multi-scheduler snapshot consistency: concurrent `with_mut` writers
-    /// (the `process_flag`/`system_flag` write path) racing `get` readers
-    /// (the per-spawn read path) must NEVER observe a torn snapshot.
-    ///
-    /// Each writer publishes a CORRELATED pair `(min_heap_size = V,
-    /// fullsweep_after = V)` in one `with_mut` call; because `with_mut`
-    /// publishes a whole immutable `SpawnDefaults` behind a fresh `Arc`, a
-    /// reader must observe either the pre- or post-publish snapshot in full
-    /// -- never `min_heap_size` from one write and `fullsweep_after` from
-    /// another. The reader asserts that correlation on every `get`. A
-    /// per-field-atomic implementation (the wrong design) would fail this
-    /// under the racing writers; the `ArcSwap`-published snapshot passes by
-    /// construction.
-    ///
-    /// This exercises the cross-scheduler race: readers and writers share one
-    /// defaults store but never share resident state.
-    #[test]
-    fn spawn_defaults_concurrent_get_vs_with_mut_never_tears() {
-        let store = Arc::new(SpawnDefaultsStore::new());
-
-        // Seed a CORRELATED initial snapshot (min_heap_size == fullsweep_after)
-        // before any worker starts. The OTP defaults (233 / u16::MAX) are not
-        // correlated, so every writer below sets the pair together and every
-        // reader checks the pair -- we need the pre-write baseline to satisfy
-        // the same invariant so a reader racing the first write has a valid
-        // correlated snapshot to observe.
-        store.with_mut(|d| {
-            d.min_heap_size = 300;
-            d.fullsweep_after = 300;
-        });
-
-        // Writers publish the pair; readers check the pair matches. Values
-        // stay in a sane heap-size range so a real spawn using the snapshot
-        // stays valid.
-        const READERS: usize = 4;
-        const WRITERS: usize = 2;
-        const ITERS: usize = 100_000;
-
-        let readers_hit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut handles = Vec::new();
-
-        for _ in 0..READERS {
-            let readers_hit = std::sync::Arc::clone(&readers_hit);
-            let store = Arc::clone(&store);
-            handles.push(std::thread::spawn(move || {
-                for _ in 0..ITERS {
-                    let d = store.get();
-                    // The correlation invariant: a published snapshot always
-                    // carries matching min_heap_size / fullsweep_after (every
-                    // writer below -- and the seed above -- sets them
-                    // together). A torn read would break this.
-                    assert_eq!(
-                        d.min_heap_size as u32, d.fullsweep_after,
-                        "torn SpawnDefaults snapshot: min_heap_size={} fullsweep_after={}",
-                        d.min_heap_size, d.fullsweep_after,
-                    );
-                    readers_hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }));
-        }
-        for w in 0..WRITERS {
-            let store = Arc::clone(&store);
-            handles.push(std::thread::spawn(move || {
-                // Distinct correlated V per writer, cycled so each write
-                // publishes a fresh pair.
-                let vs = [300_u32, 400, 500, 600];
-                for i in 0..ITERS {
-                    let v = vs[(w + i) % vs.len()] as usize;
-                    store.with_mut(|d| {
-                        d.min_heap_size = v;
-                        d.fullsweep_after = v as u32;
-                    });
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("worker thread panicked");
-        }
-
-        // Every reader iteration observed a correlated snapshot.
-        assert_eq!(
-            readers_hit.load(std::sync::atomic::Ordering::Relaxed),
-            (READERS * ITERS) as u64,
-            "all reader iterations must complete"
-        );
-        // Final state is still a consistent (correlated) snapshot -- the last
-        // writer's pair landed together, no torn publish.
-        let final_d = store.get();
-        assert_eq!(
-            final_d.min_heap_size as u32, final_d.fullsweep_after,
-            "final SpawnDefaults snapshot must be correlated after concurrent writes"
-        );
-    }
-
-    /// A `Process::new` call picks up the active `SpawnDefaults` when
-    /// `SpawnOpts::min_heap_size` is `None`.
-    #[test]
-    fn process_new_inherits_spawn_defaults_min_heap_size() {
-        let store = SpawnDefaultsStore::new();
-        store.with_mut(|d| d.min_heap_size = 777);
-
-        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
-        assert_eq!(
-            p.flags.min_heap_size, 777,
-            "Process::new must use the active SpawnDefaults min_heap_size"
-        );
-    }
-
-    /// `SpawnOpts::min_heap_size` overrides the VM-wide default when `Some`.
-    #[test]
-    fn spawn_opts_min_heap_size_overrides_spawn_defaults() {
-        let store = SpawnDefaultsStore::new();
-        store.with_mut(|d| d.min_heap_size = 777);
-
-        let opts = SpawnOpts {
-            min_heap_size: Some(512),
-            ..Default::default()
-        };
-        let p = make_process_with_defaults(opts, &store.get());
-        assert_eq!(
-            p.flags.min_heap_size, 512,
-            "SpawnOpts::min_heap_size must override the VM spawn default"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // fullsweep_after spawn-time wire
-    //
-    // OTP wires `p->max_gen_gcs = so->max_gen_gcs` at spawn time
-    // (`erl_process.c:12564`).  DREAM must do the same: when
-    // `system_flag(fullsweep_after, N)` has been called, newly spawned
-    // processes must have their heap's `max_minor_gcs` initialised to N.
-    // -----------------------------------------------------------------------
-
-    /// A `Process::new` with the default `SpawnDefaults` leaves the heap's
-    /// `max_minor_gcs` at the GC default (`u16::MAX`).
-    #[test]
-    fn process_new_default_fullsweep_leaves_heap_at_gc_default() {
-        let store = SpawnDefaultsStore::new();
-
-        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
-        assert_eq!(
-            p.heap.max_minor_gcs(),
-            u16::MAX,
-            "heap max_minor_gcs must remain u16::MAX when SpawnDefaults is at sentinel"
-        );
-    }
-
-    /// When `system_flag(fullsweep_after, N)` has been called with a
-    /// non-default value, newly spawned processes must have their heap's
-    /// `max_minor_gcs` initialised to N.
-    ///
-    /// OTP: spawn initialises the heap's `max_minor_gcs` from the live
-    /// `erts_max_gen_gcs` (`so->max_gen_gcs`).
-    #[test]
-    fn process_new_inherits_fullsweep_after_from_spawn_defaults() {
-        let store = SpawnDefaultsStore::new();
-        store.with_mut(|d| d.fullsweep_after = 5);
-
-        let p = make_process_with_defaults(SpawnOpts::default(), &store.get());
-        assert_eq!(
-            p.heap.max_minor_gcs(),
-            5,
-            "heap max_minor_gcs must match the active SpawnDefaults fullsweep_after"
-        );
-        assert_eq!(
-            p.flags.fullsweep_after,
-            Some(5),
-            "flags.fullsweep_after must also reflect the default"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Layout guard: pin the hot-record footprint so a future field addition
-    // lands in the right cluster.
-    // -----------------------------------------------------------------------
-
-    /// The post-hoist `Process` record stays compact. The cold cluster
-    /// (suspend / busy_dist_port / async-unlink / io / introspect /
-    /// introspect-reply / purge / save_calls / rand / deferred-pdict-write
-    /// machinery + the monitor/link cluster) lives on the lazily-allocated
-    /// `ProcessRareState`, so a process that never touches a rare feature pays
-    /// only this many bytes at spawn / per slot / at exit. A future field
-    /// addition that re-inflates this number should land on `ProcessRareState`
-    /// instead (cf. the `boxed_stays_at_the_ref_floor` guard in `dreamvm-term`
-    /// and the `instruction_stays_dense` guard in `dreamvm-ir`).
-    #[test]
-    fn process_hot_record_stays_compact() {
-        let size = std::mem::size_of::<Process>();
-        // Historical baseline: 1688 bytes pre-hoist. Wave-1 cold-cluster hoist:
-        // 1224 (default) / 1240 (unsafe-arena). The monitor/link cluster hoist
-        // brought this to 864 (default) / 880 (unsafe-arena) -- a further
-        // ~360-byte cut. Hoisting the two rare bridge Vecs (`pending_pdict_writes`
-        // and `pending_introspect`) cut the default build to 848 bytes and the
-        // unsafe-arena build to 856 bytes. Moving the higher-order callback
-        // continuation stack to its interpreter owner then removed one inline
-        // `Vec` (24 bytes), leaving 824 / 832 bytes. The integrated erly
-        // representation compaction removed another 40 bytes from both builds,
-        // leaving 784 / 792 bytes. The binary virtual heap then added five words
-        // to the inline `ProcessHeap` (young and promoted payload, their two
-        // limits, and the `min_bin_vheap_size` floor), taking this to 824 / 832.
-        // Those are deliberately hot: the slot-boundary collect decision reads
-        // them on every yield, exactly as OTP reads `off_heap.overhead` and
-        // `bin_vheap_sz` in `ERTS_IS_GC_DESIRED`. Structural residency then
-        // removed the movement-only pin and receive-deadline bookkeeping,
-        // leaving 808 / 816 bytes. Keeping the binary virtual-heap floor only
-        // in ProcessHeap rather than shadowing it in ProcessFlags leaves
-        // 800 / 808 bytes. Pin the measured footprints exactly:
-        // additive hot fields need an intentional update to this guard, while
-        // cold fields should land behind `rare`.
-        #[cfg(not(feature = "unsafe-arena"))]
-        assert_eq!(
-            size, 800,
-            "a field changed the default Process hot-record footprint; land \
-             cold state on ProcessRareState (via Process::rare_mut) rather than \
-             taxing every spawn, every Process::drop, and the hot cache lines"
-        );
-        #[cfg(feature = "unsafe-arena")]
-        assert_eq!(
-            size, 808,
-            "a field changed the unsafe-arena Process hot-record footprint; \
-             land cold state on ProcessRareState (via Process::rare_mut) rather \
-             than taxing every spawn, every Process::drop, and the hot cache lines"
-        );
-    }
-
-    /// The lazily-allocated cold cluster holds all the rare fields. This guard
-    /// fails if a cold field is accidentally re-inlined on `Process` or a hot
-    /// field lands here. `ProcessRareState` is allocated at most once per
-    /// process lifetime, so its size is off the per-spawn hot path -- but it
-    /// still wants to be the rare cluster, not a dumping ground.
-    #[test]
-    fn rare_state_holds_the_cold_cluster() {
-        let proc_size = std::mem::size_of::<Process>();
-        let rare_size = std::mem::size_of::<ProcessRareState>();
-        // The cold cluster (wave-1's rare fields + the monitor/link fields +
-        // the bridge queues) is materially larger than the inline
-        // `Option<Box<ProcessRareState>>` slot (8 bytes) that replaces it on
-        // `Process`. If this ever inverts, the hoist has lost its point.
-        assert!(
-            rare_size > 848,
-            "size_of::<ProcessRareState>() = {rare_size}: the cold cluster \
-             shrank unexpectedly -- did a rare field go missing?"
-        );
-        // And `Process` itself must be smaller than the cold-cluster-bearing
-        // record would be (the whole point of the hoist): carrying the cold
-        // cluster inline would cost `proc_size + rare_size - 8` (the 8-byte
-        // `Option<Box<..>>` slot is what replaces it). The hot fields
-        // (heap/inbox/flags/...) dominate `Process`, so this is a one-sided
-        // bound, not `proc < rare`.
-        assert!(
-            proc_size < rare_size + 800,
-            "size_of::<Process>() = {proc_size} is close to or larger than the \
-             cold-cluster-bearing record (rare = {rare_size}) -- the hoist has \
-             lost its point."
         );
     }
 }

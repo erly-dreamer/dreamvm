@@ -10,8 +10,6 @@ use std::sync::Arc;
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::inbox::InboxProducer;
 use crate::inbox_directory::InboxDirectory;
 #[cfg(feature = "test-observability")]
 use crate::live_set::LifecycleObservation;
@@ -202,20 +200,6 @@ impl PidDirectory {
 
     /// Prevalidate one exact already-live row for joined scheduler adoption.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn prepare_initial_route(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        home: usize,
-        producer: Arc<InboxProducer>,
-    ) -> Result<PreparedRuntimeInitialRoute<'_>, PidRouteUpdateError> {
-        self.live_set
-            .prepare_initial_route(pid, generation, home, producer)
-            .map(|prepared| PreparedRuntimeInitialRoute { prepared })
-            .map_err(Into::into)
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn prepare_initial_route(
@@ -244,18 +228,6 @@ impl PidDirectory {
     /// generation, lifecycle phase, producer, or empty-route precondition does
     /// not match.
     #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn seed_initial_route(
-        &self,
-        pid: &Pid,
-        generation: DirectoryGeneration,
-        home: usize,
-        producer: Arc<InboxProducer>,
-    ) -> Result<(), PidRouteUpdateError> {
-        self.prepare_initial_route(pid, generation, home, producer)
-            .map(PreparedRuntimeInitialRoute::publish)
-    }
-
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn seed_initial_route(
@@ -720,13 +692,6 @@ impl ResolvedPidRoute {
         self.state
     }
 
-    /// Stable producer selected by the same coherent arrival-cell read.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[must_use]
-    pub fn producer(&self) -> &Arc<InboxProducer> {
-        self.route.producer()
-    }
-
     /// Lazily install or retrieve the selected ingress for this still-current route.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub fn open_arrival_ingress(&self) -> Result<Arc<crate::ArrivalIngress>, PidMigrationError> {
@@ -748,8 +713,7 @@ impl std::fmt::Debug for ResolvedPidRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("ResolvedPidRoute");
         debug.field("key", &self.key).field("state", &self.state);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        debug.field("producer", &Arc::as_ptr(self.route.producer()));
+
         debug.finish()
     }
 }
@@ -1631,8 +1595,7 @@ impl std::fmt::Debug for FreshPidReservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_term::Term;
+
     use proptest::prelude::*;
 
     use crate::pid_route::classify_re_resolution;
@@ -1640,23 +1603,6 @@ mod tests {
     fn directory(limit: u32) -> Arc<PidDirectory> {
         let domain = VmIdentityDomain::new();
         PidDirectory::new(domain, Arc::new(PidGenerator::new()), limit)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn publish_routed(
-        directory: &Arc<PidDirectory>,
-        home: usize,
-        phase: PublicationPhase,
-    ) -> (Pid, DirectoryGeneration, Arc<InboxProducer>) {
-        directory.enable_inbox_routes();
-        let mut reservation = directory.reserve_fresh().expect("fresh reservation");
-        let pid = reservation.pid().clone();
-        let producer = crate::inbox::Inbox::new().producer();
-        let generation = reservation
-            .prepare_publication(Some((home, Arc::clone(&producer))), phase)
-            .expect("routed publication");
-        reservation.publish();
-        (pid, generation, producer)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -1714,51 +1660,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn route_re_resolution_rejects_replacement_generation_and_moving() {
-        let replacement = directory(1);
-        let (pid, _, _) = publish_routed(&replacement, 0, PublicationPhase::Active);
-        let old = replacement.resolve_route(&pid).expect("old generation");
-        let old_generation = old.key().directory_generation();
-        assert!(replacement.remove(&pid));
-        assert_eq!(
-            replacement.reserve_existing(pid.clone()).unwrap_err(),
-            PidReserveError::Publication,
-            "a pinned Dead generation blocks same-key reuse"
-        );
-        drop(old);
-        let mut reservation = replacement
-            .reserve_existing(pid.clone())
-            .expect("replacement generation");
-        let producer = crate::inbox::Inbox::new().producer();
-        reservation
-            .prepare_publication(Some((1, producer)), PublicationPhase::Active)
-            .expect("replacement route");
-        reservation.publish();
-        let mut stale = replacement.resolve_route(&pid).expect("replacement route");
-        stale.key.directory_generation = old_generation;
-        assert_eq!(
-            replacement.re_resolve_route(&stale),
-            crate::PidRouteRelation::StaleGeneration
-        );
-
-        let moving = directory(1);
-        let (pid, _, _) = publish_routed(&moving, 0, PublicationPhase::Active);
-        let observed = moving.resolve_route(&pid).expect("active route");
-        let mut movement = moving
-            .begin_migration(observed.clone(), 1)
-            .expect("test movement");
-        assert_eq!(
-            moving.re_resolve_route(&observed),
-            crate::PidRouteRelation::UnexpectedMoving
-        );
-        movement
-            .prepare_source_restoration()
-            .expect("restore test movement")
-            .publish();
-    }
-
     #[test]
     fn route_relation_exhaustively_fails_closed_on_invalid_observations() {
         let directory = directory(2);
@@ -1812,70 +1713,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn route_re_resolution_rejects_beam_equal_nonlocal_pid_provenance() {
-        let directory = directory(1);
-        let (pid, _, _) = publish_routed(&directory, 0, PublicationPhase::Active);
-        let observed = directory.resolve_route(&pid).expect("active route");
-
-        let foreign_domain = VmIdentityDomain::new();
-        let foreign = foreign_domain
-            .mint_pid(pid.id(), pid.serial())
-            .expect("visible-equal foreign PID");
-        assert_eq!(foreign, pid, "BEAM values intentionally compare equal");
-        assert!(
-            foreign.exact_local_identity_key() != pid.exact_local_identity_key(),
-            "independent VM domains retain distinct exact identity keys"
-        );
-        let mut foreign_route = observed.clone();
-        foreign_route.key.pid = foreign;
-        assert_eq!(
-            directory.re_resolve_route(&foreign_route),
-            crate::PidRouteRelation::CorruptTransition
-        );
-        assert_eq!(
-            classify_re_resolution(&observed, Ok(foreign_route.clone())),
-            crate::PidRouteRelation::CorruptTransition
-        );
-        assert_eq!(
-            crate::RoutedPidSignal::new(
-                foreign_route,
-                dreamvm_resources::cross_sched::CrossSchedSignal::Wake {
-                    target: pid.clone(),
-                },
-            )
-            .unwrap_err(),
-            crate::RoutedPidSignalError::TargetMismatch
-        );
-
-        let external = Pid::external(pid.to_erly());
-        assert_eq!(external, pid, "the external projection is BEAM-equal");
-        assert!(external.exact_local_identity_key().is_none());
-        let mut external_route = observed.clone();
-        external_route.key.pid = external;
-        assert_eq!(
-            directory.re_resolve_route(&external_route),
-            crate::PidRouteRelation::CorruptTransition
-        );
-        assert_eq!(
-            classify_re_resolution(&observed, Ok(external_route.clone())),
-            crate::PidRouteRelation::CorruptTransition
-        );
-        assert_eq!(
-            classify_re_resolution(&external_route, Ok(observed.clone())),
-            crate::PidRouteRelation::CorruptTransition
-        );
-        assert_eq!(
-            crate::RoutedPidSignal::new(
-                external_route,
-                dreamvm_resources::cross_sched::CrossSchedSignal::Wake { target: pid },
-            )
-            .unwrap_err(),
-            crate::RoutedPidSignalError::TargetMismatch
-        );
-    }
-
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config::with_cases(64))]
 
@@ -1923,137 +1760,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn exact_movement_advances_epoch_and_preserves_cell_route_and_admission() {
-        let directory = directory(1);
-        let routes = directory.enable_inbox_routes();
-        let (pid, generation, producer) = publish_routed(&directory, 2, PublicationPhase::Active);
-        let resolved = directory
-            .resolve_route(&pid)
-            .expect("active route resolution");
-        let cell = directory.live_set.arrival_cell_identity(&pid).unwrap();
-        assert_eq!(resolved.key().pid(), &pid);
-        assert_eq!(resolved.key().directory_generation(), generation);
-        assert_eq!(resolved.key().route_epoch(), RouteEpoch::INITIAL);
-        assert_eq!(resolved.state(), ResolvedPidRouteState::Active { home: 2 });
-        assert!(Arc::ptr_eq(resolved.producer(), &producer));
-
-        let mut migration = directory
-            .begin_migration(resolved, 7)
-            .expect("exact active route begins moving");
-        assert_eq!(migration.pid(), &pid);
-        assert_eq!(migration.generation(), generation);
-        assert_eq!(migration.epoch().get(), 2);
-        assert_eq!(migration.source(), 2);
-        assert_eq!(migration.destination(), 7);
-        assert_eq!(
-            directory
-                .resolve_route(&pid)
-                .expect("moving observation")
-                .state(),
-            ResolvedPidRouteState::Moving {
-                source: 2,
-                destination: 7,
-                source_phase: ResolvedPidRouteSourcePhase::Active,
-            }
-        );
-        let (moving_home, moving_producer) = routes.get(&pid).expect("stable moving route");
-        assert_eq!(moving_home, 2);
-        assert!(Arc::ptr_eq(&moving_producer, &producer));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit,
-            "movement retains the one admitted process"
-        );
-
-        migration
-            .prepare_activation()
-            .expect("exact destination activation prepares")
-            .publish();
-        drop(migration);
-        let active = directory
-            .resolve_route(&pid)
-            .expect("destination active route");
-        assert_eq!(active.key().route_epoch().get(), 2);
-        assert_eq!(active.state(), ResolvedPidRouteState::Active { home: 7 });
-        assert_eq!(directory.live_set.arrival_cell_identity(&pid), Some(cell));
-        let (home, found) = routes.get(&pid).expect("destination route");
-        assert_eq!(home, 7);
-        assert!(Arc::ptr_eq(&found, &producer));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit,
-            "activation neither releases nor duplicates +P"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn exact_source_restoration_retains_incremented_epoch_and_admission() {
-        let directory = directory(1);
-        let routes = directory.enable_inbox_routes();
-        let (pid, generation, producer) = publish_routed(&directory, 6, PublicationPhase::Active);
-        let resolved = directory.resolve_route(&pid).unwrap();
-        let mut migration = directory.begin_migration(resolved, 9).unwrap();
-
-        migration
-            .prepare_source_restoration()
-            .expect("exact source restoration prepares")
-            .publish();
-        drop(migration);
-
-        let restored = directory.resolve_route(&pid).unwrap();
-        assert_eq!(restored.key().directory_generation(), generation);
-        assert_eq!(restored.key().route_epoch().get(), 2);
-        assert_eq!(restored.state(), ResolvedPidRouteState::Active { home: 6 });
-        assert!(Arc::ptr_eq(restored.producer(), &producer));
-        assert_eq!(routes.get(&pid).unwrap().0, 6);
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit,
-            "restoration retains the admitted process"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn pending_spawn_movement_preserves_phase_at_destination() {
-        let directory = directory(1);
-        let (pid, generation, producer) =
-            publish_routed(&directory, 2, PublicationPhase::PendingSpawn);
-        let mut migration = directory
-            .begin_migration(directory.resolve_route(&pid).unwrap(), 7)
-            .expect("pending publication can move before activation");
-
-        assert_eq!(
-            directory.resolve_route(&pid).unwrap().state(),
-            ResolvedPidRouteState::Moving {
-                source: 2,
-                destination: 7,
-                source_phase: ResolvedPidRouteSourcePhase::PendingSpawn,
-            }
-        );
-        migration.prepare_activation().unwrap().publish();
-        drop(migration);
-
-        let destination = directory.resolve_route(&pid).unwrap();
-        assert_eq!(destination.key().route_epoch().get(), 2);
-        assert_eq!(
-            destination.state(),
-            ResolvedPidRouteState::PendingSpawn { home: 7 }
-        );
-        assert!(Arc::ptr_eq(destination.producer(), &producer));
-        directory
-            .prepare_pending_spawn_activation(&pid, generation)
-            .unwrap()
-            .publish();
-        assert_eq!(
-            directory.resolve_route(&pid).unwrap().state(),
-            ResolvedPidRouteState::Active { home: 7 }
-        );
-    }
-
     #[test]
     fn pending_spawn_source_restoration_preserves_phase_and_epoch() {
         let directory = directory(1);
@@ -2098,36 +1804,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn pending_spawn_route_exhaustion_closes_with_honest_source_phase() {
-        let directory = directory(1);
-        let (pid, _, producer) = publish_routed(&directory, 0, PublicationPhase::PendingSpawn);
-        directory.live_set.set_route_epoch(&pid, RouteEpoch::MAX);
-        let pinned = directory.resolve_route(&pid).unwrap();
-
-        assert_eq!(
-            directory.begin_migration(pinned.clone(), 1).unwrap_err(),
-            PidMigrationError::RouteEpochExhausted
-        );
-        assert_eq!(
-            directory.live_set.closing_source_phase(&pid),
-            Some(PublicationPhase::PendingSpawn)
-        );
-        assert!(producer.reserve_nif_send().is_none());
-        assert!(!producer.try_stage_message_token(
-            Term::int(1),
-            crate::process::MsgToken::Undefined,
-            false
-        ));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit
-        );
-        assert!(directory.remove(&pid));
-        assert!(directory.reserve_fresh().is_ok());
-        drop(pinned);
-    }
-
     #[test]
     fn prepared_activation_revalidates_every_exact_movement_field() {
         let directory = directory(2);
@@ -2191,91 +1867,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn checked_topology_accepts_every_u16_home() {
-        let directory = directory(1);
-        let (pid, _, producer) =
-            publish_routed(&directory, usize::from(u16::MAX), PublicationPhase::Active);
-        let resolved = directory.resolve_route(&pid).unwrap();
-        assert_eq!(
-            resolved.state(),
-            ResolvedPidRouteState::Active {
-                home: usize::from(u16::MAX)
-            }
-        );
-        assert!(Arc::ptr_eq(resolved.producer(), &producer));
-        let mut migration = directory.begin_migration(resolved, 0).unwrap();
-        migration.prepare_activation().unwrap().publish();
-        assert_eq!(
-            directory.resolve_route(&pid).unwrap().state(),
-            ResolvedPidRouteState::Active { home: 0 }
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    proptest::proptest! {
-        #![proptest_config(proptest::test_runner::Config::with_cases(64))]
-
-        #[test]
-        fn exact_resolution_and_terminal_route_preserve_checked_homes(
-            source in proptest::arbitrary::any::<u16>(),
-            offset in 1_u16..=u16::MAX,
-            restore_source in proptest::arbitrary::any::<bool>(),
-        ) {
-            let destination = source.wrapping_add(offset);
-            let directory = directory(1);
-            let (pid, generation, producer) = publish_routed(
-                &directory,
-                usize::from(source),
-                PublicationPhase::Active,
-            );
-            let resolved = directory.resolve_route(&pid).unwrap();
-            prop_assert_eq!(resolved.key().directory_generation(), generation);
-            prop_assert_eq!(resolved.key().route_epoch(), RouteEpoch::INITIAL);
-            prop_assert_eq!(
-                resolved.state(),
-                ResolvedPidRouteState::Active {
-                    home: usize::from(source),
-                }
-            );
-            prop_assert!(Arc::ptr_eq(resolved.producer(), &producer));
-
-            let mut migration = directory
-                .begin_migration(resolved, usize::from(destination))
-                .unwrap();
-            let moving = directory.resolve_route(&pid).unwrap();
-            prop_assert_eq!(moving.key().route_epoch().get(), 2);
-            prop_assert_eq!(
-                moving.state(),
-                ResolvedPidRouteState::Moving {
-                    source: usize::from(source),
-                    destination: usize::from(destination),
-                    source_phase: ResolvedPidRouteSourcePhase::Active,
-                }
-            );
-            prop_assert!(Arc::ptr_eq(moving.producer(), &producer));
-
-            let terminal_home = if restore_source {
-                migration.prepare_source_restoration().unwrap().publish();
-                source
-            } else {
-                migration.prepare_activation().unwrap().publish();
-                destination
-            };
-            drop(migration);
-            let terminal = directory.resolve_route(&pid).unwrap();
-            prop_assert_eq!(terminal.key().route_epoch().get(), 2);
-            prop_assert_eq!(
-                terminal.state(),
-                ResolvedPidRouteState::Active {
-                    home: usize::from(terminal_home),
-                }
-            );
-            prop_assert!(Arc::ptr_eq(terminal.producer(), &producer));
-        }
-    }
-
     #[test]
     fn movement_declines_stale_foreign_and_invalid_inputs_without_mutation() {
         let directory = directory(2);
@@ -2336,42 +1927,6 @@ mod tests {
             directory.begin_migration(resolved, 5).unwrap_err(),
             PidMigrationError::StaleEpoch,
             "an old active observation cannot authorize a later movement"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn pid_directory_surfaces_corrupt_route_state_as_typed_declines() {
-        let directory = directory(1);
-        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
-        let resolved = directory.resolve_route(&pid).unwrap();
-        directory.live_set.set_arrival_control_raw(&pid, 0);
-
-        assert_eq!(
-            directory.resolve_route(&pid),
-            Err(PidMigrationError::CorruptState)
-        );
-        assert_eq!(
-            directory.begin_migration(resolved, 1).unwrap_err(),
-            PidMigrationError::CorruptState
-        );
-        assert_eq!(
-            directory
-                .prepare_initial_route(&pid, generation, 1, Arc::clone(&producer))
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::CorruptState)
-        );
-        assert_eq!(
-            directory
-                .prepare_pending_spawn_activation(&pid, generation)
-                .err(),
-            Some(PidActivationError::CorruptState)
-        );
-        assert!(!directory.remove(&pid));
-        assert_eq!(
-            directory.reserve_fresh().unwrap_err(),
-            PidReserveError::ProcessLimit,
-            "a corrupt cell fails closed without releasing admission"
         );
     }
 
@@ -2457,41 +2012,6 @@ mod tests {
             "cleanup releases +P even while the old route pin retains Dead"
         );
         drop(terminal);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn dead_lookup_pin_blocks_key_reuse_without_holding_process_admission() {
-        let directory = directory(2);
-        let (pid, generation, producer) = publish_routed(&directory, 0, PublicationPhase::Active);
-        let pinned = directory.resolve_route(&pid).unwrap();
-
-        let closing = directory.begin_close(&pid).expect("one close owner");
-        assert!(directory.begin_close(&pid).is_none());
-        assert!(closing.finish());
-        assert_eq!(
-            directory.live_set.dead_tombstone(&pid),
-            Some((generation, 1))
-        );
-        assert!(Arc::ptr_eq(pinned.producer(), &producer));
-
-        let fresh = directory
-            .reserve_fresh()
-            .expect("cleanup releases +P before the old pin settles");
-        assert_eq!(
-            directory.reserve_existing(pid.clone()).unwrap_err(),
-            PidReserveError::Publication,
-            "same-key reuse waits for reclamation, not process admission"
-        );
-        drop(pinned);
-        assert!(!directory.live_set.directory_entry_exists(&pid));
-
-        let replacement = directory
-            .reserve_existing(pid.clone())
-            .expect("last-pin reclamation permits a new exact generation");
-        assert_ne!(replacement.generation(), Some(generation));
-        drop(replacement);
-        drop(fresh);
     }
 
     #[cfg(feature = "test-observability")]
@@ -2798,92 +2318,6 @@ mod tests {
         );
         assert!(directory.remove(&pid));
         assert!(directory.remove(&other_pid));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn initial_route_seed_is_generation_bound_and_one_shot() {
-        let directory = directory(2);
-        let routes = directory.enable_inbox_routes();
-
-        let mut first = directory.reserve_fresh().expect("first reservation");
-        let first_pid = first.pid().clone();
-        let first_generation = first
-            .prepare_publication(None, PublicationPhase::Active)
-            .expect("first publication");
-        first.publish();
-
-        let mut second = directory.reserve_fresh().expect("second reservation");
-        let second_generation = second
-            .prepare_publication(None, PublicationPhase::Active)
-            .expect("second publication");
-        second.publish();
-
-        let producer = crate::inbox::Inbox::new().producer();
-        assert_eq!(
-            directory
-                .prepare_initial_route(
-                    &first_pid,
-                    first_generation,
-                    usize::from(u16::MAX) + 1,
-                    Arc::clone(&producer),
-                )
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::HomeOutOfRange)
-        );
-        assert!(routes.get(&first_pid).is_none());
-        assert_eq!(
-            directory
-                .prepare_initial_route(&first_pid, second_generation, 7, Arc::clone(&producer),)
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::StaleGeneration)
-        );
-        assert!(routes.get(&first_pid).is_none());
-
-        directory
-            .prepare_initial_route(&first_pid, first_generation, 2, Arc::clone(&producer))
-            .expect("the exact live generation accepts its initial route")
-            .publish();
-        let replacement = crate::inbox::Inbox::new().producer();
-        assert_eq!(
-            directory
-                .prepare_initial_route(&first_pid, first_generation, 9, replacement)
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::RouteAlreadyPresent)
-        );
-        let (home, found) = routes.get(&first_pid).expect("initial route remains");
-        assert_eq!(home, 2);
-        assert!(Arc::ptr_eq(&found, &producer));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn initial_route_seed_cannot_create_liveness_or_cross_vm_authority() {
-        let directory = directory(1);
-        let _routes = directory.enable_inbox_routes();
-        let mut reservation = directory.reserve_fresh().expect("fresh reservation");
-        let pid = reservation.pid().clone();
-        let generation = reservation
-            .prepare_publication(None, PublicationPhase::Active)
-            .expect("private generation");
-        let producer = crate::inbox::Inbox::new().producer();
-
-        assert_eq!(
-            directory
-                .prepare_initial_route(&pid, generation, 0, Arc::clone(&producer))
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::NotLive)
-        );
-
-        let foreign = VmIdentityDomain::new()
-            .mint_pid(1, 0)
-            .expect("foreign test PID");
-        assert_eq!(
-            directory
-                .prepare_initial_route(&foreign, generation, 0, producer)
-                .map(PreparedRuntimeInitialRoute::publish),
-            Err(PidRouteUpdateError::ForeignPid)
-        );
     }
 
     #[test]

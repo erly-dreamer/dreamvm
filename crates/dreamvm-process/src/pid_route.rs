@@ -4,9 +4,6 @@
 //! authority. A route relation describes two coherent observations, and a
 //! routed signal only proves that its payload names the PID in its observation.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::sync::Arc;
-
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::Pid;
 
@@ -146,10 +143,7 @@ pub(crate) fn classify_re_resolution(
     if observed.key().directory_generation() != current.key().directory_generation() {
         return PidRouteRelation::StaleGeneration;
     }
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    if !Arc::ptr_eq(observed.producer(), current.producer()) {
-        return PidRouteRelation::StaleProducer;
-    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     if !observed.same_arrival_cell(&current) {
         return PidRouteRelation::StaleProducer;
@@ -219,9 +213,6 @@ fn valid_later_epoch_transition(
 
 fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
     match signal {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        CrossSchedSignal::IntrospectRequest { target, .. }
-        | CrossSchedSignal::CheckProcessCode { target, .. } => Some(target),
         CrossSchedSignal::Send { target, .. }
         | CrossSchedSignal::Link { target, .. }
         | CrossSchedSignal::Unlink { target, .. }
@@ -237,134 +228,10 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::ResumeProcess { target, .. }
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        CrossSchedSignal::Wake { target } => Some(target),
+
         #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::AutoloadReady { target } => Some(target),
         #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::PortMonitorDown(down) => Some(down.target()),
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        CrossSchedSignal::AccessTimer { .. } => None,
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use std::sync::Arc;
-
-    use dreamvm_term::VmIdentityDomain;
-
-    use crate::inbox::Inbox;
-    use crate::live_set::PublicationPhase;
-    use crate::{PidDirectory, PidGenerator};
-
-    fn directory() -> (Arc<PidDirectory>, VmIdentityDomain) {
-        let domain = VmIdentityDomain::new();
-        (
-            PidDirectory::new(domain.clone(), Arc::new(PidGenerator::new()), 4),
-            domain,
-        )
-    }
-
-    fn publish(directory: &Arc<PidDirectory>) -> ResolvedPidRoute {
-        directory.enable_inbox_routes();
-        let mut reservation = directory.reserve_fresh().expect("fresh PID");
-        let pid = reservation.pid().clone();
-        let producer = Inbox::new().producer();
-        reservation
-            .prepare_publication(Some((0, producer)), PublicationPhase::Active)
-            .expect("active route");
-        reservation.publish();
-        directory.resolve_route(&pid).expect("resolved route")
-    }
-
-    #[test]
-    fn routed_signal_binds_and_recovers_the_exact_target() {
-        let (directory, _) = directory();
-        let route = publish(&directory);
-        let target = route.key().pid().clone();
-        let envelope = RoutedPidSignal::new(
-            route.clone(),
-            CrossSchedSignal::Wake {
-                target: target.clone(),
-            },
-        )
-        .expect("matching PID signal");
-
-        assert_eq!(envelope.target(), &target);
-        assert_eq!(envelope.route(), &route);
-        assert!(matches!(
-            envelope.signal(),
-            CrossSchedSignal::Wake { target: wake_target } if wake_target == &target
-        ));
-        let (recovered_route, recovered_signal) = envelope.into_parts();
-        assert_eq!(recovered_route, route);
-        assert!(matches!(
-            recovered_signal,
-            CrossSchedSignal::Wake { target: wake_target } if wake_target == target
-        ));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn routed_signal_rejects_another_pid_and_scheduler_control() {
-        let (directory, domain) = directory();
-        let route = publish(&directory);
-        let other = publish(&directory).key().pid().clone();
-        assert_eq!(
-            RoutedPidSignal::new(route.clone(), CrossSchedSignal::Wake { target: other },)
-                .unwrap_err(),
-            RoutedPidSignalError::TargetMismatch
-        );
-
-        let target = route.key().pid().clone();
-        let timer_ref = domain.mint_ref([1, 0, 0]).expect("local timer ref");
-        let req_ref = domain.mint_ref([2, 0, 0]).expect("local request ref");
-        assert_eq!(
-            RoutedPidSignal::new(
-                route,
-                CrossSchedSignal::AccessTimer {
-                    arming_home: 0,
-                    timer_ref,
-                    requester: target,
-                    req_ref,
-                    cancel: false,
-                    async_mode: false,
-                    info: true,
-                },
-            )
-            .unwrap_err(),
-            RoutedPidSignalError::NotPidTargeted
-        );
-    }
-
-    #[test]
-    fn routed_signal_rejects_beam_equal_pids_without_exact_local_provenance() {
-        let (directory, _) = directory();
-        let route = publish(&directory);
-        let local = route.key().pid().clone();
-        let foreign_domain = VmIdentityDomain::new();
-        let foreign = foreign_domain
-            .mint_pid(local.id(), local.serial())
-            .expect("visible-equal foreign PID");
-        assert_eq!(foreign, local, "BEAM values intentionally compare equal");
-        assert!(
-            foreign.exact_local_identity_key() != local.exact_local_identity_key(),
-            "independent VM domains retain distinct exact identity keys"
-        );
-        assert_eq!(
-            RoutedPidSignal::new(route.clone(), CrossSchedSignal::Wake { target: foreign },)
-                .unwrap_err(),
-            RoutedPidSignalError::TargetMismatch
-        );
-
-        let external = Pid::external(local.to_erly());
-        assert_eq!(external, local, "the external projection is BEAM-equal");
-        assert!(external.exact_local_identity_key().is_none());
-        assert_eq!(
-            RoutedPidSignal::new(route, CrossSchedSignal::Wake { target: external }).unwrap_err(),
-            RoutedPidSignalError::TargetMismatch
-        );
     }
 }
