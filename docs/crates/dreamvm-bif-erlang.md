@@ -171,6 +171,12 @@ return `true`; other families return `false`. OTP boot module `qlc_pt` reaches
 the value-producing stateless row, while the guard opcode retains its own
 interpreter path.
 
+Selected `erlang:is_map/1` returns `true` for empty, small, and HAMT maps by
+borrowing their lexical map class without projecting any pairs. Every other
+class returns `false`. OTP's value-producing BIF and the interpreter's map
+guard therefore use the same shallow map classification; both leave the
+argument rooted without an owning-term conversion.
+
 Selected `erlang:float/1` returns a float argument through the original
 resident value, preserving its exact IEEE-754 bits. Integer arguments use
 OTP's native-word limb conversion order and build one finite float in the

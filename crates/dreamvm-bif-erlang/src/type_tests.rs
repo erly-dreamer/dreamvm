@@ -706,9 +706,73 @@ fn selected_is_function_2_exception<'call>(
         .expect("a rejected is_function/2 terminal leaves the exception terminal available")
 }
 
+/// `erlang:is_map/1` returns `true` for every map representation and `false`
+/// for every other term.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_map_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_map", arity = 1, cost = 1)]
 pub fn bif_is_map(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_map()))
+}
+
+/// Classify a selected lexical map without projecting or copying its pairs.
+/// The value-producing BIF and the interpreter's `IsMap` guard test use the
+/// same map class; this predicate never raises a user exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_map", arity = 1, cost = 1)]
+pub fn bif_is_map_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_map = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Map { .. })) => true,
+        Ok(Ok(_)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_map_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_map_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_map_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_map_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_map) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let exception = match failure {
+                NativeCallInstallRejection::Allocation
+                | NativeCallInstallRejection::Build(
+                    RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+                ) => ExceptionSpec::SystemLimit,
+                NativeCallInstallRejection::ForeignCall
+                | NativeCallInstallRejection::ArgumentOutOfRange
+                | NativeCallInstallRejection::TerminalAlreadyInstalled
+                | NativeCallInstallRejection::BackendInvariant
+                | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+            };
+            selected_is_map_exception(call, exception)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_map_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_map terminal leaves the exception terminal available")
 }
 
 /// `erlang:is_number/1` returns `true` for integers and floats and `false`
