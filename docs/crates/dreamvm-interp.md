@@ -137,9 +137,12 @@ it is not an `EnvOps` or SDK app-env authority.
 `ProcessBifCtx` carries the resident ETS registry. Selected `ets:*` calls use
 the process-owned settlement holder; loaded `ets.beam` handles wrapper calls.
 The interpreter has no inverse ETS BIF or higher-order dispatch table.
-The `erts_internal:ets_raw_first/1` and `ets_raw_next/2` handlers still
-require selected table navigation and process-owned key comparison before
-their inverse registry calls can be retired.
+Exported `erts_internal:ets_raw_first/1` and `ets_raw_next/2` use the same
+process-owned holder. A frozen resident table cursor advances one object per
+charged step; each key enters the process through the ETS import terminal.
+`raw_next/2` compares its rooted argument with each candidate under the heap
+owner. Hash tables require the anchor key to exist and skip duplicate bag
+keys; ordered sets choose the first greater key even when the anchor is absent.
 
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or

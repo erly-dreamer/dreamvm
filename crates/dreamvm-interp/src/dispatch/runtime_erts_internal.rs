@@ -10,6 +10,19 @@ use dreamvm_term::{Pid, ReprView, Term};
 use crate::{ModuleActivationRetryOperation, ProcessBifCtx, RuntimeBifResult};
 use dreamvm_code_server::{CallablePurgeToken, PrepareCallablePurge};
 
+/// The two exported raw ETS leaves use the process-owned selected ETS holder.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_raw_ets_operation(
+    func_name: &str,
+    arity: u32,
+) -> Option<crate::ResidentEtsOperation> {
+    match (func_name, arity) {
+        ("ets_raw_first", 1) => Some(crate::ResidentEtsOperation::RawFirst),
+        ("ets_raw_next", 2) => Some(crate::ResidentEtsOperation::RawNext),
+        _ => None,
+    }
+}
+
 /// Dispatch `erts_internal:*` BIFs that require scheduler state.
 ///
 /// Called from `dispatch_runtime_bif` when `module_name == "erts_internal"`.
@@ -278,49 +291,6 @@ pub(crate) fn dispatch_erts_internal_bif(
             } else {
                 "false"
             }))))
-        }
-
-        // erts_internal:ets_raw_first(Tab) -> Key | '$end_of_table'
-        //
-        // OTP: like ets:first/1 but uses the table's `db_raw_first` method
-        // which bypasses the safe_fixtable lock ordering.  In DREAM, locking
-        // is a no-op and `raw_first` is identical to `first`.  The "raw"
-        // variant is used by `erts_internal:ets_info_binary/1` to iterate over
-        // all keys while the `ets_super_user` flag is set (suppresses access
-        // checks).  For DREAM's v0.6 model (no access-check bypass needed),
-        // delegating directly to `EtsRegistry::first` is fully correct.
-        //
-        // OTP source: `erts/emulator/beam/erl_db.c:4672`
-        //   `erts_internal_ets_raw_first_1`;
-        //   `erts/preloaded/src/erts_internal.erl:934` (NIF stub spec).
-        ("ets_raw_first", 1) => {
-            // first is &self (per-table lock only): read lock.
-            let ets_lock = ctx.ets_registry.as_ref()?;
-            let result = ets_lock
-                .read()
-                .expect("ets registry lock poisoned")
-                .first(&args[0], caller_pid)
-                .map_err(|e| e.into_exception());
-            Some(RuntimeBifResult::complete(result))
-        }
-
-        // erts_internal:ets_raw_next(Tab, Key) -> Key | '$end_of_table'
-        //
-        // OTP: like ets:next/2 but uses `db_raw_next`.  DREAM delegates to
-        // `EtsRegistry::next` for the same reasons as `ets_raw_first`.
-        //
-        // OTP source: `erts/emulator/beam/erl_db.c:4692`
-        //   `erts_internal_ets_raw_next_2`;
-        //   `erts/preloaded/src/erts_internal.erl:940` (NIF stub spec).
-        ("ets_raw_next", 2) => {
-            // next is &self (per-table lock only): read lock.
-            let ets_lock = ctx.ets_registry.as_ref()?;
-            let result = ets_lock
-                .read()
-                .expect("ets registry lock poisoned")
-                .next(&args[0], caller_pid, args[1].clone())
-                .map_err(|e| e.into_exception());
-            Some(RuntimeBifResult::complete(result))
         }
 
         // erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) ->

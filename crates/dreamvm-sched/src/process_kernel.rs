@@ -25355,6 +25355,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => abort(task, request, failure),
                 }
             }
+            Action::AdvanceRawKeys => match task.interp.advance_ets_raw_keys(&request) {
+                Ok(()) => RunningResidentMaterialization::Installed,
+                Err(Failure::Allocation | Failure::RootInventory) => {
+                    RunningResidentMaterialization::Retry(request)
+                }
+                Err(failure) => abort(task, request, failure),
+            },
             Action::AdvanceFold => match task.interp.advance_ets_fold(&request) {
                 Ok(_) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {

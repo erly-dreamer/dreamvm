@@ -153,12 +153,13 @@ use dreamvm_ets::{
     ResidentEtsDirectorySnapshot, ResidentEtsHashTableQueryRoute,
     ResidentEtsHashTableSelectedRoute, ResidentEtsInfoItem, ResidentEtsInfoValue,
     ResidentEtsOrderedTableQueryStep, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
-    ResidentEtsRegistry, ResidentEtsTable, ResidentEtsTableLookup, SelectedTraceBodyOutcome,
-    SelectedTraceCallOpcode, SelectedTraceInputPathId, SelectedTraceInputPathStep,
-    SelectedTraceInputRole, SelectedTraceMatchCompileWorkspace,
-    SelectedTraceMatchEvaluationWorkspace, SelectedTraceMatchProgram, SelectedTraceProgramNode,
-    SelectedTraceProgramNodeShape, SelectedTraceSemanticOperation, SelectedTraceSemanticRequest,
-    SelectedTraceValueRecipeId, SelectedTraceValueRecipeOpcode, SelectedTraceValueShape,
+    ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
+    ResidentEtsTableLookup, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
+    SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
+    SelectedTraceMatchCompileWorkspace, SelectedTraceMatchEvaluationWorkspace,
+    SelectedTraceMatchProgram, SelectedTraceProgramNode, SelectedTraceProgramNodeShape,
+    SelectedTraceSemanticOperation, SelectedTraceSemanticRequest, SelectedTraceValueRecipeId,
+    SelectedTraceValueRecipeOpcode, SelectedTraceValueShape,
 };
 use dreamvm_ir::{
     BsConstructSegment, BsFieldFlags, BsMatchCommand, BsStartMode, DreamModule, ExtFunc, FReg,
@@ -5064,6 +5065,8 @@ pub enum ResidentEtsOperation {
     FoldLeft,
     FoldRight,
     MatchObject,
+    RawFirst,
+    RawNext,
 }
 
 /// Failure to preserve one selected ETS point transaction.
@@ -5119,6 +5122,15 @@ impl core::fmt::Debug for ResidentEtsRequest {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentEtsStage {
     ResolveTable,
+    RawStart {
+        table: Arc<ResidentEtsTable>,
+    },
+    RawKeys {
+        cursor: ResidentEtsRawKeyCursor,
+        ordered: bool,
+        seen_anchor: bool,
+    },
+    RawEnd,
     AllStart,
     AllBuild {
         snapshot: ResidentEtsDirectorySnapshot,
@@ -5297,6 +5309,11 @@ enum ResidentEtsTerminal {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentEtsCandidateContinuation {
+    RawKeys {
+        cursor: ResidentEtsRawKeyCursor,
+        ordered: bool,
+        seen_anchor: bool,
+    },
     Hash {
         table: Arc<ResidentEtsTable>,
         route: ResidentEtsHashTableQueryRoute,
@@ -5455,6 +5472,8 @@ pub enum ResidentEtsAction {
     BeginFold,
     /// Import or finish at most one object from the frozen fold version.
     AdvanceFold,
+    /// Advance at most one selected raw ETS key under the process budget.
+    AdvanceRawKeys,
     /// Detach the inventoried ETS pattern for bounded compilation.
     DetachMatchPattern,
     /// Validate one bounded slice of the standalone ETS pattern.
@@ -24901,7 +24920,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             registry,
             lookup_element_index: None,
-            key_root: (operation == ResidentEtsOperation::MatchObject).then_some(self.x_regs[1]),
+            key_root: matches!(
+                operation,
+                ResidentEtsOperation::MatchObject | ResidentEtsOperation::RawNext
+            )
+            .then_some(self.x_regs[1]),
             candidate_root: None,
             default_root: (operation == ResidentEtsOperation::LookupElementDefault)
                 .then_some(self.x_regs[3]),
@@ -26197,6 +26220,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::DeleteTable { .. } => Ok(ResidentEtsAction::CommitDeleteTable),
             ResidentEtsStage::FoldStart { .. } => Ok(ResidentEtsAction::BeginFold),
             ResidentEtsStage::FoldCursor { .. } => Ok(ResidentEtsAction::AdvanceFold),
+            ResidentEtsStage::RawStart { .. } | ResidentEtsStage::RawKeys { .. } => {
+                Ok(ResidentEtsAction::AdvanceRawKeys)
+            }
             ResidentEtsStage::MatchPatternDetach { .. } => {
                 Ok(ResidentEtsAction::DetachMatchPattern)
             }
@@ -26721,6 +26747,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::AdvanceMatchCandidate)
             }
             ResidentEtsStage::ResolveTable
+            | ResidentEtsStage::RawEnd
             | ResidentEtsStage::FoldCallback { .. }
             | ResidentEtsStage::Hash { .. }
             | ResidentEtsStage::HashCandidates { .. }
@@ -26907,6 +26934,114 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(())
             }
         }
+    }
+
+    /// Advance one raw table key from a version-bound cursor. Both the
+    /// candidate and final result enter the process only through the
+    /// recoverable ETS import action.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_ets_raw_keys(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if let ResidentEtsStage::RawStart { table } = &holder.stage {
+            let cursor = table
+                .begin_raw_keys()
+                .map_err(|rejection| match rejection {
+                    ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                    ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+                })?;
+            let ordered = table.ordered().is_some();
+            holder.stage = ResidentEtsStage::RawKeys {
+                cursor,
+                ordered,
+                seen_anchor: false,
+            };
+            return Ok(());
+        }
+        if self.fcalls <= 0 {
+            return Ok(());
+        }
+        let plan = Self::ets_existing_plan()?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentEtsFailure::Allocation)?;
+        if holder.candidate_root.is_some() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let key = match &mut holder.stage {
+            ResidentEtsStage::RawKeys { cursor, .. } => {
+                cursor.next().map_err(|rejection| match rejection {
+                    ResidentEtsRawKeyRejection::Allocation => ResidentEtsFailure::Allocation,
+                    ResidentEtsRawKeyRejection::Projection => ResidentEtsFailure::Projection,
+                })?
+            }
+            _ => return Err(ResidentEtsFailure::StaleRequest),
+        };
+        self.fcalls = self.fcalls.saturating_sub(1);
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::RawKeys {
+            cursor,
+            ordered,
+            seen_anchor,
+        } = old
+        else {
+            unreachable!("the raw key stage was checked")
+        };
+        match key {
+            Some(key) => {
+                owned.push(key);
+                holder.stage = if holder.operation == ResidentEtsOperation::RawFirst {
+                    ResidentEtsStage::ResultImport {
+                        owned: Some(owned),
+                        plan: Some(plan),
+                    }
+                } else {
+                    ResidentEtsStage::CandidateImport {
+                        continuation: Some(ResidentEtsCandidateContinuation::RawKeys {
+                            cursor,
+                            ordered,
+                            seen_anchor,
+                        }),
+                        owned: Some(owned),
+                        plan: Some(plan),
+                    }
+                };
+            }
+            None => {
+                holder.stage = if holder.operation == ResidentEtsOperation::RawNext
+                    && !ordered
+                    && !seen_anchor
+                {
+                    ResidentEtsStage::Badarg
+                } else {
+                    ResidentEtsStage::RawEnd
+                };
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn skip_ets_raw_candidate(
+        &mut self,
+        request: &ResidentEtsRequest,
+        anchor_found: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let ResidentEtsStage::RawKeys { seen_anchor, .. } = &mut holder.stage else {
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        if holder.candidate_root.take().is_none() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        *seen_anchor |= anchor_found;
+        Ok(())
     }
 
     /// Advance one exact fold object without replaying a completed callback.
@@ -27644,6 +27779,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         holder.candidate_root = Some(candidate);
         holder.stage = match continuation {
+            ResidentEtsCandidateContinuation::RawKeys {
+                cursor,
+                ordered,
+                seen_anchor,
+            } => ResidentEtsStage::RawKeys {
+                cursor,
+                ordered,
+                seen_anchor,
+            },
             ResidentEtsCandidateContinuation::Hash {
                 table,
                 route,
@@ -62563,6 +62707,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erts_internal"
+            && dispatch::runtime_erts_internal::selected_raw_ets_operation(func_name, arity)
+                .is_some()
+        {
+            return self.try_intercept_selected_ets_point(module_name, func_name, arity, is_tail);
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erlang" && func_name == "load_nif" && arity == 2 {
             let resident_site = if is_tail {
                 ResidentStatelessBifSite::CallExtOnly
@@ -66225,27 +66376,37 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn try_intercept_selected_ets_point(
         &mut self,
+        module_name: &str,
         func_name: &str,
         arity: u32,
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        let (operation, static_function) = match (func_name, arity) {
-            ("new", 2) => (ResidentEtsOperation::New, "new"),
-            ("all", 0) => (ResidentEtsOperation::All, "all"),
-            ("info", 2) => (ResidentEtsOperation::Info, "info"),
-            ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
-            ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
-            ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
-            ("lookup_element", 4) => (ResidentEtsOperation::LookupElementDefault, "lookup_element"),
-            ("member", 2) => (ResidentEtsOperation::Member, "member"),
-            ("take", 2) => (ResidentEtsOperation::Take, "take"),
-            ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
-            ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
-            ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
-            ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
-            ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
-            ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
-            _ => return None,
+        let (operation, static_function) = if module_name == "erts_internal" {
+            (
+                dispatch::runtime_erts_internal::selected_raw_ets_operation(func_name, arity)?,
+                func_name,
+            )
+        } else {
+            match (func_name, arity) {
+                ("new", 2) => (ResidentEtsOperation::New, "new"),
+                ("all", 0) => (ResidentEtsOperation::All, "all"),
+                ("info", 2) => (ResidentEtsOperation::Info, "info"),
+                ("delete", 1) => (ResidentEtsOperation::DeleteTable, "delete"),
+                ("lookup", 2) => (ResidentEtsOperation::Lookup, "lookup"),
+                ("lookup_element", 3) => (ResidentEtsOperation::LookupElement, "lookup_element"),
+                ("lookup_element", 4) => {
+                    (ResidentEtsOperation::LookupElementDefault, "lookup_element")
+                }
+                ("member", 2) => (ResidentEtsOperation::Member, "member"),
+                ("take", 2) => (ResidentEtsOperation::Take, "take"),
+                ("delete", 2) => (ResidentEtsOperation::DeleteKey, "delete"),
+                ("insert", 2) => (ResidentEtsOperation::Insert, "insert"),
+                ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
+                ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
+                ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
+                ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
+                _ => return None,
+            }
         };
         let Some(registry) = self
             .proc_ctx
@@ -66268,7 +66429,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok(Some(ResidentEtsTerminal::Badarg)) => {
                 return Some(Err(self
                     .process
-                    .request_bif_badarg_materialization("ets", static_function, arity as usize)
+                    .request_bif_badarg_materialization(
+                        module_name,
+                        static_function,
+                        arity as usize,
+                    )
                     .unwrap_or_else(
                         InterpError::ResidentExceptionMaterializationFailed,
                     )));
@@ -66438,7 +66603,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             | ResidentEtsOperation::LookupElement
                             | ResidentEtsOperation::LookupElementDefault
                             | ResidentEtsOperation::Member
-                            | ResidentEtsOperation::MatchObject,
+                            | ResidentEtsOperation::MatchObject
+                            | ResidentEtsOperation::RawFirst
+                            | ResidentEtsOperation::RawNext,
                             dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected,
                         ) => true,
                         (
@@ -66457,6 +66624,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             .as_mut()
                             .expect("an ETS holder was admitted")
                             .stage = ResidentEtsStage::Badarg;
+                        continue;
+                    }
+                    if matches!(
+                        operation,
+                        ResidentEtsOperation::RawFirst | ResidentEtsOperation::RawNext
+                    ) {
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("an ETS holder was admitted")
+                            .stage = ResidentEtsStage::RawStart { table };
                         continue;
                     }
                     if operation == ResidentEtsOperation::Info {
@@ -66638,6 +66816,96 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     if let Err(failure) = self.process.install_ets_hash_route(table, route) {
+                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                    }
+                }
+                Some(ResidentEtsStage::RawKeys { .. })
+                    if self
+                        .process
+                        .resident_ets
+                        .as_ref()
+                        .is_some_and(|holder| holder.candidate_root.is_some()) =>
+                {
+                    let holder = self.process.resident_ets.as_ref().expect("checked holder");
+                    let ResidentEtsStage::RawKeys {
+                        ordered,
+                        seen_anchor,
+                        ..
+                    } = &holder.stage
+                    else {
+                        unreachable!("the raw candidate stage was checked")
+                    };
+                    let (ordered, seen_anchor) = (*ordered, *seen_anchor);
+                    let anchor = holder.key_root.expect("raw next retains its X1 root");
+                    let candidate = holder.candidate_root.expect("checked candidate root");
+                    let purpose = if ordered {
+                        PreparedLexicalSemanticPurpose::ArithmeticOrder
+                    } else {
+                        PreparedLexicalSemanticPurpose::ExactEquality
+                    };
+                    let ip = self.process.ip;
+                    let mut fcalls = self.process.fcalls;
+                    let result = self.selected_semantic_pair_with_resident_operands(
+                        &Operand::Register(Register::X(1)),
+                        Some(anchor),
+                        &Operand::Register(Register::X(1)),
+                        Some(candidate),
+                        ip,
+                        &mut fcalls,
+                        purpose,
+                    );
+                    self.process.fcalls = fcalls;
+                    let (selected, anchor_found) = match result {
+                        Ok(PreparedLexicalSemanticResult::Ordering(order)) if ordered => {
+                            (order == core::cmp::Ordering::Less, false)
+                        }
+                        Ok(PreparedLexicalSemanticResult::Equality(equal)) if !ordered => {
+                            (seen_anchor && !equal, equal)
+                        }
+                        Ok(_) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::Projection,
+                            )));
+                        }
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let request = match self.process.ets_request() {
+                        Ok(request) => request,
+                        Err(failure) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                    };
+                    let settled = if selected {
+                        self.process.finish_ets_result(&request, candidate)
+                    } else {
+                        self.process.skip_ets_raw_candidate(&request, anchor_found)
+                    };
+                    if let Err(failure) = settled {
+                        return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                    }
+                }
+                Some(ResidentEtsStage::RawEnd) => {
+                    let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+                    else {
+                        return Some(Err(InterpError::EtsSettlementFailed(
+                            ResidentEtsFailure::StaleRequest,
+                        )));
+                    };
+                    let end = match terms.atom_word(&erly_symbols::Atom::known("$end_of_table")) {
+                        Ok(end) => end,
+                        Err(_) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(
+                                ResidentEtsFailure::HeapInstall,
+                            )));
+                        }
+                    };
+                    let request = match self.process.ets_request() {
+                        Ok(request) => request,
+                        Err(failure) => {
+                            return Some(Err(InterpError::EtsSettlementFailed(failure)));
+                        }
+                    };
+                    if let Err(failure) = self.process.finish_ets_result(&request, end) {
                         return Some(Err(InterpError::EtsSettlementFailed(failure)));
                     }
                 }
@@ -66988,7 +67256,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     };
                 }
                 Some(
-                    ResidentEtsStage::AllStart
+                    ResidentEtsStage::RawStart { .. }
+                    | ResidentEtsStage::RawKeys { .. }
+                    | ResidentEtsStage::AllStart
                     | ResidentEtsStage::AllBuild { .. }
                     | ResidentEtsStage::InfoBuild { .. }
                     | ResidentEtsStage::InfoBinaryStart { .. }
@@ -71036,7 +71306,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if module_name == "ets" {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(result) =
-                    self.try_intercept_selected_ets_point(func_name, arity, is_tail)
+                    self.try_intercept_selected_ets_point("ets", func_name, arity, is_tail)
                 {
                     return Handled(result);
                 }
@@ -92193,7 +92463,7 @@ mod tests {
         dispatcher.process.x_regs[0] = outer_input;
         dispatcher.process.pending_dynamic_apply_ready_result = Some(ready_result);
         assert!(matches!(
-            dispatcher.try_intercept_selected_ets_point("all", 0, false),
+            dispatcher.try_intercept_selected_ets_point("ets", "all", 0, false),
             Some(Ok(DispatchStep::Continue))
         ));
         assert_eq!(dispatcher.process.x_regs[0], ready_result);
