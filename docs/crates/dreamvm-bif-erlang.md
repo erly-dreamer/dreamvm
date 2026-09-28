@@ -589,6 +589,8 @@ OTP's file layout exactly:
   this crate does not run EPMD or distribution sockets. The native-child BIF
   detaches its initialization term before handing it to host-runtime and turns
   the returned owned reason directly into `{error, Reason}`.
+  The selected custom distribution-controller entries raise `badarg` for
+  every input because this runtime creates no valid controller handle.
 - `native_errors` provides the internal EEP-54 `format_error/2` callback for
   application DREAM-native typed-boundary failures. It returns only the
   argument-position cause map, including its Rust parameter type and codec
@@ -657,9 +659,11 @@ OTP's file layout exactly:
 - `prepared_code` and `export_registry` hold the typed seams used by code
   loading and native import validation.
 
-The public Rust facade in `dreamvm-native` re-exports only application-facing
-term services such as `phash2` and external-term encoding. Most exports from
-this crate are scheduler integration seams, not an application SDK.
+The inverse-only Rust facade in `dreamvm-native` re-exports owning-term
+services such as `phash2` and external-term encoding. Selected portable hash
+BIFs use bounded lexical continuations; they do not expose an owning-Term
+hash service. Most exports from this crate are scheduler integration seams,
+not an application SDK.
 Portable hashing accepts ordinary BEAM terms, including Rustler resources
 represented by magic references. DREAM's legacy pointer-identity
 `ResourceRef` extension is deliberately rejected with `badarg`; it has no
