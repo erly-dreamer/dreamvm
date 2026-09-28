@@ -459,8 +459,6 @@ impl Scheduler {
     /// publish an application-controller node-down result for `run_one` to
     /// surface at the next dispatch boundary.
     pub(crate) fn terminate_process_immediately(&mut self, pid: &DreamPid, reason: ExitReason) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let reason_term = reason.term_clone(&self.env.atom_table);
         // The parked signal fold may already have transitioned the exact
         // resident to Exiting. Liveness lookup deliberately excludes that
         // state, but physical Store presence is the authority needed here:
@@ -484,9 +482,6 @@ impl Scheduler {
                 return;
             }
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.finish_selected_process_immediately(pid, reason_term, selected);
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.finish_selected_process_immediately(selected, 0);
     }
 
@@ -603,8 +598,6 @@ impl Scheduler {
         pid: &DreamPid,
         event_reason: ExitReason,
     ) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let reason_term = event_reason.term_clone(&self.env.atom_table);
         let selected = match self
             .kernel
             .select_hosted_exit_completion(pid, event_reason)
@@ -621,9 +614,6 @@ impl Scheduler {
                 return;
             }
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.finish_selected_process_immediately(pid, reason_term, selected);
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.finish_selected_process_immediately(selected, 0);
     }
 
@@ -674,56 +664,7 @@ impl Scheduler {
                 return;
             }
         };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let reason_term = selected.reason().term_clone(&self.env.atom_table);
-            self.finish_selected_process_immediately(pid, reason_term, selected);
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.finish_selected_process_immediately(selected, 0);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(super) fn finish_selected_process_immediately(
-        &mut self,
-        pid: &DreamPid,
-        reason_term: SchedulerExitValue,
-        selected: crate::process_kernel::SelectedResidentTerminal,
-    ) {
-        let mut node_down = None;
-        let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(key) = self.apply_result_route_key(pid) {
-                self.io.apply_result_routes.remove(&key);
-            }
-            self.io.eval_runners.retain(|_, runner| runner != pid);
-            self.close_owned_ports_with_reason(pid, &reason_term);
-            self.cleanup_owned_ets_tables(pid);
-            self.cleanup_owned_resources(pid);
-            if self.io.pending_node_termination.is_none() {
-                node_down = self.apply_application_controller_exit_policy(pid, &reason_term);
-            }
-            self.emit_exit_trace(pid, reason_term);
-        }));
-        let close = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.kernel.finish_selected_resident_terminal(selected);
-        }));
-        if let Err(first) = cleanup {
-            std::panic::resume_unwind(first);
-        }
-        if let Err(payload) = close {
-            std::panic::resume_unwind(payload);
-        }
-        if self.io.pending_node_termination.is_none() {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                self.io.pending_node_termination =
-                    node_down.as_ref().map(dreamvm_term::OffHeapTerm::detach);
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                self.io.pending_node_termination = node_down;
-            }
-        }
     }
 
     /// Prepare, clean, publish, and close one selected owner-exit terminal.

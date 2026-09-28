@@ -2782,6 +2782,11 @@ active exit only after the retained post-effect settles. Selected exit tracing
 still requires a complete owned adapter for process, IP-port, and module tracer
 targets; the scheduler does not project its final reason through the legacy
 `Term` trace surface.
+An auxiliary exit can discover node termination between slots. Its scheduler
+I/O holder retains the complete `OwnedTerm` reason until `run_one` or the
+active completion publishes `NodeTerminated`. The former off-heap detachment
+and conversion at that terminal have been removed; both producers consume the
+same selected owner-exit result.
 A recoverable fanout rejection keeps that same claim and arms one bounded
 retry wake. Ready startup runtimes consume no reason; non-ready startup
 and live Rust-host terminals now have named startup, callback, and attachment

@@ -4464,9 +4464,6 @@ impl Scheduler {
                         .record(dreamvm_bif_erlang::msacc::MsaccState::Aux, aux_ns);
                 }
                 if let Some(reason) = self.io.pending_node_termination.take() {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    return RunResult::NodeTerminated(reason.into_term());
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     return RunResult::NodeTerminated(reason);
                 }
             }

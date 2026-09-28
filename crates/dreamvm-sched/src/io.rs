@@ -840,10 +840,7 @@ pub struct SchedulerIo {
     /// abnormal port-exit delivery run in the scheduler's auxiliary drains;
     /// they store the same outcome here so the next dispatch boundary surfaces
     /// it instead of silently keeping the node alive.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub pending_node_termination: Option<OffHeapTerm>,
-    /// Selected owner of the same deferred node-termination result.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    /// Deferred node termination retains one complete owned reason.
     pub pending_node_termination: Option<OwnedTerm>,
 
     /// Armed halt waiting for the run queue to drain.

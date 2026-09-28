@@ -4769,67 +4769,45 @@ impl Scheduler {
                     reason,
                     ticket,
                 } => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        let reason = reason.into_exit_reason();
-                        if let Some(selected) = self
-                            .kernel
-                            .select_startup_close_request(
+                    let terminal = match reason {
+                        crate::spawn_child::ChildCloseReason::Kill => {
+                            self.kernel.select_owned_startup_close_request(
                                 &pid,
                                 generation,
                                 kind,
-                                reason.clone(),
+                                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                                    OwnedTerm::portable_atom(Atom::known("killed")),
+                                ),
                                 &ticket,
                             )
-                            .expect("a matching startup close retains its exact terminal authority")
-                        {
-                            self.reap_pending_fiber_bootstrap(&pid);
-                            let reason_term = reason.term_clone(&self.env.atom_table);
-                            self.finish_selected_process_immediately(&pid, reason_term, selected);
+                        }
+                        crate::spawn_child::ChildCloseReason::Owned(reason) => {
+                            self.kernel.select_owned_startup_close_request(
+                                &pid, generation, kind, reason, &ticket,
+                            )
+                        }
+                        crate::spawn_child::ChildCloseReason::Source(source) => {
+                            self.kernel.accept_selected_native_exit_source(
+                                pid.clone(),
+                                generation,
+                                source,
+                                Some((Some(kind), Arc::clone(&ticket))),
+                            );
+                            continue;
                         }
                     }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    {
-                        let terminal = match reason {
-                            crate::spawn_child::ChildCloseReason::Kill => {
-                                self.kernel.select_owned_startup_close_request(
-                                    &pid,
-                                    generation,
-                                    kind,
-                                    dreamvm_process::SelectedStartupCloseReason::from_owned(
-                                        OwnedTerm::portable_atom(Atom::known("killed")),
-                                    ),
-                                    &ticket,
-                                )
-                            }
-                            crate::spawn_child::ChildCloseReason::Owned(reason) => {
-                                self.kernel.select_owned_startup_close_request(
-                                    &pid, generation, kind, reason, &ticket,
-                                )
-                            }
-                            crate::spawn_child::ChildCloseReason::Source(source) => {
-                                self.kernel.accept_selected_native_exit_source(
-                                    pid.clone(),
-                                    generation,
-                                    source,
-                                    Some((Some(kind), Arc::clone(&ticket))),
-                                );
-                                continue;
-                            }
+                    .expect("a matching startup close retains its exact terminal authority");
+                    match terminal {
+                        crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
+                            self.finish_selected_process_immediately(selected, 0);
                         }
-                        .expect("a matching startup close retains its exact terminal authority");
-                        match terminal {
-                            crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
-                                self.finish_selected_process_immediately(selected, 0);
-                            }
-                            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
-                                let _ = self.finish_prepared_selected_process_immediately(prepared);
-                            }
-                            crate::process_kernel::ResidentTerminalStart::Deferred
-                            | crate::process_kernel::ResidentTerminalStart::Missing => {}
+                        crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                            let _ = self.finish_prepared_selected_process_immediately(prepared);
                         }
-                        self.reap_pending_fiber_bootstrap(&pid);
+                        crate::process_kernel::ResidentTerminalStart::Deferred
+                        | crate::process_kernel::ResidentTerminalStart::Missing => {}
                     }
+                    self.reap_pending_fiber_bootstrap(&pid);
                 }
                 crate::spawn_child::SpawnChildRequestKind::Activate {
                     pid,
