@@ -361,6 +361,9 @@ re-encode an old allocation. Resource-backed binary ownership uses this same
 allocation identity and exact lease; it does not add close semantics. The
 resource-layer owner retains the allocation while the Rustler shim constructs
 the selected term document and exact-generation reference.
+Selected binary decoding recovers the concrete allocation manifest from its
+byte lease before checking the registered type and module generation; a
+borrowed decoder retains the call-rooted binary lease as its lifetime owner.
 Each native resource domain also owns an independent weak magic-reference
 table. Actual direct ETF exposure inserts the allocation's exact VM-local
 reference identity without increasing its strong count. Direct VM-bound decode

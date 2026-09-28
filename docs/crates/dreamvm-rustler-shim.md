@@ -85,6 +85,8 @@ helpers, raw tuple helpers, `Term::to_binary`, the
 Rustler term-hash methods, and checked sub-binary construction are outside the
 callback profile and reject before a second term owner can be created.
 The callback has no caller identity or timeslice authority.
+Typed resource decoding checks the exact registered lease for both a selected
+magic reference and a selected resource-backed binary.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 

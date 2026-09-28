@@ -559,6 +559,31 @@ impl ErasedNativeResource {
         Self { allocation }
     }
 
+    /// Recover one exact Rustler allocation retained by a selected binary.
+    ///
+    /// A binary backed by another manifest family cannot become a Rustler
+    /// resource handle. The returned clone owns the same allocation as the
+    /// byte lease, including its registered type and module generation.
+    #[doc(hidden)]
+    pub fn from_selected_binary_lease(
+        binary: &dreamvm_term::NativeResourceBinaryLease,
+    ) -> Option<Self> {
+        binary.recover_manifest::<NativeResourceAllocation>()?;
+        Some(Self {
+            allocation: binary.allocation(),
+        })
+    }
+
+    /// Borrow a typed Rustler value and its exact registration lease from a
+    /// selected binary without constructing a second allocation owner.
+    #[doc(hidden)]
+    pub fn borrow_selected_binary<T: Send + Sync + 'static>(
+        binary: &dreamvm_term::NativeResourceBinaryLease,
+    ) -> Option<(&NativeResourceTypeLease, &T)> {
+        let allocation = binary.recover_manifest::<NativeResourceAllocation>()?;
+        Some((&allocation.lease, allocation.value().downcast_ref::<T>()?))
+    }
+
     pub(crate) fn allocation(&self) -> &dreamvm_term::NativeResourceAllocationLease {
         &self.allocation
     }
@@ -825,9 +850,15 @@ mod tests {
         assert!(!field.same_binary_lease(&interior));
         assert!(field.allocation().same_allocation(&interior.allocation()));
         for lease in [&field, &interior, &static_bytes, &empty] {
-            assert!(resource.same_erased_allocation(&ErasedNativeResource {
-                allocation: lease.allocation(),
-            }));
+            let recovered = ErasedNativeResource::from_selected_binary_lease(lease)
+                .expect("selected Rustler binary retains its exact allocation");
+            assert!(resource.same_erased_allocation(&recovered));
+            let (type_lease, value) =
+                ErasedNativeResource::borrow_selected_binary::<BinaryFields>(lease)
+                    .expect("typed selected binary borrow");
+            assert!(resource.lease().same_type(type_lease));
+            assert_eq!(value.prefix, [1, 2]);
+            assert!(ErasedNativeResource::borrow_selected_binary::<u8>(lease).is_none());
         }
     }
 

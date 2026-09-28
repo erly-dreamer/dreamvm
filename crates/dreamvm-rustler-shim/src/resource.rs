@@ -139,8 +139,8 @@ where
     /// The returned binary keeps this exact resource allocation alive even
     /// after every Rust handle and resource-reference term is dropped. Checked
     /// sub-binaries through 64 bytes are copied by the VM and therefore stop
-    /// owning the resource; larger views keep the same owner. On the legacy
-    /// backend, a later `ResourceArc<T>` or `&T` decoder accepts a retained
+    /// owning the resource; larger views keep the same owner. A later
+    /// `ResourceArc<T>` or `&T` decoder accepts a retained
     /// resource binary just as it accepts the opaque resource reference.
     ///
     /// Under `term-heap-kernel-migration`, a resource callback records the
@@ -418,8 +418,12 @@ where
             .flatten();
     }
 
-    if term.selected().is_some() {
-        return None;
+    if let Some(document) = term.selected() {
+        let crate::SelectedCallTerm::NativeResourceBinary(binary) = document.as_ref() else {
+            return None;
+        };
+        let (lease, value) = ErasedNativeResource::borrow_selected_binary::<T>(binary)?;
+        return expected.same_type(lease).then_some(value);
     }
     let lease = ErasedNativeResource::binary_type_lease(term.raw())?;
     if !expected.same_type(lease) {
@@ -433,13 +437,17 @@ where
     T: Resource,
 {
     let expected = expected_resource_lease::<T>()?;
-    let allocation = magic_resource(term).cloned().or_else(|| {
-        if term.selected().is_some() {
-            None
-        } else {
-            ErasedNativeResource::from_binary(term.raw())
-        }
-    })?;
+    let allocation = magic_resource(term)
+        .cloned()
+        .or_else(|| match term.selected() {
+            Some(document) => match document.as_ref() {
+                crate::SelectedCallTerm::NativeResourceBinary(binary) => {
+                    ErasedNativeResource::from_selected_binary_lease(binary)
+                }
+                _ => None,
+            },
+            None => ErasedNativeResource::from_binary(term.raw()),
+        })?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }
 
@@ -837,6 +845,7 @@ mod tests {
     fn encode_selected<T: Resource>(
         capability: &LoadedResourceCallCapability,
         resource: &ResourceArc<T>,
+        body: impl for<'call> FnOnce(crate::Env<'call>) -> Term<'call>,
     ) -> Arc<crate::SelectedCallTerm> {
         with_loaded_resource_call(Some(capability.clone()), || {
             let timeslice = &TestTimeslice as &dyn TimesliceCapability;
@@ -856,7 +865,7 @@ mod tests {
                         process_caller: false,
                         call_id: std::marker::PhantomData,
                     };
-                    let term = resource.as_term(env);
+                    let term = body(env);
                     assert_eq!(
                         term.try_get_resource::<T>().map(std::ptr::from_ref),
                         Some(std::ptr::from_ref(&**resource)),
@@ -994,7 +1003,7 @@ mod tests {
                 value: AtomicUsize::new(17),
             })
         });
-        let document = encode_selected(&call, &resource);
+        let document = encode_selected(&call, &resource, |env| resource.as_term(env));
         assert_eq!(document.reference(), Some(resource.allocation.reference()));
         let crate::SelectedCallTerm::MagicReference { payload, .. } = document.as_ref() else {
             panic!("selected resource term must retain one magic payload")
@@ -1002,6 +1011,32 @@ mod tests {
         let retained = payload
             .downcast_ref::<ErasedNativeResource>()
             .expect("selected payload retains the allocation");
+        assert!(retained.same_allocation(&resource.allocation.erase()));
+    }
+
+    #[test]
+    fn selected_resource_binary_decodes_through_its_retained_allocation() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_mod",
+            bound_set::<BinaryResource>(&domain, "resource_mod", "binary_resource"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(BinaryResource {
+                prefix: [1, 2],
+                bytes: vec![3, 4, 5],
+                suffix: [6, 7],
+            })
+        });
+        let document = encode_selected(&call, &resource, |env| {
+            resource.make_binary(env, |value| &value.bytes).into()
+        });
+        let crate::SelectedCallTerm::NativeResourceBinary(binary) = document.as_ref() else {
+            panic!("selected resource binary must keep its native allocation")
+        };
+        assert_eq!(binary.as_slice(), [3, 4, 5]);
+        let retained = ErasedNativeResource::from_selected_binary_lease(binary)
+            .expect("selected binary has the registered allocation manifest");
         assert!(retained.same_allocation(&resource.allocation.erase()));
     }
 
