@@ -239,50 +239,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
     list_dir_with_warning(dirname, |_| {})
 }
 
-// ---------------------------------------------------------------------------
-// erl_prim_loader:read_file/1
-// ---------------------------------------------------------------------------
-
-/// `erl_prim_loader:read_file(Filename) -> {ok, Bin} | error`.
-///
-/// The gen_server's external API. Delegates to `prim_file:read_file/1` and
-/// downgrades any `{error, Posix}` to the bare `error` atom that
-/// `erl_prim_loader` returns to its callers (the `check_file_result`
-/// wrapper collapses every failure into `error`).
-///
-/// A malformed filename takes the same route to `error` rather than raising:
-/// `prim_file:read_file/1`'s `try ... catch error:badarg -> {error, badarg}`
-/// (`prim_file.erl:564-570`) turns it into a value, which
-/// `check_file_result(_, _, {error, _}) -> error`
-/// (`erl_prim_loader.erl:470-471`) then collapses. Probed on OTP 29.0.5:
-/// `erl_prim_loader:read_file([a,b])` -> `error`.
-#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "read_file", arity = 1, cost = 10)]
-pub fn bif_erl_prim_loader_read_file_1(filename: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&filename) else {
-        return Ok(NativeOutcome::Return(error_atom()));
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_read_file(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(bytes) => ok_binary(bytes),
-                BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_read_file(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(bytes) => crate::reply::selected_ok_binary(bytes),
-                BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
-            },
-        )
-    }
-}
-
 /// `erl_prim_loader:get_file(Filename) -> {ok, Bin, FullName} | error`.
 #[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "get_file", arity = 1, cost = 10)]
 pub fn bif_erl_prim_loader_get_file_1(filename: Term) -> Result<NativeOutcome, Exception> {

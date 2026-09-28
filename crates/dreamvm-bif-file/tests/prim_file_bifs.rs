@@ -183,21 +183,6 @@ fn prim_file_list_dir_on_regular_file_is_enotdir() {
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
 }
 
-#[test]
-fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
-    // The bare-`error` collapse is taxonomy-blind: any prim_file posix
-    // failure -- enoent, eisdir, eacces -- becomes the same `error` atom
-    // at the erl_prim_loader BIF boundary. (Matches `check_file_result` in
-    // erl_prim_loader.erl.) The eisdir branch exercises a different
-    // std::io::Error kind from a missing-file failure.
-    let dir = TempDir::new().unwrap();
-    let bif = lookup("erl_prim_loader", "read_file", 1);
-    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    assert_eq!(reply, atom_term("error"));
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:list_dir/1
 // ---------------------------------------------------------------------------
@@ -436,67 +421,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
             "{module}:{function}/{arity} on a non-path arg must yield {{error, badarg}}"
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// erl_prim_loader:read_file/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn erl_prim_loader_read_file_returns_ok_binary_on_success() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "boot.dat", b"\x01\x02\x03");
-
-    let bif = lookup("erl_prim_loader", "read_file", 1);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    assert_eq!(
-        reply,
-        tuple([atom_term("ok"), binary_term(b"\x01\x02\x03")])
-    );
-}
-
-#[test]
-fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("nope.dat");
-
-    let bif = lookup("erl_prim_loader", "read_file", 1);
-    let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    // Crucially the gen_server downgrade: bare `error`, not `{error, enoent}`.
-    // Matches `erl_prim_loader.erl`'s `check_file_result` collapse.
-    assert_eq!(reply, atom_term("error"));
-}
-
-#[test]
-fn erl_prim_loader_read_file_collapses_a_malformed_path_to_bare_error() {
-    // RED before the fix: this entry point propagated `extract_path`'s badarg
-    // with `?`, so a malformed filename raised where OTP returns a value.
-    //
-    // OTP path: `erl_prim_loader:read_file/1` (`erl_prim_loader.erl:298-299`)
-    // hands the name to `prim_file:read_file/1`, whose
-    // `try ... catch error:badarg -> {error, badarg}` wrapper
-    // (`prim_file.erl:564-570`) turns the malformed name into a value; then
-    // `check_file_result(_, _, {error, _}) -> error`
-    // (`erl_prim_loader.erl:470-471`) collapses it to the bare atom.
-    //
-    // Verified against OTP 29.0.5:
-    //   erl_prim_loader:read_file([a,b]) -> error
-    //
-    // `[a,b]` is deliberate: it is a proper list, which is the argument shape
-    // `erl_prim_loader` accepts, and its atom elements make it an invalid path.
-    let bif = lookup("erl_prim_loader", "read_file", 1);
-    let arg = list([atom_term("a"), atom_term("b")]);
-    let reply = expect_term((bif.func)(&[arg]));
-
-    assert_eq!(
-        reply,
-        atom_term("error"),
-        "a malformed filename must reach the loader's bare `error`, not raise"
-    );
 }
 
 #[test]

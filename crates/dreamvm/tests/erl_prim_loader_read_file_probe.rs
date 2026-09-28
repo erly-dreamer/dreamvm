@@ -1,25 +1,23 @@
 //! Probe: `erl_prim_loader:read_file/1` reads a real file on DREAM's code path.
 //!
-//! ## What this proves (the release_handler R-series P1 gate)
+//! ## What this proves
 //!
 //! The relup `load_object_code` instruction
 //! (`release_handler_1.erl:312`) reads `.beam` bytes from disk via
 //! `erl_prim_loader:read_file/1`. Before any relup chunk can land, that
-//! primitive must work on DREAM's actual interpreter code path -- not just as
-//! a Rust-level BIF unit test, but driven through real `.beam` dispatch the way
+//! primitive must work on DREAM's actual interpreter code path, driven through
+//! real `.beam` dispatch the way
 //! `release_handler_1` invokes it.
 //!
 //! OTP runs `erl_prim_loader` as a named gen_server spawned at emulator start;
 //! every `erl_prim_loader:read_file/1` call is a request/reply against that
 //! process. DREAM does not spawn it. Instead, `erl_prim_loader:read_file/1` is
-//! a registered BIF (`dreamvm-bif-file::bif_erl_prim_loader_read_file_1`) that
-//! delegates to `prim_file:read_file/1` and downgrades any `{error, Posix}` to
-//! the bare `error` atom -- exactly the contract OTP's `check_file_result`
-//! produces (`erl_prim_loader.erl:298,424`). The interpreter's CallExt dispatch
-//! resolves the BIF table *after* the `erl_prim_loader` intercept returns
-//! `None` for `read_file/1` (the intercept has no `read_file` arm), so the call
-//! lands on the registered BIF rather than deadlocking on the missing named
-//! process.
+//! a selected registered BIF that collects the path under the process owner,
+//! reads through the cancellable file worker, and returns `{ok, Bin}` or the
+//! bare `error` atom. This matches OTP's `check_file_result` contract
+//! (`erl_prim_loader.erl:298,424`). The interpreter's CallExt dispatch resolves
+//! the selected BIF after the `erl_prim_loader` intercept returns `None` for
+//! `read_file/1`, so the call lands on the registered BIF.
 //!
 //! This probe drives that path end to end: a real `.beam` module compiled by
 //! the pinned OTP `erlc` calls `erl_prim_loader:read_file/1` on a file written
@@ -28,12 +26,12 @@
 //!
 //! ## OTP source (pinned 29.0.5)
 //!
-//! - `erts/preloaded/src/erl_prim_loader.erl:295-299` -- `read_file/1` ->
+//! - `erts/preloaded/src/erl_prim_loader.erl:295-299`: `read_file/1` calls
 //!   `check_file_result(read_file, File, client_or_request(read_file, File))`.
-//! - `erts/preloaded/src/erl_prim_loader.erl:424-460` -- `check_file_result`
+//! - `erts/preloaded/src/erl_prim_loader.erl:424-460`: `check_file_result`
 //!   collapses every `{error, Reason}` to the bare `error` atom.
-//! - `erts/preloaded/src/erl_prim_loader.erl:640` -- `efile_read_file` ->
-//!   `prim_read_file` (the efile loader's whole-file read).
+//! - `erts/preloaded/src/erl_prim_loader.erl:640`: `efile_read_file` calls
+//!   `prim_read_file` for the efile loader's whole-file read.
 //!
 //! ## Skips when OTP is unavailable
 //!

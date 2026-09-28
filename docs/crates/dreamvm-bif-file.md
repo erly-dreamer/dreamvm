@@ -108,6 +108,13 @@ owning-term callback and static row are gone. A top-level atom returns
 `file:read_file/1` route must reach OTP `file.beam` for atom names so its
 `file_name/1` conversion runs before this private provider.
 
+The host-file branch of `erl_prim_loader:read_file/1` uses that same rooted
+path collector and cancellable worker. Its destination reply is `{ok, Binary}`
+on success and the bare atom `error` for malformed paths, filesystem failure,
+or cancellation, as OTP's `check_file_result/3` specifies. The old owning-term
+callback and static row are gone. The interpreter still serves paths owned by
+the primary or embedded archive before this host BIF is selected.
+
 Selected `prim_file:read_file_info/{1,2}` and `read_link_info/{1,2}` retain
 the path as a process root and build `{ok, #file_info{}}` or `{error, Posix}`
 from the dirty-I/O terminal. The `/1` forms use local-time `stat` or `lstat`.

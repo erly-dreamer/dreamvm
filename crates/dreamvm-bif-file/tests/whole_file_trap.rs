@@ -69,19 +69,10 @@ fn path_term(path: &std::path::Path) -> Term {
 }
 
 #[test]
-fn registered_loader_read_writes_and_list_dir_all_trap() {
+fn registered_writes_and_list_dir_all_trap() {
     let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
     let _entered = runtime.enter();
     let dir = TempDir::new().expect("temporary directory");
-    let source = dir.path().join("source.bin");
-    std::fs::write(&source, b"source").expect("write source");
-
-    let reply = expect_trap(call_attributed(
-        lookup("erl_prim_loader", "read_file", 1),
-        &[path_term(&source)],
-    ));
-    assert_eq!(reply, Term::tuple(vec![atom("ok"), binary(b"source")]));
-
     let listed = expect_trap(call_attributed(
         lookup("prim_file", "list_dir_all", 1),
         &[path_term(dir.path())],

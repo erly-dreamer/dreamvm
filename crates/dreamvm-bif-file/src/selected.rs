@@ -388,6 +388,7 @@ enum OnePathKind {
     Altname,
     ReadLink { accept_raw_names: bool },
     ReadFile,
+    LoaderReadFile,
     ReadFileInfo,
     ReadLinkInfo,
 }
@@ -440,7 +441,12 @@ impl YieldingBifContinuation for OnePathContinuation {
         let path = match self.path.resume(context)? {
             PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             PathCollection::Invalid => {
-                return finish_reply(context, FileReply::error_named("badarg"));
+                let reply = if matches!(self.kind, OnePathKind::LoaderReadFile) {
+                    crate::reply::selected_error_atom()
+                } else {
+                    FileReply::error_named("badarg")
+                };
+                return finish_reply(context, reply);
             }
             PathCollection::Untranslatable => {
                 return Err(YieldingResumeFailure::BackendInvariant);
@@ -483,6 +489,16 @@ impl YieldingBifContinuation for OnePathContinuation {
                         }
                         crate::ops::BlockingIo::Closed => FileReply::error_named("closed"),
                     },
+                    OnePathKind::LoaderReadFile => {
+                        match crate::ops::blocking_read_file(&path, &token) {
+                            crate::ops::BlockingIo::Ok(bytes) => {
+                                crate::reply::selected_ok_binary(bytes)
+                            }
+                            crate::ops::BlockingIo::Posix(_) | crate::ops::BlockingIo::Closed => {
+                                crate::reply::selected_error_atom()
+                            }
+                        }
+                    }
                     OnePathKind::ReadFileInfo => {
                         match erly_file_host_core::fs_ops::read_file_info(
                             &path,
@@ -505,7 +521,14 @@ impl YieldingBifContinuation for OnePathContinuation {
                 FileTrapTerminal::Return(reply)
             },
             file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            move || {
+                let reply = if matches!(kind, OnePathKind::LoaderReadFile) {
+                    crate::reply::selected_error_atom()
+                } else {
+                    FileReply::error_named("closed")
+                };
+                file_resume_recipe(FileTrapTerminal::Return(reply))
+            },
         ) {
             Ok(future) => Ok(YieldingBifStep::Trap {
                 future,
@@ -1691,6 +1714,21 @@ pub fn prim_file_read_file_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::ReadFile)
+}
+
+/// Read a host file for the loader, collapsing failures to its bare `error`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "read_file",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn erl_prim_loader_read_file_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::LoaderReadFile)
 }
 
 /// Stat one path using OTP's default local-time metadata format.
