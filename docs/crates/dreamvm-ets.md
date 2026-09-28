@@ -55,6 +55,13 @@ compiler, and BIF table modules are excluded from that build. Table identity
 and option enums live in one representation-neutral module shared by both
 compositions while the inverse callers are retired.
 
+The selected registry also exposes an immutable `ac_tab` host query for the
+scheduler's application-master and environment point reads. It accepts
+canonical atom identities, checks the table's reader access, and advances
+through one row or key event per step. A matching value leaves the table as
+an independently owned term. The scheduler must drive the cursor to a
+terminal result before interpreting a missing key.
+
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
 behind an `RwLock`:
 
