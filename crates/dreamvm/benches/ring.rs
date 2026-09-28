@@ -27,8 +27,7 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm::Vm;
-use dreamvm_term::Term;
+use dreamvm::{OwnedTerm, Vm};
 
 // ---------------------------------------------------------------------------
 // Vm setup (outside the timed region)
@@ -59,7 +58,10 @@ fn bench_ring(c: &mut Criterion) {
     ];
 
     for &(n, k, label) in cases {
-        let args = [Term::from(n), Term::from(k)];
+        let args = [
+            OwnedTerm::portable_small(n).expect("ring size is a portable small integer"),
+            OwnedTerm::portable_small(k).expect("lap count is a portable small integer"),
+        ];
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
