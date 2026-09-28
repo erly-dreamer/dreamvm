@@ -1099,6 +1099,15 @@ Single and paired binary visitors stay inside this destination scope. The
 paired operation validates both roots before lending either window, including
 when both IDs name the same root.
 
+Selected map-update settlement keeps its rootless request in the same
+withdrawn slot while the interpreter advances semantic stages. Non-retry
+Service steps run locally while reductions remain, rather than replaying the
+same IP through dispatcher for each stage. A bounded local run falls back to
+same-slot replay, and any root, activated operand, point installation, retry,
+or failure stops that local run at its existing owner boundary. The
+interpreter charges each semantic step and rechecks request generation, owner,
+and IP on every advance; publication still uses the complete root inventory.
+
 If a selected yielding continuation transfers its completed root projection
 into an asynchronous trap, the scheduler installs the exact withdrawn pid in
 the async-BIF and resource registries only around that resume call. A scoped

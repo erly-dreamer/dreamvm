@@ -22120,38 +22120,49 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             MapUpdateSettlementAction as Action, MapUpdateSettlementFailure as Failure,
         };
 
-        let action = {
-            let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-            let lease = self.context.state.term_domain_lease();
-            task.interp
-                .start_or_resume_map_update_settlement(&request, &term_context, lease)
-        };
-        let action = match action {
-            Ok(action) => action,
-            Err(Failure::Allocation) => {
-                return RunningMapUpdateSettlement::Retry {
-                    allocation_retry: true,
-                };
-            }
-            Err(failure) => {
-                return match task.interp.abort_map_update_settlement(request) {
-                    Ok(()) => RunningMapUpdateSettlement::Fatal(failure),
-                    Err(abort) => RunningMapUpdateSettlement::Fatal(abort),
-                };
+        let mut local_semantic_steps = 0usize;
+        let action = loop {
+            let action = {
+                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
+                let lease = self.context.state.term_domain_lease();
+                task.interp
+                    .start_or_resume_map_update_settlement(&request, &term_context, lease)
+            };
+            match action {
+                Ok(Action::Service {
+                    allocation_retry: false,
+                }) if task.interp.fcalls > 0 => {
+                    // The interpreter already charged this semantic step and
+                    // retained the same holder, generation, and instruction.
+                    // Continue under the current withdrawn slot instead of
+                    // dispatching the same IP again just to request the next
+                    // owner action. Bound uncharged stage transitions too;
+                    // the old same-slot replay remains the safe overflow path.
+                    local_semantic_steps += 1;
+                    if local_semantic_steps == 128 {
+                        return RunningMapUpdateSettlement::Continue;
+                    }
+                }
+                Ok(action) => break action,
+                Err(Failure::Allocation) => {
+                    return RunningMapUpdateSettlement::Retry {
+                        allocation_retry: true,
+                    };
+                }
+                Err(failure) => {
+                    return match task.interp.abort_map_update_settlement(request) {
+                        Ok(()) => RunningMapUpdateSettlement::Fatal(failure),
+                        Err(abort) => RunningMapUpdateSettlement::Fatal(abort),
+                    };
+                }
             }
         };
         match action {
             Action::Service { allocation_retry } => {
-                if !allocation_retry && task.interp.fcalls > 0 {
-                    // One bounded semantic step completed. Keep the same
-                    // resident holder in this run slot while reductions remain;
-                    // a fresh slot for every point-state transition makes
-                    // ordinary maps:put/3 churn pay scheduler admission cost
-                    // dozens of times per map insertion.
-                    RunningMapUpdateSettlement::Continue
-                } else {
-                    RunningMapUpdateSettlement::Retry { allocation_retry }
-                }
+                // Local non-retry Service steps already ran under this exact
+                // lease. Reaching this arm means the reduction budget is gone
+                // or allocation must retry at the next Service boundary.
+                RunningMapUpdateSettlement::Retry { allocation_retry }
             }
             Action::QueryReady => match task.interp.finish_map_update_settlement(&request) {
                 Ok(()) => RunningMapUpdateSettlement::Completed,
