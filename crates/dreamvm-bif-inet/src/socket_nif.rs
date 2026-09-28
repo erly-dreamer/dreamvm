@@ -7745,6 +7745,192 @@ fn selected_endpoint_map<'build>(
     }
 }
 
+/// Project the map already encoded by `prim_socket:enc_sockaddr/1` before the
+/// host call. The private NIF reports `invalid,sockaddr` for a failed decode;
+/// the loaded wrapper attaches the caller's original address to that reason.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_endpoint_arg(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
+    let map = match args.with_term_ref(index, |value| value.bounded_map_pairs(32, 8)) {
+        Ok(Ok(map)) => map,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return Err(ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
+    };
+    let pairs = match map {
+        RegionSetBoundedMapProjection::Pairs(pairs) => pairs,
+        RegionSetBoundedMapProjection::NotMap => return Ok(None),
+        RegionSetBoundedMapProjection::Limit { .. } => return Err(ExceptionSpec::SystemLimit),
+    };
+    let field = |name| selected_ioctl_map_value(&pairs, name);
+    let Some(LexicalBoundedMapField::Atom(family)) = field("family") else {
+        return Ok(None);
+    };
+    let endpoint = match family.as_str() {
+        "inet" | "inet6" => {
+            let Some(LexicalBoundedMapField::Small(port)) = field("port") else {
+                return Ok(None);
+            };
+            let Ok(port) = u16::try_from(*port) else {
+                return Ok(None);
+            };
+            let address = match (family.as_str(), field("addr")) {
+                ("inet", Some(LexicalBoundedMapField::Atom(atom))) => match atom.as_str() {
+                    "any" => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)),
+                    "loopback" => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+                    "broadcast" => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, port)),
+                    _ => return Ok(None),
+                },
+                ("inet", Some(LexicalBoundedMapField::SmallTuple(parts))) if parts.len() == 4 => {
+                    let mut octets = [0_u8; 4];
+                    for (octet, part) in octets.iter_mut().zip(parts.iter()) {
+                        let Ok(value) = u8::try_from(*part) else {
+                            return Ok(None);
+                        };
+                        *octet = value;
+                    }
+                    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(octets), port))
+                }
+                ("inet6", value) => {
+                    let address = match value {
+                        Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "any" => {
+                            Ipv6Addr::UNSPECIFIED
+                        }
+                        Some(LexicalBoundedMapField::Atom(atom)) if atom.as_str() == "loopback" => {
+                            Ipv6Addr::LOCALHOST
+                        }
+                        Some(LexicalBoundedMapField::SmallTuple(parts)) if parts.len() == 8 => {
+                            let mut segments = [0_u16; 8];
+                            for (segment, part) in segments.iter_mut().zip(parts.iter()) {
+                                let Ok(value) = u16::try_from(*part) else {
+                                    return Ok(None);
+                                };
+                                *segment = value;
+                            }
+                            Ipv6Addr::from(segments)
+                        }
+                        _ => return Ok(None),
+                    };
+                    let scalar = |name| match field(name) {
+                        Some(LexicalBoundedMapField::Small(value)) => u32::try_from(*value).ok(),
+                        _ => None,
+                    };
+                    let (Some(flowinfo), Some(scope_id)) = (scalar("flowinfo"), scalar("scope_id"))
+                    else {
+                        return Ok(None);
+                    };
+                    SocketAddr::V6(SocketAddrV6::new(address, port, flowinfo, scope_id))
+                }
+                _ => return Ok(None),
+            };
+            SocketEndpoint::Inet(address)
+        }
+        "local" => match field("path") {
+            Some(LexicalBoundedMapField::Binary(path)) => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(path.len())
+                    .map_err(|_| ExceptionSpec::SystemLimit)?;
+                bytes.extend_from_slice(path);
+                SocketEndpoint::Local(bytes)
+            }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(endpoint))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bind_host(slot: &Slot, endpoint: &SocketEndpoint) -> Result<(), &'static str> {
+    let family_matches = matches!(
+        (endpoint, slot.domain),
+        (SocketEndpoint::Inet(SocketAddr::V4(_)), SockDomain::Inet)
+            | (SocketEndpoint::Inet(SocketAddr::V6(_)), SockDomain::Inet6)
+            | (SocketEndpoint::Local(_), SockDomain::Local)
+    );
+    if !family_matches {
+        return Err("eafnosupport");
+    }
+    let mut state = slot.state.lock().expect("slot lock");
+    match &mut *state {
+        SockState::Raw(socket) => {
+            bind_endpoint(socket, endpoint).map_err(|error| io_reason(&error))?;
+            if slot.typ.is_message_oriented() {
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|error| io_reason(&error))?;
+                let owned = std::mem::replace(&mut *state, SockState::Closed);
+                let SockState::Raw(socket) = owned else {
+                    unreachable!("selected bind inspected a raw descriptor")
+                };
+                *state = SockState::Udp(Arc::new(
+                    ModernDatagram::from_socket(slot.domain, socket)
+                        .map_err(|error| io_reason(&error))?,
+                ));
+            }
+            slot.bound.store(true, Ordering::Release);
+            Ok(())
+        }
+        SockState::Udp(socket) if !slot.bound.load(Ordering::Acquire) => {
+            bind_endpoint(&socket2::SockRef::from(socket.as_ref()), endpoint)
+                .map_err(|error| io_reason(&error))?;
+            slot.bound.store(true, Ordering::Release);
+            Ok(())
+        }
+        SockState::Closed => Err("closed"),
+        _ => Err("einval"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_bind",
+    arity = 2,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_bind_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let endpoint = match selected_endpoint_arg(args, 1) {
+        Ok(Some(endpoint)) => endpoint,
+        Ok(None) => return selected_open_result(call, args, "invalid", "sockaddr"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    match selected_bind_host(&slot, &endpoint) {
+        Ok(()) => call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            }),
+        Err(reason) => selected_open_result(call, args, "error", reason),
+    }
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_endpoint_query<'call>(
     call: &mut NativeCall<'call>,
@@ -7759,7 +7945,11 @@ fn selected_endpoint_query<'call>(
         Err(exception) => return selected_socket_raise(call, exception),
     };
     let Some(slot) = registry.get(&key) else {
-        return selected_open_result(call, args, "error", "closed");
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
     };
     let endpoint = if peer {
         let state = slot.state.lock().expect("slot lock");

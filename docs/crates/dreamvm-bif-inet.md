@@ -691,6 +691,11 @@ descriptor, preserves a retryable socket when the host refuses the call, and
 promotes a successful listener into reactor-owned typed state.
 The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
 and build IPv4, IPv6, or local sockaddr maps under the destination owner.
+The selected `nif_bind/2` projects the already encoded sockaddr map into a
+detached host endpoint, binds the live descriptor, and promotes a bound
+datagram socket into reactor-owned typed state. Structured invalid-sockaddr
+exceptions for malformed wrapper inputs still need a selected exception
+builder.
 
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection
