@@ -393,35 +393,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
     list_dir_with_warning(dirname, |_| {})
 }
 
-// prim_file:get_device_cwd_nif/1
-
-/// `prim_file:get_device_cwd_nif(Drive) -> {error, enotsup}` on Unix.
-///
-/// `prim_file:get_cwd/1` owns the public drive-string validation and converts
-/// `[Letter, $:]` to the one-based integer accepted here. OTP's common NIF
-/// wrapper uses `enif_get_int`, so an integer outside C `int` or any
-/// non-integer raises `badarg` before the host implementation runs. The Unix
-/// backend then reports `ENOTSUP` for every admitted drive index.
-///
-/// OTP's Windows backend implements per-drive current directories. This
-/// entry is Unix-only because DREAM's file host boundary currently supports
-/// Unix; it does not claim the Unix answer as Windows behavior.
-#[cfg(unix)]
-#[dreamvm_bif_macro::bif(
-    module = "prim_file",
-    name = "get_device_cwd_nif",
-    arity = 1,
-    cost = 1,
-    visibility = "private_nif"
-)]
-pub fn bif_prim_file_get_device_cwd_nif_1(drive: Term) -> Result<Term, Exception> {
-    let ReprView::Int(drive) = drive.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    std::ffi::c_int::try_from(drive).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(error_named_reason("enotsup"))
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:set_cwd/1
 // ---------------------------------------------------------------------------

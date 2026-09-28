@@ -115,10 +115,6 @@ mod sync_datasync;
 mod trap;
 
 pub use copy::copy_paths;
-#[cfg(unix)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use dispatch::PRIVATE_NIF_REGISTRY;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
@@ -136,6 +132,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         ops::bif_file_native_name_encoding_0_selected_shim as *const (),
         selected::pread3_selected_shim as *const (),
+        #[cfg(unix)]
+        selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

@@ -60,6 +60,12 @@ providers run the host query on the blocking pool and build their replies
 in the resumed process. The loader retains its bare `error` result for a
 host failure; `prim_file` returns the POSIX reason.
 
+The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
+registration. It classifies the entire resident integer without copying a
+boxed bignum, rejects values outside C `int` and non-integers with `badarg`,
+then builds `{error, enotsup}` in the caller's destination. No raw callback or
+separate private registry row remains for this helper.
+
 Together the native entries include:
 
 - whole-file and path operations: read, write, delete, rename, directory
@@ -113,6 +119,8 @@ implements per-drive current directories
 on Windows instead; DREAM's native file crate currently supports Unix hosts,
 and the device-cwd entry is compiled and registered only there. The Unix reply
 is not a claim of Windows parity.
+The selected private registration follows the local loaded NIF stub, keeping
+the helper absent from ordinary MFA lookup and `module_info(exports)`.
 
 Time options follow OTP's evaluation order, which differs between the read and
 write sides. On the read side the stat runs first, so an existing path produces

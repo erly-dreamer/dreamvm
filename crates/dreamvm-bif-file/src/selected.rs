@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermIntegerSignMagnitude,
+};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
@@ -10,7 +13,9 @@ use dreamvm_error::{
 use dreamvm_process::ProcessBifContext;
 use dreamvm_resources::async_bif::owning_pid_attribution;
 use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
-use dreamvm_term::{Pid, RegionSetNumber};
+use dreamvm_term::{
+    Pid, RegionSetNumber, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use erly_symbols::Atom;
 use num_traits::ToPrimitive as _;
 
@@ -971,6 +976,65 @@ pub fn prim_file_get_cwd_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(CwdSeed(CwdReplyKind::PrimFile)))
+}
+
+/// Unix rejects every C-int drive index after OTP's `enif_get_int` check.
+///
+/// `prim_file:get_cwd/1` validates the drive spelling in its bytecode. This
+/// private NIF only checks the integer domain and returns the Unix host result.
+#[cfg(unix)]
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "get_device_cwd_nif",
+    arity = 1,
+    cost = 1,
+    visibility = "private_nif"
+)]
+pub fn prim_file_get_device_cwd_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let in_c_int_range = match args.with_term_ref(0, |drive| drive.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+            value <= std::ffi::c_int::MAX as u64
+        }
+        Ok(Ok(TermIntegerSignMagnitude::Negative(magnitude))) => {
+            magnitude <= u64::from(std::ffi::c_int::MAX as u32) + 1
+        }
+        Ok(Ok(_)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_device_cwd_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_device_cwd_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !in_c_int_range {
+        return selected_device_cwd_raise(call, ExceptionSpec::Badarg);
+    }
+    match call.return_built(args, &[], |builder| {
+        let error = builder.atom(Atom::known("error"))?;
+        let enotsup = builder.atom(Atom::known("enotsup"))?;
+        let reply = builder.tuple(&[error, enotsup])?;
+        builder.select(reply)
+    }) {
+        Ok(outcome) => outcome,
+        Err(
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ),
+        ) => selected_device_cwd_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => selected_device_cwd_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(unix)]
+fn selected_device_cwd_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected device cwd projection leaves the exception terminal available")
 }
 
 /// The loader's cwd query uses the same host operation and returns the bare

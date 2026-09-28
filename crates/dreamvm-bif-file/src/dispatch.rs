@@ -424,17 +424,3 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_file_native_name_encoding_0_shim,
     },
 ];
-
-/// File NIF rows reachable only from their loaded module's local stub.
-///
-/// These entries stay separate from [`BIF_REGISTRY`] so an explicit fallback
-/// composition cannot accidentally publish them through ordinary MFA lookup.
-/// The aggregate builder converts each row to a `PrivateNif` registration.
-#[cfg(unix)]
-pub static PRIVATE_NIF_REGISTRY: &[BifEntry] = &[BifEntry {
-    module: "prim_file",
-    function: "get_device_cwd_nif",
-    arity: 1,
-    cost: 1,
-    func: crate::ops::bif_prim_file_get_device_cwd_nif_1_shim,
-}];

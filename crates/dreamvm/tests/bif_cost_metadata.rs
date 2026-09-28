@@ -154,13 +154,6 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         4,
         "crypto's streaming NIF leaves stay outside the public MFA registry"
     );
-    #[cfg(unix)]
-    assert_eq!(
-        dreamvm_bif_file::PRIVATE_NIF_REGISTRY.len(),
-        1,
-        "private NIF fallbacks stay outside the public MFA registry"
-    );
-
     // These callbacks are hand-written adapters rather than the generated
     // inventory shim for their MFA: seven persistent-term fallbacks, four
     // logging adapters, and seventeen file adapters. Compare callback identity,
