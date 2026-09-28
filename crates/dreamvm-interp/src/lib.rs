@@ -149,7 +149,9 @@ use dreamvm_error::{
 use dreamvm_error::{
     ExceptionFlags, OwnedExceptionTermRole, ResidentException, ResidentExceptionInstallMetadata,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::resume_ets_fold;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::{
@@ -1528,6 +1530,7 @@ pub struct ProcessBifCtx<'a> {
     /// `EtsRegistry` rather than ResidentOps. The V0.4 single-scheduler
     /// design makes this a simple `Option<&mut EtsRegistry>` -- no locking
     /// needed since the scheduler runs one process slot at a time.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_bif_table: Option<&'a EtsBifTable>,
     /// The per-VM ETS registry, required when `ets_bif_table` is `Some`.
     ///
@@ -1548,6 +1551,7 @@ pub struct ProcessBifCtx<'a> {
     /// lets a future per-thread scheduler hold its own ctx with no borrow of the
     /// `Arc<Environment>`. Read/write sites are unchanged: `&Arc<RwLock<_>>`
     /// derefs to `&RwLock<_>` so `.read()` / `.write()` resolve transparently.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_registry: Option<Arc<RwLock<EtsRegistry>>>,
     /// Selected per-VM ETS owner used by resident table transactions.
     ///
@@ -1578,6 +1582,7 @@ pub struct ProcessBifCtx<'a> {
     /// When `Some`, the dispatch loop routes `ets:foldl/3` and `ets:foldr/3`
     /// external calls through this table. `None` means HO ETS BIFs are disabled
     /// for this slot: the call falls through to user-module dispatch.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
     /// Higher-order `ssl:*` BIF dispatch table.
     ///
@@ -2316,11 +2321,14 @@ impl<'a> ProcessBifCtx<'a> {
             wakeups: Vec::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups: Vec::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_bif_table: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_registry: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets_registry: None,
             port_table: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: None,
             ssl_ho_bif_table: None,
             module_table: None,
@@ -24928,8 +24936,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             registry,
             lookup_element_index: None,
-            key_root: (operation == ResidentEtsOperation::MatchObject)
-                .then_some(self.x_regs[1]),
+            key_root: (operation == ResidentEtsOperation::MatchObject).then_some(self.x_regs[1]),
             candidate_root: None,
             default_root: (operation == ResidentEtsOperation::LookupElementDefault)
                 .then_some(self.x_regs[3]),
@@ -26888,10 +26895,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 work_charged,
                 ..
             })
-            | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready {
-                work_charged,
-                ..
-            }) => *work_charged,
+            | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { work_charged, .. }) => {
+                *work_charged
+            }
             Err(failure) => failure.work_charged,
         };
         self.fcalls = self
@@ -26899,14 +26905,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
         match progress {
             Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }) => Ok(()),
-            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity { required, .. }) => {
-                workspace.reserve_capacity(required).map_err(|rejection| match rejection {
+            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
+                required, ..
+            }) => workspace
+                .reserve_capacity(required)
+                .map_err(|rejection| match rejection {
                     dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
                         ResidentEtsFailure::Allocation
                     }
                     _ => ResidentEtsFailure::Projection,
-                })
-            }
+                }),
             Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. }) => {
                 let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
                 let ResidentEtsStage::MatchPatternCompile { table } = old else {
@@ -26977,7 +26985,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .ok_or(ResidentEtsFailure::StaleRequest)?;
                 let destination = holder.destination;
                 *self.prepared_operand_destination_slot(destination) = result;
-                self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Ready;
+                self.resident_ets.as_mut().expect("validated holder").stage =
+                    ResidentEtsStage::Ready;
             }
             return Ok(true);
         }
@@ -27728,7 +27737,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.stage = old;
             return Err(ResidentEtsFailure::StaleRequest);
         };
-        let candidate = holder.match_candidate.take().expect("candidate was checked");
+        let candidate = holder
+            .match_candidate
+            .take()
+            .expect("candidate was checked");
         if matched {
             holder.match_results.push(candidate);
         }
@@ -27786,8 +27798,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ..
                 })
                 | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready {
-                    work_charged,
-                    ..
+                    work_charged, ..
                 }) => *work_charged,
                 Err(failure) => failure.work_charged,
             };
@@ -27799,12 +27810,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
                     required,
                     ..
-                }) => compiler.reserve_capacity(required).map_err(|rejection| match rejection {
-                    dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
-                        ResidentEtsFailure::Allocation
-                    }
-                    _ => ResidentEtsFailure::Projection,
-                })?,
+                }) => compiler
+                    .reserve_capacity(required)
+                    .map_err(|rejection| match rejection {
+                        dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
+                            ResidentEtsFailure::Allocation
+                        }
+                        _ => ResidentEtsFailure::Projection,
+                    })?,
                 Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. }) => {
                     let pattern = holder
                         .match_program
@@ -27835,31 +27848,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .match_evaluation
             .as_mut()
             .ok_or(ResidentEtsFailure::StaleRequest)?;
-        let progress = matcher.resume(budget).map_err(|_| ResidentEtsFailure::Projection)?;
+        let progress = matcher
+            .resume(budget)
+            .map_err(|_| ResidentEtsFailure::Projection)?;
         let charged = match &progress {
             dreamvm_ets::SelectedEtsPatternMatchProgress::Pending { work_charged }
-            | dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity {
-                work_charged,
-                ..
+            | dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity { work_charged, .. }
+            | dreamvm_ets::SelectedEtsPatternMatchProgress::Ready { work_charged, .. } => {
+                *work_charged
             }
-            | dreamvm_ets::SelectedEtsPatternMatchProgress::Ready {
-                work_charged,
-                ..
-            } => *work_charged,
         };
         self.fcalls = self
             .fcalls
             .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
         match progress {
             dreamvm_ets::SelectedEtsPatternMatchProgress::Pending { .. } => Ok(()),
-            dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => {
-                matcher.reserve_capacity(required).map_err(|rejection| match rejection {
+            dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => matcher
+                .reserve_capacity(required)
+                .map_err(|rejection| match rejection {
                     dreamvm_ets::SelectedEtsPatternMatchRejection::Storage => {
                         ResidentEtsFailure::Allocation
                     }
                     _ => ResidentEtsFailure::Projection,
-                })
-            }
+                }),
             dreamvm_ets::SelectedEtsPatternMatchProgress::Ready { matched, .. } => {
                 self.finish_ets_match_candidate(request, matched)
             }
@@ -71805,8 +71816,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .lookup("erl_prim_loader", function, 1)
                     .and_then(|index| table.selected_index(index))
                     == Some(call.bif())
-            })
-            {
+            }) {
                 let source = ctx.code_path.as_ref().map(|handle| {
                     handle
                         .read()

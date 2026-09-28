@@ -135,6 +135,11 @@ is not an `EnvOps` or SDK app-env authority. The public selected surface stays
 closed until a bounded `ResidentEtsRegistry` lookup and typed decode
 continuation can own the complete read.
 
+The selected `ProcessBifCtx` carries the resident ETS registry and excludes
+the inverse `EtsRegistry` and ETS BIF tables. Remaining raw ETS call sites in
+the interpreter must move with their dispatch and continuation contracts
+before the selected interpreter can compile against that context.
+
 Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
 through this call-scoped service boundary before registry publication. The
 interpreter evaluates admitted function-call source with the same Call target
