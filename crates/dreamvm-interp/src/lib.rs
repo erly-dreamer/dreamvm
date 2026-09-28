@@ -16939,10 +16939,6 @@ enum ResidentCompatibilityBuildAnswer {
     OkStringList(Arc<[String]>),
     LoaderStringList(Option<Arc<[String]>>),
     FileBytes(Option<Arc<[u8]>>),
-    LoaderFile {
-        bytes: Option<Arc<[u8]>>,
-        full_name: String,
-    },
     VirtualFileInfo {
         info: Option<dreamvm_bif_file::VirtualFileInfo>,
         bare_error: bool,
@@ -17290,16 +17286,6 @@ impl ResidentCompatibilityBuildAnswer {
                         let error = builder.atom(erly_symbols::Atom::known("error"))?;
                         let enoent = builder.atom(erly_symbols::Atom::known("enoent"))?;
                         builder.tuple(&[error, enoent])?
-                    }
-                }
-                Self::LoaderFile { bytes, full_name } => {
-                    if let Some(bytes) = bytes {
-                        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
-                        let bytes = builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?;
-                        let full_name = build_compatibility_charlist(builder, full_name)?;
-                        builder.tuple(&[ok, bytes, full_name])?
-                    } else {
-                        builder.atom(erly_symbols::Atom::known("error"))?
                     }
                 }
                 Self::VirtualFileInfo {
@@ -61494,6 +61480,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if module_name != "erl_prim_loader" {
             return None;
         }
+        // get_file/1 needs the ordered loader-path snapshot and a worker that
+        // can try host and virtual candidates in one OTP-ordered transaction.
+        // Its selected process BIF owns that continuation below.
+        if func_name == "get_file" && arity == 1 {
+            return None;
+        }
         let site = if is_tail {
             ResidentStatelessBifSite::CallExtOnly
         } else {
@@ -61557,25 +61549,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 bytes.map(|bytes| {
                     ResidentCompatibilityBuildAnswer::FileBytes(Some(Arc::<[u8]>::from(bytes)))
-                })
-            }
-            ("get_file", 1) => {
-                let path = path.as_deref()?;
-                let virtual_path = std::path::Path::new(path);
-                let bytes = self
-                    .proc_ctx
-                    .as_ref()?
-                    .code_path
-                    .as_deref()
-                    .and_then(|code_path| code_path.read().ok())
-                    .and_then(|code_path| {
-                        code_path
-                            .read_file_from_primary_archive(virtual_path)
-                            .or_else(|| code_path.embedded_read_file(virtual_path))
-                    });
-                bytes.map(|bytes| ResidentCompatibilityBuildAnswer::LoaderFile {
-                    bytes: Some(Arc::<[u8]>::from(bytes)),
-                    full_name: path.to_owned(),
                 })
             }
             ("list_dir", 1) => {
@@ -71816,8 +71789,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .term_context
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             let table = ctx.process_bif_table;
+            let loader_file_source = if table
+                .lookup("erl_prim_loader", "get_file", 1)
+                .and_then(|index| table.selected_index(index))
+                == Some(call.bif())
+            {
+                let source = ctx.code_path.as_ref().map(|handle| {
+                    handle
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                });
+                Some(match source {
+                    Some(source) => {
+                        let paths = Arc::from(source.get_path().to_vec());
+                        let source = Arc::new(source);
+                        dreamvm_process::SelectedLoaderFileSource::new(paths, move |path| {
+                            source.read_loader_virtual_file(path)
+                        })
+                    }
+                    None => dreamvm_process::SelectedLoaderFileSource::host_only(),
+                })
+            } else {
+                None
+            };
             let mut process =
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops);
+            if let Some(source) = loader_file_source {
+                process = process.with_loader_file_source(source);
+            }
             self.process.invoke_direct_process_bif(
                 &call,
                 &self.cur_module.owner().dispatch_borrow(),

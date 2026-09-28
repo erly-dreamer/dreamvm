@@ -181,6 +181,10 @@ impl FileReply {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum FileTrapTerminal {
     Return(FileReply),
+    LoaderFileError {
+        reply: FileReply,
+        error: dreamvm_error::LoaderFileError,
+    },
     PrimFileListDir {
         reply: FileReply,
         warnings: Vec<FilenameWarning>,
@@ -196,6 +200,26 @@ struct FileResumeRecipe {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct FileListDirReturnPlan {
     reply: FileReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct FileLoaderReturnPlan {
+    reply: FileReply,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::LoaderFileReturnPlan for FileLoaderReturnPlan {
+    fn prepare_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        let reply = self.reply.clone();
+        dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = reply.build(builder)?;
+            builder.select_result(result)
+        })
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -230,6 +254,9 @@ impl ResumeRecipe for FileResumeRecipe {
                 let result = reply.build(builder)?;
                 builder.select_result(result)
             }),
+            FileTrapTerminal::LoaderFileError { reply, error } => {
+                context.return_loader_file_error(error, Box::new(FileLoaderReturnPlan { reply }))
+            }
             FileTrapTerminal::PrimFileListDir { reply, warnings } => context
                 .return_prim_file_list_dir(warnings, Box::new(FileListDirReturnPlan { reply })),
             FileTrapTerminal::RaiseFunctionClause => {

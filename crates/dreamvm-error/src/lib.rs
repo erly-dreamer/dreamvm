@@ -692,6 +692,96 @@ impl PrimFileListDirResumeRejection {
     }
 }
 
+/// Rootless description of one loader file error reported to `logger`.
+#[doc(hidden)]
+pub struct LoaderFileError {
+    caller: dreamvm_term::Pid,
+    target: Box<str>,
+    reason: Box<str>,
+}
+
+impl LoaderFileError {
+    /// Retain the original caller, requested filename, and POSIX atom name.
+    #[must_use]
+    pub fn new(caller: dreamvm_term::Pid, target: Box<str>, reason: Box<str>) -> Self {
+        Self {
+            caller,
+            target,
+            reason,
+        }
+    }
+
+    /// Borrow the host-only fields for one destination preparation attempt.
+    #[must_use]
+    pub fn parts(&self) -> (&dreamvm_term::Pid, &str, &str) {
+        (&self.caller, &self.target, &self.reason)
+    }
+}
+
+/// Process-independent result recipe paired with one loader error event.
+#[doc(hidden)]
+pub trait LoaderFileReturnPlan: Send + 'static {
+    /// Seal a fresh rootless plan for this destination attempt.
+    fn prepare_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>;
+}
+
+/// Retry-owned loader error and return source, with no resident or term word.
+#[doc(hidden)]
+#[must_use = "a loader file request must publish, retry, or retire"]
+pub struct LoaderFileResumeRequest {
+    error: LoaderFileError,
+    return_source: Box<dyn LoaderFileReturnPlan + Send>,
+}
+
+impl LoaderFileResumeRequest {
+    fn new(error: LoaderFileError, return_source: Box<dyn LoaderFileReturnPlan + Send>) -> Self {
+        Self {
+            error,
+            return_source,
+        }
+    }
+
+    /// Inspect the immutable error event without consuming the retry owner.
+    #[must_use]
+    pub fn error(&self) -> &LoaderFileError {
+        &self.error
+    }
+
+    /// Seal the rootless return plan for one destination attempt.
+    pub fn prepare_return_plan(
+        &self,
+    ) -> Result<dreamvm_term::PreparedTermBuildPlan, dreamvm_term::RegionSetTermBuildRejection>
+    {
+        self.return_source.prepare_plan()
+    }
+}
+
+/// Recoverable refusal or final typed failure of the loader error terminal.
+#[doc(hidden)]
+#[must_use = "a loader file destination rejection must retry or settle"]
+pub enum LoaderFileResumeRejection {
+    /// No source or publication changed; retry the exact request.
+    Retry(LoaderFileResumeRequest),
+    /// The request reached a final destination failure.
+    Failed(ResumeFailure),
+}
+
+impl LoaderFileResumeRejection {
+    /// Retain the whole request after a transient preparation refusal.
+    #[must_use]
+    pub fn retry(request: LoaderFileResumeRequest) -> Self {
+        Self::Retry(request)
+    }
+
+    /// Record one final failure after the request retired.
+    #[must_use]
+    pub fn failed(failure: ResumeFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
 /// Scheduler-owned destination operations for one native resume.
 ///
 /// Implementations join the exact current resident, its complete root
@@ -742,6 +832,17 @@ pub trait ResumeDestination {
         _request: PrimFileListDirResumeRequest,
     ) -> Result<(), PrimFileListDirResumeRejection> {
         Err(PrimFileListDirResumeRejection::Failed(ResumeFailure::new(
+            ResumeFailureKind::Install,
+            false,
+        )))
+    }
+
+    /// Publish one loader error report before its caller return is runnable.
+    fn install_loader_file_return(
+        &mut self,
+        _request: LoaderFileResumeRequest,
+    ) -> Result<(), LoaderFileResumeRejection> {
+        Err(LoaderFileResumeRejection::Failed(ResumeFailure::new(
             ResumeFailureKind::Install,
             false,
         )))
@@ -901,6 +1002,35 @@ impl<'resume> ResumeContext<'resume> {
             warnings,
             return_source,
         ))
+    }
+
+    /// Settle the loader error event and its bare `error` return together.
+    pub fn return_loader_file_error(
+        &mut self,
+        error: LoaderFileError,
+        return_source: Box<dyn LoaderFileReturnPlan + Send>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.return_loader_file_error_request(LoaderFileResumeRequest::new(error, return_source))
+    }
+
+    fn return_loader_file_error_request(
+        &mut self,
+        request: LoaderFileResumeRequest,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        match self.destination.install_loader_file_return(request) {
+            Ok(()) => {
+                self.terminal = ResumeContextTerminal::Returned;
+                Ok(ResumeDisposition::committed_return())
+            }
+            Err(LoaderFileResumeRejection::Retry(request)) => {
+                self.terminal = ResumeContextTerminal::Unattempted;
+                Ok(ResumeDisposition::retry(Box::new(LoaderFileRetryRecipe {
+                    request,
+                })))
+            }
+            Err(LoaderFileResumeRejection::Failed(failure)) => Err(failure),
+        }
     }
 
     fn return_prim_file_list_dir_request(
@@ -1133,6 +1263,19 @@ impl ResumeDisposition {
 
 struct PrimFileListDirRetryRecipe {
     request: PrimFileListDirResumeRequest,
+}
+
+struct LoaderFileRetryRecipe {
+    request: LoaderFileResumeRequest,
+}
+
+impl ResumeRecipe for LoaderFileRetryRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_loader_file_error_request(self.request)
+    }
 }
 
 impl ResumeRecipe for PrimFileListDirRetryRecipe {

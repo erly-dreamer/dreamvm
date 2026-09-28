@@ -8036,6 +8036,114 @@ fn selected_prim_file_filename_warning_plan(
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_loader_file_error_report(
+    error: &dreamvm_error::LoaderFileError,
+    registered_name: Option<&erly_symbols::Atom>,
+) -> String {
+    let (_, target, reason) = error.parts();
+    let mut report = format!("File operation error: {reason}. ");
+    if !target.is_empty() {
+        report.push_str(&format!("Target: {target}. "));
+    }
+    report.push_str("Function: get_file. ");
+    if let Some(name) = registered_name {
+        report.push_str(&format!("Process: {}.", name.as_str()));
+    }
+    report
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_loader_file_display_fallback(report: &str) {
+    use std::io::Write as _;
+
+    // OTP's display/1 prints a nonempty flat byte list as a quoted string
+    // only when every character is printable to erl_printf_term.c. Any other
+    // codepoint makes the entire list use decimal element notation.
+    let printable = !report.is_empty()
+        && report
+            .chars()
+            .map(u32::from)
+            .all(|character| matches!(character, 9 | 10 | 13 | 32..=126 | 160..=255));
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let _ = stdout.write_all(b"{erl_prim_loader,file_error}\n");
+    if printable {
+        let _ = stdout.write_all(b"\"");
+        for character in report.chars().map(u32::from) {
+            match character {
+                10 => {
+                    let _ = stdout.write_all(b"\\n");
+                }
+                34 => {
+                    let _ = stdout.write_all(b"\\\"");
+                }
+                _ => {
+                    let _ = stdout.write_all(&[character as u8]);
+                }
+            }
+        }
+        let _ = stdout.write_all(b"\"\n");
+    } else {
+        let _ = stdout.write_all(b"[");
+        for (index, character) in report.chars().map(u32::from).enumerate() {
+            if index != 0 {
+                let _ = stdout.write_all(b",");
+            }
+            let _ = write!(stdout, "{character}");
+        }
+        let _ = stdout.write_all(b"]\n");
+    }
+    let _ = stdout.flush();
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_loader_file_error_plan(
+    error: &dreamvm_error::LoaderFileError,
+    group_leader: DreamPid,
+    registered_name: Option<&erly_symbols::Atom>,
+    time_us: i64,
+) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    let (caller, _, _) = error.parts();
+    let caller = caller.clone();
+    let report = selected_loader_file_error_report(error, registered_name);
+    PreparedTermBuildPlan::build(0, move |builder, roots| {
+        if !roots.is_empty() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let error_report = builder.atom(erly_symbols::Atom::known("error_report"))?;
+        let std_error = builder.atom(erly_symbols::Atom::known("std_error"))?;
+        let error_logger = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("tag"), error_report),
+            (erly_symbols::Atom::known("type"), std_error),
+        ])?;
+        let group_leader = builder.pid(group_leader)?;
+        let caller = builder.pid(caller)?;
+        let time = builder.small(time_us)?;
+        let metadata = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("error_logger"), error_logger),
+            (erly_symbols::Atom::known("gl"), group_leader),
+            (erly_symbols::Atom::known("pid"), caller),
+            (erly_symbols::Atom::known("time"), time),
+        ])?;
+        let label_module = builder.atom(erly_symbols::Atom::known("erl_prim_loader"))?;
+        let label_error = builder.atom(erly_symbols::Atom::known("file_error"))?;
+        let label = builder.tuple(&[label_module, label_error])?;
+        let mut report_chars = builder.nil()?;
+        for character in report.chars().rev() {
+            let character = builder.small(i64::from(u32::from(character)))?;
+            report_chars = builder.cons(character, report_chars)?;
+        }
+        let report_map = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("label"), label),
+            (erly_symbols::Atom::known("report"), report_chars),
+        ])?;
+        let log = builder.atom(erly_symbols::Atom::known("log"))?;
+        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+        let event = builder.tuple(&[log, error, report_map, metadata])?;
+        builder.select_result(event)
+    })
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum SelectedInboundExitRoleBuildFailure {
     Retry,
     Fatal,
@@ -40389,6 +40497,147 @@ impl ProcessKernel {
         Ok(())
     }
 
+    /// Prepare one loader file-error message and its bare `error` result before
+    /// either publication becomes visible to the resumed caller.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_loader_file_return(
+        &mut self,
+        pid: &DreamPid,
+        request: dreamvm_error::LoaderFileResumeRequest,
+    ) -> Result<(), dreamvm_error::LoaderFileResumeRejection> {
+        use dreamvm_error::{
+            LoaderFileResumeRejection as Rejection, ResumeFailure, ResumeFailureKind,
+        };
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+
+        let (caller, _, _) = request.error().parts();
+        if caller != pid {
+            return Err(Rejection::failed(ResumeFailure::new(
+                ResumeFailureKind::Install,
+                false,
+            )));
+        }
+        let group_leader = self
+            .with_resident(pid, |process| {
+                process
+                    .group_leader
+                    .clone()
+                    .unwrap_or_else(|| process.pid.clone())
+            })
+            .ok_or_else(|| {
+                Rejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::DestinationUnavailable,
+                    false,
+                ))
+            })?;
+        let registered_name = self.state().registered_name(pid);
+        let return_plan = match request.prepare_return_plan() {
+            Ok(plan) => plan,
+            Err(RegionSetTermBuildRejection::Allocation) => {
+                return Err(Rejection::retry(request));
+            }
+            Err(_) => {
+                return Err(Rejection::failed(ResumeFailure::new(
+                    ResumeFailureKind::Build,
+                    false,
+                )));
+            }
+        };
+        let logger = AtomIndex::pack(erly_symbols::Atom::known("logger"), 0, 0);
+        let logger_registration = self.state().whereis_name(&logger);
+        let display_fallback = logger_registration.is_none();
+        let delivery = if let Some(RegName::Pid(target)) = logger_registration {
+            let route = match self.state().prepare_resident_delivery_route(&target) {
+                Ok(Some(route)) => Some(route),
+                Ok(None) => None,
+                Err(()) => return Err(Rejection::retry(request)),
+            };
+            if let Some(route) = route {
+                let plan = match selected_loader_file_error_plan(
+                    request.error(),
+                    group_leader,
+                    registered_name.as_ref(),
+                    dreamvm_bif_erlang::os_system_time_us(),
+                ) {
+                    Ok(plan) => plan,
+                    Err(RegionSetTermBuildRejection::Allocation) => {
+                        return Err(Rejection::retry(request));
+                    }
+                    Err(_) => {
+                        return Err(Rejection::failed(ResumeFailure::new(
+                            ResumeFailureKind::Build,
+                            false,
+                        )));
+                    }
+                };
+                let message = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state().term_domain_lease(),
+                    Vec::new(),
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((message, retirement_incident)) => {
+                        if retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::trap_resume",
+                                "loader error build contained an owner-retirement panic"
+                            );
+                        }
+                        message
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Retry { .. }) => {
+                        return Err(Rejection::retry(request));
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident,
+                    }) => {
+                        return Err(Rejection::failed(ResumeFailure::new(
+                            ResumeFailureKind::Install,
+                            retirement_incident,
+                        )));
+                    }
+                };
+                let mut roles = Vec::new();
+                if roles.try_reserve_exact(1).is_err() {
+                    return Err(Rejection::retry(request));
+                }
+                let staged = ResidentOwnedSendPayload::from_owned_message(message)
+                    .into_local_message_with_storage(false, roles);
+                Some(match route.prepare_user_message_recover(staged) {
+                    Ok(delivery) => delivery,
+                    Err((_route, _message)) => return Err(Rejection::retry(request)),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Err(failure) = self.install_parked_trap_return(pid, return_plan) {
+            return match failure.kind() {
+                ResumeFailureKind::RootInventory | ResumeFailureKind::Install => {
+                    Err(Rejection::retry(request))
+                }
+                ResumeFailureKind::DestinationUnavailable
+                | ResumeFailureKind::AtomResolution
+                | ResumeFailureKind::Build
+                | ResumeFailureKind::Panicked => Err(Rejection::failed(failure)),
+            };
+        }
+        if let Some(delivery) = delivery {
+            let publication = self.with_resident_owner(|owner| {
+                dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+            });
+            if let Err(incident) = publication {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        } else if display_fallback {
+            let report =
+                selected_loader_file_error_report(request.error(), registered_name.as_ref());
+            selected_loader_file_display_fallback(&report);
+        }
+        Ok(())
+    }
     /// Flush queued `pg` membership events and publish `pg:demonitor/2`'s
     /// prepared `ok` in one parked-resident terminal.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]

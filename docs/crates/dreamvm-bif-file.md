@@ -115,20 +115,23 @@ or cancellation, as OTP's `check_file_result/3` specifies. The old owning-term
 callback and static row are gone. The interpreter still serves paths owned by
 the primary or embedded archive before this host BIF is selected.
 
-The host-file branch of `erl_prim_loader:get_file/1` uses the same retained
-filename and worker. Its destination reply is `{ok, Binary, FullName}`, with
-`FullName` built from the host path, or the bare atom `error` on failure. Atom
-filenames are accepted as OTP's `get_file/1` first converts them with
-`atom_to_list/1`. The filename collector and `FullName` reply use the same
-boot-resolved native encoding, including Latin-1. The owning-term callback
-and static row are gone. The interpreter still supplies the primary and
-embedded archive results.
+Selected `erl_prim_loader:get_file/1` retains the caller's filename root while
+its process-aware lexical BIF takes one ordered code-path snapshot. Its
+cancellable worker reads each basename candidate in order, joining the path
+and filename with OTP's literal `/`. Each candidate may come from a host
+directory or the primary, embedded, or `.ez` archive. It stops at the first
+success or `emfile`; after other errors it tries the next path. The reply is
+`{ok, Binary, FullName}` with the winning candidate name, or the bare atom
+`error`. Atom filenames follow OTP's `atom_to_list/1` conversion. The filename
+collector and `FullName` reply use the boot-resolved native encoding,
+including Latin-1. The owning-term callback and static row are gone.
 
-The interpreter's direct host fallback still needs the loader's code-path
-search for a basename and `check_file_result/3` logger event for uncommon
-filesystem errors. Pinned OTP `erl_prim_loader.erl` implements those in
-`efile_get_file_from_port3/3` and `check_file_result/3`; the old callback also
-bypassed them. This file producer does not own the loader path table or logger.
+For a final POSIX error other than `enoent`, `enotdir`, or `einval`, the
+worker returns a rootless logger description with the bare `error` reply.
+The scheduler resolves the current registered logger and publishes its one
+event before releasing the parked caller. When no logger is registered, it
+prints OTP's fixed label tuple and the Report charlist to stdout in that order
+before releasing the caller.
 
 The host-file branch of `erl_prim_loader:read_file_info/1` now uses the same
 rooted path collector and dirty-I/O terminal as selected private metadata.

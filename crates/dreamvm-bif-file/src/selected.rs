@@ -10,7 +10,7 @@ use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_process::ProcessBifContext;
+use dreamvm_process::{ProcessBifContext, SelectedLoaderFileSource};
 use dreamvm_resources::async_bif::owning_pid_attribution;
 use dreamvm_resources::native_trap::{BlockingSubmitError, trap_blocking_resume_future_with};
 use dreamvm_term::{
@@ -420,7 +420,6 @@ enum OnePathKind {
     ReadLink { accept_raw_names: bool },
     ReadFile,
     LoaderReadFile,
-    LoaderGetFile,
     LoaderReadFileInfo,
     ReadFileInfo,
     ReadLinkInfo,
@@ -451,13 +450,7 @@ impl YieldingBifSeed for OnePathSeed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        let path = if matches!(self.kind, OnePathKind::LoaderGetFile) {
-            // erl_prim_loader:get_file/1 converts an atom filename with
-            // atom_to_list/1 before it requests the loader.
-            PathCollector::for_loader_get_file(*path, self.encoding)
-        } else {
-            PathCollector::for_mutation(*path, self.encoding)
-        };
+        let path = PathCollector::for_mutation(*path, self.encoding);
         Ok(Box::new(OnePathContinuation {
             kind: self.kind,
             encoding: self.encoding,
@@ -482,9 +475,7 @@ impl YieldingBifContinuation for OnePathContinuation {
             PathCollection::Invalid => {
                 let reply = if matches!(
                     self.kind,
-                    OnePathKind::LoaderReadFile
-                        | OnePathKind::LoaderGetFile
-                        | OnePathKind::LoaderReadFileInfo
+                    OnePathKind::LoaderReadFile | OnePathKind::LoaderReadFileInfo
                 ) {
                     crate::reply::selected_error_atom()
                 } else {
@@ -543,25 +534,6 @@ impl YieldingBifContinuation for OnePathContinuation {
                             }
                         }
                     }
-                    OnePathKind::LoaderGetFile => {
-                        let full_name = path.as_os_str().as_encoded_bytes();
-                        match crate::ops::blocking_read_file(&path, &token) {
-                            crate::ops::BlockingIo::Ok(bytes) => {
-                                match crate::reply::selected_decode_native_name(full_name, encoding)
-                                {
-                                    Some(name) => FileReply::tuple([
-                                        FileReply::ok(),
-                                        FileReply::binary(bytes),
-                                        name,
-                                    ]),
-                                    None => crate::reply::selected_error_atom(),
-                                }
-                            }
-                            crate::ops::BlockingIo::Posix(_) | crate::ops::BlockingIo::Closed => {
-                                crate::reply::selected_error_atom()
-                            }
-                        }
-                    }
                     OnePathKind::ReadFileInfo => {
                         match erly_file_host_core::fs_ops::read_file_info(
                             &path,
@@ -596,9 +568,7 @@ impl YieldingBifContinuation for OnePathContinuation {
             move || {
                 let reply = if matches!(
                     kind,
-                    OnePathKind::LoaderReadFile
-                        | OnePathKind::LoaderGetFile
-                        | OnePathKind::LoaderReadFileInfo
+                    OnePathKind::LoaderReadFile | OnePathKind::LoaderReadFileInfo
                 ) {
                     crate::reply::selected_error_atom()
                 } else {
@@ -606,6 +576,173 @@ impl YieldingBifContinuation for OnePathContinuation {
                 };
                 file_resume_recipe(FileTrapTerminal::Return(reply))
             },
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
+struct LoaderGetFileSeed {
+    caller: Pid,
+    source: SelectedLoaderFileSource,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for LoaderGetFileSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(LoaderGetFileContinuation {
+            caller: self.caller,
+            source: self.source,
+            encoding: self.encoding,
+            path: PathCollector::for_loader_get_file(*path, self.encoding),
+        }))
+    }
+}
+
+struct LoaderGetFileContinuation {
+    caller: Pid,
+    source: SelectedLoaderFileSource,
+    encoding: crate::NativeNameEncoding,
+    path: PathCollector,
+}
+
+impl YieldingBifContinuation for LoaderGetFileContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, crate::reply::selected_error_atom());
+            }
+            PathCollection::Untranslatable => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            PathCollection::Complete(path) => path,
+        };
+        let source = self.source.clone();
+        let encoding = self.encoding;
+        let caller = self.caller.clone();
+        let binary_target = self.path.binary;
+        match trap_blocking_resume_future_with(
+            move |token| {
+                let name = path.as_os_str().as_encoded_bytes();
+                let target = match (binary_target, encoding) {
+                    (true, _) => String::new(),
+                    (false, crate::NativeNameEncoding::Utf8) => std::str::from_utf8(name)
+                        .expect("the atom/list collector emits valid UTF-8")
+                        .to_owned(),
+                    (false, crate::NativeNameEncoding::Latin1) => {
+                        name.iter().map(|byte| char::from(*byte)).collect()
+                    }
+                };
+                let basename = !name.contains(&b'/') && {
+                    #[cfg(windows)]
+                    {
+                        !name.contains(&b'\\') && name.get(1) != Some(&b':')
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        true
+                    }
+                };
+                let search = basename && !source.paths().is_empty();
+                let count = if search { source.paths().len() } else { 1 };
+                let mut last_error = None;
+                for index in 0..count {
+                    if token.is_cancelled() {
+                        return FileTrapTerminal::Return(crate::reply::selected_error_atom());
+                    }
+                    let candidate = if search {
+                        let mut joined = source.paths()[index].as_os_str().to_os_string();
+                        joined.push("/");
+                        joined.push(path.as_os_str());
+                        PathBuf::from(joined)
+                    } else {
+                        path.clone()
+                    };
+                    let result = source
+                        .read_virtual_file(&candidate)
+                        .map(crate::ops::BlockingIo::Ok)
+                        .unwrap_or_else(|| crate::ops::blocking_read_file(&candidate, &token));
+                    match result {
+                        crate::ops::BlockingIo::Ok(bytes) => {
+                            let Some(full_name) = crate::reply::selected_decode_native_name(
+                                candidate.as_os_str().as_encoded_bytes(),
+                                encoding,
+                            ) else {
+                                return FileTrapTerminal::Return(
+                                    crate::reply::selected_error_atom(),
+                                );
+                            };
+                            return FileTrapTerminal::Return(FileReply::tuple([
+                                FileReply::ok(),
+                                FileReply::binary(bytes),
+                                full_name,
+                            ]));
+                        }
+                        crate::ops::BlockingIo::Posix(reason) => {
+                            let stop = reason == erly_file::PosixError::Emfile;
+                            last_error = Some(reason);
+                            if stop {
+                                break;
+                            }
+                        }
+                        crate::ops::BlockingIo::Closed => {
+                            return FileTrapTerminal::Return(crate::reply::selected_error_atom());
+                        }
+                    }
+                }
+                let reply = crate::reply::selected_error_atom();
+                match last_error {
+                    Some(reason)
+                        if !matches!(
+                            &reason,
+                            erly_file::PosixError::Enoent
+                                | erly_file::PosixError::Enotdir
+                                | erly_file::PosixError::Einval
+                        ) =>
+                    {
+                        FileTrapTerminal::LoaderFileError {
+                            reply,
+                            error: dreamvm_error::LoaderFileError::new(
+                                caller,
+                                target.into_boxed_str(),
+                                reason.to_atom_str().into(),
+                            ),
+                        }
+                    }
+                    _ => FileTrapTerminal::Return(reply),
+                }
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(crate::reply::selected_error_atom())),
         ) {
             Ok(future) => Ok(YieldingBifStep::Trap {
                 future,
@@ -1808,19 +1945,37 @@ pub fn erl_prim_loader_read_file_selected<'call>(
     start_one_path(OnePathKind::LoaderReadFile)
 }
 
-/// Read one host file and return the loader's full-name tuple.
+/// Search one frozen loader path and read the first matching host or archive
+/// candidate on the cancellable worker.
 #[dreamvm_bif_macro::bif(
     module = "erl_prim_loader",
     name = "get_file",
     arity = 1,
     cost = 10,
-    charge_owner = "continuation"
+    charge_owner = "continuation",
+    wants_process = true
 )]
 pub fn erl_prim_loader_get_file_selected<'call>(
-    _: &mut NativeCall<'call>,
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
     _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    start_one_path(OnePathKind::LoaderGetFile)
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            .expect("a mismatched loader caller leaves the exception terminal available");
+    }
+    let Some(source) = process.take_loader_file_source() else {
+        return call
+            .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            .expect("a missing loader snapshot leaves the exception terminal available");
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(LoaderGetFileSeed {
+        caller: caller.clone(),
+        source,
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
 }
 
 /// Stat one host file for the loader, collapsing failures to bare `error`.

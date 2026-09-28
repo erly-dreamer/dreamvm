@@ -409,19 +409,13 @@ therefore park through the ordinary BIF trap handoff. The `erl_prim_loader`
 bridge does the same for host metadata and cwd requests while archive-backed
 metadata remains an in-memory result.
 
-Selected `erl_prim_loader:get_file/1` currently serves an exact primary or
-embedded archive path in the interpreter and delegates host paths to the
-rooted file continuation. Pinned OTP `erl_prim_loader.erl` also searches its
-ordered loader paths for a basename, joining each directory with a literal
-`/` and stopping at the first successful read or at `emfile`. The direct
-fallback does not yet perform that search. It also loses the POSIX reason
-before OTP's `check_file_result/3` can publish a `logger` event for errors
-other than `enoent`, `enotdir`, and `einval`. The complete replacement needs
-one retained filename and code-path snapshot, a cancellable candidate read
-that preserves each reason and winning full name, and a destination-owned
-logger send before the result terminal. Resolving just the virtual candidates
-in this intercept would change first-match order when a host directory comes
-earlier in the path.
+Selected `erl_prim_loader:get_file/1` enters its process-aware lexical BIF
+with the caller's original filename root and a frozen code-path snapshot.
+The worker evaluates host and archive candidates in the same ordered search,
+preserves the winning full name and final POSIX reason, and parks the caller
+until its destination-owned result and registered-logger event settle. The
+interpreter no longer answers exact archive paths ahead of the search, which
+would change first-match order when a host directory appears earlier.
 
 For `file:read_file/1`, `read_file_info/1,2`, and `read_link_info/1,2`, an
 atom filename continues into OTP `file.beam`, whose `file_name/1` expands it

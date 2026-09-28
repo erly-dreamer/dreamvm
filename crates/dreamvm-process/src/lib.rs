@@ -307,10 +307,11 @@ pub use process_bif::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnAdmission,
     SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
-    SelectedIntrospectRequest, SelectedLocalSpawnAliasMode, SelectedLocalSpawnLink,
-    SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest, SelectedProcessBifEffect,
-    SelectedProcessBifFn, SelectedProcessBifRegistration, SelectedProcessFlag,
-    SelectedSpawnTagPath, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
+    SelectedIntrospectRequest, SelectedLoaderFileSource, SelectedLocalSpawnAliasMode,
+    SelectedLocalSpawnLink, SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest,
+    SelectedProcessBifEffect, SelectedProcessBifFn, SelectedProcessBifRegistration,
+    SelectedProcessFlag, SelectedSpawnTagPath, SelectedTraceDeliveredRequest,
+    SelectedTraceDeliveredTarget,
 };
 
 /// Emit one selected process-BIF item when the resident boundary is active.

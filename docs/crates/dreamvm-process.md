@@ -1654,6 +1654,13 @@ These are internal runtime capabilities. Application and ordinary BIF
 authoring APIs should hide them behind later scoped projection and completion
 adapters.
 
+For `erl_prim_loader:get_file/1`, that context carries one immutable
+`SelectedLoaderFileSource` snapshot. It exposes the ordered path names and a
+read-only archive lookup, without handing the lexical BIF a code-server lock
+or mutable loader state. The process-aware BIF takes the snapshot once before
+its cancellable worker starts; retry cannot resample paths or reorder a host
+directory and an archive candidate.
+
 One selected process-BIF effect may request synchronous self-GC. It owns only
 the `major` or `minor` scalar mode and can pair only with a synchronous return;
 it carries no resident word, root, process handle, or default-runtime

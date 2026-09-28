@@ -551,6 +551,14 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_prim_file_list_dir_return(self.pid, request)
     }
 
+    fn install_loader_file_return(
+        &mut self,
+        request: dreamvm_error::LoaderFileResumeRequest,
+    ) -> Result<(), dreamvm_error::LoaderFileResumeRejection> {
+        self.kernel
+            .install_parked_loader_file_return(self.pid, request)
+    }
+
     fn install_pg_demonitor_return(
         &mut self,
         reference: dreamvm_term::Ref,

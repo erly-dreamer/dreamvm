@@ -17,6 +17,12 @@ use std::{
     rc::Rc,
 };
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
 use crate::ResidentOps;
 
 /// Closed rejection from selected process-scoped atom interning.
@@ -633,6 +639,48 @@ fn selected_intern_atom_name(
         .map_err(|_| SelectedAtomInternRejection::SystemLimit)
 }
 
+/// Rootless code-path state transferred from a selected loader call into its
+/// yielding file continuation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+pub struct SelectedLoaderFileSource {
+    paths: Arc<[PathBuf]>,
+    read_virtual: Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedLoaderFileSource {
+    /// Freeze the ordered loader paths and virtual archive reader for one call.
+    #[must_use]
+    pub fn new(
+        paths: Arc<[PathBuf]>,
+        read_virtual: impl Fn(&Path) -> Option<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            paths,
+            read_virtual: Arc::new(read_virtual),
+        }
+    }
+
+    /// One direct host path when a VM has no code path.
+    #[must_use]
+    pub fn host_only() -> Self {
+        Self::new(Arc::from([]), |_| None)
+    }
+
+    /// The exact front-to-back path snapshot at call admission.
+    #[must_use]
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Read one virtual candidate without a host filesystem probe.
+    #[must_use]
+    pub fn read_virtual_file(&self, path: &Path) -> Option<Vec<u8>> {
+        (self.read_virtual)(path)
+    }
+}
+
 /// Heapless semantic process capability for one selected BIF body.
 ///
 /// Lexical arguments and the underlying [`ResidentOps`] share the slot's one
@@ -643,6 +691,8 @@ fn selected_intern_atom_name(
 pub struct ProcessBifContext<'resident> {
     residents: &'resident mut dyn SelectedProcessBifResidents,
     effect: Option<SelectedProcessBifEffect>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    loader_file_source: Option<SelectedLoaderFileSource>,
 }
 
 impl<'resident> ProcessBifContext<'resident> {
@@ -673,7 +723,23 @@ impl<'resident> ProcessBifContext<'resident> {
         Self {
             residents,
             effect: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            loader_file_source: None,
         }
+    }
+
+    /// Bind the interpreter's rootless loader state to this exact lexical call.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn with_loader_file_source(mut self, source: SelectedLoaderFileSource) -> Self {
+        self.loader_file_source = Some(source);
+        self
+    }
+
+    /// Transfer the frozen loader state to its yielding BIF continuation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn take_loader_file_source(&mut self) -> Option<SelectedLoaderFileSource> {
+        self.loader_file_source.take()
     }
 
     /// Return the current VM's wire-visible node atom.
@@ -1174,6 +1240,8 @@ mod selected_atom_intern_tests {
         let mut process = ProcessBifContext {
             residents: &mut residents,
             effect: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            loader_file_source: None,
         };
 
         let first = process

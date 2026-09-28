@@ -197,8 +197,8 @@ fn erl_prim_loader_read_file_has_one_selected_lexical_registration() {
 
 #[test]
 fn erl_prim_loader_get_file_has_one_selected_lexical_registration() {
-    let _ = dreamvm_bif_file::selected_stateless_bif_link_anchor();
-    let registrations: Vec<_> = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
+    dreamvm_bif_file::set_native_name_encoding(None);
+    let registrations: Vec<_> = inventory::iter::<SelectedProcessBifRegistration>()
         .filter(|registration| {
             registration.module == "erl_prim_loader"
                 && registration.function == "get_file"
@@ -212,7 +212,6 @@ fn erl_prim_loader_get_file_has_one_selected_lexical_registration() {
         );
     };
     assert_eq!(registration.native_impl, "dreamvm-bif-file");
-    assert_eq!(registration.visibility, BifVisibility::Public);
     assert!(matches!(
         registration.cost_model,
         BifCostModel::Constant(10)

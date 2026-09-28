@@ -2047,6 +2047,18 @@ retires the request without late output. An absent logger, or one that dies
 before commit, drops the best-effort warning without losing the directory
 return. The default composition still uses its separate raw staged-send path.
 
+Selected `erl_prim_loader:get_file/1` carries an uncommon POSIX error and its
+bare `error` result through a similar parked destination. The destination
+reads the caller's current group leader and registered name, resolves the
+registered `logger`, builds OTP's report and metadata map, and prepares the
+logger route and return before either is published. The return is installed
+first, then the event is delivered while the caller remains parked. A
+prepublication refusal retains the complete request without rerunning the
+file read.
+When no logger is registered, the same terminal prints the fixed label tuple
+and Report charlist with OTP's printable-list rules before releasing the
+caller. Write failure is best-effort, as in OTP's `display/1`.
+
 The explicit code service follows that same boundary. Its selected reply and
 retained `load_binary` purge terminal both move one `TrapCompletion`; named
 host DTOs build atoms, paths, module lists, status rows, and native-import MFAs
