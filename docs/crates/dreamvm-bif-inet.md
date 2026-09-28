@@ -82,6 +82,10 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   option fold borrows the resident list and retains only host values before
   binding; the `inet_udp` boot probe maps its no-runtime failure to the OTP
   fallback value.
+- Selected connected UDP send flattens full iodata under the caller's lexical
+  root with an iterative owner walk. The host future retains only bytes and a
+  socket handle; its `ok` or `{error, Reason}` terminal is built after the
+  caller resumes. A closed handle is classified before trapping.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,

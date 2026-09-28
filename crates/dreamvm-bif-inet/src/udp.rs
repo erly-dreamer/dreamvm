@@ -61,8 +61,13 @@ use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection};
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRefWalkControl,
+    TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+};
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -80,6 +85,8 @@ use crate::atoms::{
     atom_no_runtime, atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
 };
 use crate::resource::{DatagramSocket, Endpoint};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::{InetTrapAdmission, InetTrapAdmissionError};
 use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
@@ -1047,6 +1054,27 @@ enum UdpTrapReply {
     Atom(erly_symbols::Atom),
     Error(erly_symbols::Atom),
     Ip(IpAddr),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedUdpSendResume(UdpTrapReply);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedUdpSendResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_udp_trap_reply(self.0, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_send_resume(reply: UdpTrapReply) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedUdpSendResume(reply))
 }
 
 fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
@@ -4140,6 +4168,7 @@ fn set_connected_peer(resource: &Resource<UdpSocketState>, peer: Option<Endpoint
 /// addressless inet-driver send.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:send/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 2, cost = 15)]
 pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -4169,6 +4198,156 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcom
         #[cfg(feature = "term-heap-kernel-migration")]
         build_udp_trap_reply,
     )
+}
+
+/// Flatten full `iodata()` while the argument remains under its lexical root.
+/// The selected walk uses an explicit owner stack, so nesting cannot consume
+/// the native call stack. A binary is valid at the root or as an improper
+/// list tail; integers are valid only as list heads.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_send_iodata(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Vec<u8>, SelectedUdpOpenParseFailure> {
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let walk = selected_udp_projection(value.walk_selected(|event| match event {
+        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Enter { edge, value } => {
+            let step = match value.class() {
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Integer)
+                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                {
+                    match value
+                        .as_small()
+                        .and_then(|number| u8::try_from(number).ok())
+                    {
+                        Some(byte) => bytes
+                            .try_reserve(1)
+                            .map_err(|_| SelectedUdpOpenParseFailure::SystemLimit)
+                            .map(|()| {
+                                bytes.push(byte);
+                                TermRefWalkControl::Skip
+                            }),
+                        None => Err(SelectedUdpOpenParseFailure::Badarg),
+                    }
+                }
+                Ok(dreamvm_term::LexicalTermClass::Binary { .. }) => {
+                    let copied = selected_udp_projection(value.with_binary_bytes(|source| {
+                        bytes
+                            .try_reserve(source.len())
+                            .map_err(|_| SelectedUdpOpenParseFailure::SystemLimit)?;
+                        bytes.extend_from_slice(source);
+                        Ok::<(), SelectedUdpOpenParseFailure>(())
+                    }));
+                    copied.and_then(|copied| {
+                        copied
+                            .ok_or(SelectedUdpOpenParseFailure::Badarg)?
+                            .map(|()| TermRefWalkControl::Skip)
+                    })
+                }
+                Ok(_) => Err(SelectedUdpOpenParseFailure::Badarg),
+                Err(rejection) => Err(match rejection {
+                    dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+                        SelectedUdpOpenParseFailure::SystemLimit
+                    }
+                    _ => SelectedUdpOpenParseFailure::Corrupt,
+                }),
+            };
+            match step {
+                Ok(control) => control,
+                Err(error) => {
+                    failure = Some(error);
+                    TermRefWalkControl::Stop
+                }
+            }
+        }
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match walk {
+        TermRefWalkVisit::Complete { .. } => Ok(bytes),
+        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+            Err(SelectedUdpOpenParseFailure::Badarg)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_send_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: UdpTrapReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        UdpTrapReply::Atom(atom) => match call.return_atom(args, atom) {
+            Ok(outcome) => outcome,
+            Err(failure) => selected_udp_close_raise(call, selected_udp_install_exception(failure)),
+        },
+        UdpTrapReply::Error(reason) => selected_udp_error_terminal(call, args, reason),
+        UdpTrapReply::Ip(_) => selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+/// Selected connected send retains the concrete socket owner and copies the
+/// iodata before yielding. The worker carries only bytes and a host socket;
+/// its reply is built after the destination process resumes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 2, cost = 15)]
+pub fn bif_udp_send_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(1, selected_udp_send_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_udp(&resource) else {
+        return if crate::tcp::is_closed_handle_pub(&resource) {
+            selected_udp_error_terminal(call, args, atom_closed())
+        } else {
+            selected_udp_close_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let inner = match socket.with_value(|socket| socket.clone_inner()) {
+        Ok(inner) => inner,
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+    };
+    let host = async move {
+        match udp_send_connected(&inner, data).await {
+            Ok(()) => UdpTrapReply::Atom(atom_ok()),
+            Err(error) => UdpTrapReply::Error(io_error_atom(&error)),
+        }
+    };
+    match trap_io(
+        host,
+        || UdpTrapReply::Error(atom_closed()),
+        selected_udp_send_resume,
+        || selected_udp_send_resume(UdpTrapReply::Error(atom_closed())),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_udp_send_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
 }
 
 /// Send through the kernel's current datagram association.
