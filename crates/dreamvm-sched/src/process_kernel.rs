@@ -915,7 +915,7 @@ enum SelectedFiberRelationshipPreparationFailure {
 
 /// Result of applying one arrival-ordered selected signal under its resident
 /// owner. A retry leaves the original signal rooted behind its exact marker.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedSignalFoldService {
     Absent,
     Retry,
@@ -923,7 +923,14 @@ enum SelectedSignalFoldService {
     Exited,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum ResidentSignalFoldSliceOutcome {
+    Absent,
+    Retry,
+    Installed { retirement_incident: bool },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedReplyDemonitor {
     Local {
         reference: DreamRef,
@@ -934,6 +941,7 @@ enum PreparedSelectedReplyDemonitor {
         target: DreamPid,
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
     },
+    #[cfg(feature = "beam")]
     Remote {
         reference: DreamRef,
         target: DreamPid,
@@ -49024,7 +49032,7 @@ impl ProcessKernel {
         self.with_resident(pid, dreamvm_process::Process::memory_bytes)
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         let Some(from_key) = self.local_pid_key(&from) else {
             return;
@@ -49042,7 +49050,7 @@ impl ProcessKernel {
             .with_resident_ops(|residents| residents.deliver_send(&from_key, &target, &msg, true));
     }
 
-    #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn off_vm_send(&mut self, from: DreamPid, dest: SendDest, msg: Term) {
         if from.local_parts(self.state().identity_domain()).is_none() {
             return;
@@ -49609,11 +49617,22 @@ impl ProcessKernel {
             })
             .collect();
         for (pid, limit) in overloaded {
-            let reason = Term::tuple2(
-                Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
-                Term::int(i64::from(limit)),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.terminate_native_selected_pending_overflow(
+                &pid,
+                PendingWorkOverflowReason {
+                    kind: dreamvm_process::PendingWorkKind::PendingMessages,
+                    limit,
+                },
             );
-            self.terminate_process(&pid, ExitReason::Abnormal(reason));
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let reason = Term::tuple2(
+                    Term::atom(erly_symbols::Atom::known("message_queue_overflow")),
+                    Term::int(i64::from(limit)),
+                );
+                self.terminate_process(&pid, ExitReason::Abnormal(reason));
+            }
             progressed = true;
         }
         progressed
@@ -49938,7 +49957,165 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    /// Build a converting native signal with the complete process word census.
+    /// The original signal and its arrival marker remain installed on every
+    /// preparation refusal. The native execution owner is retained beside the
+    /// Store and ProcessState root proofs through the heap commit.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn drive_selected_signal_fold_message(
+        &mut self,
+        pid: &DreamPid,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> ResidentSignalFoldSliceOutcome {
+        let Some(message_plan) = self
+            .with_resident(pid, |process| process.prepare_resident_signal_fold_message(request))
+            .and_then(Result::ok)
+        else {
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("native signal fold stays on its Store home");
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("a selected signal retains Store identity")
+        else {
+            return ResidentSignalFoldSliceOutcome::Absent;
+        };
+        let Some(holder) = native_selected_holder_root_authority(
+            lease.execution_kind(),
+            pid,
+            lease.address().directory_generation(),
+            host_attachments,
+            fibers,
+        ) else {
+            lease.finish_parked();
+            return ResidentSignalFoldSliceOutcome::Retry;
+        };
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.arc_atom_table();
+        let state_roots = state.gc_root_authorities();
+        let result = lease.with_native_selected_action_gc_scope(
+            |process, mut heap_scope, store_roots, _action| {
+                if process.resident_signal_fold_request() != Some(request) {
+                    return ResidentSignalFoldSliceOutcome::Absent;
+                }
+                let publication = match process.reserve_resident_signal_fold_publication(
+                    request,
+                    priority,
+                    monitor_ref,
+                ) {
+                    Ok(publication) => publication,
+                    Err(()) => return ResidentSignalFoldSliceOutcome::Retry,
+                };
+                let mut publication = Some(publication);
+                let (plan, root_count) = message_plan.into_parts();
+                let counts = process.execution_root_counts();
+                if counts.get(dreamvm_process::ProcessExecutionRootKind::ResidentSignalFold)
+                    != root_count
+                {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let mut ordinals = Vec::new();
+                if ordinals.try_reserve_exact(root_count).is_err() {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let mut ordinal = 0usize;
+                let census = process.visit_execution_roots_mut(|kind, _slot| {
+                    if kind == dreamvm_process::ProcessExecutionRootKind::ResidentSignalFold {
+                        ordinals.push(ordinal);
+                    }
+                    ordinal += 1;
+                });
+                census.retain_selected();
+                if ordinal != counts.total() || ordinals.len() != root_count {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                }
+                let Ok(root_map) = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                    counts.total(),
+                    ordinals.into_boxed_slice(),
+                ) else {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let mut retained_zero_roots = None;
+                let prepared = heap_scope.prepare_term_build(
+                    term_lease,
+                    plan,
+                    root_map,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let (roots, zero) = admit_native_selected_process_roots(
+                            process,
+                            state_roots,
+                            store_roots,
+                            holder,
+                            admission,
+                        )?;
+                        retained_zero_roots = Some(zero);
+                        Ok::<_, ()>(roots)
+                    },
+                );
+                let Ok(prepared) = prepared else {
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let Some(retained_zero_roots) = retained_zero_roots else {
+                    unreachable!("a prepared native fold admits its complete inventory")
+                };
+                let commit = prepared.build();
+                let Ok(commit) = commit else {
+                    drop(retained_zero_roots);
+                    let _ = process.cancel_resident_signal_fold_publication(
+                        publication.take().expect("one fold retains its reservation"),
+                    );
+                    return ResidentSignalFoldSliceOutcome::Retry;
+                };
+                let (built, _objects, _words, retirement_incident) = commit.into_parts();
+                let mut output = [heap_scope.nil()];
+                if heap_scope
+                    .unpack_built_tuple_into_slice(built, &mut output)
+                    .is_err()
+                {
+                    panic!("one signal fold selects its single-message tuple");
+                }
+                retained_zero_roots.retain();
+                drop(retained_zero_roots);
+                process.publish_resident_signal_fold(
+                    request,
+                    publication.take().expect("one committed fold retains its reservation"),
+                    output[0],
+                );
+                ResidentSignalFoldSliceOutcome::Installed { retirement_incident }
+            },
+        );
+        lease.finish_parked();
+        result.unwrap_or(ResidentSignalFoldSliceOutcome::Retry)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected_reply_demonitor(
         &mut self,
         owner: &DreamPid,
@@ -49959,20 +50136,25 @@ impl ProcessKernel {
             return Ok(None);
         };
         if target.local_parts(self.state().identity_domain()).is_none() {
-            let pending = dreamvm_process::PendingDistDemonitor {
-                watcher: owner.clone(),
-                target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
-                ref_: reference.clone(),
-            };
-            let admission = self
-                .state_mut()
-                .prepare_selected_dist_demonitor(pending)
-                .map_err(|_| ())?;
-            return Ok(Some(PreparedSelectedReplyDemonitor::Remote {
-                reference,
-                target,
-                admission,
-            }));
+            #[cfg(not(feature = "beam"))]
+            return Ok(None);
+            #[cfg(feature = "beam")]
+            {
+                let pending = dreamvm_process::PendingDistDemonitor {
+                    watcher: owner.clone(),
+                    target: dreamvm_process::DistMonitorTarget::Pid(target.clone()),
+                    ref_: reference.clone(),
+                };
+                let admission = self
+                    .state_mut()
+                    .prepare_selected_dist_demonitor(pending)
+                    .map_err(|_| ())?;
+                return Ok(Some(PreparedSelectedReplyDemonitor::Remote {
+                    reference,
+                    target,
+                    admission,
+                }));
+            }
         }
         if self.with_resident(&target, |_| true).unwrap_or(false) {
             return Ok(Some(PreparedSelectedReplyDemonitor::Local {
@@ -49994,7 +50176,7 @@ impl ProcessKernel {
         }))
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_reply_demonitor(
         &mut self,
         owner: &DreamPid,
@@ -50018,6 +50200,7 @@ impl ProcessKernel {
                 })?;
                 (reference, target)
             }
+            #[cfg(feature = "beam")]
             PreparedSelectedReplyDemonitor::Remote {
                 reference,
                 target,
@@ -50051,7 +50234,7 @@ impl ProcessKernel {
         Ok(())
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn drive_next_selected_signal_fold(
         &mut self,
         pid: &DreamPid,
@@ -50605,7 +50788,7 @@ impl ProcessKernel {
             // arrival-positioned HTTP charlist builder here. One invocation
             // performs at most one bounded slice; the scheduler wrapper
             // re-publishes a wake while construction remains.
-            #[cfg(feature = "term-heap-kernel-migration")]
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             match self.drive_selected_deferred_message(pid) {
                 DeferredMessageSliceOutcome::Absent => {}
                 DeferredMessageSliceOutcome::Retry => break,
@@ -50692,7 +50875,7 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             if allow_selected_system_task_service
                 && self.resident_execution_kind(pid) == Some(ResidentExecutionKind::Taskless)
             {
@@ -50741,7 +50924,7 @@ impl ProcessKernel {
                     }
                 }
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             if matches!(
                 self.resident_execution_kind(pid),
                 Some(ResidentExecutionKind::Beam | ResidentExecutionKind::Taskless)
@@ -50815,7 +50998,7 @@ impl ProcessKernel {
             {
                 break;
             }
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             match self.drive_next_selected_signal_fold(pid, &resident_pid) {
                 SelectedSignalFoldService::Absent => {}
                 SelectedSignalFoldService::Retry => break,
@@ -51151,6 +51334,7 @@ impl ProcessKernel {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::ProcessLivenessReply { fence } => {
                     fence.complete();
+                    #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -51160,6 +51344,7 @@ impl ProcessKernel {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 Signal::IntrospectReply { fence } => {
                     fence.complete();
+                    #[cfg(feature = "beam")]
                     let _ = self.publish_pending_trap(pid);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -54507,7 +54692,7 @@ impl ProcessKernel {
     ///
     /// It is not a wake. A caller that owes the resident a scheduler slot
     /// still nominates it; the two are idempotent.
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn with_rescheduled_resident_mut<R>(
         &mut self,
         pid: &DreamPid,

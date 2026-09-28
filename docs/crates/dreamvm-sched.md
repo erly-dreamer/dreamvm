@@ -1372,6 +1372,15 @@ for retry. Process aliases stay as alias signals until receiver validation,
 while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.
+
+Selected native signal drains retain each converting exit, DOWN, or alias
+signal at its arrival marker while its owner builds the mailbox term. The
+ProcessHeap commit admits the complete process word inventory beside exact
+ProcessState, Store, and native host or fiber proofs. A refused build keeps
+the original signal for retry; a committed message retires that source before
+the drain advances to the next signal. Native queue overflow selects the same
+owned process terminal as other selected exits.
+
 The selected hosted-exit source likewise stays in the existing pending exit
 holder. Native-only scheduling builds its reason through the off-VM owned
 plan and settles the same resident replacement or rejection acknowledgement.
