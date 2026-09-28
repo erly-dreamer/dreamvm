@@ -24,7 +24,7 @@ pub fn trap_io<F, T, DeadHost, Build, Dead>(
     off_slot_dead: DeadHost,
     build: Build,
     dead: Dead,
-) -> Result<SelectedTrapAdmission<T>, SelectedTrapAdmissionError>
+) -> Result<InetTrapAdmission<T>, InetTrapAdmissionError>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,

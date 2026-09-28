@@ -90,7 +90,9 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   serialized descriptor reconnect transaction to publish the new peer.
 - Selected passive UDP receive carries an owned datagram or host error through
   the trap. The caller builds IP, port, ancillary values, and list or binary
-  payload after resume. Dropping the trap cancels the pending receive; close
+  payload after resume. `recv/3` adds the driver's finite timeout validation
+  and bounds only the host receive, leaving destination construction outside
+  the deadline. Dropping either receive trap cancels the pending read; close
   wakes it with `{error, closed}`.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,

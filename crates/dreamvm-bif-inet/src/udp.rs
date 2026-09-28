@@ -3710,6 +3710,16 @@ pub fn bif_udp_recv_2_selected<'call>(
         Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
         Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     }
+    selected_udp_recv_admit(call, args, resource, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_recv_admit<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    resource: dreamvm_term::ResourceRef,
+    timeout_ms: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let Some(socket) = lookup_udp(&resource) else {
         return if crate::tcp::is_closed_handle_pub(&resource) {
             selected_udp_error_terminal(call, args, atom_closed())
@@ -3735,7 +3745,23 @@ pub fn bif_udp_recv_2_selected<'call>(
             tokio::select! {
                 biased;
                 _ = cancel_receiver => Err(socket_closed_error()),
-                received = udp_recv(&inner, None) => received,
+                received = async {
+                    match timeout_ms {
+                        None => udp_recv(&inner, None).await,
+                        Some(milliseconds) => {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_millis(milliseconds),
+                                udp_recv(&inner, None),
+                            ).await {
+                                Ok(received) => received,
+                                Err(_) => Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timeout",
+                                )),
+                            }
+                        }
+                    }
+                } => received,
             }
         },
         || Err(socket_closed_error()),
@@ -3963,6 +3989,7 @@ fn udp_is_active(res: &Resource<UdpSocketState>) -> bool {
 /// Receive a UDP datagram with a timeout in milliseconds.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:recv/3`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 3, cost = 20)]
 pub fn bif_udp_recv_3(
     socket_term: Term,
@@ -4030,6 +4057,71 @@ pub fn bif_udp_recv_3(
         #[cfg(feature = "term-heap-kernel-migration")]
         move |io, builder| build_udp_recv_io(io, binary_mode, builder),
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedUdpRecvTimeout {
+    Infinite,
+    Finite(u64),
+    Invalid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_recv_timeout(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<SelectedUdpRecvTimeout, SelectedUdpOpenParseFailure> {
+    if let Some(milliseconds) = value.as_small() {
+        return Ok(if (0..i64::from(u32::MAX)).contains(&milliseconds) {
+            SelectedUdpRecvTimeout::Finite(milliseconds as u64)
+        } else {
+            SelectedUdpRecvTimeout::Invalid
+        });
+    }
+    Ok(
+        if selected_udp_projection(value.as_atom())?.is_some_and(|atom| atom.as_str() == "infinity")
+        {
+            SelectedUdpRecvTimeout::Infinite
+        } else {
+            SelectedUdpRecvTimeout::Invalid
+        },
+    )
+}
+
+/// Selected timed receive shares the passive owner and cancellation path with
+/// `recv/2`. Only its lexical length and deadline rules differ.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 3, cost = 20)]
+pub fn bif_udp_recv_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::FunctionClause),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    match args.with_term_ref(1, selected_udp_recv_length) {
+        Ok(Ok(SelectedUdpRecvLength::Valid)) => {}
+        Ok(Ok(SelectedUdpRecvLength::Invalid | SelectedUdpRecvLength::NotInteger)) => {
+            return selected_udp_error_terminal(call, args, atom_einval());
+        }
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+    let timeout_ms = match args.with_term_ref(2, selected_udp_recv_timeout) {
+        Ok(Ok(SelectedUdpRecvTimeout::Infinite)) => None,
+        Ok(Ok(SelectedUdpRecvTimeout::Finite(milliseconds))) => Some(milliseconds),
+        Ok(Ok(SelectedUdpRecvTimeout::Invalid)) => {
+            return selected_udp_error_terminal(call, args, atom_einval());
+        }
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_udp_recv_admit(call, args, resource, timeout_ms)
 }
 
 /// Receive one datagram for the passive path, ending early if the socket is
