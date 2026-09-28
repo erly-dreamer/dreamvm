@@ -47,9 +47,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as get_supervised_procs_probe.rs / file_io_server_probe.rs)
@@ -93,24 +92,23 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
-/// Build a charlist Term from a path string (OTP filenames are charlists).
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+/// Build a portable charlist from a path string (OTP filenames are charlists).
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Drive the scheduler until `entry` exits. A short, BIF-only call -- the
 /// budget only needs to cover one external call plus the probe wrapper.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     let mut parked_ms = 0u32;
     for _ in 0..200_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -146,21 +144,17 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry process did not reach a terminal state in 200000 slots".into())
 }
 
-/// Spawn `module:run/1` with `arg`, drive to exit, return the result Term.
+/// Spawn `module:run/1` with a portable argument and return its ETF result.
 fn run_probe(
     sched: &mut Scheduler,
     module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
-    arg: Term,
-) -> Result<Term, String> {
+    arg: EtfTerm,
+) -> Result<EtfTerm, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[arg])
+        .expect("prepare selected file path argument");
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
@@ -218,10 +212,10 @@ fn erl_prim_loader_read_file_round_trips_real_bytes() {
     let result = run_probe(&mut sched, &module, arg)
         .expect("erl_prim_loader:read_file/1 must complete on an existing file");
 
-    let read_bytes = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
-            ReprView::Atom(a) if a.atom().as_str() == "ok" => match elems[1].view() {
-                ReprView::Binary(b) => b.to_vec(),
+    let read_bytes = match &result {
+        EtfTerm::Tuple(elems) if elems.len() == 2 => match &elems[0] {
+            EtfTerm::Atom(a) if a.as_str() == "ok" => match &elems[1] {
+                EtfTerm::Binary(b) => b.to_vec(),
                 other => panic!("read_file ok payload must be a binary; got {other:?}"),
             },
             other => panic!(
@@ -246,8 +240,8 @@ fn erl_prim_loader_read_file_round_trips_real_bytes() {
     let arg_missing = charlist(&missing.to_string_lossy());
     let result_missing = run_probe(&mut sched, &module, arg_missing)
         .expect("erl_prim_loader:read_file/1 must complete on a missing file");
-    match result_missing.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "error" => {}
+    match &result_missing {
+        EtfTerm::Atom(a) if a.as_str() == "error" => {}
         other => panic!(
             "erl_prim_loader:read_file/1 on a missing file must return the bare `error` \
              atom (OTP check_file_result contract), not {other:?}"
