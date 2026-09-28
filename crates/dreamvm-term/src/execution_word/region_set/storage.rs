@@ -45144,8 +45144,6 @@ mod tests {
         execution_word_proof,
     };
     use super::*;
-    #[cfg(not(miri))]
-    use crate::Term;
     use crate::atom_registry;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::otp_hamt::{InsertPolicy, KeySemantics, MapKeyHash64, ValueIdentity};
@@ -56651,23 +56649,14 @@ mod tests {
         );
         assert_eq!(digest(&reference), digest(&expected_reference));
         assert_eq!(reference.to_string(), expected_reference.to_string());
-        #[cfg(not(miri))]
-        assert_eq!(
-            Term::reference(reference.clone()),
-            Term::reference(expected_reference)
-        );
         assert_eq!(port, expected_port);
         assert_eq!(port.cmp(&expected_port), core::cmp::Ordering::Equal);
         assert_eq!(digest(&port), digest(&expected_port));
         assert_eq!(port.to_string(), expected_port.to_string());
-        #[cfg(not(miri))]
-        assert_eq!(Term::port(port.clone()), Term::port(expected_port));
         assert_eq!(pid, expected_pid);
         assert_eq!(pid.cmp(&expected_pid), core::cmp::Ordering::Equal);
         assert_eq!(digest(&pid), digest(&expected_pid));
         assert_eq!(pid.to_string(), expected_pid.to_string());
-        #[cfg(not(miri))]
-        assert_eq!(Term::pid(pid.clone()), Term::pid(expected_pid));
 
         let old_reference_display = reference.to_string();
         let old_port_display = port.to_string();

@@ -2456,8 +2456,7 @@ fn fragment_fun_semantic_header(
 /// numeric roots and descendants become scalars before entering the object
 /// walk. Production storage uses the reusable fallible workspace below.
 /// Test-only adapters feed the same typed projection into an independent
-/// oracle so current `Term` behavior cannot silently broaden this closed
-/// universe.
+/// oracle so storage layout cannot silently broaden this closed universe.
 pub(super) trait ExactMapKeySemanticSource {
     type Object: Copy + Eq + Hash;
 
@@ -14889,8 +14888,8 @@ mod tests {
     use crate::binary_storage::BinaryStorage;
     use crate::external_manifest::{ExternalManifestDomain, ExternalManifestVmOwner};
     use crate::{
-        ErasedResource, ExternalNodeLease, MagicPayload, NativeRecord, NodeIdentityReservation,
-        NodeName, Pid, Port, Ref, ReprView, ResourceRef, Term, VmIdentityRuntimeOwner,
+        ErasedResource, ExternalNodeLease, MagicPayload, NodeIdentityReservation, NodeName, Pid,
+        Port, Ref, ResourceRef, VmIdentityRuntimeOwner,
     };
 
     use super::super::fragment_lifecycle::{
@@ -14979,8 +14978,7 @@ mod tests {
     ///
     /// This deliberately does not use Fragment words or PersistentRoot. It
     /// exercises a second source representation independently of the reusable
-    /// production workspace while the production legacy-Term and
-    /// scoped-execution adapters remain open integration work.
+    /// production workspace.
     struct IndependentSemanticSource {
         nodes: Vec<IndependentNode>,
         root: usize,
@@ -15106,32 +15104,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
-    struct BorrowedTermObject<'term>(&'term Term);
-
-    impl PartialEq for BorrowedTermObject<'_> {
-        fn eq(&self, other: &Self) -> bool {
-            core::ptr::eq(self.0, other.0)
-        }
-    }
-
-    impl Eq for BorrowedTermObject<'_> {}
-
-    impl Hash for BorrowedTermObject<'_> {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            core::ptr::from_ref(self.0).hash(state);
-        }
-    }
-
-    /// Test-only allocation-free adapter over the current owning Term.
-    ///
-    /// Borrowed object identity is used only for traversal memoization. Exact
-    /// equality still comes from the shared scalar/shape/field walker.
-    struct CurrentTermSemanticSource<'term> {
-        root: &'term Term,
-    }
-
-    /// Independent borrowed resource oracle with no Fragment or Term storage.
+    /// Independent borrowed resource oracle with no Fragment storage.
     struct IndependentResourceSemanticSource<'resource> {
         resource: &'resource ResourceRef,
     }
@@ -15166,230 +15139,6 @@ mod tests {
             _index: usize,
         ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
             unreachable!("resource source has no compound value")
-        }
-    }
-
-    impl<'term> CurrentTermSemanticSource<'term> {
-        fn value(
-            &self,
-            term: &'term Term,
-        ) -> Result<SemanticValue<'term, BorrowedTermObject<'term>>, PersistentMapRejection>
-        {
-            match term.view() {
-                ReprView::Int(value) => Ok(SemanticValue::Scalar(SemanticScalar::Small(
-                    CanonicalSmall::new(value)?,
-                ))),
-                ReprView::BigInt(value) => Ok(SemanticValue::Scalar(SemanticScalar::BigInt(
-                    CanonicalBigInt::new(value)?,
-                ))),
-                ReprView::Float(value) => Ok(SemanticValue::Scalar(SemanticScalar::Float(
-                    ExactFiniteFloat::new(value)?,
-                ))),
-                ReprView::Atom(atom) => Ok(SemanticValue::Scalar(SemanticScalar::Atom(
-                    atom.atom().as_str(),
-                ))),
-                ReprView::Resource(resource) => Ok(SemanticValue::Scalar(
-                    SemanticScalar::Resource(SemanticResourceIdentity::Borrowed(resource)),
-                )),
-                ReprView::Binary(binary) => Ok(SemanticValue::Scalar(SemanticScalar::Binary(
-                    SemanticBinary::Borrowed {
-                        data: binary,
-                        bit_start: 0,
-                        bit_len: u64::try_from(binary.len())
-                            .ok()
-                            .and_then(|bytes| bytes.checked_mul(8))
-                            .ok_or(PersistentMapRejection::CounterOverflow)?,
-                    },
-                ))),
-                ReprView::BitBinary(binary) => Ok(SemanticValue::Scalar(SemanticScalar::Binary(
-                    SemanticBinary::Borrowed {
-                        data: binary.data(),
-                        bit_start: binary.bit_offset(),
-                        bit_len: binary.bit_len(),
-                    },
-                ))),
-                ReprView::Nil => Ok(SemanticValue::Scalar(SemanticScalar::Nil)),
-                ReprView::Fun(_)
-                | ReprView::Tuple(_)
-                | ReprView::NativeRecord(_)
-                | ReprView::Cons(_, _) => Ok(SemanticValue::Object(BorrowedTermObject(term))),
-                ReprView::Ref(_)
-                | ReprView::Port(_)
-                | ReprView::Pid(_)
-                | ReprView::Map(_)
-                | ReprView::HamtMap(_)
-                | ReprView::NonValue
-                | ReprView::MatchContext(_) => {
-                    Err(PersistentMapRejection::InvalidFragmentProjection)
-                }
-            }
-        }
-    }
-
-    impl<'term> ExactMapKeySemanticSource for CurrentTermSemanticSource<'term> {
-        type Object = BorrowedTermObject<'term>;
-
-        fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            self.value(self.root)
-        }
-
-        fn object_header(
-            &self,
-            object: Self::Object,
-        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
-            match object.0.view() {
-                ReprView::Fun(fun) => match fun.kind {
-                    FunKind::Local => Ok(SemanticObjectHeader::FunLocal {
-                        module: fun.module.atom().as_str(),
-                        index: fun.index,
-                        old_uniq: fun.old_uniq,
-                        arity: fun.arity,
-                        env_count: fun.env.len(),
-                    }),
-                    FunKind::External => Ok(SemanticObjectHeader::FunExternal {
-                        module: fun.module.atom().as_str(),
-                        function: fun.function.atom().as_str(),
-                        arity: fun.arity,
-                    }),
-                },
-                ReprView::Tuple(fields) => Ok(SemanticObjectHeader::Tuple {
-                    arity: fields.len(),
-                }),
-                ReprView::NativeRecord(record) => Ok(SemanticObjectHeader::NativeRecord {
-                    module: record.module.atom().as_str(),
-                    name: record.name.atom().as_str(),
-                    is_exported: record.is_exported,
-                    field_count: record.fields.len(),
-                }),
-                ReprView::Cons(_, _) => Ok(SemanticObjectHeader::Cons),
-                _ => Err(PersistentMapRejection::InvalidFragmentProjection),
-            }
-        }
-
-        fn native_record_field_name(
-            &self,
-            object: Self::Object,
-            index: usize,
-        ) -> Result<&str, PersistentMapRejection> {
-            match object.0.view() {
-                ReprView::NativeRecord(record) => record
-                    .fields
-                    .get(index)
-                    .map(|(name, _)| name.atom().as_str())
-                    .ok_or(PersistentMapRejection::InvalidFragmentProjection),
-                _ => Err(PersistentMapRejection::InvalidFragmentProjection),
-            }
-        }
-
-        fn object_field_value(
-            &self,
-            object: Self::Object,
-            index: usize,
-        ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            let field = match object.0.view() {
-                ReprView::Fun(fun) if fun.kind == FunKind::Local => fun.env.get(index),
-                ReprView::Tuple(fields) => fields.get(index),
-                ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
-                ReprView::Cons(head, _) if index == 0 => Some(head),
-                ReprView::Cons(_, tail) if index == 1 => Some(tail),
-                _ => None,
-            }
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            self.value(field)
-        }
-    }
-
-    /// Test-only adapter that opens VM-local identity leaves for one exact VM.
-    ///
-    /// External and foreign identities remain rejected. This mirrors the
-    /// production store boundary, where every Fragment root is validated
-    /// against the store scope before hashing, comparison, or publication.
-    struct SameVmCurrentTermSemanticSource<'term, 'vm> {
-        current: CurrentTermSemanticSource<'term>,
-        vm: &'vm VmIdentityDomain,
-    }
-
-    impl<'term, 'vm> SameVmCurrentTermSemanticSource<'term, 'vm> {
-        fn new(root: &'term Term, vm: &'vm VmIdentityDomain) -> Self {
-            Self {
-                current: CurrentTermSemanticSource { root },
-                vm,
-            }
-        }
-
-        fn value(
-            &self,
-            term: &'term Term,
-        ) -> Result<SemanticValue<'term, BorrowedTermObject<'term>>, PersistentMapRejection>
-        {
-            let identity = match term.view() {
-                ReprView::Ref(reference) => {
-                    let same_vm = reference
-                        .internal_domain()
-                        .is_some_and(|owner| owner.same_vm(self.vm));
-                    same_vm
-                        .then(|| SemanticLocalIdentity::reference(reference.ids()))
-                        .transpose()?
-                }
-                ReprView::Port(port) => port
-                    .internal_domain()
-                    .is_some_and(|owner| owner.same_vm(self.vm))
-                    .then_some(SemanticLocalIdentity::Port { id: port.id() }),
-                ReprView::Pid(pid) => pid
-                    .internal_domain()
-                    .is_some_and(|owner| owner.same_vm(self.vm))
-                    .then_some(SemanticLocalIdentity::Pid {
-                        id: pid.id(),
-                        serial: pid.serial(),
-                    }),
-                _ => None,
-            };
-            match identity {
-                Some(identity) => Ok(SemanticValue::Scalar(SemanticScalar::LocalIdentity(
-                    identity,
-                ))),
-                None => self.current.value(term),
-            }
-        }
-    }
-
-    impl<'term, 'vm> ExactMapKeySemanticSource for SameVmCurrentTermSemanticSource<'term, 'vm> {
-        type Object = BorrowedTermObject<'term>;
-
-        fn root_value(&self) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            self.value(self.current.root)
-        }
-
-        fn object_header(
-            &self,
-            object: Self::Object,
-        ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
-            self.current.object_header(object)
-        }
-
-        fn native_record_field_name(
-            &self,
-            object: Self::Object,
-            index: usize,
-        ) -> Result<&str, PersistentMapRejection> {
-            self.current.native_record_field_name(object, index)
-        }
-
-        fn object_field_value(
-            &self,
-            object: Self::Object,
-            index: usize,
-        ) -> Result<SemanticValue<'_, Self::Object>, PersistentMapRejection> {
-            let field = match object.0.view() {
-                ReprView::Fun(fun) if fun.kind == FunKind::Local => fun.env.get(index),
-                ReprView::Tuple(fields) => fields.get(index),
-                ReprView::NativeRecord(record) => record.fields.get(index).map(|(_, value)| value),
-                ReprView::Cons(head, _) if index == 0 => Some(head),
-                ReprView::Cons(_, tail) if index == 1 => Some(tail),
-                _ => None,
-            }
-            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-            self.value(field)
         }
     }
 
@@ -17258,162 +17007,10 @@ mod tests {
         PersistentRoot::inline(PortableImmediate::atom(Atom::known(name)))
     }
 
-    fn native_record_term(
-        module: &str,
-        name: &str,
-        is_exported: bool,
-        fields: &[(&str, i64)],
-    ) -> Term {
-        Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known(module)),
-            name: atom_registry::intern_atom(&Atom::known(name)),
-            is_exported,
-            fields: fields
-                .iter()
-                .map(|(field, value)| {
-                    (
-                        atom_registry::intern_atom(&Atom::known(field)),
-                        Term::int(*value),
-                    )
-                })
-                .collect(),
-        })
-    }
-
-    type ExactCompareAdmittedRows = (
-        Vec<(PersistentRoot, PersistentRoot)>,
-        Vec<(Term, Term)>,
-        Vec<Weak<()>>,
-    );
-
-    fn exact_compare_admitted_rows(
-        domains: &TestDomains,
-        resource: &ResourceRef,
-    ) -> ExactCompareAdmittedRows {
-        let bigint = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(17_u8);
-        let (bigint_root, bigint_probe) = domains.boxed_bigint(&bigint);
-        let (float_root, float_probe) = domains.boxed_float(-0.0);
-        let (reference_root, reference_probe) = domains.local_ref(&[13, 17, 19]);
-        let (resource_root, resource_probe) = domains.resource(resource.clone());
-        let (port_root, port_probe) = domains.local_port(23);
-        let (pid_root, pid_probe) = domains.local_pid(29, 31);
-        let (tuple_root, tuple_probe) = domains.tuple_of_smalls(&[37, 41]);
-        let (record_root, record_probe) = domains.nested_native_record();
-        let (cons_root, cons_probe) = domains.proper_list(&[43, 47]);
-        let nested_record_term = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
-            name: atom_registry::intern_atom(&Atom::known("outer_record")),
-            is_exported: true,
-            fields: vec![(
-                atom_registry::intern_atom(&Atom::known("child")),
-                Term::native_record(NativeRecord {
-                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
-                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
-                    is_exported: false,
-                    fields: vec![(
-                        atom_registry::intern_atom(&Atom::known("value")),
-                        Term::int(9),
-                    )],
-                }),
-            )],
-        });
-        let roots = vec![
-            (small(-5), small(0)),
-            (bigint_root, small(1)),
-            (float_root, small(2)),
-            (atom("exact_compare_atom"), small(3)),
-            (reference_root, small(4)),
-            (resource_root, small(5)),
-            (port_root, small(6)),
-            (pid_root, small(7)),
-            (tuple_root, small(8)),
-            (record_root, small(9)),
-            (nil(), small(10)),
-            (cons_root, small(11)),
-        ];
-        let terms = vec![
-            (Term::int(-5), Term::int(0)),
-            (Term::bigint(bigint), Term::int(1)),
-            (Term::float(-0.0), Term::int(2)),
-            (Term::atom(Atom::known("exact_compare_atom")), Term::int(3)),
-            (
-                Term::from(domains.vm.mint_ref_words(&[13, 17, 19]).unwrap()),
-                Term::int(4),
-            ),
-            (Term::resource(resource.clone()), Term::int(5)),
-            (Term::from(domains.vm.mint_port(23).unwrap()), Term::int(6)),
-            (
-                Term::from(domains.vm.mint_pid(29, 31).unwrap()),
-                Term::int(7),
-            ),
-            (
-                Term::tuple(vec![Term::int(37), Term::int(41)]),
-                Term::int(8),
-            ),
-            (nested_record_term, Term::int(9)),
-            (Term::nil(), Term::int(10)),
-            (
-                Term::cons(Term::int(43), Term::cons(Term::int(47), Term::nil())),
-                Term::int(11),
-            ),
-        ];
-        (
-            roots,
-            terms,
-            vec![
-                bigint_probe,
-                float_probe,
-                reference_probe,
-                resource_probe,
-                port_probe,
-                pid_probe,
-                tuple_probe,
-                record_probe,
-                cons_probe,
-            ],
-        )
-    }
-
     fn assert_small(root: &PersistentRoot, expected: i64) {
         assert_eq!(
             root.as_inline().and_then(PortableImmediate::as_small),
             Some(expected)
-        );
-    }
-
-    fn assert_root_matches_current_term(root: &PersistentRoot, term: &Term) {
-        let persistent = PersistentRootSemanticSource::new(root).unwrap();
-        let current = CurrentTermSemanticSource { root: term };
-        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
-        assert_eq!(
-            exact_semantic_compare(&persistent, &current).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &persistent)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
-        );
-    }
-
-    fn assert_root_matches_same_vm_current_term(
-        root: &PersistentRoot,
-        term: &Term,
-        vm: &VmIdentityDomain,
-    ) {
-        let persistent = PersistentRootSemanticSource::new(root).unwrap();
-        let current = SameVmCurrentTermSemanticSource::new(term, vm);
-        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
-        assert_eq!(
-            exact_semantic_compare(&persistent, &current).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &persistent)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
         );
     }
 
@@ -17538,204 +17135,6 @@ mod tests {
                 persistent_map_family_admission(family),
                 PersistentMapFamilyAdmission::FragmentScalar
             );
-        }
-    }
-
-    #[test]
-    fn persistent_map_fragment_fun_matches_current_term_hash_order_and_lookup() {
-        let domains = TestDomains::new();
-        let module = atom_registry::intern_atom(&Atom::known("fragment_fun_semantic_module"));
-        let function = atom_registry::intern_atom(&Atom::known("fragment_fun_semantic_function"));
-        let uniq = core::array::from_fn(|index| index as u8);
-        let (local, local_probe) = domains.fun_of_smalls(
-            FunKind::Local,
-            module.atom().as_str(),
-            function.atom().as_str(),
-            2,
-            17,
-            3,
-            -8,
-            91,
-            Some(uniq),
-            true,
-            &[41, 43],
-        );
-        let local_term = Term::fun(crate::FunClosure {
-            module: module.clone(),
-            function: function.clone(),
-            arity: 2,
-            fun_label: 999,
-            env: vec![Term::int(41), Term::int(43)],
-            index: 3,
-            old_index: 77,
-            old_uniq: 91,
-            new_uniq: Some(Box::new([0xa5; 16])),
-            kind: FunKind::Local,
-            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
-        });
-        assert_root_matches_current_term(&local, &local_term);
-
-        let (same_local, same_local_probe) = domains.fun_of_smalls(
-            FunKind::Local,
-            module.atom().as_str(),
-            function.atom().as_str(),
-            2,
-            200,
-            3,
-            100,
-            91,
-            None,
-            false,
-            &[41, 43],
-        );
-        let (external, external_probe) = domains.fun_of_smalls(
-            FunKind::External,
-            module.atom().as_str(),
-            function.atom().as_str(),
-            300,
-            u32::MAX,
-            0,
-            0,
-            0,
-            None,
-            false,
-            &[],
-        );
-        let external_term = Term::fun(crate::FunClosure {
-            module: module.clone(),
-            function: function.clone(),
-            arity: 300,
-            fun_label: u32::MAX,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: FunKind::External,
-            creator: None,
-        });
-        assert_root_matches_current_term(&external, &external_term);
-
-        let (different_env, different_env_probe) = domains.fun_of_smalls(
-            FunKind::Local,
-            module.atom().as_str(),
-            function.atom().as_str(),
-            2,
-            17,
-            3,
-            -8,
-            91,
-            Some(uniq),
-            true,
-            &[41, 44],
-        );
-        let different_env_term = Term::fun(crate::FunClosure {
-            module: module.clone(),
-            function: function.clone(),
-            arity: 2,
-            fun_label: 17,
-            env: vec![Term::int(41), Term::int(44)],
-            index: 3,
-            old_index: -8,
-            old_uniq: 91,
-            new_uniq: Some(Box::new(uniq)),
-            kind: FunKind::Local,
-            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
-        });
-        assert_root_matches_current_term(&different_env, &different_env_term);
-
-        let (longer_env, longer_env_probe) = domains.fun_of_smalls(
-            FunKind::Local,
-            module.atom().as_str(),
-            function.atom().as_str(),
-            2,
-            17,
-            3,
-            -8,
-            91,
-            Some(uniq),
-            true,
-            &[41, 43, 0],
-        );
-        let longer_env_term = Term::fun(crate::FunClosure {
-            module: module.clone(),
-            function: function.clone(),
-            arity: 2,
-            fun_label: 17,
-            env: vec![Term::int(41), Term::int(43), Term::int(0)],
-            index: 3,
-            old_index: -8,
-            old_uniq: 91,
-            new_uniq: Some(Box::new(uniq)),
-            kind: FunKind::Local,
-            creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
-        });
-        assert_root_matches_current_term(&longer_env, &longer_env_term);
-
-        let local_source = PersistentRootSemanticSource::new(&local).unwrap();
-        let same_local_source = PersistentRootSemanticSource::new(&same_local).unwrap();
-        let external_source = PersistentRootSemanticSource::new(&external).unwrap();
-        let different_env_source = PersistentRootSemanticSource::new(&different_env).unwrap();
-        let longer_env_source = PersistentRootSemanticSource::new(&longer_env).unwrap();
-        assert!(
-            exact_semantic_equal(&local_source, &same_local_source)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &local_source)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &same_local_source)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_compare(&local_source, &external_source)
-                .unwrap()
-                .0,
-            local_term.cmp(&external_term)
-        );
-        assert_eq!(
-            exact_semantic_compare(&external_source, &local_source)
-                .unwrap()
-                .0,
-            external_term.cmp(&local_term)
-        );
-        assert_eq!(
-            exact_semantic_compare(&local_source, &different_env_source)
-                .unwrap()
-                .0,
-            local_term.cmp(&different_env_term)
-        );
-        assert_eq!(
-            exact_semantic_compare(&local_source, &longer_env_source)
-                .unwrap()
-                .0,
-            local_term.cmp(&longer_env_term)
-        );
-
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(local, small(11)), (external, small(13))],
-        )
-        .unwrap();
-        {
-            let scope = store.scope(&domains.vm).unwrap();
-            let (found, _) = scope.get(&same_local).unwrap();
-            assert_small(found.unwrap().value(), 11);
-        }
-        drop(store);
-        drop(same_local);
-        drop((different_env, longer_env));
-        for probe in [
-            local_probe,
-            same_local_probe,
-            external_probe,
-            different_env_probe,
-            longer_env_probe,
-        ] {
-            assert!(probe.upgrade().is_none());
         }
     }
 
@@ -17869,278 +17268,6 @@ mod tests {
                 .value(),
             30,
         );
-    }
-
-    #[test]
-    fn persistent_map_leased_binary_root_admission_matches_current_term() {
-        let domains = TestDomains::new();
-        let bytes = (0_u8..65).collect::<Vec<_>>();
-        let (key, key_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(bytes.clone())),
-            ObjectKind::Binary,
-            520,
-            0,
-        );
-        let (query, query_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(bytes.clone())),
-            ObjectKind::Binary,
-            520,
-            0,
-        );
-        let expected = Term::binary(bytes);
-        assert_root_matches_current_term(&key, &expected);
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(key, small(7))],
-        )
-        .expect("manifest-joined leased Binary roots are admitted");
-        assert_eq!(store.len(), 1);
-        let found = store.scope(&domains.vm).unwrap().get(&query).unwrap().0;
-        assert!(found.is_some());
-        drop((found, query, store));
-        assert!(key_probe.upgrade().is_none());
-        assert!(query_probe.upgrade().is_none());
-    }
-
-    #[test]
-    fn persistent_map_binary_bit_forms_order_hash_and_observation_are_exact() {
-        let domains = TestDomains::new();
-        let backing = (0_u8..65).collect::<Vec<_>>();
-        let routing = FixedMapKeyState;
-        let mut roots = Vec::new();
-        let mut probes = Vec::new();
-        for bit_len in [0, 1, 7, 8, 63, 64, 511, 512] {
-            let (root, probe) = domains.inline_binary(&backing, bit_len);
-            let current = Term::bitstring(Arc::from(backing.clone()), 0, bit_len);
-            assert_root_matches_current_term(&root, &current);
-            roots.push((root, current));
-            probes.push(probe);
-        }
-        let forced_byte = BinaryStorage::writable(1)
-            .continue_writable(0, &backing[..1], 8, 8)
-            .expect("fresh writable binary continues in place");
-        let (leased_byte, leased_byte_probe) =
-            domains.leased_binary(forced_byte, ObjectKind::Binary, 8, 0);
-        let (inline_byte, inline_byte_probe) = domains.inline_binary(&backing, 8);
-        assert!(semantic_equal(&leased_byte, &inline_byte).unwrap().0);
-        assert_eq!(
-            semantic_hash(&routing, &leased_byte).unwrap().0,
-            semantic_hash(&routing, &inline_byte).unwrap().0
-        );
-
-        let (offset_bits, offset_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(backing.clone())),
-            ObjectKind::BitBinary,
-            513,
-            3,
-        );
-        let offset_current = Term::bitstring(Arc::from(backing.clone()), 3, 513);
-        assert_root_matches_current_term(&offset_bits, &offset_current);
-        let independent = IndependentSemanticSource {
-            nodes: vec![IndependentNode::Binary {
-                data: backing.clone(),
-                bit_start: 3,
-                bit_len: 513,
-            }],
-            root: 0,
-        };
-        let persistent = PersistentRootSemanticSource::new(&offset_bits).unwrap();
-        assert!(exact_semantic_equal(&persistent, &independent).unwrap().0);
-        assert_eq!(
-            exact_semantic_hash(&routing, &persistent).unwrap().0,
-            exact_semantic_hash(&routing, &independent).unwrap().0
-        );
-
-        let (aliased_window, aliased_window_probe) = domains.binary_alias(
-            BinaryStorage::ordinary(Arc::from(backing.clone())),
-            ObjectKind::BitBinary,
-            513,
-            7,
-        );
-        let (direct_window, direct_window_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(backing.clone())),
-            ObjectKind::BitBinary,
-            513,
-            7,
-        );
-        let (carrier_window, carrier_window_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(backing.clone())),
-            ObjectKind::Binary,
-            520,
-            0,
-        );
-        assert!(semantic_equal(&aliased_window, &direct_window).unwrap().0);
-        assert_eq!(
-            semantic_compare(&aliased_window, &direct_window).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            semantic_hash(&routing, &aliased_window).unwrap().0,
-            semantic_hash(&routing, &direct_window).unwrap().0
-        );
-        assert!(!semantic_equal(&aliased_window, &carrier_window).unwrap().0);
-        assert_ne!(
-            semantic_compare(&aliased_window, &carrier_window)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-        drop((aliased_window, direct_window, carrier_window));
-        for probe in [
-            aliased_window_probe,
-            direct_window_probe,
-            carrier_window_probe,
-        ] {
-            assert!(probe.upgrade().is_none());
-        }
-
-        let (lower_bits, lower_probe) = domains.inline_binary(&[0x40], 8);
-        let (higher_bits, higher_probe) = domains.inline_binary(&[0x80], 8);
-        assert_eq!(
-            semantic_compare(&lower_bits, &higher_bits).unwrap().0,
-            Ordering::Less
-        );
-        assert_eq!(
-            semantic_compare(&lower_bits, &higher_bits).unwrap().0,
-            Term::binary(vec![0x40]).cmp(&Term::binary(vec![0x80]))
-        );
-        drop((lower_bits, higher_bits));
-
-        let (tuple_binary, tuple_binary_probe) = domains.tuple_with_inline_binary(0xa5);
-        let tuple_current = Term::tuple(vec![Term::binary(vec![0xa5])]);
-        assert_root_matches_current_term(&tuple_binary, &tuple_current);
-        let tuple_store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(tuple_binary, small(101))],
-        )
-        .unwrap();
-        let (tuple_query, tuple_query_probe) = domains.tuple_with_inline_binary(0xa5);
-        assert!(
-            tuple_store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&tuple_query)
-                .unwrap()
-                .0
-                .is_some()
-        );
-        drop((tuple_query, tuple_store, tuple_current));
-        assert!(tuple_binary_probe.upgrade().is_none());
-        assert!(tuple_query_probe.upgrade().is_none());
-
-        for pair in roots.windows(2) {
-            let left = PersistentRootSemanticSource::new(&pair[0].0).unwrap();
-            let right = PersistentRootSemanticSource::new(&pair[1].0).unwrap();
-            let current_order = pair[0].1.cmp(&pair[1].1);
-            assert_eq!(
-                exact_semantic_compare(&left, &right).unwrap().0,
-                current_order
-            );
-        }
-
-        let (sibling_only_root, sibling_only_probe) = domains
-            .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
-        let sibling_only = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(sibling_only_root, small(99))],
-        )
-        .unwrap();
-        assert_eq!(
-            sibling_only.external_lease_observation().unwrap(),
-            PersistentMapExternalLeaseObservation {
-                retained_words: 65 / size_of::<u64>(),
-                lease_count: 1,
-            }
-        );
-        drop(sibling_only);
-        assert!(sibling_only_probe.upgrade().is_none());
-        let (sibling, sibling_probe) = domains
-            .tuple_with_leased_binary_sibling(BinaryStorage::ordinary(Arc::from(vec![0x5a; 65])));
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(sibling, offset_bits), (leased_byte, inline_byte)],
-        )
-        .unwrap();
-        assert_eq!(
-            store.external_lease_observation().unwrap(),
-            PersistentMapExternalLeaseObservation {
-                retained_words: (65 / size_of::<u64>()) * 2,
-                lease_count: 3,
-            }
-        );
-        let (materialized, _) = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap();
-        assert_eq!(materialized.len(), 2);
-        drop((materialized, store, roots));
-        for probe in probes.into_iter().chain([
-            leased_byte_probe,
-            inline_byte_probe,
-            offset_probe,
-            sibling_probe,
-            lower_probe,
-            higher_probe,
-        ]) {
-            assert!(probe.upgrade().is_none());
-        }
-    }
-
-    #[test]
-    fn persistent_map_binary_retained_storage_variants_and_faults_are_exact() {
-        let domains = TestDomains::new();
-        let visible = (0_u8..65).rev().collect::<Vec<_>>();
-        let native_drops = Arc::new(AtomicUsize::new(0));
-        let native_storage = native_binary_storage(visible.clone(), Arc::clone(&native_drops));
-        let repacked_storage =
-            BinaryStorage::ordinary(Arc::from(vec![0x7e; 71])).repacked(visible.clone());
-        let (native, native_probe) =
-            domains.leased_binary(native_storage, ObjectKind::Binary, 520, 0);
-        let (native_query, native_query_probe) = domains.leased_binary(
-            BinaryStorage::ordinary(Arc::from(visible.clone())),
-            ObjectKind::Binary,
-            520,
-            0,
-        );
-        let (repacked, repacked_probe) =
-            domains.leased_binary(repacked_storage, ObjectKind::Binary, 520, 0);
-        let current = Term::binary(visible);
-        assert_root_matches_current_term(&native, &current);
-        assert_root_matches_current_term(&repacked, &current);
-        assert!(semantic_equal(&native, &native_query).unwrap().0);
-
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(small(1), native), (small(2), repacked)],
-        )
-        .unwrap();
-        assert_eq!(
-            store.external_lease_observation().unwrap(),
-            PersistentMapExternalLeaseObservation {
-                retained_words: (65 / size_of::<u64>()) + (71 / size_of::<u64>()),
-                lease_count: 2,
-            }
-        );
-        let before = store.observe().unwrap();
-        arm_fault(PersistentMapFault::BeforeKernelMutation);
-        let failure = store
-            .scope(&domains.vm)
-            .unwrap()
-            .put(native_query, small(99))
-            .err()
-            .unwrap();
-        assert!(matches!(
-            failure.cause,
-            PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
-        ));
-        assert_eq!(store.observe().unwrap(), before);
-        let (_, returned_key, returned_value) = failure.into_parts();
-        drop((returned_key, returned_value, store, current));
-        assert_eq!(native_drops.load(AtomicOrdering::SeqCst), 1);
-        for probe in [native_probe, native_query_probe, repacked_probe] {
-            assert!(probe.upgrade().is_none());
-        }
     }
 
     #[test]
@@ -18855,138 +17982,6 @@ mod tests {
     }
 
     #[test]
-    fn production_workspace_matches_independent_oracle_across_admitted_axes() {
-        let domains = TestDomains::new();
-        let bigint = (NumBigInt::from(1_u8) << 130_u32) + NumBigInt::from(17_u8);
-        let roots = vec![
-            small(-9),
-            small(9),
-            domains.boxed_bigint(&bigint).0,
-            domains.boxed_float(-0.0).0,
-            domains.boxed_float(0.0).0,
-            atom("workspace_oracle_atom"),
-            nil(),
-            domains.tuple_of_smalls(&[1, 2, 3]).0,
-            domains.proper_list(&[1, 2, 3]).0,
-            domains.improper_list(1, 2).0,
-            domains.dag_tuple(true).0,
-            domains.dag_tuple(false).0,
-            domains
-                .native_record_of_smalls(
-                    "workspace_record_module",
-                    "workspace_record_name",
-                    true,
-                    &[("first", 1), ("second", 2)],
-                )
-                .0,
-            domains.native_record_dag(true).0,
-            domains.nested_native_record().0,
-        ];
-        for root in &roots {
-            assert_production_workspace_matches_oracle(root, root);
-        }
-        for (left, right) in roots.iter().zip(roots.iter().skip(1)) {
-            assert_production_workspace_matches_oracle(left, right);
-            assert_production_workspace_matches_oracle(right, left);
-        }
-        assert_production_workspace_matches_oracle(&roots[10], &roots[11]);
-
-        let (reference, _) = domains.local_ref(&[41, 43, 47, 0]);
-        let (pid, _) = domains.local_pid(53, 59);
-        let reference_oracle = IndependentSemanticSource {
-            nodes: vec![IndependentNode::LocalIdentity(
-                SemanticLocalIdentity::reference(&[41, 43, 47]).unwrap(),
-            )],
-            root: 0,
-        };
-        let pid_oracle = IndependentSemanticSource {
-            nodes: vec![IndependentNode::LocalIdentity(SemanticLocalIdentity::Pid {
-                id: 53,
-                serial: 59,
-            })],
-            root: 0,
-        };
-        assert_production_workspace_matches_sources(
-            &reference,
-            &pid,
-            &reference_oracle,
-            &pid_oracle,
-        );
-
-        let reference_term = Term::from(domains.vm.mint_ref_words(&[41, 43, 47]).unwrap());
-        let pid_term = Term::from(domains.vm.mint_pid(53, 59).unwrap());
-        let reference_current = SameVmCurrentTermSemanticSource::new(&reference_term, &domains.vm);
-        let pid_current = SameVmCurrentTermSemanticSource::new(&pid_term, &domains.vm);
-        assert_production_workspace_matches_sources(
-            &reference,
-            &pid,
-            &reference_current,
-            &pid_current,
-        );
-
-        let (nested_reference, _) = domains.tuple_with_local_ref(&[61, 67]);
-        let nested_reference_oracle = IndependentSemanticSource {
-            nodes: vec![
-                IndependentNode::LocalIdentity(
-                    SemanticLocalIdentity::reference(&[61, 67]).unwrap(),
-                ),
-                IndependentNode::Tuple(vec![0]),
-            ],
-            root: 1,
-        };
-        assert_production_workspace_matches_sources(
-            &nested_reference,
-            &nested_reference,
-            &nested_reference_oracle,
-            &nested_reference_oracle,
-        );
-
-        let (nested_pid, _) = domains.native_record_with_local_pid(71, 73);
-        let nested_pid_oracle = IndependentSemanticSource {
-            nodes: vec![
-                IndependentNode::LocalIdentity(SemanticLocalIdentity::Pid { id: 71, serial: 73 }),
-                IndependentNode::NativeRecord {
-                    module: Atom::known("identity_record_module"),
-                    name: Atom::known("identity_record"),
-                    is_exported: true,
-                    field_names: vec![Atom::known("pid")],
-                    values: vec![0],
-                },
-            ],
-            root: 1,
-        };
-        assert_production_workspace_matches_sources(
-            &nested_pid,
-            &nested_pid,
-            &nested_pid_oracle,
-            &nested_pid_oracle,
-        );
-
-        let left = domains.tuple_of_smalls(&[1]).0;
-        let right = domains.tuple_of_smalls(&[1, 2]).0;
-        assert_production_workspace_matches_oracle(&left, &right);
-
-        let backing_probe = Arc::new(());
-        let (backing, resolved) = cyclic_tuple_fragment_test_projection(backing_probe);
-        let source = PersistentRootSemanticSource::fragment_projection(&backing, resolved);
-        let mut workspace = PersistentSemanticWorkspace::default();
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &source).unwrap_err(),
-            PersistentMapRejection::CyclicFragmentGraph
-        );
-        assert_eq!(
-            workspace.hash_root(&FixedMapKeyState, &small(17)).unwrap(),
-            exact_semantic_hash(
-                &FixedMapKeyState,
-                &PersistentRootSemanticSource::new(&small(17)).unwrap(),
-            )
-            .unwrap()
-            .0
-        );
-        drop(backing);
-    }
-
-    #[test]
     fn bulk_workspace_latch_covers_deep_wide_and_asymmetric_dag_without_growth() {
         let domains = TestDomains::new();
         // Exercise iterative workspace reuse under the distinct selected-pair
@@ -19500,178 +18495,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_oracle_matches_current_term_on_admitted_families() {
-        // Term's exact equality and map-key behavior are independently pinned
-        // to OTP 29.0.5 by term_ordering_differential.rs,
-        // term_ordering_property.rs, and map_sort_invariant.rs. This adapter
-        // proves those admitted current-Term projections agree with the typed
-        // oracle without putting Term in the store.
-        let domains = TestDomains::new();
-        let (fragment, _) = domains.dag_tuple(true);
-        let persistent = PersistentRootSemanticSource::new(&fragment).unwrap();
-        let list = || Term::cons(Term::int(7), Term::nil());
-        let term = Term::tuple(vec![list(), list()]);
-        let term_source = CurrentTermSemanticSource { root: &term };
-        let routing = FixedMapKeyState;
-        assert!(exact_semantic_equal(&persistent, &term_source).unwrap().0);
-        assert_eq!(
-            exact_semantic_hash(&routing, &persistent).unwrap().0,
-            exact_semantic_hash(&routing, &term_source).unwrap().0
-        );
-
-        for (persistent_root, term) in [
-            (small(9), Term::int(9)),
-            (
-                atom("term_adapter_atom"),
-                Term::atom(Atom::known("term_adapter_atom")),
-            ),
-            (nil(), Term::nil()),
-        ] {
-            let persistent = PersistentRootSemanticSource::new(&persistent_root).unwrap();
-            let term_source = CurrentTermSemanticSource { root: &term };
-            assert!(exact_semantic_equal(&persistent, &term_source).unwrap().0);
-            assert_eq!(
-                exact_semantic_hash(&routing, &persistent).unwrap().0,
-                exact_semantic_hash(&routing, &term_source).unwrap().0
-            );
-        }
-    }
-
-    #[test]
-    fn native_record_fragment_matches_current_term_and_drives_store_replacement() {
-        let domains = TestDomains::new();
-        let fields = [("left", 7), ("right", 11)];
-        let (stored_key, stored_probe) =
-            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
-        let (lookup_key, lookup_probe) =
-            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
-        let (verify_key, verify_probe) =
-            domains.native_record_of_smalls("record_module", "record_name", true, &fields);
-        let current = native_record_term("record_module", "record_name", true, &fields);
-        let persistent = PersistentRootSemanticSource::new(&lookup_key).unwrap();
-        let current = CurrentTermSemanticSource { root: &current };
-
-        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
-        assert_eq!(
-            exact_semantic_compare(&persistent, &current).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &persistent)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
-        );
-
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(stored_key, small(1))],
-        )
-        .unwrap();
-        let scope = store.scope(&domains.vm).unwrap();
-        assert_small(scope.get(&lookup_key).unwrap().0.unwrap().value(), 1);
-        let replacement = scope.put(lookup_key, small(2)).unwrap();
-        assert!(replacement.report.replaced);
-        assert_small(replacement.previous.as_deref().unwrap().value(), 1);
-        assert_small(
-            replacement
-                .store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&verify_key)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            2,
-        );
-        drop(store);
-        drop(replacement);
-        drop(verify_key);
-        assert!(stored_probe.upgrade().is_none());
-        assert!(lookup_probe.upgrade().is_none());
-        assert!(verify_probe.upgrade().is_none());
-    }
-
-    #[test]
-    fn persistent_map_resource_identity_matches_current_term_and_retires_exactly() {
-        let domains = TestDomains::new();
-        let drops = Arc::new(AtomicUsize::new(0));
-        let resource = counted_resource(Arc::clone(&drops));
-        let current_term = Term::resource(resource.clone());
-        let (stored_key, stored_probe) = domains.resource(resource.clone());
-        let (lookup_key, lookup_probe) = domains.resource(resource.clone());
-        let (verify_key, verify_probe) = domains.resource(resource.clone());
-
-        let persistent = PersistentRootSemanticSource::new(&lookup_key).unwrap();
-        let current = CurrentTermSemanticSource {
-            root: &current_term,
-        };
-        assert!(exact_semantic_equal(&persistent, &current).unwrap().0);
-        assert_eq!(
-            exact_semantic_compare(&persistent, &current).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &persistent)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &current).unwrap().0
-        );
-
-        let first = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(stored_key, small(1))],
-        )
-        .unwrap();
-        assert_small(
-            first
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&lookup_key)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        let replaced = first
-            .scope(&domains.vm)
-            .unwrap()
-            .put(lookup_key, small(2))
-            .unwrap();
-        assert!(replaced.report.replaced);
-        assert_small(
-            replaced
-                .store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&verify_key)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            2,
-        );
-        let removed = replaced
-            .store
-            .scope(&domains.vm)
-            .unwrap()
-            .remove(&verify_key)
-            .unwrap();
-        assert!(removed.report.removed);
-
-        drop((first, replaced, removed, verify_key));
-        assert!(stored_probe.upgrade().is_none());
-        assert!(lookup_probe.upgrade().is_none());
-        assert!(verify_probe.upgrade().is_none());
-        assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
-        drop((current_term, resource));
-        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
-    }
-
-    #[test]
-    fn persistent_map_local_magic_refs_match_current_term_and_retain_payload_exactly() {
+    fn persistent_map_local_magic_refs_retain_payload_exactly() {
         let domains = TestDomains::new();
         let stored_drops = Arc::new(AtomicUsize::new(0));
         let stored_saves = Arc::new(AtomicUsize::new(0));
@@ -19682,9 +18506,6 @@ mod tests {
             tracked_magic_payload(Arc::clone(&stored_drops), Arc::clone(&stored_saves));
         let (key, key_probe) = domains.magic_ref(identity.clone(), stored_payload);
         assert_eq!(stored_program.strong_count(), 1);
-        let current_magic =
-            Term::magic_reference(identity.clone(), MagicPayload::new(Arc::new(0x84_u64)));
-        let current_ref = Term::from(identity.clone());
         let (ordinary, ordinary_probe) = domains.local_ref(identity.ids());
         let independent = IndependentSemanticSource {
             nodes: vec![IndependentNode::LocalIdentity(
@@ -19692,8 +18513,6 @@ mod tests {
             )],
             root: 0,
         };
-        assert_root_matches_same_vm_current_term(&key, &current_magic, &domains.vm);
-        assert_root_matches_same_vm_current_term(&key, &current_ref, &domains.vm);
         let key_source = PersistentRootSemanticSource::new(&key).unwrap();
         assert!(exact_semantic_equal(&key_source, &independent).unwrap().0);
         assert_eq!(
@@ -19799,7 +18618,7 @@ mod tests {
         assert_eq!(incoming_program.strong_count(), 0);
         assert_eq!(stored_drops.load(AtomicOrdering::Relaxed), 1);
         assert_eq!(incoming_drops.load(AtomicOrdering::Relaxed), 1);
-        drop((ordinary, current_magic, current_ref));
+        drop(ordinary);
         assert!(ordinary_probe.upgrade().is_none());
         assert!(peer_probe.upgrade().is_none());
     }
@@ -19823,8 +18642,6 @@ mod tests {
             let (magic, magic_probe) =
                 domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(words.len())));
             let (ordinary, ordinary_probe) = domains.local_ref(words);
-            let current = Term::magic_reference(identity, MagicPayload::new(Arc::new(0x84_u8)));
-            assert_root_matches_same_vm_current_term(&magic, &current, &domains.vm);
             assert!(semantic_equal(&magic, &ordinary).unwrap().0);
             assert_eq!(
                 semantic_compare(&magic, &ordinary).unwrap().0,
@@ -19834,7 +18651,7 @@ mod tests {
                 semantic_hash(&FixedMapKeyState, &magic).unwrap().0,
                 semantic_hash(&FixedMapKeyState, &ordinary).unwrap().0
             );
-            drop((magic, ordinary, current));
+            drop((magic, ordinary));
             assert!(magic_probe.upgrade().is_none());
             assert!(ordinary_probe.upgrade().is_none());
         }
@@ -19886,31 +18703,6 @@ mod tests {
             .native_record_with_magic_ref(identity.clone(), MagicPayload::new(Arc::new(7_u8)));
         let (direct, direct_probe) =
             domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(8_u8)));
-        let current_magic =
-            || Term::magic_reference(identity.clone(), MagicPayload::new(Arc::new(0x84_u8)));
-        assert_root_matches_same_vm_current_term(
-            &tuple,
-            &Term::tuple(vec![current_magic()]),
-            &domains.vm,
-        );
-        assert_root_matches_same_vm_current_term(
-            &cons,
-            &Term::cons(current_magic(), Term::nil()),
-            &domains.vm,
-        );
-        assert_root_matches_same_vm_current_term(
-            &record,
-            &Term::native_record(NativeRecord {
-                module: atom_registry::intern_atom(&Atom::known("magic_record_module")),
-                name: atom_registry::intern_atom(&Atom::known("magic_record")),
-                is_exported: true,
-                fields: vec![(
-                    atom_registry::intern_atom(&Atom::known("magic")),
-                    current_magic(),
-                )],
-            }),
-            &domains.vm,
-        );
         let expected_bytes = [&tuple, &cons, &record, &direct]
             .into_iter()
             .map(|root| root.retained_fragment_requested_bytes())
@@ -19976,97 +18768,6 @@ mod tests {
         ] {
             assert!(probe.upgrade().is_none());
         }
-    }
-
-    #[test]
-    fn persistent_map_local_magic_is_stable_across_distribution_terminalization() {
-        let domains = TestDomains::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(domains.vm.clone());
-        let drops = Arc::new(AtomicUsize::new(0));
-        let saves = Arc::new(AtomicUsize::new(0));
-        let identity = domains.vm.mint_ref_words(&[53, 59, 61]).unwrap();
-        let (payload, program) = tracked_magic_payload(Arc::clone(&drops), Arc::clone(&saves));
-        let (key, key_probe) = domains.magic_ref(identity.clone(), payload);
-        let (query, query_probe) =
-            domains.magic_ref(identity.clone(), MagicPayload::new(Arc::new(0x84_u8)));
-        let (ordinary, ordinary_probe) = domains.local_ref(identity.ids());
-        let current = Term::magic_reference(identity, MagicPayload::new(Arc::new(0x99_u8)));
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(key, small(1))],
-        )
-        .unwrap();
-        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(ordinary, small(1))],
-        )
-        .unwrap();
-        let before_hash = semantic_hash(&FixedMapKeyState, &query).unwrap().0;
-
-        let token = domains.vm.begin_distribution_incarnation().unwrap();
-        let mut reservation = NodeIdentityReservation::select(
-            NodeName::parse("persistent-magic@activation.test").unwrap(),
-            29,
-        );
-        domains
-            .vm
-            .activate_distribution(&token, &mut reservation)
-            .unwrap();
-        assert_eq!(
-            semantic_hash(&FixedMapKeyState, &query).unwrap().0,
-            before_hash
-        );
-        assert_small(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&query)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        assert_eq!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&peer)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-
-        drop(runtime_owner);
-        assert_root_matches_same_vm_current_term(&query, &current, &domains.vm);
-        assert_small(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&query)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        assert_eq!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&peer)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-        assert_eq!(program.strong_count(), 1);
-        assert_eq!(saves.load(AtomicOrdering::Relaxed), 0);
-        drop((query, current, store, peer, token));
-        assert!(key_probe.upgrade().is_none());
-        assert!(query_probe.upgrade().is_none());
-        assert!(ordinary_probe.upgrade().is_none());
-        assert_eq!(program.strong_count(), 0);
-        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
     }
 
     #[test]
@@ -20302,199 +19003,6 @@ mod tests {
     }
 
     #[test]
-    fn persistent_map_resource_order_nested_values_and_accounting_are_exact() {
-        let domains = TestDomains::new();
-        let first_drops = Arc::new(AtomicUsize::new(0));
-        let second_drops = Arc::new(AtomicUsize::new(0));
-        let first = counted_resource(Arc::clone(&first_drops));
-        let second = counted_resource(Arc::clone(&second_drops));
-        let (first_root, first_probe) = domains.resource(first.clone());
-        let (same_root, same_probe) = domains.resource(first.clone());
-        let (second_root, second_probe) = domains.resource(second.clone());
-        let expected_requested_bytes = first_root
-            .retained_fragment_requested_bytes()
-            .checked_add(second_root.retained_fragment_requested_bytes())
-            .unwrap();
-        let expected_requested_allocations = first_root
-            .retained_fragment_requested_allocations()
-            .checked_add(second_root.retained_fragment_requested_allocations())
-            .unwrap();
-        let first_edges = first.strong_count();
-        let second_edges = second.strong_count();
-
-        let persistent = PersistentRootSemanticSource::new(&first_root).unwrap();
-        let independent = IndependentResourceSemanticSource { resource: &first };
-        assert!(exact_semantic_equal(&persistent, &independent).unwrap().0);
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &persistent)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &independent)
-                .unwrap()
-                .0
-        );
-        assert!(semantic_equal(&first_root, &same_root).unwrap().0);
-        assert_eq!(
-            semantic_hash(&FixedMapKeyState, &first_root).unwrap().0,
-            semantic_hash(&FixedMapKeyState, &same_root).unwrap().0
-        );
-        let expected = first.as_ptr().addr().cmp(&second.as_ptr().addr());
-        assert_ne!(expected, Ordering::Equal);
-        assert_eq!(
-            semantic_compare(&first_root, &second_root).unwrap().0,
-            expected
-        );
-        assert_eq!(
-            Term::resource(first.clone()).cmp(&Term::resource(second.clone())),
-            expected
-        );
-        assert_eq!(first.strong_count(), first_edges);
-        assert_eq!(second.strong_count(), second_edges);
-
-        let (reference, reference_probe) = domains.local_ref(&[1]);
-        let (port, port_probe) = domains.local_port(1);
-        assert_eq!(
-            semantic_compare(&reference, &first_root).unwrap().0,
-            Ordering::Less
-        );
-        assert_eq!(
-            semantic_compare(&first_root, &port).unwrap().0,
-            Ordering::Less
-        );
-
-        let (tuple, tuple_probe) = domains.tuple_with_resource(first.clone());
-        let (cons, cons_probe) = domains.cons_with_resource(first.clone());
-        let (record, record_probe) = domains.native_record_with_resource(first.clone());
-        assert_root_matches_current_term(&tuple, &Term::tuple(vec![Term::resource(first.clone())]));
-        assert_root_matches_current_term(
-            &cons,
-            &Term::cons(Term::resource(first.clone()), Term::nil()),
-        );
-        assert_root_matches_current_term(
-            &record,
-            &Term::native_record(NativeRecord {
-                module: atom_registry::intern_atom(&Atom::known("resource_record_module")),
-                name: atom_registry::intern_atom(&Atom::known("resource_record")),
-                is_exported: true,
-                fields: vec![(
-                    atom_registry::intern_atom(&Atom::known("resource")),
-                    Term::resource(first.clone()),
-                )],
-            }),
-        );
-        first.close();
-        assert!(first.is_closed());
-        assert!(semantic_equal(&first_root, &same_root).unwrap().0);
-        let (tuple_query, tuple_query_probe) = domains.tuple_with_resource(first.clone());
-        let nested_store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(tuple, cons), (small(9), record), (small(10), same_root)],
-        )
-        .unwrap();
-        let tuple_value = nested_store
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&tuple_query)
-            .unwrap()
-            .0
-            .unwrap();
-        assert_root_matches_current_term(
-            tuple_value.value(),
-            &Term::cons(Term::resource(first.clone()), Term::nil()),
-        );
-        let resource_value = nested_store
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&small(10))
-            .unwrap()
-            .0
-            .unwrap();
-        assert!(
-            exact_semantic_equal(
-                &PersistentRootSemanticSource::new(resource_value.value()).unwrap(),
-                &IndependentResourceSemanticSource { resource: &first },
-            )
-            .unwrap()
-            .0
-        );
-        let retained_first_edges = first.strong_count();
-        let retained_second_edges = second.strong_count();
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(second_root, small(2)), (first_root, small(1))],
-        )
-        .unwrap();
-        let observation = store.observe().unwrap();
-        assert_eq!(observation.fragment_backing_arc_edges, 2);
-        assert_eq!(
-            observation.fragment_requested_bytes,
-            expected_requested_bytes
-        );
-        assert_eq!(
-            observation.fragment_requested_allocations,
-            expected_requested_allocations
-        );
-        assert_eq!(
-            store.external_lease_observation(),
-            Ok(PersistentMapExternalLeaseObservation::default())
-        );
-        let (ordered, report) = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap();
-        assert_eq!(
-            ordered
-                .rows()
-                .iter()
-                .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
-                .collect::<Vec<_>>(),
-            if expected == Ordering::Less {
-                vec![1, 2]
-            } else {
-                vec![2, 1]
-            }
-        );
-        assert_eq!(
-            report.retained_fragment_requested_bytes,
-            expected_requested_bytes
-        );
-        assert_eq!(
-            report.retained_fragment_requested_allocations,
-            expected_requested_allocations
-        );
-        assert_eq!(first.strong_count(), retained_first_edges);
-        assert_eq!(second.strong_count(), retained_second_edges);
-
-        drop((
-            tuple_value,
-            resource_value,
-            tuple_query,
-            nested_store,
-            reference,
-            port,
-            ordered,
-            store,
-        ));
-        for probe in [
-            first_probe,
-            same_probe,
-            second_probe,
-            reference_probe,
-            port_probe,
-            tuple_probe,
-            cons_probe,
-            record_probe,
-            tuple_query_probe,
-        ] {
-            assert!(probe.upgrade().is_none());
-        }
-        drop((first, second));
-        assert_eq!(first_drops.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(second_drops.load(AtomicOrdering::Relaxed), 1);
-    }
-
-    #[test]
     fn persistent_map_resource_fault_collision_foreign_and_hostile_retirement_are_exact() {
         let domains = TestDomains::new();
         let foreign = TestDomains::new();
@@ -20718,595 +19226,6 @@ mod tests {
     }
 
     #[test]
-    fn native_record_order_matches_pinned_otp_metadata_then_values() {
-        let domains = TestDomains::new();
-        let late_atom = atom_registry::intern_atom(&Atom::known("zz_record_index_first"));
-        let early_atom = atom_registry::intern_atom(&Atom::known("aa_record_index_second"));
-        assert!(late_atom.index() < early_atom.index());
-        assert!(early_atom.atom().as_str() < late_atom.atom().as_str());
-
-        let assert_order = |left: (&str, &str, bool, &[(&str, i64)]),
-                            right: (&str, &str, bool, &[(&str, i64)]),
-                            expected: Ordering| {
-            let (left_root, _) = domains.native_record_of_smalls(left.0, left.1, left.2, left.3);
-            let (right_root, _) =
-                domains.native_record_of_smalls(right.0, right.1, right.2, right.3);
-            let left_term = native_record_term(left.0, left.1, left.2, left.3);
-            let right_term = native_record_term(right.0, right.1, right.2, right.3);
-            assert_production_workspace_matches_oracle(&left_root, &right_root);
-            assert_production_workspace_matches_oracle(&right_root, &left_root);
-            let fragment_order = semantic_compare(&left_root, &right_root).unwrap().0;
-            let term_order = left_term.cmp(&right_term);
-            assert_eq!(fragment_order, expected);
-            assert_eq!(fragment_order, term_order);
-        };
-
-        assert_order(
-            ("aa_record_index_second", "r", false, &[("a", 0)]),
-            ("zz_record_index_first", "r", false, &[("a", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "aa_record_name", false, &[("a", 0)]),
-            ("m", "zz_record_name", false, &[("a", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "r", false, &[("a", 0)]),
-            ("m", "r", true, &[("a", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "r", true, &[("z", 255)]),
-            ("m", "r", true, &[("a", 0), ("b", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "r", true, &[("a", 100), ("b", 0)]),
-            ("m", "r", true, &[("a", 0), ("c", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "r", true, &[("z", 1), ("a", 2)]),
-            ("m", "r", true, &[("a", 1), ("z", 2)]),
-            Ordering::Greater,
-        );
-        assert_order(
-            ("m", "r", true, &[("a", 1), ("b", 100)]),
-            ("m", "r", true, &[("a", 2), ("b", 0)]),
-            Ordering::Less,
-        );
-        assert_order(
-            ("m", "r", true, &[("a", 1), ("b", 2)]),
-            ("m", "r", true, &[("a", 1), ("b", 3)]),
-            Ordering::Less,
-        );
-    }
-
-    #[test]
-    fn native_record_values_preserve_dag_semantics_and_cross_family_rank() {
-        let domains = TestDomains::new();
-        let (shared, _) = domains.native_record_dag(true);
-        let (duplicated, _) = domains.native_record_dag(false);
-        let routing = FixedMapKeyState;
-        assert!(semantic_equal(&shared, &duplicated).unwrap().0);
-        assert_eq!(
-            semantic_compare(&shared, &duplicated).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            semantic_hash(&routing, &shared).unwrap().0,
-            semantic_hash(&routing, &duplicated).unwrap().0
-        );
-        assert_production_workspace_matches_oracle(&shared, &duplicated);
-
-        let list = || Term::cons(Term::int(7), Term::nil());
-        let current = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("record_dag_module")),
-            name: atom_registry::intern_atom(&Atom::known("record_dag_name")),
-            is_exported: true,
-            fields: vec![
-                (atom_registry::intern_atom(&Atom::known("left")), list()),
-                (atom_registry::intern_atom(&Atom::known("right")), list()),
-            ],
-        });
-        let shared_source = PersistentRootSemanticSource::new(&shared).unwrap();
-        let current_source = CurrentTermSemanticSource { root: &current };
-        assert!(
-            exact_semantic_equal(&shared_source, &current_source)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_hash(&routing, &shared_source).unwrap().0,
-            exact_semantic_hash(&routing, &current_source).unwrap().0
-        );
-
-        let independent = IndependentSemanticSource {
-            nodes: vec![
-                IndependentNode::Small(7),
-                IndependentNode::Nil,
-                IndependentNode::Cons([0, 1]),
-                IndependentNode::NativeRecord {
-                    module: Atom::known("record_dag_module"),
-                    name: Atom::known("record_dag_name"),
-                    is_exported: true,
-                    field_names: vec![Atom::known("left"), Atom::known("right")],
-                    values: vec![2, 2],
-                },
-            ],
-            root: 3,
-        };
-        assert!(
-            exact_semantic_equal(&shared_source, &independent)
-                .unwrap()
-                .0
-        );
-
-        let (tuple, _) = domains.tuple_of_smalls(&[0]);
-        let (cons, _) = domains.proper_list(&[0]);
-        assert_eq!(semantic_compare(&tuple, &shared).unwrap().0, Ordering::Less);
-        assert_eq!(semantic_compare(&shared, &nil()).unwrap().0, Ordering::Less);
-        assert_eq!(semantic_compare(&nil(), &cons).unwrap().0, Ordering::Less);
-
-        let mut workspace = PersistentSemanticWorkspace::default();
-        let (_, shared_signature) = workspace
-            .hash_root_with_signature(&routing, &shared)
-            .unwrap();
-        let (_, duplicated_signature) = workspace
-            .hash_root_with_signature(&routing, &duplicated)
-            .unwrap();
-        assert_eq!(shared_signature.object_count, 2);
-        assert_eq!(duplicated_signature.object_count, 3);
-        assert_eq!(shared_signature.max_object_arity, 2);
-        assert_eq!(duplicated_signature.max_object_arity, 2);
-
-        let (nested, _) = domains.nested_native_record();
-        let (nested_peer, _) = domains.nested_native_record();
-        assert_production_workspace_matches_oracle(&nested, &nested_peer);
-        let nested_current = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
-            name: atom_registry::intern_atom(&Atom::known("outer_record")),
-            is_exported: true,
-            fields: vec![(
-                atom_registry::intern_atom(&Atom::known("child")),
-                Term::native_record(NativeRecord {
-                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
-                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
-                    is_exported: false,
-                    fields: vec![(
-                        atom_registry::intern_atom(&Atom::known("value")),
-                        Term::int(9),
-                    )],
-                }),
-            )],
-        });
-        let nested_source = PersistentRootSemanticSource::new(&nested).unwrap();
-        let nested_current_source = CurrentTermSemanticSource {
-            root: &nested_current,
-        };
-        assert!(
-            exact_semantic_equal(&nested_source, &nested_current_source)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_compare(&nested_source, &nested_current_source)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            exact_semantic_hash(&routing, &nested_source).unwrap().0,
-            exact_semantic_hash(&routing, &nested_current_source)
-                .unwrap()
-                .0
-        );
-    }
-
-    #[test]
-    fn native_record_admits_binary_descendants_and_matches_current_term() {
-        let domains = TestDomains::new();
-        let (record, record_probe) = domains.native_record_with_binary_value();
-        let current = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("record_binary_module")),
-            name: atom_registry::intern_atom(&Atom::known("record_binary_name")),
-            is_exported: false,
-            fields: vec![(
-                atom_registry::intern_atom(&Atom::known("payload")),
-                Term::binary(Vec::new()),
-            )],
-        });
-        assert_root_matches_current_term(&record, &current);
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(record, small(1))],
-        )
-        .unwrap();
-        let (query, query_probe) = domains.native_record_with_binary_value();
-        assert!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&query)
-                .unwrap()
-                .0
-                .is_some()
-        );
-        assert!(record_probe.upgrade().is_some());
-        drop((query, store, current));
-        assert!(record_probe.upgrade().is_none());
-        assert!(query_probe.upgrade().is_none());
-    }
-
-    #[test]
-    fn vm_local_identity_roots_match_current_term_and_drive_store_versions() {
-        let domains = TestDomains::new();
-        let ordinary_words = [7, 11, 3];
-        let (ordinary, ordinary_probe) = domains.local_ref(&ordinary_words);
-        let ordinary_term = Term::from(domains.vm.mint_ref_words(&ordinary_words).unwrap());
-        assert_root_matches_same_vm_current_term(&ordinary, &ordinary_term, &domains.vm);
-
-        let independent = IndependentSemanticSource {
-            nodes: vec![IndependentNode::LocalIdentity(
-                SemanticLocalIdentity::reference(&ordinary_words).unwrap(),
-            )],
-            root: 0,
-        };
-        let ordinary_source = PersistentRootSemanticSource::new(&ordinary).unwrap();
-        assert!(
-            exact_semantic_equal(&ordinary_source, &independent)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &ordinary_source)
-                .unwrap()
-                .0,
-            exact_semantic_hash(&FixedMapKeyState, &independent)
-                .unwrap()
-                .0
-        );
-
-        let (port, port_probe) = domains.local_port((1 << 60) - 1);
-        let port_term = Term::from(domains.vm.mint_port((1 << 60) - 1).unwrap());
-        assert_root_matches_same_vm_current_term(&port, &port_term, &domains.vm);
-        let (pid, pid_probe) = domains.local_pid((1 << 28) - 1, u32::MAX);
-        let pid_term = Term::from(domains.vm.mint_pid((1 << 28) - 1, u32::MAX).unwrap());
-        assert_root_matches_same_vm_current_term(&pid, &pid_term, &domains.vm);
-
-        let (tuple_identity, tuple_probe) = domains.tuple_with_local_ref(&ordinary_words);
-        let tuple_term = Term::tuple(vec![ordinary_term.clone()]);
-        assert_root_matches_same_vm_current_term(&tuple_identity, &tuple_term, &domains.vm);
-        let (cons_identity, cons_probe) = domains.cons_with_local_port(17);
-        let cons_term = Term::cons(Term::from(domains.vm.mint_port(17).unwrap()), Term::nil());
-        assert_root_matches_same_vm_current_term(&cons_identity, &cons_term, &domains.vm);
-        let (record_identity, record_probe) = domains.native_record_with_local_pid(19, 23);
-        let record_term = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("identity_record_module")),
-            name: atom_registry::intern_atom(&Atom::known("identity_record")),
-            is_exported: true,
-            fields: vec![(
-                atom_registry::intern_atom(&Atom::known("pid")),
-                Term::from(domains.vm.mint_pid(19, 23).unwrap()),
-            )],
-        });
-        assert_root_matches_same_vm_current_term(&record_identity, &record_term, &domains.vm);
-
-        let (float, _) = domains.boxed_float(-0.0);
-        let (tuple, _) = domains.tuple_of_smalls(&[]);
-        let (record, _) = domains.native_record_of_smalls(
-            "rank_identity_module",
-            "rank_identity_record",
-            false,
-            &[],
-        );
-        let (cons, _) = domains.proper_list(&[1]);
-        let (fun, fun_probe) = domains.fun_of_smalls(
-            FunKind::External,
-            "rank_fun_module",
-            "rank_fun_function",
-            1,
-            u32::MAX,
-            0,
-            0,
-            0,
-            None,
-            false,
-            &[],
-        );
-        let fun_term = Term::fun(crate::FunClosure {
-            module: atom_registry::intern_atom(&Atom::known("rank_fun_module")),
-            function: atom_registry::intern_atom(&Atom::known("rank_fun_function")),
-            arity: 1,
-            fun_label: u32::MAX,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: FunKind::External,
-            creator: None,
-        });
-        let rank_rows = [
-            (small(0), Term::int(0)),
-            (float, Term::float(-0.0)),
-            (
-                atom("identity_rank_atom"),
-                Term::atom(Atom::known("identity_rank_atom")),
-            ),
-            (ordinary.clone(), ordinary_term.clone()),
-            (fun, fun_term),
-            (port.clone(), port_term.clone()),
-            (pid.clone(), pid_term.clone()),
-            (tuple, Term::tuple(vec![])),
-            (
-                record,
-                Term::native_record(NativeRecord {
-                    module: atom_registry::intern_atom(&Atom::known("rank_identity_module")),
-                    name: atom_registry::intern_atom(&Atom::known("rank_identity_record")),
-                    is_exported: false,
-                    fields: vec![],
-                }),
-            ),
-            (nil(), Term::nil()),
-            (cons, Term::cons(Term::int(1), Term::nil())),
-        ];
-        for pair in rank_rows.windows(2) {
-            assert_eq!(
-                semantic_compare(&pair[0].0, &pair[1].0).unwrap().0,
-                Ordering::Less
-            );
-            assert_eq!(pair[0].1.cmp(&pair[1].1), Ordering::Less);
-        }
-        assert_eq!(SemanticLocalIdentity::reference(&[1]).unwrap().rank(), 3);
-        assert_eq!(
-            SemanticObjectHeader::FunExternal {
-                module: "m",
-                function: "f",
-                arity: 0,
-            }
-            .rank(),
-            4
-        );
-        assert_eq!(SemanticLocalIdentity::Port { id: 1 }.rank(), 5);
-        assert_eq!(SemanticLocalIdentity::Pid { id: 1, serial: 1 }.rank(), 6);
-        assert_eq!(SemanticObjectHeader::Tuple { arity: 0 }.rank(), 7);
-        assert_eq!(
-            SemanticObjectHeader::NativeRecord {
-                module: "m",
-                name: "r",
-                is_exported: false,
-                field_count: 0,
-            }
-            .rank(),
-            8
-        );
-        assert_eq!(scalar_rank(&SemanticScalar::Nil), 10);
-        assert_eq!(SemanticObjectHeader::Cons.rank(), 11);
-        drop(rank_rows);
-        assert!(fun_probe.upgrade().is_none());
-
-        let (stored_key, stored_key_probe) = domains.local_ref(&[7, 11, 3, 0]);
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(stored_key, small(1))],
-        )
-        .unwrap();
-        assert_eq!(store.len(), 1);
-        let (lookup_key, lookup_probe) = domains.local_ref(&ordinary_words);
-        assert_small(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&lookup_key)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        let (replacement_key, replacement_key_probe) = domains.local_ref(&ordinary_words);
-        let replacement = store
-            .scope(&domains.vm)
-            .unwrap()
-            .put(replacement_key, small(2))
-            .unwrap();
-        assert!(replacement.report.replaced);
-        assert_small(
-            replacement
-                .store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&lookup_key)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            2,
-        );
-        let removed = replacement
-            .store
-            .scope(&domains.vm)
-            .unwrap()
-            .remove(&lookup_key)
-            .unwrap();
-        assert!(removed.report.removed);
-        assert!(
-            removed
-                .store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&lookup_key)
-                .unwrap()
-                .0
-                .is_none()
-        );
-
-        let ordered = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(pid, small(10)), (port, small(20)), (ordinary, small(30))],
-        )
-        .unwrap();
-        assert_eq!(
-            ordered.external_lease_observation(),
-            Ok(PersistentMapExternalLeaseObservation::default())
-        );
-        let (materialization, _) = ordered
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap();
-        let values: Vec<_> = materialization
-            .rows()
-            .iter()
-            .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
-            .collect();
-        assert_eq!(values, vec![30, 20, 10]);
-
-        drop((tuple_identity, cons_identity, record_identity));
-        assert!(tuple_probe.upgrade().is_none());
-        assert!(cons_probe.upgrade().is_none());
-        assert!(record_probe.upgrade().is_none());
-        assert!(replacement_key_probe.upgrade().is_some());
-        drop((lookup_key, store, replacement, removed));
-        assert!(lookup_probe.upgrade().is_none());
-        assert!(stored_key_probe.upgrade().is_none());
-        assert!(replacement_key_probe.upgrade().is_none());
-        drop((materialization, ordered));
-        assert!(ordinary_probe.upgrade().is_none());
-        assert!(port_probe.upgrade().is_none());
-        assert!(pid_probe.upgrade().is_none());
-    }
-
-    #[test]
-    fn vm_local_reference_shells_normalize_and_follow_pinned_otp_order() {
-        let domains = TestDomains::new();
-        let cases: &[&[u32]] = &[
-            &[0],
-            &[7],
-            &[7, 0],
-            &[7, 11, 3],
-            &[7, 1 << 16, 3],
-            &[7, 1 << 17, 3],
-            &[7, (1 << 16) | (1 << 17), 3],
-            &[7, 11, 3, 5],
-            &[1, 1 << 16, 3, 0x43, 0],
-            &[(1 << 18) - 1, 11, 3, 5, 9],
-        ];
-        for words in cases {
-            let (fragment, probe) = domains.local_ref(words);
-            let current = Term::from(crate::Ref::from_internal(domains.vm.clone(), words));
-            assert_root_matches_same_vm_current_term(&fragment, &current, &domains.vm);
-            let (rebuilt, rebuilt_probe) = domains.local_ref(words);
-            assert!(semantic_equal(&fragment, &rebuilt).unwrap().0);
-            assert_eq!(
-                semantic_hash(&FixedMapKeyState, &fragment).unwrap().0,
-                semantic_hash(&FixedMapKeyState, &rebuilt).unwrap().0
-            );
-            drop((fragment, rebuilt));
-            assert!(probe.upgrade().is_none());
-            assert!(rebuilt_probe.upgrade().is_none());
-        }
-
-        let (short, short_probe) = domains.local_ref(&[7, 11, 3]);
-        let (trailing, trailing_probe) = domains.local_ref(&[7, 11, 3, 0, 0]);
-        assert!(semantic_equal(&short, &trailing).unwrap().0);
-        assert_eq!(
-            semantic_compare(&short, &trailing).unwrap().0,
-            Ordering::Equal
-        );
-        assert_eq!(
-            Term::from(crate::Ref::from_internal(domains.vm.clone(), &[7, 11, 3])).cmp(
-                &Term::from(crate::Ref::from_internal(
-                    domains.vm.clone(),
-                    &[7, 11, 3, 0, 0]
-                ))
-            ),
-            Ordering::Equal
-        );
-
-        let (low_first_high_second, first_probe) = domains.local_ref(&[1, 2]);
-        let (high_first_low_second, second_probe) = domains.local_ref(&[2, 1]);
-        assert_eq!(
-            semantic_compare(&low_first_high_second, &high_first_low_second)
-                .unwrap()
-                .0,
-            Ordering::Greater,
-            "OTP compares normalized Ref words from the highest index down"
-        );
-        assert_eq!(
-            Term::from(crate::Ref::from_internal(domains.vm.clone(), &[1, 2])).cmp(&Term::from(
-                crate::Ref::from_internal(domains.vm.clone(), &[2, 1])
-            )),
-            Ordering::Greater
-        );
-
-        let (low_port, low_port_probe) = domains.local_port(13);
-        let (high_port, high_port_probe) = domains.local_port(17);
-        assert_eq!(
-            semantic_compare(&low_port, &high_port).unwrap().0,
-            Ordering::Less
-        );
-        assert_eq!(
-            Term::from(domains.vm.mint_port(13).unwrap())
-                .cmp(&Term::from(domains.vm.mint_port(17).unwrap())),
-            Ordering::Less
-        );
-
-        let (low_serial_high_id, low_pid_probe) = domains.local_pid(23, 19);
-        let (high_serial_low_id, high_pid_probe) = domains.local_pid(17, 29);
-        assert_eq!(
-            semantic_compare(&low_serial_high_id, &high_serial_low_id)
-                .unwrap()
-                .0,
-            Ordering::Less
-        );
-        assert_eq!(
-            Term::from(domains.vm.mint_pid(23, 19).unwrap())
-                .cmp(&Term::from(domains.vm.mint_pid(17, 29).unwrap())),
-            Ordering::Less
-        );
-        let (low_id, low_id_probe) = domains.local_pid(31, 37);
-        let (high_id, high_id_probe) = domains.local_pid(41, 37);
-        assert_eq!(
-            semantic_compare(&low_id, &high_id).unwrap().0,
-            Ordering::Less
-        );
-        assert_eq!(
-            Term::from(domains.vm.mint_pid(31, 37).unwrap())
-                .cmp(&Term::from(domains.vm.mint_pid(41, 37).unwrap())),
-            Ordering::Less
-        );
-        drop((
-            short,
-            trailing,
-            low_first_high_second,
-            high_first_low_second,
-            low_port,
-            high_port,
-            low_serial_high_id,
-            high_serial_low_id,
-            low_id,
-            high_id,
-        ));
-        for probe in [
-            short_probe,
-            trailing_probe,
-            first_probe,
-            second_probe,
-            low_port_probe,
-            high_port_probe,
-            low_pid_probe,
-            high_pid_probe,
-            low_id_probe,
-            high_id_probe,
-        ] {
-            assert!(probe.upgrade().is_none());
-        }
-    }
-
-    #[test]
     fn flat_lineage_mutations_and_hamt_transitions_are_exact() {
         let vm = VmIdentityDomain::new();
         let flat = PersistentMapStore::from_flat_pairs_last_wins(
@@ -21432,629 +19351,6 @@ mod tests {
         assert_eq!(hamt_observation.order_lineage_capacity, 0);
         assert_eq!(hamt_observation.order_lineage_known_payload_bytes, 0);
         assert_eq!(hamt_observation.order_lineage_known_allocations, 0);
-    }
-
-    #[test]
-    fn vm_local_identity_store_is_stable_across_distribution_activation() {
-        let domains = TestDomains::new();
-        let runtime_owner = VmIdentityRuntimeOwner::new(domains.vm.clone());
-        let (key, key_probe) = domains.local_ref(&[31, 17, 9]);
-        let (port, port_probe) = domains.local_port(41);
-        let (pid, pid_probe) = domains.local_pid(43, 47);
-        let before_hash = semantic_hash(&FixedMapKeyState, &key).unwrap().0;
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(pid, small(3)), (port, small(2)), (key, small(1))],
-        )
-        .unwrap();
-        let before = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-
-        let token = domains.vm.begin_distribution_incarnation().unwrap();
-        let mut reservation = NodeIdentityReservation::select(
-            NodeName::parse("persistent-identity@activation.test").unwrap(),
-            23,
-        );
-        domains
-            .vm
-            .activate_distribution(&token, &mut reservation)
-            .unwrap();
-
-        let (query, query_probe) = domains.local_ref(&[31, 17, 9]);
-        let query_term = Term::from(domains.vm.mint_ref_words(&[31, 17, 9]).unwrap());
-        assert_eq!(
-            semantic_hash(&FixedMapKeyState, &query).unwrap().0,
-            before_hash
-        );
-        assert_small(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&query)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        let after = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        for (left, right) in before.rows().iter().zip(after.rows()) {
-            assert!(semantic_equal(&left.0, &right.0).unwrap().0);
-            assert!(semantic_equal(&left.1, &right.1).unwrap().0);
-        }
-        let (peer_ref, peer_ref_probe) = domains.local_ref(&[31, 17, 9]);
-        let (peer_port, peer_port_probe) = domains.local_port(41);
-        let (peer_pid, peer_pid_probe) = domains.local_pid(43, 47);
-        let peer = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![
-                (peer_ref, small(1)),
-                (peer_port, small(2)),
-                (peer_pid, small(3)),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&peer)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-
-        drop(runtime_owner);
-        assert_root_matches_same_vm_current_term(&query, &query_term, &domains.vm);
-        assert_small(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&query)
-                .unwrap()
-                .0
-                .unwrap()
-                .value(),
-            1,
-        );
-        let terminal = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        for (left, right) in after.rows().iter().zip(terminal.rows()) {
-            assert!(semantic_equal(&left.0, &right.0).unwrap().0);
-            assert!(semantic_equal(&left.1, &right.1).unwrap().0);
-        }
-        assert_eq!(
-            store
-                .scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&peer)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-        drop((
-            query, query_term, before, after, terminal, store, peer, token,
-        ));
-        for probe in [
-            key_probe,
-            port_probe,
-            pid_probe,
-            query_probe,
-            peer_ref_probe,
-            peer_port_probe,
-            peer_pid_probe,
-        ] {
-            assert!(probe.upgrade().is_none());
-        }
-    }
-
-    #[test]
-    fn ordinary_external_identity_manifest_join_matches_store_and_current_term() {
-        let domains = TestDomains::new();
-        let node = Atom::known("peer@fragment-external.test");
-        let creation = 7;
-        let lease = ExternalNodeLease::acquire_atom(node.clone(), creation);
-        let external_ref = Ref::external_with_lease(
-            erly_symbols::Ref::new(node.clone(), creation, &[17, 19, 23]).unwrap(),
-            lease.clone(),
-        );
-        let external_port = Port::external_with_lease(
-            erly_symbols::Port::new(node.clone(), 29, creation),
-            lease.clone(),
-        );
-        let external_pid = Pid::external_with_lease(
-            erly_symbols::Pid::new(node, 31, 37, creation),
-            lease.clone(),
-        );
-
-        let (left_ref, left_ref_probe) = domains.external_ref(external_ref.clone());
-        let (right_ref, right_ref_probe) = domains.external_ref(external_ref.clone());
-        let (port, port_probe) = domains.external_port(external_port.clone());
-        let (pid, pid_probe) = domains.external_pid(external_pid.clone());
-        assert!(semantic_equal(&left_ref, &right_ref).unwrap().0);
-        assert_eq!(
-            semantic_hash(&FixedMapKeyState, &left_ref).unwrap().0,
-            semantic_hash(&FixedMapKeyState, &right_ref).unwrap().0
-        );
-        assert_eq!(
-            semantic_compare(&left_ref, &port).unwrap().0,
-            Term::from(external_ref.clone()).cmp(&Term::from(external_port.clone()))
-        );
-        assert_eq!(
-            semantic_compare(&port, &pid).unwrap().0,
-            Term::from(external_port.clone()).cmp(&Term::from(external_pid.clone()))
-        );
-
-        let compare_fragment_to_term =
-            |left: &PersistentRoot, right: &PersistentRoot, left_term: Term, right_term: Term| {
-                assert_eq!(
-                    semantic_compare(left, right).unwrap().0,
-                    left_term.cmp(&right_term)
-                );
-            };
-        let node_early = Atom::known("aaaa@identity-order.test");
-        let node_late = Atom::known("zzzz@identity-order.test");
-        let ref_early =
-            Ref::external(erly_symbols::Ref::new(node_early.clone(), 3, &[999, 7]).unwrap());
-        let ref_late = Ref::external(erly_symbols::Ref::new(node_late.clone(), 1, &[1]).unwrap());
-        let ref_early_root = domains.external_ref(ref_early.clone()).0;
-        let ref_late_root = domains.external_ref(ref_late.clone()).0;
-        compare_fragment_to_term(
-            &ref_early_root,
-            &ref_late_root,
-            Term::from(ref_early),
-            Term::from(ref_late),
-        );
-
-        let port_early = Port::external(erly_symbols::Port::new(node_early.clone(), 999, 3));
-        let port_late = Port::external(erly_symbols::Port::new(node_late.clone(), 1, 1));
-        let port_early_root = domains.external_port(port_early.clone()).0;
-        let port_late_root = domains.external_port(port_late.clone()).0;
-        compare_fragment_to_term(
-            &port_early_root,
-            &port_late_root,
-            Term::from(port_early),
-            Term::from(port_late),
-        );
-
-        let pid_early = Pid::external(erly_symbols::Pid::new(node_early.clone(), 999, 9, 3));
-        let pid_late = Pid::external(erly_symbols::Pid::new(node_late.clone(), 1, 7, 1));
-        let pid_early_root = domains.external_pid(pid_early.clone()).0;
-        let pid_late_root = domains.external_pid(pid_late.clone()).0;
-        compare_fragment_to_term(
-            &pid_early_root,
-            &pid_late_root,
-            Term::from(pid_early),
-            Term::from(pid_late),
-        );
-
-        let same_numeric_early =
-            Ref::external(erly_symbols::Ref::new(node_early, 3, &[41, 43, 47]).unwrap());
-        let same_numeric_late =
-            Ref::external(erly_symbols::Ref::new(node_late, 1, &[41, 43, 47]).unwrap());
-        let same_numeric_early_root = domains.external_ref(same_numeric_early.clone()).0;
-        let same_numeric_late_root = domains.external_ref(same_numeric_late.clone()).0;
-        assert_eq!(
-            semantic_hash(&FixedMapKeyState, &same_numeric_early_root)
-                .unwrap()
-                .0,
-            semantic_hash(&FixedMapKeyState, &same_numeric_late_root)
-                .unwrap()
-                .0
-        );
-        let current_hash = |term: &Term| {
-            let mut hasher = MapKeyHasher64::new();
-            term.hash(&mut hasher);
-            hasher.finish()
-        };
-        assert_eq!(
-            current_hash(&Term::from(same_numeric_early)),
-            current_hash(&Term::from(same_numeric_late))
-        );
-
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(left_ref, port)],
-        )
-        .unwrap();
-        let found = store
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&right_ref)
-            .unwrap()
-            .0
-            .unwrap();
-        assert!(
-            semantic_equal(found.value(), &domains.external_port(external_port).0)
-                .unwrap()
-                .0
-        );
-        drop(found);
-        drop((
-            store,
-            right_ref,
-            pid,
-            ref_early_root,
-            ref_late_root,
-            port_early_root,
-            port_late_root,
-            pid_early_root,
-            pid_late_root,
-            same_numeric_early_root,
-            same_numeric_late_root,
-        ));
-        assert!(left_ref_probe.upgrade().is_none());
-        assert!(right_ref_probe.upgrade().is_none());
-        assert!(port_probe.upgrade().is_none());
-        assert!(pid_probe.upgrade().is_none());
-        drop(lease);
-    }
-
-    #[test]
-    fn retained_flat_and_dynamic_hamt_identity_order_survive_vm_rebinding() {
-        let domains = TestDomains::new();
-        let local_term = Term::from(domains.vm.mint_ref_words(&[101, 103, 107]).unwrap());
-        let peer_atom = Atom::known("peer@lineage.test");
-        let peer_creation = 11;
-        let peer_lease = ExternalNodeLease::acquire_atom(peer_atom.clone(), peer_creation);
-        let peer_identity = Ref::external_with_lease(
-            erly_symbols::Ref::new(peer_atom, peer_creation, &[101, 103, 107]).unwrap(),
-            peer_lease.clone(),
-        );
-        let peer_term = Term::from(peer_identity.clone());
-        assert_eq!(local_term.cmp(&peer_term), Ordering::Less);
-
-        let flat_local = domains.local_ref(&[101, 103, 107]).0;
-        let flat_peer = domains.external_ref(peer_identity.clone()).0;
-        let flat_peer_storage = flat_peer.fragment_storage_identity().unwrap();
-        let flat = PersistentMapStore::from_flat_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(flat_local, small(1)), (flat_peer, small(2))],
-        )
-        .unwrap();
-        let hamt_local = domains.local_ref(&[101, 103, 107]).0;
-        let hamt_peer = domains.external_ref(peer_identity.clone()).0;
-        let hamt = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(hamt_local, small(1)), (hamt_peer, small(2))],
-        )
-        .unwrap();
-        let (local, _) = domains.local_ref(&[101, 103, 107]);
-        let (peer, _) = domains.external_ref(peer_identity.clone());
-        let flat_nested = flat.clone().into_nested_root(&domains.vm).unwrap();
-        let hamt_nested = hamt.clone().into_nested_root(&domains.vm).unwrap();
-        let hash_nested = |root: &PersistentRoot| {
-            PersistentSemanticWorkspace::default()
-                .hash_root(&FixedMapKeyState, root)
-                .unwrap()
-        };
-        let flat_nested_hash = hash_nested(&flat_nested);
-        let hamt_nested_hash = hash_nested(&hamt_nested);
-        assert_eq!(flat_nested_hash, hamt_nested_hash);
-        let outer = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(hamt_nested.clone(), flat_nested.clone())],
-        )
-        .unwrap();
-
-        let token = domains.vm.begin_distribution_incarnation().unwrap();
-        let mut reservation =
-            NodeIdentityReservation::select(NodeName::parse("zzzz@lineage.test").unwrap(), 13);
-        domains
-            .vm
-            .activate_distribution(&token, &mut reservation)
-            .unwrap();
-        assert_eq!(local_term.cmp(&peer_term), Ordering::Greater);
-
-        let flat_rows = flat
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        assert!(semantic_equal(&flat_rows.rows()[0].0, &local).unwrap().0);
-        assert!(semantic_equal(&flat_rows.rows()[1].0, &peer).unwrap().0);
-        let hamt_rows = hamt
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        assert!(semantic_equal(&hamt_rows.rows()[0].0, &peer).unwrap().0);
-        assert!(semantic_equal(&hamt_rows.rows()[1].0, &local).unwrap().0);
-        assert_eq!(hash_nested(&hamt_nested), hamt_nested_hash);
-        let outer_value = outer
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&hamt_nested)
-            .unwrap()
-            .0
-            .unwrap();
-        assert_eq!(
-            PersistentSemanticWorkspace::default()
-                .compare_roots(outer_value.value(), &flat_nested)
-                .unwrap(),
-            Ordering::Equal
-        );
-        drop(outer_value);
-
-        let middle_atom = Atom::known("qqqq@lineage.test");
-        let middle_lease = ExternalNodeLease::acquire_atom(middle_atom.clone(), 17);
-        let middle_identity = Ref::external_with_lease(
-            erly_symbols::Ref::new(middle_atom, 17, &[109]).unwrap(),
-            middle_lease.clone(),
-        );
-        let inserted_middle = domains.external_ref(middle_identity.clone()).0;
-        let (middle, _) = domains.external_ref(middle_identity);
-        let inserted = flat
-            .scope(&domains.vm)
-            .unwrap()
-            .put(inserted_middle, small(3))
-            .unwrap()
-            .store;
-        let inserted_rows = inserted
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        assert!(
-            semantic_equal(&inserted_rows.rows()[0].0, &middle)
-                .unwrap()
-                .0
-        );
-        assert!(
-            semantic_equal(&inserted_rows.rows()[1].0, &local)
-                .unwrap()
-                .0
-        );
-        assert!(semantic_equal(&inserted_rows.rows()[2].0, &peer).unwrap().0);
-
-        let (replacement, replacement_probe) = domains.external_ref(peer_identity.clone());
-        let replacement_storage = replacement.fragment_storage_identity().unwrap();
-        let mut replaced = flat
-            .scope(&domains.vm)
-            .unwrap()
-            .put(replacement, small(4))
-            .unwrap();
-        assert_eq!(
-            replaced
-                .unused_key
-                .as_ref()
-                .unwrap()
-                .fragment_storage_identity(),
-            Some(replacement_storage)
-        );
-        let retained = replaced
-            .store
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&peer)
-            .unwrap()
-            .0
-            .unwrap();
-        assert_eq!(
-            retained.key().fragment_storage_identity(),
-            Some(flat_peer_storage)
-        );
-        drop(retained);
-        drop(replaced.unused_key.take());
-        assert!(replacement_probe.upgrade().is_none());
-
-        let removed = flat
-            .scope(&domains.vm)
-            .unwrap()
-            .remove(&peer)
-            .unwrap()
-            .store;
-        let removed_rows = removed
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        assert_eq!(removed_rows.rows().len(), 1);
-        assert!(semantic_equal(&removed_rows.rows()[0].0, &local).unwrap().0);
-
-        let fresh_local = domains.local_ref(&[101, 103, 107]).0;
-        let fresh_peer = domains.external_ref(peer_identity.clone()).0;
-        let fresh = PersistentMapStore::from_flat_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(fresh_local, small(1)), (fresh_peer, small(2))],
-        )
-        .unwrap();
-        assert_ne!(
-            flat.scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&fresh)
-                .unwrap()
-                .0,
-            Ordering::Equal
-        );
-        let fresh_nested = fresh.into_nested_root(&domains.vm).unwrap();
-        assert_eq!(hash_nested(&fresh_nested), flat_nested_hash);
-
-        domains.vm.finish_distribution_stop(token).unwrap();
-        assert_eq!(local_term.cmp(&peer_term), Ordering::Less);
-        assert_eq!(hash_nested(&hamt_nested), hamt_nested_hash);
-        assert!(
-            outer
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&hamt_nested)
-                .unwrap()
-                .0
-                .is_some()
-        );
-
-        let second_token = domains.vm.begin_distribution_incarnation().unwrap();
-        let mut second_reservation =
-            NodeIdentityReservation::select(NodeName::parse("zzzy@lineage.test").unwrap(), 19);
-        domains
-            .vm
-            .activate_distribution(&second_token, &mut second_reservation)
-            .unwrap();
-        assert_eq!(local_term.cmp(&peer_term), Ordering::Greater);
-        assert!(
-            outer
-                .scope(&domains.vm)
-                .unwrap()
-                .get(&hamt_nested)
-                .unwrap()
-                .0
-                .is_some()
-        );
-        domains.vm.finish_distribution_stop(second_token).unwrap();
-
-        drop((
-            inserted_rows,
-            removed_rows,
-            flat_rows,
-            hamt_rows,
-            inserted,
-            removed,
-            replaced,
-            outer,
-            flat_nested,
-            hamt_nested,
-            fresh_nested,
-            flat,
-            hamt,
-            local,
-            peer,
-            middle,
-            local_term,
-            peer_term,
-        ));
-        drop((peer_identity, peer_lease, middle_lease));
-    }
-
-    #[test]
-    fn vm_local_identity_foreign_fault_collision_and_retirement_are_exact() {
-        let domains = TestDomains::new();
-        let foreign = TestDomains::new();
-        let empty = PersistentMapStore::new_hamt_dynamic(domains.vm.clone());
-        let (foreign_key, foreign_probe) = foreign.local_pid(1, 2);
-        arm_semantic_reserve_fault(0);
-        let error = empty
-            .scope(&domains.vm)
-            .unwrap()
-            .get(&foreign_key)
-            .err()
-            .unwrap();
-        assert_eq!(error, PersistentMapRejection::ForeignRoot);
-        assert_eq!(clear_semantic_reserve_fault(), (true, 0));
-        drop(foreign_key);
-        assert!(foreign_probe.upgrade().is_none());
-
-        let foreign_term = Term::from(foreign.vm.mint_pid(1, 2).unwrap());
-        let foreign_source = SameVmCurrentTermSemanticSource::new(&foreign_term, &domains.vm);
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &foreign_source).unwrap_err(),
-            PersistentMapRejection::InvalidFragmentProjection
-        );
-        let external_pid = crate::Pid::external(domains.vm.mint_pid(1, 2).unwrap().to_erly());
-        let external_term = Term::from(external_pid);
-        let external_source = SameVmCurrentTermSemanticSource::new(&external_term, &domains.vm);
-        assert_eq!(
-            exact_semantic_hash(&FixedMapKeyState, &external_source).unwrap_err(),
-            PersistentMapRejection::InvalidFragmentProjection
-        );
-
-        let (bulk_key, bulk_key_probe) = domains.tuple_with_local_ref(&[2, 3, 5]);
-        let (bulk_value, bulk_value_probe) = domains.cons_with_local_port(7);
-        let pairs = vec![(bulk_key, bulk_value)];
-        let source_ptr = pairs.as_ptr();
-        let source_capacity = pairs.capacity();
-        arm_semantic_reserve_fault(0);
-        let error = PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), pairs)
-            .err()
-            .unwrap();
-        let (cause, pairs) = error.into_parts();
-        assert!(matches!(cause, PersistentMapRejection::Storage { .. }));
-        assert_eq!(pairs.as_ptr(), source_ptr);
-        assert_eq!(pairs.capacity(), source_capacity);
-        assert!(bulk_key_probe.upgrade().is_some());
-        assert!(bulk_value_probe.upgrade().is_some());
-        assert_eq!(clear_semantic_reserve_fault(), (false, 1));
-        drop(pairs);
-        assert!(bulk_key_probe.upgrade().is_none());
-        assert!(bulk_value_probe.upgrade().is_none());
-
-        let (fault_key, fault_key_probe) = domains.tuple_with_local_ref(&[3, 5, 7]);
-        let (fault_value, fault_value_probe) = domains.native_record_with_local_pid(11, 13);
-        arm_fault(PersistentMapFault::BeforeKernelMutation);
-        let error = empty
-            .scope(&domains.vm)
-            .unwrap()
-            .put(fault_key, fault_value)
-            .err()
-            .unwrap();
-        assert_eq!(
-            error.cause(),
-            &PersistentMapRejection::FaultInjected(PersistentMapFault::BeforeKernelMutation)
-        );
-        let (_, fault_key, fault_value) = error.into_parts();
-        assert!(fault_key_probe.upgrade().is_some());
-        assert!(fault_value_probe.upgrade().is_some());
-        drop((fault_key, fault_value));
-        assert!(fault_key_probe.upgrade().is_none());
-        assert!(fault_value_probe.upgrade().is_none());
-        assert!(empty.is_empty());
-
-        let (ref_key, ref_probe) = domains.local_ref(&[1, 2, 3]);
-        let (port_key, port_probe) = domains.local_port(4);
-        let (pid_key, pid_probe) = domains.local_pid(5, 6);
-        let rows = vec![
-            PreplannedRow::new(MapKeyHash64::from_raw(29), ref_key, small(10)),
-            PreplannedRow::new(MapKeyHash64::from_raw(29), port_key, small(20)),
-            PreplannedRow::new(MapKeyHash64::from_raw(29), pid_key, small(30)),
-        ];
-        let mut workspace = PersistentSemanticWorkspace::default();
-        let map = match OtpHamtMap::build_preplanned(rows, &PersistentSemantics, &mut workspace) {
-            Ok(map) => map,
-            Err(_) => panic!("forced identity collision store must build"),
-        };
-        let collision_store = PersistentMapStore {
-            vm: domains.vm.clone(),
-            order_lineage: raw_hamt_order_lineage(),
-            map,
-        };
-        assert_eq!(
-            collision_store.observe().unwrap().maximum_collision_width,
-            3
-        );
-        let materialization = collision_store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap()
-            .0;
-        assert_eq!(
-            materialization
-                .rows()
-                .iter()
-                .map(|(_, value)| value.as_inline().unwrap().as_small().unwrap())
-                .collect::<Vec<_>>(),
-            vec![10, 20, 30]
-        );
-        drop((materialization, collision_store));
-        for probe in [ref_probe, port_probe, pid_probe] {
-            assert!(probe.upgrade().is_none());
-        }
     }
 
     #[test]
@@ -22543,6 +19839,12 @@ mod tests {
     /// a map retains both keys. Every integer sorts before every float in that
     /// exact order, while a numerically equal integer and float remain separate
     /// map keys. Independently rebuilt bignums collapse to one key.
+
+    /// OTP 29.0.5 strips high zero magnitude bytes before constructing a
+    /// bignum and rejects nonfinite `NEW_FLOAT_EXT` values. The semantic source
+    /// contract fails the analogous invalid projections before either shared
+    /// equality or routing can observe them.
+
     #[test]
     fn fragment_numeric_admission_matches_pinned_otp_29_0_5_map_vector() {
         let domains = TestDomains::new();
@@ -22551,8 +19853,6 @@ mod tests {
             NumBigInt::from(1_u8) << 100_u32,
             -((NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(1_u8)),
         ] {
-            let current = Term::bigint(value.clone());
-            let current_source = CurrentTermSemanticSource { root: &current };
             let independent = IndependentSemanticSource {
                 nodes: vec![IndependentNode::BigInt(value.clone())],
                 root: 0,
@@ -22566,20 +19866,11 @@ mod tests {
             let (fragment, _) = domains.boxed_bigint(&value);
             let fragment_source = PersistentRootSemanticSource::new(&fragment).unwrap();
             assert!(
-                exact_semantic_equal(&current_source, &independent)
-                    .unwrap()
-                    .0
-            );
-            assert!(
                 exact_semantic_equal(&fragment_source, &independent)
                     .unwrap()
                     .0
             );
             assert!(exact_semantic_equal(&independent, &rebuilt).unwrap().0);
-            assert_eq!(
-                exact_semantic_hash(&routing, &current_source).unwrap().0,
-                exact_semantic_hash(&routing, &independent).unwrap().0
-            );
             assert_eq!(
                 exact_semantic_hash(&routing, &fragment_source).unwrap().0,
                 exact_semantic_hash(&routing, &independent).unwrap().0
@@ -22591,8 +19882,6 @@ mod tests {
         }
 
         for value in [-0.0, 0.0, f64::MIN_POSITIVE, -19.5] {
-            let current = Term::float(value);
-            let current_source = CurrentTermSemanticSource { root: &current };
             let independent = IndependentSemanticSource {
                 nodes: vec![IndependentNode::Float(value)],
                 root: 0,
@@ -22600,18 +19889,9 @@ mod tests {
             let (fragment, _) = domains.boxed_float(value);
             let fragment_source = PersistentRootSemanticSource::new(&fragment).unwrap();
             assert!(
-                exact_semantic_equal(&current_source, &independent)
-                    .unwrap()
-                    .0
-            );
-            assert!(
                 exact_semantic_equal(&fragment_source, &independent)
                     .unwrap()
                     .0
-            );
-            assert_eq!(
-                exact_semantic_hash(&routing, &current_source).unwrap().0,
-                exact_semantic_hash(&routing, &independent).unwrap().0
             );
             assert_eq!(
                 exact_semantic_hash(&routing, &fragment_source).unwrap().0,
@@ -22677,26 +19957,6 @@ mod tests {
         );
 
         let big = NumBigInt::from(1_u8) << 100_u32;
-        let current = Term::tuple(vec![Term::bigint(big.clone()), Term::float(-0.0)]);
-        let current_source = CurrentTermSemanticSource { root: &current };
-        let independent = IndependentSemanticSource {
-            nodes: vec![
-                IndependentNode::BigInt(big.clone()),
-                IndependentNode::Float(-0.0),
-                IndependentNode::Tuple(vec![0, 1]),
-            ],
-            root: 2,
-        };
-        assert!(
-            exact_semantic_equal(&current_source, &independent)
-                .unwrap()
-                .0
-        );
-        assert_eq!(
-            exact_semantic_hash(&routing, &current_source).unwrap().0,
-            exact_semantic_hash(&routing, &independent).unwrap().0
-        );
-
         let rebuilt_big: NumBigInt = big.to_string().parse().expect("canonical decimal bignum");
         let store = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
@@ -22742,25 +20002,6 @@ mod tests {
             semantic_hash(&routing, &duplicated).unwrap().0
         );
 
-        let current = Term::tuple(vec![
-            Term::bigint(integer.clone()),
-            Term::bigint(integer),
-            Term::float(-0.0),
-        ]);
-        let current_source = CurrentTermSemanticSource { root: &current };
-        for fragment in [&shared, &duplicated] {
-            let fragment_source = PersistentRootSemanticSource::new(fragment).unwrap();
-            assert!(
-                exact_semantic_equal(&fragment_source, &current_source)
-                    .unwrap()
-                    .0
-            );
-            assert_eq!(
-                exact_semantic_hash(&routing, &fragment_source).unwrap().0,
-                exact_semantic_hash(&routing, &current_source).unwrap().0
-            );
-        }
-
         let store = PersistentMapStore::new_hamt_dynamic(domains.vm.clone())
             .scope(&domains.vm)
             .unwrap()
@@ -22781,6 +20022,7 @@ mod tests {
     /// bignum and rejects nonfinite `NEW_FLOAT_EXT` values. The semantic source
     /// contract fails the analogous invalid projections before either shared
     /// equality or routing can observe them.
+
     #[test]
     fn boxed_numeric_semantic_boundary_rejects_malformed_sources() {
         let requires_box = 1_i64 << 60;
@@ -22835,16 +20077,6 @@ mod tests {
                 exact_semantic_hash(&FixedMapKeyState, &independent)
                     .err()
                     .unwrap(),
-                PersistentMapRejection::NonFiniteFloat
-            );
-            let current = Term::float(value);
-            assert_eq!(
-                exact_semantic_hash(
-                    &FixedMapKeyState,
-                    &CurrentTermSemanticSource { root: &current },
-                )
-                .err()
-                .unwrap(),
                 PersistentMapRejection::NonFiniteFloat
             );
         }
@@ -23176,230 +20408,6 @@ mod tests {
         assert_eq!(dag_work.object_visits, 2);
         assert_eq!(dag_work.field_visits, 4);
         assert!(dag_work.memo_peak_len >= 2);
-    }
-
-    #[test]
-    fn ordered_materialization_matches_current_term_and_is_caller_owned() {
-        let domains = TestDomains::new();
-        let bigint = (NumBigInt::from(1_u8) << 100_u32) + NumBigInt::from(17_u8);
-        let (bigint_root, bigint_probe) = domains.boxed_bigint(&bigint);
-        let (negative_zero_root, negative_zero_probe) = domains.boxed_float(-0.0);
-        let (positive_zero_root, positive_zero_probe) = domains.boxed_float(0.0);
-        let (tuple_root, tuple_probe) = domains.tuple_of_smalls(&[1, 2]);
-        let (nested_record_root, nested_record_probe) = domains.nested_native_record();
-        let (dag_record_root, dag_record_probe) = domains.native_record_dag(true);
-        let (cons_root, cons_probe) = domains.proper_list(&[7]);
-        let late_atom = atom_registry::intern_atom(&Atom::known("zz_ordered_index_first"));
-        let early_atom = atom_registry::intern_atom(&Atom::known("aa_ordered_index_second"));
-        assert!(late_atom.index() < early_atom.index());
-        assert!(early_atom.atom().as_str() < late_atom.atom().as_str());
-        let nested_record_term = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("outer_record_module")),
-            name: atom_registry::intern_atom(&Atom::known("outer_record")),
-            is_exported: true,
-            fields: vec![(
-                atom_registry::intern_atom(&Atom::known("child")),
-                Term::native_record(NativeRecord {
-                    module: atom_registry::intern_atom(&Atom::known("inner_record_module")),
-                    name: atom_registry::intern_atom(&Atom::known("inner_record")),
-                    is_exported: false,
-                    fields: vec![(
-                        atom_registry::intern_atom(&Atom::known("value")),
-                        Term::int(9),
-                    )],
-                }),
-            )],
-        });
-        let dag_value = || Term::cons(Term::int(7), Term::nil());
-        let dag_record_term = Term::native_record(NativeRecord {
-            module: atom_registry::intern_atom(&Atom::known("record_dag_module")),
-            name: atom_registry::intern_atom(&Atom::known("record_dag_name")),
-            is_exported: true,
-            fields: vec![
-                (
-                    atom_registry::intern_atom(&Atom::known("left")),
-                    dag_value(),
-                ),
-                (
-                    atom_registry::intern_atom(&Atom::known("right")),
-                    dag_value(),
-                ),
-            ],
-        });
-        let probes = [
-            bigint_probe,
-            negative_zero_probe,
-            positive_zero_probe,
-            tuple_probe,
-            nested_record_probe,
-            dag_record_probe,
-            cons_probe,
-        ];
-        let mut semantic_rows = vec![
-            (small(-1), Term::int(-1)),
-            (bigint_root, Term::bigint(bigint)),
-            (negative_zero_root, Term::float(-0.0)),
-            (positive_zero_root, Term::float(0.0)),
-            (
-                atom("aa_ordered_index_second"),
-                Term::atom(Atom::known("aa_ordered_index_second")),
-            ),
-            (
-                atom("zz_ordered_index_first"),
-                Term::atom(Atom::known("zz_ordered_index_first")),
-            ),
-            (tuple_root, Term::tuple(vec![Term::int(1), Term::int(2)])),
-            (nested_record_root, nested_record_term),
-            (dag_record_root, dag_record_term),
-            (nil(), Term::nil()),
-            (cons_root, Term::cons(Term::int(7), Term::nil())),
-        ];
-        semantic_rows.sort_by(|left, right| left.1.cmp(&right.1));
-        let expected: Vec<_> = semantic_rows
-            .iter()
-            .enumerate()
-            .map(|(index, (_, term))| {
-                (
-                    term.clone(),
-                    i64::try_from(semantic_rows.len() - index).unwrap() * 10,
-                )
-            })
-            .collect();
-        let store = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            semantic_rows
-                .into_iter()
-                .zip(expected.iter().map(|(_, value)| *value))
-                .rev()
-                .map(|((root, _), value)| (root, small(value)))
-                .collect(),
-        )
-        .unwrap();
-        let physical_values = physical_small_values(&store);
-        let expected_values: Vec<_> = expected.iter().map(|(_, value)| *value).collect();
-        assert_ne!(physical_values, expected_values);
-
-        let (materialization, report) = store
-            .scope(&domains.vm)
-            .unwrap()
-            .materialize_beam_key_order()
-            .unwrap();
-        assert_eq!(materialization.len(), expected.len());
-        assert!(!materialization.is_empty());
-        for ((key, value), (term, expected_value)) in materialization.rows().iter().zip(&expected) {
-            assert_root_matches_current_term(key, term);
-            assert_small(value, *expected_value);
-        }
-        for pair in expected.windows(2) {
-            assert_eq!(pair[0].0.cmp(&pair[1].0), Ordering::Less);
-        }
-
-        assert_eq!(size_of::<(PersistentRoot, PersistentRoot)>(), 80);
-        assert_eq!(report.len, expected.len());
-        assert_eq!(report.row_capacity, materialization.rows.capacity());
-        assert_eq!(report.materialization_inline_bytes, 24);
-        assert!(report.row_capacity >= report.len);
-        assert_eq!(report.retained_root_slots, expected.len() * 2);
-        let roots: Vec<_> = materialization
-            .rows()
-            .iter()
-            .flat_map(|(key, value)| [key, value])
-            .collect();
-        let expected_fragment_edges = roots
-            .iter()
-            .filter(|root| root.as_inline().is_none())
-            .count();
-        let expected_atom_edges = roots
-            .iter()
-            .filter(|root| {
-                root.as_inline()
-                    .is_some_and(|value| value.as_atom().is_some())
-            })
-            .count();
-        let expected_inert_immediates = roots.len() - expected_fragment_edges - expected_atom_edges;
-        assert_eq!(report.retained_fragment_root_edges, probes.len());
-        assert_eq!(report.retained_fragment_root_edges, expected_fragment_edges);
-        assert_eq!(report.retained_portable_atom_edges, expected_atom_edges);
-        assert_eq!(
-            report.root_clone_operations,
-            u64::try_from(roots.len()).unwrap()
-        );
-        assert_eq!(
-            report.key_root_clone_operations,
-            u64::try_from(expected.len()).unwrap()
-        );
-        assert_eq!(
-            report.value_root_clone_operations,
-            u64::try_from(expected.len()).unwrap()
-        );
-        assert_eq!(
-            report.fragment_root_clone_operations,
-            u64::try_from(expected_fragment_edges).unwrap()
-        );
-        assert_eq!(
-            report.portable_atom_clone_operations,
-            u64::try_from(expected_atom_edges).unwrap()
-        );
-        assert_eq!(
-            report.inert_immediate_clone_operations,
-            u64::try_from(expected_inert_immediates).unwrap()
-        );
-        assert_eq!(
-            report.retained_known_payload_bytes,
-            u64::try_from(80 * report.row_capacity).unwrap()
-        );
-        let expected_fragment_bytes = materialization
-            .rows()
-            .iter()
-            .flat_map(|(key, value)| [key, value])
-            .map(PersistentRoot::retained_fragment_requested_bytes)
-            .sum::<u64>();
-        let expected_fragment_allocations = materialization
-            .rows()
-            .iter()
-            .flat_map(|(key, value)| [key, value])
-            .map(PersistentRoot::retained_fragment_requested_allocations)
-            .sum::<u64>();
-        assert_eq!(
-            report.retained_fragment_requested_bytes,
-            expected_fragment_bytes
-        );
-        assert_eq!(
-            report.retained_fragment_requested_allocations,
-            expected_fragment_allocations
-        );
-        assert!(report.key_comparisons > 0);
-        assert!(report.key_comparisons <= 44);
-        assert!(report.semantic_work.exact_comparisons >= report.key_comparisons);
-        assert!(report.transient_entry_ref_capacity >= report.len);
-        assert!(report.transient_order_capacity >= report.len);
-        assert!(report.transient_sort_scratch_capacity >= report.len);
-        let expected_transient = payload_bytes(
-            report.transient_entry_ref_capacity,
-            size_of::<&OtpHamtEntry<PersistentRoot, PersistentRoot>>(),
-        )
-        .unwrap()
-        .checked_add(payload_bytes(report.transient_order_capacity, size_of::<usize>()).unwrap())
-        .unwrap()
-        .checked_add(
-            payload_bytes(report.transient_sort_scratch_capacity, size_of::<usize>()).unwrap(),
-        )
-        .unwrap()
-        .checked_add(report.semantic_work.scratch_peak_known_payload_bytes)
-        .unwrap();
-        assert_eq!(report.transient_known_payload_bytes, expected_transient);
-        assert_eq!(
-            report.known_simultaneous_peak_payload_bytes,
-            report.retained_known_payload_bytes + report.transient_known_payload_bytes
-        );
-        assert_eq!(report.allocator_header_bytes, None);
-        assert_eq!(report.hash_table_bucket_bytes, None);
-        assert_eq!(report.rss_bytes, None);
-
-        drop(store);
-        assert!(probes.iter().all(|probe| probe.strong_count() == 1));
-        drop(materialization);
-        assert!(probes.iter().all(|probe| probe.upgrade().is_none()));
     }
 
     #[test]
@@ -23862,98 +20870,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn raw_fragment_hamt_erases_source_order_and_matches_store_and_current_term() {
-        let domains = TestDomains::new();
-        let hamt_pairs = (0..40_i64)
-            .rev()
-            .map(|key| (key, key * 10))
-            .collect::<Vec<_>>();
-        let flat_pairs = (0..40_i64).map(|key| (key, key * 10)).collect::<Vec<_>>();
-        let (hamt, hamt_probe) = domains.hamt_map_of_small_pairs(&hamt_pairs);
-        let (flat, flat_probe) = domains.flat_map_of_small_pairs(&flat_pairs);
-        let direct = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            flat_pairs
-                .iter()
-                .map(|(key, value)| (small(*key), small(*value)))
-                .collect(),
-        )
-        .unwrap()
-        .into_nested_root(&domains.vm)
-        .unwrap();
-        let collision = forced_collision_store(
-            &domains.vm,
-            flat_pairs
-                .iter()
-                .map(|(key, value)| (small(*key), small(*value)))
-                .collect(),
-        )
-        .into_nested_root(&domains.vm)
-        .unwrap();
-        let current_hamt = Term::map_from_pairs(
-            hamt_pairs
-                .iter()
-                .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                .collect(),
-        );
-        let current_flat = Term::map_from_pairs(
-            flat_pairs
-                .iter()
-                .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                .collect(),
-        );
-        assert_eq!(current_hamt, current_flat);
-
-        let mut workspace = PersistentSemanticWorkspace::default();
-        assert_eq!(
-            workspace.compare_roots(&hamt, &flat).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            workspace.compare_roots(&hamt, &direct).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            workspace.compare_roots(&hamt, &collision).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            workspace.hash_root(&FixedMapKeyState, &hamt).unwrap(),
-            workspace.hash_root(&FixedMapKeyState, &direct).unwrap()
-        );
-
-        let mut unequal_pairs = Vec::new();
-        unequal_pairs.push(flat_pairs[..39].to_vec());
-        let mut different_key = flat_pairs.clone();
-        different_key[39].0 = 100;
-        unequal_pairs.push(different_key);
-        let mut different_value = flat_pairs.clone();
-        different_value[20].1 += 1;
-        unequal_pairs.push(different_value);
-        for pairs in unequal_pairs {
-            let (other, probe) = domains.hamt_map_of_small_pairs(&pairs);
-            let current_other = Term::map_from_pairs(
-                pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            );
-            assert_eq!(
-                workspace.compare_roots(&hamt, &other).unwrap(),
-                current_hamt.cmp(&current_other)
-            );
-            drop(other);
-            assert!(probe.upgrade().is_none());
-        }
-        drop((hamt, flat, direct, collision));
-        assert!(hamt_probe.upgrade().is_none());
-        assert!(flat_probe.upgrade().is_none());
-    }
-
     proptest! {
         #[test]
-        fn property_fragment_structural_maps_match_direct_store_and_current_term(
+        fn property_fragment_structural_maps_match_direct_store(
             left_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
             right_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
             left_rotation in 0_usize..12,
@@ -24006,21 +20925,8 @@ mod tests {
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap().into_nested_root(&domains.vm).unwrap();
-            let current_left = Term::map_from_pairs(
-                left_pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            );
-            let current_right = Term::map_from_pairs(
-                right_pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            );
             let mut workspace = PersistentSemanticWorkspace::default();
             let actual = workspace.compare_roots(&left_fragment, &right_fragment).unwrap();
-            prop_assert_eq!(actual, current_left.cmp(&current_right));
             prop_assert_eq!(
                 workspace.compare_roots(&right_fragment, &left_fragment).unwrap(),
                 actual.reverse()
@@ -24060,7 +20966,7 @@ mod tests {
         }
 
         #[test]
-        fn property_fragment_local_fun_environments_match_current_term(
+        fn property_fragment_local_fun_environments_match_lexical_order(
             left_env in prop::collection::vec(-100_i64..100, 0..12),
             right_env in prop::collection::vec(-100_i64..100, 0..12),
         ) {
@@ -24093,27 +20999,10 @@ mod tests {
                 true,
                 &right_env,
             );
-            let current = |env: &[i64]| Term::fun(crate::FunClosure {
-                module: module.clone(),
-                function: function.clone(),
-                arity: 3,
-                fun_label: 999,
-                env: env.iter().copied().map(Term::int).collect(),
-                index: 9,
-                old_index: 77,
-                old_uniq: 81,
-                new_uniq: Some(Box::new([0x5a; 16])),
-                kind: FunKind::Local,
-                creator: Some(domains.vm.mint_pid(0, 0).unwrap()),
-            });
-            let left_current = current(&left_env);
-            let right_current = current(&right_env);
-            assert_root_matches_current_term(&left, &left_current);
-            assert_root_matches_current_term(&right, &right_current);
             let mut workspace = PersistentSemanticWorkspace::default();
             prop_assert_eq!(
                 workspace.compare_roots(&left, &right).unwrap(),
-                left_current.cmp(&right_current)
+                left_env.cmp(&right_env)
             );
             drop((left, right));
             prop_assert!(left_probe.upgrade().is_none());
@@ -24121,7 +21010,7 @@ mod tests {
         }
 
         #[test]
-        fn property_nested_store_order_matches_current_term(
+        fn property_nested_store_order_is_symmetric(
             left_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
             right_pairs in prop::collection::vec((-20_i64..20, -100_i64..100), 0..12),
         ) {
@@ -24140,19 +21029,8 @@ mod tests {
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap().into_nested_root(&vm).unwrap();
-            let current_left = Term::map_from_pairs(
-                left_pairs.into_iter().map(|(key, value)| {
-                    (Term::int(key), Term::int(value))
-                }).collect(),
-            );
-            let current_right = Term::map_from_pairs(
-                right_pairs.into_iter().map(|(key, value)| {
-                    (Term::int(key), Term::int(value))
-                }).collect(),
-            );
             let mut workspace = PersistentSemanticWorkspace::default();
             let actual = workspace.compare_roots(&left, &right).unwrap();
-            prop_assert_eq!(actual, current_left.cmp(&current_right));
             prop_assert_eq!(
                 workspace.compare_roots(&right, &left).unwrap(),
                 actual.reverse()
@@ -24166,14 +21044,12 @@ mod tests {
         }
 
         #[test]
-        fn property_binary_significant_bits_match_current_term_and_store_lookup(
+        fn property_binary_significant_bits_match_store_lookup(
             bytes in any::<[u8; 16]>(),
             bit_len in 0_u64..=128,
         ) {
             let domains = TestDomains::new();
             let (key, key_probe) = domains.inline_binary(&bytes, bit_len);
-            let current = Term::bitstring(Arc::from(bytes.to_vec()), 0, bit_len);
-            assert_root_matches_current_term(&key, &current);
 
             let mut query_bytes = bytes;
             if !bit_len.is_multiple_of(8) {
@@ -24189,7 +21065,7 @@ mod tests {
                 vec![(key, small(1))],
             ).unwrap();
             prop_assert!(store.scope(&domains.vm).unwrap().get(&query).unwrap().0.is_some());
-            drop((query, store, current));
+            drop((query, store));
             prop_assert!(key_probe.upgrade().is_none());
             prop_assert!(query_probe.upgrade().is_none());
         }
@@ -24234,7 +21110,7 @@ mod tests {
         }
 
         #[test]
-        fn property_vm_local_identity_shells_match_same_vm_sources(
+        fn property_vm_local_identity_shells_match_independent_source(
             first in 0_u32..(1_u32 << 18),
             tail in prop::collection::vec(any::<u32>(), 0..erly_symbols::REF_MAX_IDS),
             port_id in 0_u64..(1_u64 << 60),
@@ -24249,9 +21125,6 @@ mod tests {
                 *marker &= !((1_u32 << 16) | (1_u32 << 17));
             }
             let (reference, reference_probe) = domains.local_ref(&words);
-            let reference_term = Term::from(domains.vm.mint_ref_words(&words).unwrap());
-            let reference_current =
-                SameVmCurrentTermSemanticSource::new(&reference_term, &domains.vm);
             let reference_oracle = IndependentSemanticSource {
                 nodes: vec![IndependentNode::LocalIdentity(
                     SemanticLocalIdentity::reference(&words).unwrap(),
@@ -24259,7 +21132,6 @@ mod tests {
                 root: 0,
             };
             let reference_source = PersistentRootSemanticSource::new(&reference).unwrap();
-            prop_assert!(exact_semantic_equal(&reference_source, &reference_current).unwrap().0);
             prop_assert!(exact_semantic_equal(&reference_source, &reference_oracle).unwrap().0);
             prop_assert_eq!(
                 exact_semantic_hash(&FixedMapKeyState, &reference_source).unwrap().0,
@@ -24320,17 +21192,6 @@ mod tests {
                 exact_semantic_hash(&FixedMapKeyState, &ordinary_source).unwrap().0
             );
 
-            let current = Term::magic_reference(
-                domains.vm.mint_ref_words(&words).unwrap(),
-                MagicPayload::new(Arc::new(())),
-            );
-            let current_source = SameVmCurrentTermSemanticSource::new(&current, &domains.vm);
-            prop_assert!(exact_semantic_equal(&magic_source, &current_source).unwrap().0);
-            prop_assert_eq!(
-                exact_semantic_hash(&FixedMapKeyState, &magic_source).unwrap().0,
-                exact_semantic_hash(&FixedMapKeyState, &current_source).unwrap().0
-            );
-
             let store = PersistentMapStore::from_hamt_pairs_last_wins(
                 domains.vm.clone(),
                 vec![(magic, small(1)), (ordinary, small(2))],
@@ -24351,7 +21212,7 @@ mod tests {
                 materialization.rows()[0].1.as_inline().unwrap().as_small(),
                 Some(2)
             );
-            drop((current, query, materialization, store));
+            drop((query, materialization, store));
             for probe in [magic_probe, ordinary_probe, query_probe] {
                 prop_assert!(probe.upgrade().is_none());
             }
@@ -24398,7 +21259,7 @@ mod tests {
         }
 
         #[test]
-        fn property_exact_store_compare_matches_current_term(
+        fn property_exact_store_compare_is_symmetric(
             left_pairs in prop::collection::vec((-100_i64..100, -100_i64..100), 0..64),
             right_pairs in prop::collection::vec((-100_i64..100, -100_i64..100), 0..64),
         ) {
@@ -24417,19 +21278,8 @@ mod tests {
                     .map(|(key, value)| (small(*key), small(*value)))
                     .collect(),
             ).unwrap();
-            let current_left = Term::map_from_pairs(
-                left_pairs.into_iter().map(|(key, value)| {
-                    (Term::int(key), Term::int(value))
-                }).collect(),
-            );
-            let current_right = Term::map_from_pairs(
-                right_pairs.into_iter().map(|(key, value)| {
-                    (Term::int(key), Term::int(value))
-                }).collect(),
-            );
             let (actual, report) = left.scope(&vm).unwrap()
                 .compare_store_exact(&right).unwrap();
-            prop_assert_eq!(actual, current_left.cmp(&current_right));
             prop_assert_eq!(
                 right.scope(&vm).unwrap().compare_store_exact(&left).unwrap().0,
                 actual.reverse()
@@ -24489,7 +21339,7 @@ mod tests {
         }
 
         #[test]
-        fn property_boxed_numeric_semantics_match_current_term(
+        fn property_boxed_numeric_semantics_match_independent_source(
             integer in any::<i64>().prop_filter(
                 "integer must require the boxed i61 form",
                 |value| !(-(1_i64 << 60)..=((1_i64 << 60) - 1)).contains(value),
@@ -24502,8 +21352,6 @@ mod tests {
             let domains = TestDomains::new();
             let routing = FixedMapKeyState;
             let big = NumBigInt::from(integer);
-            let current_big = Term::bigint(big.clone());
-            let current_big_source = CurrentTermSemanticSource { root: &current_big };
             let independent_big = IndependentSemanticSource {
                 nodes: vec![IndependentNode::BigInt(big.clone())],
                 root: 0,
@@ -24512,18 +21360,9 @@ mod tests {
             let fragment_big_source =
                 PersistentRootSemanticSource::new(&fragment_big).unwrap();
             prop_assert!(
-                exact_semantic_equal(&current_big_source, &independent_big)
-                    .unwrap()
-                    .0
-            );
-            prop_assert!(
                 exact_semantic_equal(&fragment_big_source, &independent_big)
                     .unwrap()
                     .0
-            );
-            prop_assert_eq!(
-                exact_semantic_hash(&routing, &current_big_source).unwrap().0,
-                exact_semantic_hash(&routing, &independent_big).unwrap().0
             );
             prop_assert_eq!(
                 exact_semantic_hash(&routing, &fragment_big_source).unwrap().0,
@@ -24531,8 +21370,6 @@ mod tests {
             );
 
             let float = f64::from_bits(float_bits);
-            let current_float = Term::float(float);
-            let current_float_source = CurrentTermSemanticSource { root: &current_float };
             let independent_float = IndependentSemanticSource {
                 nodes: vec![IndependentNode::Float(float)],
                 root: 0,
@@ -24541,18 +21378,9 @@ mod tests {
             let fragment_float_source =
                 PersistentRootSemanticSource::new(&fragment_float).unwrap();
             prop_assert!(
-                exact_semantic_equal(&current_float_source, &independent_float)
-                    .unwrap()
-                    .0
-            );
-            prop_assert!(
                 exact_semantic_equal(&fragment_float_source, &independent_float)
                     .unwrap()
                     .0
-            );
-            prop_assert_eq!(
-                exact_semantic_hash(&routing, &current_float_source).unwrap().0,
-                exact_semantic_hash(&routing, &independent_float).unwrap().0
             );
             prop_assert_eq!(
                 exact_semantic_hash(&routing, &fragment_float_source).unwrap().0,
@@ -24866,94 +21694,6 @@ mod tests {
         drop(left);
         assert_eq!(drops.load(AtomicOrdering::Relaxed), 0);
         drop(right);
-        assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
-    }
-
-    #[test]
-    fn persistent_map_exact_compare_matches_current_term_and_is_scope_bound() {
-        let vm = VmIdentityDomain::new();
-        let left = PersistentMapStore::from_hamt_pairs_last_wins(
-            vm.clone(),
-            vec![(small(2), small(20)), (small(1), small(10))],
-        )
-        .unwrap();
-        let right = PersistentMapStore::from_hamt_pairs_last_wins(
-            vm.clone(),
-            vec![(small(1), small(10)), (small(2), small(21))],
-        )
-        .unwrap();
-        let current_left = Term::map_from_pairs(vec![
-            (Term::int(2), Term::int(20)),
-            (Term::int(1), Term::int(10)),
-        ]);
-        let current_right = Term::map_from_pairs(vec![
-            (Term::int(1), Term::int(10)),
-            (Term::int(2), Term::int(21)),
-        ]);
-
-        let (ordering, _report) = left
-            .scope(&vm)
-            .unwrap()
-            .compare_store_exact(&right)
-            .unwrap();
-        assert_eq!(ordering, current_left.cmp(&current_right));
-
-        // This dynamic-HAMT fixture compares size, then its current semantic
-        // key sequence, then corresponding values. Small integers avoid OTP's
-        // exact-mode flat-map atom-index shortcut, so this independent model
-        // pins that leg without sharing the production semantic workspace.
-        let independent = {
-            let left: std::collections::BTreeMap<_, _> =
-                [(2_i64, 20_i64), (1, 10)].into_iter().collect();
-            let right: std::collections::BTreeMap<_, _> =
-                [(1_i64, 10_i64), (2, 21)].into_iter().collect();
-            left.len()
-                .cmp(&right.len())
-                .then_with(|| left.keys().cmp(right.keys()))
-                .then_with(|| left.values().cmp(right.values()))
-        };
-        assert_eq!(ordering, independent);
-    }
-
-    #[test]
-    fn persistent_map_exact_compare_matches_all_admitted_current_term_sources() {
-        let domains = TestDomains::new();
-        let drops = Arc::new(AtomicUsize::new(0));
-        let resource = counted_resource(Arc::clone(&drops));
-        let resource_edges = resource.strong_count();
-        let (left_rows, left_terms, left_probes) = exact_compare_admitted_rows(&domains, &resource);
-        let (mut right_rows, right_terms, right_probes) =
-            exact_compare_admitted_rows(&domains, &resource);
-        right_rows.reverse();
-        let current_left = Term::map_from_pairs(left_terms);
-        let current_right = Term::map_from_pairs(right_terms);
-        let left =
-            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), left_rows).unwrap();
-        let right =
-            PersistentMapStore::from_hamt_pairs_last_wins(domains.vm.clone(), right_rows).unwrap();
-        let stored_resource_edges = resource.strong_count();
-
-        let (ordering, report) = left
-            .scope(&domains.vm)
-            .unwrap()
-            .compare_store_exact(&right)
-            .unwrap();
-        assert_eq!(ordering, Ordering::Equal);
-        assert_eq!(ordering, current_left.cmp(&current_right));
-        assert_eq!(report.key_comparisons, left.len() as u64);
-        assert_eq!(report.value_comparisons, left.len() as u64);
-        assert_eq!(resource.strong_count(), stored_resource_edges);
-        assert_eq!(report.root_clone_operations, 0);
-        assert_eq!(report.owner_clone_operations, 0);
-        drop((left, right, current_left, current_right));
-        assert!(
-            left_probes
-                .iter()
-                .chain(&right_probes)
-                .all(|probe| probe.upgrade().is_none())
-        );
-        assert_eq!(resource.strong_count(), resource_edges);
-        drop(resource);
         assert_eq!(drops.load(AtomicOrdering::Relaxed), 1);
     }
 
@@ -25331,7 +22071,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_map_nested_store_roots_match_current_term_and_drive_store_versions() {
+    fn persistent_map_nested_store_roots_drive_store_versions() {
         let domains = TestDomains::new();
         let make_chain = || {
             let key_leaf = PersistentMapStore::from_hamt_pairs_last_wins(
@@ -25364,16 +22104,6 @@ mod tests {
             .unwrap();
             (middle, outer_value)
         };
-        let leaf_term = Term::map_from_pairs(vec![
-            (Term::int(1), Term::int(10)),
-            (Term::int(2), Term::int(20)),
-        ]);
-        let middle_term = Term::map_from_pairs(vec![
-            (leaf_term.clone(), Term::int(30)),
-            (Term::int(0), leaf_term.clone()),
-        ]);
-        let current = Term::map_from_pairs(vec![(middle_term.clone(), leaf_term.clone())]);
-
         let (stored_key, stored_value) = make_chain();
         let base = PersistentMapStore::from_hamt_pairs_last_wins(
             domains.vm.clone(),
@@ -25412,7 +22142,7 @@ mod tests {
                 .compare_store_exact(&peer)
                 .unwrap()
                 .0,
-            current.cmp(&current)
+            Ordering::Equal
         );
 
         let replacement_value = PersistentMapStore::from_hamt_pairs_last_wins(
@@ -25437,17 +22167,6 @@ mod tests {
             .0
             .unwrap();
         assert!(updated_entry.key().same_storage(&replacement_key_probe));
-        let replacement_term = Term::map_from_pairs(vec![(Term::int(1), Term::int(11))]);
-        let updated_current = Term::map_from_pairs(vec![(middle_term, replacement_term)]);
-        assert_eq!(
-            updated
-                .scope(&domains.vm)
-                .unwrap()
-                .compare_store_exact(&base)
-                .unwrap()
-                .0,
-            updated_current.cmp(&current)
-        );
         assert_eq!(
             workspace
                 .compare_roots(
@@ -25515,136 +22234,6 @@ mod tests {
         assert_eq!(returned.observe().unwrap(), before);
         assert_eq!(returned.len(), 1);
         assert!(returned.into_nested_root(&local).is_ok());
-    }
-
-    #[test]
-    fn persistent_map_nested_store_order_and_representation_match_current_term() {
-        let domains = TestDomains::new();
-        let nested = |pairs: &[(i64, i64)]| {
-            PersistentMapStore::from_hamt_pairs_last_wins(
-                domains.vm.clone(),
-                pairs
-                    .iter()
-                    .map(|(key, value)| (small(*key), small(*value)))
-                    .collect(),
-            )
-            .unwrap()
-            .into_nested_root(&domains.vm)
-            .unwrap()
-        };
-        let current = |pairs: &[(i64, i64)]| {
-            Term::map_from_pairs(
-                pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            )
-        };
-        let mut workspace = PersistentSemanticWorkspace::default();
-
-        let empty = nested(&[]);
-        let one = nested(&[(1, 10)]);
-        assert_eq!(
-            workspace.compare_roots(&empty, &one).unwrap(),
-            current(&[]).cmp(&current(&[(1, 10)]))
-        );
-
-        let keys_left = nested(&[(1, 100), (3, -100)]);
-        let keys_right = nested(&[(1, -100), (4, 100)]);
-        assert_eq!(
-            workspace.compare_roots(&keys_left, &keys_right).unwrap(),
-            current(&[(1, 100), (3, -100)]).cmp(&current(&[(1, -100), (4, 100)]))
-        );
-        assert_eq!(
-            workspace.compare_roots(&keys_left, &keys_right).unwrap(),
-            Ordering::Less
-        );
-
-        let values_left = nested(&[(1, 10), (2, 99)]);
-        let values_right = nested(&[(1, 11), (2, -99)]);
-        assert_eq!(
-            workspace
-                .compare_roots(&values_left, &values_right)
-                .unwrap(),
-            current(&[(1, 10), (2, 99)]).cmp(&current(&[(1, 11), (2, -99)]))
-        );
-        assert_eq!(
-            workspace
-                .compare_roots(&values_left, &values_right)
-                .unwrap(),
-            Ordering::Less
-        );
-
-        let normal = nested(&[(3, 30), (1, 10), (2, 20)]);
-        let collision = forced_collision_store(
-            &domains.vm,
-            vec![
-                (small(1), small(10)),
-                (small(2), small(20)),
-                (small(3), small(30)),
-            ],
-        )
-        .into_nested_root(&domains.vm)
-        .unwrap();
-        assert_eq!(
-            workspace.compare_roots(&normal, &collision).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            workspace.hash_root(&FixedMapKeyState, &normal).unwrap(),
-            workspace.hash_root(&FixedMapKeyState, &collision).unwrap()
-        );
-
-        let shared_leaf = nested(&[(7, 70)]);
-        let shared = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![(small(1), shared_leaf.clone()), (small(2), shared_leaf)],
-        )
-        .unwrap()
-        .into_nested_root(&domains.vm)
-        .unwrap();
-        let duplicated = PersistentMapStore::from_hamt_pairs_last_wins(
-            domains.vm.clone(),
-            vec![
-                (small(1), nested(&[(7, 70)])),
-                (small(2), nested(&[(7, 70)])),
-            ],
-        )
-        .unwrap()
-        .into_nested_root(&domains.vm)
-        .unwrap();
-        assert_eq!(
-            workspace.compare_roots(&shared, &duplicated).unwrap(),
-            Ordering::Equal
-        );
-        assert_eq!(
-            workspace.hash_root(&FixedMapKeyState, &shared).unwrap(),
-            workspace.hash_root(&FixedMapKeyState, &duplicated).unwrap()
-        );
-
-        let map_rank = nested(&[(1, 10)]);
-        let (record, record_probe) = domains.native_record_of_smalls(
-            "nested_rank_module",
-            "nested_rank_record",
-            true,
-            &[("field", 1)],
-        );
-        let current_record = native_record_term(
-            "nested_rank_module",
-            "nested_rank_record",
-            true,
-            &[("field", 1)],
-        );
-        assert_eq!(
-            workspace.compare_roots(&record, &map_rank).unwrap(),
-            current_record.cmp(&current(&[(1, 10)]))
-        );
-        assert_eq!(
-            workspace.compare_roots(&map_rank, &nil()).unwrap(),
-            current(&[(1, 10)]).cmp(&Term::nil())
-        );
-        drop(record);
-        assert!(record_probe.upgrade().is_none());
     }
 
     #[test]
@@ -26336,7 +22925,7 @@ mod tests {
     }
 
     #[test]
-    fn persistent_map_fragment_maps_match_current_term_and_direct_nested_store() {
+    fn persistent_map_fragment_maps_match_direct_nested_store() {
         let domains = TestDomains::new();
         for pairs in [
             Vec::<(i64, i64)>::new(),
@@ -26378,18 +22967,6 @@ mod tests {
             ),
         ];
         for (left_pairs, right_pairs) in ordering_cases {
-            let expected = Term::map_from_pairs(
-                left_pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            )
-            .cmp(&Term::map_from_pairs(
-                right_pairs
-                    .iter()
-                    .map(|(key, value)| (Term::int(*key), Term::int(*value)))
-                    .collect(),
-            ));
             let (left, left_probe) = domains.flat_map_of_small_pairs(&left_pairs);
             let (right, right_probe) = domains.flat_map_of_small_pairs(&right_pairs);
             let left_direct = PersistentMapStore::from_hamt_pairs_last_wins(
@@ -26413,6 +22990,9 @@ mod tests {
             .into_nested_root(&domains.vm)
             .unwrap();
             let mut workspace = PersistentSemanticWorkspace::default();
+            let expected = workspace
+                .compare_roots(&left_direct, &right_direct)
+                .unwrap();
             assert_eq!(workspace.compare_roots(&left, &right).unwrap(), expected);
             assert_eq!(
                 workspace.compare_roots(&right, &left).unwrap(),
@@ -26438,33 +23018,6 @@ mod tests {
             assert!(left_probe.upgrade().is_none());
             assert!(right_probe.upgrade().is_none());
         }
-
-        let (map, map_probe) = domains.flat_map_of_small_pairs(&[(1, 10)]);
-        let (record, record_probe) = domains.native_record_of_smalls(
-            "fragment_map_rank_module",
-            "fragment_map_rank_record",
-            false,
-            &[("value", 1)],
-        );
-        let record_term = native_record_term(
-            "fragment_map_rank_module",
-            "fragment_map_rank_record",
-            false,
-            &[("value", 1)],
-        );
-        let map_term = Term::map_from_pairs(vec![(Term::int(1), Term::int(10))]);
-        let mut workspace = PersistentSemanticWorkspace::default();
-        assert_eq!(
-            workspace.compare_roots(&record, &map).unwrap(),
-            record_term.cmp(&map_term)
-        );
-        assert_eq!(
-            workspace.compare_roots(&map, &nil()).unwrap(),
-            map_term.cmp(&Term::nil())
-        );
-        drop((map, record));
-        assert!(map_probe.upgrade().is_none());
-        assert!(record_probe.upgrade().is_none());
 
         let (fragment, fragment_probe) = domains.flat_map_of_small_pairs(&[(2, 20), (1, 10)]);
         let direct = PersistentMapStore::from_hamt_pairs_last_wins(

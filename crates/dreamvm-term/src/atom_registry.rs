@@ -628,8 +628,8 @@ mod tests {
     fn resolved_reference_stays_valid_across_further_interns() {
         // The immortal / stable-address invariant: a `&'static AtomEntry` handed
         // out by `resolve` must remain valid even after many more interns force
-        // new segments to be allocated. This is what lets `Term::view` return
-        // `ReprView::Atom(&'a AtomIndex)` borrowing the registry.
+        // new segments to be allocated. Scoped execution-word projections
+        // may borrow the entry while the registry grows.
         let reg = AtomRegistry::new();
         let first = reg.resolve(reg.intern("first").index()).unwrap();
         let first_name_ptr = first.name().as_ptr();

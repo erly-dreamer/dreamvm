@@ -85,13 +85,13 @@ type MagicReferenceSaveHook =
 ///
 /// A type-erased `Arc` over the concrete program (`CompiledRegex`,
 /// `CompiledPattern`, a compiled match-spec, ...). `Send + Sync` so a magic ref
-/// is as movable across schedulers as any other `Term`. Cloning is an `Arc`
+/// is movable across schedulers in an owned Fragment. Cloning is an `Arc`
 /// refcount bump; the opaque program reaches final destruction when its last
 /// owning `Arc` edge drops. Weak observers do not retain the program.
 ///
 /// Final retirement of the `Arc` edge owned by this payload is contained. A
-/// hostile program destructor therefore cannot unwind through a `Term` or a
-/// VM owner that contains one. Catching that unwind makes no destructor retry
+/// hostile program destructor therefore cannot unwind through a VM owner.
+/// Catching that unwind makes no destructor retry
 /// or completion promise, so program-owned resources from the unfinished
 /// destructor may remain unreleased. An `Arc<T>` independently returned by
 /// [`Self::downcast_arc`] has ordinary Rust ownership and its final drop may
@@ -197,7 +197,7 @@ impl fmt::Debug for MagicPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OffHeapTerm, Term, VmIdentityDomain};
+    use crate::VmIdentityDomain;
     use std::sync::Weak;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -320,36 +320,6 @@ mod tests {
     }
 
     #[test]
-    fn nested_terms_and_off_heap_terms_retire_every_hostile_program() {
-        let first_drops = Arc::new(AtomicUsize::new(0));
-        let second_drops = Arc::new(AtomicUsize::new(0));
-        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
-        let (first, first_weak) = hostile_payload(&first_drops, &panic_payload_drops);
-        let (second, second_weak) = hostile_payload(&second_drops, &panic_payload_drops);
-        let vm = VmIdentityDomain::new();
-        let nested = Term::tuple(vec![
-            Term::cons(
-                Term::magic_reference(vm.mint_ref_words(&[2]).unwrap(), first),
-                Term::nil(),
-            ),
-            Term::map_from_pairs(vec![(
-                Term::int(1),
-                Term::magic_reference(vm.mint_ref_words(&[3]).unwrap(), second),
-            )]),
-        ]);
-        let detached = OffHeapTerm::detach(&nested);
-        drop(nested);
-        assert_eq!(first_drops.load(Ordering::SeqCst), 0);
-        assert_eq!(second_drops.load(Ordering::SeqCst), 0);
-        drop(detached);
-        assert_eq!(first_drops.load(Ordering::SeqCst), 1);
-        assert_eq!(second_drops.load(Ordering::SeqCst), 1);
-        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
-        assert!(first_weak.upgrade().is_none());
-        assert!(second_weak.upgrade().is_none());
-    }
-
-    #[test]
     fn cross_thread_final_edge_and_outer_unwind_do_not_double_panic() {
         let thread_drops = Arc::new(AtomicUsize::new(0));
         let nested_drops = Arc::new(AtomicUsize::new(0));
@@ -363,7 +333,7 @@ mod tests {
         assert!(thread_weak.upgrade().is_none());
 
         struct Outer {
-            _term: Term,
+            _payload: MagicPayload,
             panic_payload_drops: Arc<AtomicUsize>,
         }
 
@@ -375,13 +345,9 @@ mod tests {
 
         let outer_panic_payload_drops = Arc::new(AtomicUsize::new(0));
         let (payload, weak) = hostile_payload(&nested_drops, &magic_panic_payload_drops);
-        let term = Term::magic_reference(
-            VmIdentityDomain::new().mint_ref_words(&[4]).unwrap(),
-            payload,
-        );
         let panic_payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(Outer {
-                _term: term,
+                _payload: payload,
                 panic_payload_drops: Arc::clone(&outer_panic_payload_drops),
             });
         }))

@@ -90,14 +90,12 @@ pub trait ErasedResource: Any + Send + Sync {
 /// construction outside `dreamvm-resources` is an anti-pattern and will not work
 /// correctly (the `Arc` must point to a correctly initialised `ResourceInner<T>`).
 ///
-/// ## GC interaction
+/// ## Owner interaction
 ///
-/// When the GC collects a `Term::Resource(ref)`:
-///
-/// 1. It calls the `ResourceDropHook::on_term_dropped` callback (if any),
-///    which should call `ref.close()` to run the explicit-close path.
-/// 2. It drops the `ResourceRef`, decrementing the `Arc` strong count.
-/// 3. When the count reaches zero, `ResourceInner<T>`'s `Drop` runs.
+/// A process or detached Fragment owner retains the resource manifest while
+/// its value is live. Final owner retirement releases the `ResourceRef` and
+/// decrements its `Arc` strong count. When the count reaches zero,
+/// `ResourceInner<T>`'s `Drop` runs.
 ///
 /// ## Thread safety
 ///
@@ -161,20 +159,16 @@ impl ResourceRef {
     /// Arc pointer equality: two `ResourceRef`s are identity-equal iff
     /// they point to the same `Arc` allocation.
     ///
-    /// Used by `Term`'s `Eq` impl for the legacy `Repr::Resource` extension:
-    /// two handles compare equal iff they share this DREAM allocation. The
-    /// Rustler-compatible resource path uses `Term::magic_reference` instead.
+    /// Exact resource identity in the selected map-key semantic source uses
+    /// this DREAM allocation identity.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     /// Return the inner Arc's pointer address as a thin `*const ()`.
     ///
-    /// Used by `Term`'s `Ord` and `Hash` impls to give resources a
-    /// deterministic total order / hash based on Arc identity. Avoids
-    /// `Arc::clone` on the hot path (was a pair of atomic ref-count
-    /// increments per cmp / hash; identity-only comparison doesn't
-    /// need the inner alive any longer than `&self` already keeps it).
+    /// Selected map-key ordering and hashing use this address as a stable
+    /// identity while a resource root retains the allocation.
     #[doc(hidden)]
     pub fn as_ptr(&self) -> *const () {
         Arc::as_ptr(&self.inner) as *const ()

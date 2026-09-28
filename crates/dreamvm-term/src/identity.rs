@@ -831,13 +831,13 @@ impl PartialOrd for Port {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MagicPayload, NodeIdentityReservation, Term, VmIdentityRuntimeOwner};
+    use crate::{NodeIdentityReservation, VmIdentityRuntimeOwner};
     use std::collections::hash_map::DefaultHasher;
     use std::collections::{HashMap, HashSet};
     use std::hash::Hasher;
     use std::sync::Arc;
 
-    fn term_hash(term: &Term) -> u64 {
+    fn identity_hash(term: &impl std::hash::Hash) -> u64 {
         let mut hasher = DefaultHasher::new();
         term.hash(&mut hasher);
         hasher.finish()
@@ -859,25 +859,25 @@ mod tests {
         let pid = domain.mint_pid(7, 2).unwrap();
         let port = domain.mint_port(9).unwrap();
         let reference = domain.mint_ref([11, 0, 0]).unwrap();
-        let terms = [
-            Term::pid(pid.clone()),
-            Term::port(port.clone()),
-            Term::reference(reference.clone()),
-        ];
-        let before = terms.each_ref().map(term_hash);
-        let lookup: HashMap<Term, usize> = terms
-            .iter()
-            .cloned()
-            .enumerate()
-            .map(|(index, term)| (term, index))
-            .collect();
+        let before = (
+            identity_hash(&pid),
+            identity_hash(&port),
+            identity_hash(&reference),
+        );
+        let pid_lookup = HashMap::from([(pid.clone(), 0)]);
+        let port_lookup = HashMap::from([(port.clone(), 1)]);
+        let ref_lookup = HashMap::from([(reference.clone(), 2)]);
 
         activate(&domain, "hash-lifecycle@identity.test", 91);
-        let after = terms.each_ref().map(term_hash);
+        let after = (
+            identity_hash(&pid),
+            identity_hash(&port),
+            identity_hash(&reference),
+        );
         assert_eq!(before, after);
-        for (index, term) in terms.iter().enumerate() {
-            assert_eq!(lookup.get(term), Some(&index));
-        }
+        assert_eq!(pid_lookup.get(&pid), Some(&0));
+        assert_eq!(port_lookup.get(&port), Some(&1));
+        assert_eq!(ref_lookup.get(&reference), Some(&2));
 
         let external_pid = Pid::external(pid.to_erly());
         let external_port = Port::external(port.to_erly());
@@ -885,18 +885,9 @@ mod tests {
         assert_eq!(pid, external_pid);
         assert_eq!(port, external_port);
         assert_eq!(reference, external_ref);
-        assert_eq!(
-            term_hash(&Term::pid(pid)),
-            term_hash(&Term::pid(external_pid))
-        );
-        assert_eq!(
-            term_hash(&Term::port(port)),
-            term_hash(&Term::port(external_port))
-        );
-        assert_eq!(
-            term_hash(&Term::reference(reference)),
-            term_hash(&Term::reference(external_ref))
-        );
+        assert_eq!(identity_hash(&pid), identity_hash(&external_pid));
+        assert_eq!(identity_hash(&port), identity_hash(&external_port));
+        assert_eq!(identity_hash(&reference), identity_hash(&external_ref));
     }
 
     #[test]
@@ -920,18 +911,7 @@ mod tests {
             5,
         ));
         assert_ne!(stale, newer);
-        assert_eq!(term_hash(&Term::pid(stale)), term_hash(&Term::pid(newer)));
-    }
-
-    #[test]
-    fn ordinary_and_magic_reference_views_share_the_same_hash_stream() {
-        let domain = VmIdentityDomain::new();
-        let words = magic_ref_counter_words(77);
-        let reference = domain.mint_magic_ref(words).unwrap();
-        let ordinary = Term::reference(reference.clone());
-        let magic = Term::magic_reference(reference, MagicPayload::new(Arc::new(77_u64)));
-        assert_eq!(ordinary, magic);
-        assert_eq!(term_hash(&ordinary), term_hash(&magic));
+        assert_eq!(identity_hash(&stale), identity_hash(&newer));
     }
 
     #[test]

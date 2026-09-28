@@ -98,7 +98,9 @@ higher layer mint an execution word.
 ## Verification
 
 Selected term owner and Fragment tests exercise storage provenance, fault
-rollback, root rewrite, and terminal release. Real `.beam` differential tests
+rollback, root rewrite, and terminal release. Compile-fail UI tests
+enforce the private owner, proof, and root boundaries on the ordinary
+64-bit build. Real `.beam` differential tests
 in the runtime crates establish observable BEAM behavior. During integration,
 run affected direct-crate checks before the workspace gate and nextest; the
 final candidate needs the single serialized preflight described in

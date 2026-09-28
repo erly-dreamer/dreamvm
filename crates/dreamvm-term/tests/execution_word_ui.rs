@@ -1,6 +1,6 @@
 //! Compile-time boundaries for the private execution-word proof.
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn execution_words_hide_raw_minting() {
     let tests = trybuild::TestCases::new();
@@ -9,7 +9,7 @@ fn execution_words_hide_raw_minting() {
     tests.compile_fail("tests/ui/structural_fragment/*.rs");
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 #[test]
 fn execution_words_are_inert_copy_send_sync_bits() {
     fn assert_inert_word<T: Copy + Send + Sync>() {}
