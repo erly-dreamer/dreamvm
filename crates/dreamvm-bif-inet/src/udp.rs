@@ -89,7 +89,6 @@ use crate::atoms::{
 };
 use crate::resource::{DatagramSocket, Endpoint};
 use crate::trap::trap_io;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::trap::trap_io_build;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError};
