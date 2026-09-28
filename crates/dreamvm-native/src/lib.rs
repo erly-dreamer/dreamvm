@@ -86,8 +86,7 @@
 //!
 //! - [`codec`] converts Rust values to and from BEAM terms. Use
 //!   [`Bytes`](crate::codec::Bytes) for binaries; `Vec<u8>` encodes as a BEAM
-//!   list, with [`ByteList`](crate::codec::ByteList) making that shape explicit
-//!   in typed boundary signatures.
+//!   list. The legacy codec also exposes `ByteList` for an explicit byte list.
 //! - [`messaging`] provides typed requests, destinations, deliveries, and reply
 //!   capabilities.
 //! - [`process`] provides typed and ETF-level services, supervision, and async,
@@ -96,8 +95,8 @@
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
 //! - [`introspection`] reads process and memory information.
 //!
-//! With the default `beam` feature, the `bif`, `env`, `imports`, and `config`
-//! modules add the BEAM-facing authoring APIs.
+//! With the default `beam` feature, the `bif`, `env`, and `imports` modules add
+//! BEAM-facing authoring APIs. The legacy codec also exposes `config`.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -142,8 +141,9 @@
 //!
 //! ## Features
 //!
-//! The default `beam` feature includes BEAM execution and implies
-//! `native-processes`. To compile only DREAM's Rust process model:
+//! The default `beam` and `term-heap-kernel-migration` features include BEAM
+//! execution on the selected heap and imply `native-processes`. To compile
+//! only DREAM's Rust process model:
 //!
 //! ```toml
 //! # From a sibling DREAM checkout; the crates are not published yet.
@@ -197,9 +197,9 @@ pub mod __private {
     pub use dreamvm_nif as nif;
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::__private::resources;
+    pub use dreamvm_process as process;
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_resources as resources;
-    pub use dreamvm_process as process;
     pub use dreamvm_term as term;
     pub use erly_symbols as symbols;
     pub use inventory;
@@ -240,32 +240,19 @@ pub mod codec {
     //! **Stability: candidate.** The API may still change before 1.0.
     //!
     //! `#[derive(Encode, Decode)]` defines a term shape for a Rust type.
-    //! `Vec<u8>` follows the generic list encoding; use [`Bytes`] when the
-    //! protocol expects a binary. Use [`ByteList`] in a typed boundary
-    //! signature, or `#[term(byte_list)]` on a derived field, so the list shape
-    //! is intentional. [`IoData`] flattens iodata during decode and can move
-    //! that buffer into [`Bytes`]. All three owned byte wrappers support
-    //! borrowed `&[u8]` lookup when used as map or set keys.
-    //! [`TermRef`] provides a borrowed view for [`DecodeRef`] and supports
-    //! exact comparison or collection lookup without detaching the value.
-    //! [`OwnedTerm`] carries an arbitrary detached term across threads or
-    //! suspension. Both term forms use exact BEAM equality, ordering, and
-    //! hashing; `cmp_arith` provides coercing numeric comparison. [`BigInt`]
-    //! represents arbitrary-precision integers.
-    //! [`ConvError`] records the nested decode path, and [`ConvErrorKind`]
-    //! provides its structured reason.
+    //! `Vec<u8>` follows generic list encoding; use [`Bytes`] when the
+    //! protocol expects a binary. [`OwnedTerm`] carries an arbitrary detached
+    //! term across threads or suspension. [`BigInt`] represents integers
+    //! outside Rust's primitive ranges, and [`ConvError`] reports a typed
+    //! conversion failure. Most protocol types should derive [`Encode`] and
+    //! [`Decode`]. The selected codec installs values through a destination
+    //! owned recipe and decodes from an exact owned result.
     //!
-    //! [`TermBuilder`] is the opaque sink passed to a hand-written [`Encode`]
-    //! implementation. Most protocol types should derive `Encode`; transparent
-    //! wrappers can implement it by delegating to their inner value.
-    //!
-    //! [`Inspect`] (`#[derive(Inspect)]`) renders typed service state as a map
-    //! for `sys:get_state/1`, with `#[inspect(redact)]` fields hidden behind
-    //! `'$redacted'`.
+    //! The legacy codec additionally exposes `ByteList`, `IoData`, borrowed
+    //! `TermRef` and `DecodeRef`, `TermBuilder`, and `Inspect` for its older
+    //! callback shape.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
-    #[cfg(feature = "term-heap-kernel-migration")]
-    pub use dreamvm_nif::{Decode, Encode};
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
@@ -273,6 +260,8 @@ pub mod codec {
     };
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif::{Decode, Encode};
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
@@ -337,62 +326,51 @@ pub mod bif {
     //!
     //! A regular BIF names ordinary codec types in its signature. Owned
     //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
-    //! and `&[u8]` arguments use [`DecodeRef`](crate::codec::DecodeRef), and the
+    //! and `&[u8]` arguments use the legacy `DecodeRef` codec, and the
     //! return value implements [`Encode`](crate::codec::Encode). A conversion
     //! failure raises BEAM's ordinary `badarg` before the body runs.
     //!
-    //! Use [`Term`] for an argument or return value when the body deliberately
-    //! needs the raw representation. [`decode_arg`] and [`encode_return`] remain
-    //! available for dynamic conversions inside that escape hatch.
+    //! The legacy callback permits raw [`Term`] arguments and results through
+    //! `decode_arg` and `encode_return`. The selected callback uses
+    //! [`BifArgs`](crate::bif::BifArgs) and
+    //! [`NativeCall`](crate::bif::NativeCall) to project arguments and install
+    //! a result inside the executing process's term scope.
     //!
-    //! Set `wants_env = true` and take
-    //! `&mut dyn `[`EnvOps`](crate::env::EnvOps) as the first argument when the
-    //! body needs non-suspending VM effects such as send, monitor, or timers.
-    //! The call-context trait lives in its own module, [`env`](crate::env),
-    //! which carries its stability tier. Long blocking work uses
-    //! `schedule = "dirty_cpu"` or `"dirty_io"`; dirty arguments must be owned
-    //! and the function takes a trailing [`CancelToken`].
+    //! In a legacy build, `wants_env = true` supplies
+    //! `&mut dyn `[`EnvOps`](crate::env::EnvOps) for non-suspending process
+    //! effects. The selected callback uses its scoped `NativeCall` instead.
+    //! Dirty BIF registration is unavailable in the selected build.
     //!
     //! ```
-    //! use dreamvm_native::bif::{CancelToken, Term, bif};
-    //! use dreamvm_native::codec::Bytes;
-    //! use dreamvm_native::process::atom;
+    //! # #[cfg(feature = "term-heap-kernel-migration")]
+    //! # mod selected {
+    //! use dreamvm_native::bif::{BifArgs, NativeCall, NativeOutcome};
     //!
-    //! #[bif(module = "Elixir.MyApp.Native", name = "increment", arity = 1, cost = 1)]
-    //! fn increment(value: u64) -> u64 {
-    //!     value + 1
+    //! fn always_true<'call>(
+    //!     call: &mut NativeCall<'call>,
+    //!     args: BifArgs<'call>,
+    //! ) -> NativeOutcome<'call> {
+    //!     call.return_bool(args, true)
+    //!         .expect("the result fits in the current process")
     //! }
-    //!
-    //! #[bif(
-    //!     module = "Elixir.MyApp.Native",
-    //!     name = "byte_count",
-    //!     arity = 1,
-    //!     cost = 10,
-    //!     schedule = "dirty_cpu"
-    //! )]
-    //! fn byte_count(bytes: Bytes, cancel: CancelToken) -> Term {
-    //!     if cancel.is_cancelled() {
-    //!         Term::atom(atom("cancelled"))
-    //!     } else {
-    //!         Term::int(bytes.as_slice().len() as i64)
-    //!     }
-    //! }
+    //! # }
     //! ```
     //!
     //! ## What the macro generates
     //!
-    //! `#[bif]` keeps the function body as a hidden inner function and adds a
-    //! dispatch shim, reduction-cost function, metadata constants, panic
-    //! isolation, and link-time registration. Synchronous functions decode
-    //! just before the call and encode their result on return. Dirty functions
-    //! decode owned arguments before handing the body to the blocking pool.
+    //! `#[bif]` adds a dispatch shim, reduction-cost function, metadata,
+    //! panic isolation, and link-time registration. A selected declaration
+    //! uses the lexical callback shape above with an explicit BEAM arity.
     //!
     //! ## Cancellation
     //!
-    //! Dirty work is cooperative. Poll [`CancelToken::is_cancelled`] at bounded
-    //! intervals. Dropping or killing the waiting BEAM process flips the token;
-    //! it cannot forcibly stop arbitrary Rust code.
+    //! In a legacy build, dirty work is cooperative. Poll
+    //! [`CancelToken::is_cancelled`] at bounded intervals. Dropping or killing
+    //! the waiting BEAM process flips the token; it cannot forcibly stop
+    //! arbitrary Rust code.
     pub use dreamvm_bif_macro::{bif, bif_module};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_error::Exception;
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -676,38 +654,9 @@ pub mod process {
     //! A preconstructed Rust value starts through [`ServiceStart::typed`] and
     //! [`Node::spawn_service_once`]. The anonymous
     //! [`Node::spawn_typed_gen_server`] method is the shortest form when no
-    //! registration or process policy is needed. To let an Erlang or Elixir
-    //! supervisor start the same service through `dreamvm:spawn_native/2,3`,
-    //! register a constructor at link time:
-    //!
-    //! ```
-    //! # #[cfg(feature = "beam")]
-    //! # mod example {
-    //! use dreamvm_native::prelude::*;
-    //! use dreamvm_native::process::register_native_typed_gen_server;
-    //!
-    //! struct Pool;
-    //!
-    //! impl TypedGenServer for Pool {
-    //!     type Calls = NoMessage;
-    //!     type Cast = NoMessage;
-    //!     type Info = NoMessage;
-    //! }
-    //!
-    //! fn from_beam_args(_capacity: i64) -> Result<Pool, String> {
-    //!     Ok(Pool)
-    //! }
-    //!
-    //! register_native_typed_gen_server!(pool, Pool, from_beam_args);
-    //! # }
-    //! ```
-    //!
-    //! The macro adds the type atom and constructor to the executable's native
-    //! child registry. It does not start a process by itself. The constructor
-    //! runs for each `dreamvm:spawn_native(pool, InitArgs)` request and returns
-    //! either a fresh service value or an encodable BEAM error term. DREAM
-    //! reports a structured `native_init_decode_error` tuple when the argument
-    //! does not decode as the constructor's input type.
+    //! registration or process policy is needed. BEAM-started native child
+    //! registration through `dreamvm:spawn_native/2,3` is not available in the
+    //! selected build.
     //!
     //! A raw [`raw::GenServer`] can opt into the same BEAM-started path with
     //! `raw::register_native_gen_server!`. Its ordinary [`raw::GenServer::init`]
@@ -831,8 +780,8 @@ pub mod imports {
     //! Plain `#[import]` generates an async wrapper with the declared name plus
     //! explicit `_blocking` and `_fiber` wrappers. Each takes a timeout and
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
-    //! `#[import(inline)]` generates only the declared function and requires an
-    //! [`EnvImportHost`], constructed from a BIF body's
+    //! The legacy `#[import(inline)]` form generates only the declared function
+    //! and requires an `EnvImportHost`, constructed from a BIF body's
     //! [`EnvOps`](crate::env::EnvOps) call context. Every wrapper returns
     //! `Result<T, `[`ImportError`]`>`. The macro also registers each target for
     //! boot and reload validation.
@@ -979,9 +928,9 @@ pub mod introspection {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use crate::codec::{ByteList, DecodeRef, TermRef};
+    pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
     #[cfg(feature = "beam")]
     pub use crate::embed::DistributedSpawnCleanupLimit;
     // `VmConfigNodeExt` carries `named_node`, which the embedding docs tell

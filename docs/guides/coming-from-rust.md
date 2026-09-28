@@ -178,9 +178,10 @@ names, supervision, embedding, introspection, and the async, thread, and fiber
 process homes. It omits bytecode execution, BIF implementations, ETS, ports,
 distribution, code loading, and runtime bundles.
 
-The default `beam` feature includes `native-processes` and adds the BEAM
-facilities. If any dependency enables `beam`, normal Cargo feature unification
-produces a BEAM-capable build.
+The default `beam` and `term-heap-kernel-migration` features include
+`native-processes` and run BEAM code on the selected process heap. If any
+dependency enables `beam`, normal Cargo feature unification produces a
+BEAM-capable build.
 
 This Cargo choice and the VM's runtime contents are separate:
 
@@ -227,7 +228,7 @@ use. There is no second transport format.
 | Rust value | BEAM term |
 | --- | --- |
 | `Vec<T>` | Proper list |
-| `ByteList` | Proper list of byte integers |
+| `Vec<u8>` | Proper list of byte integers |
 | `Bytes` | Binary |
 | `String` | UTF-8 binary |
 | Tuple | Tuple |
@@ -236,12 +237,10 @@ use. There is no second transport format.
 | Derived struct | Map by default, or a tuple with `#[term(tuple)]` |
 
 `Vec<u8>` follows the generic list rule. Use `Bytes` when the protocol expects
-a binary. Use `ByteList` for an intentional integer byte list in a typed BIF,
-import, or application-environment signature. A derived field can use
-`ByteList` or acknowledge an existing `Vec<u8>` with `#[term(byte_list)]`;
-without either, the macro points out the likely binary/list mix-up. Borrowed
-`&[u8]` and `&str` decodes stay tied to the source term; use
-owned values across suspension or thread boundaries.
+a binary. A derived field with an intentional byte list can declare
+`#[term(byte_list)]`. The selected codec accepts owned Rust values as sources
+and returns owned decoded values; an arbitrary BEAM result remains an
+`OwnedTerm` until the caller chooses how to inspect or decode it.
 
 `#[reply(T)]` associates a request with its reply type. Typed receivers still
 have open mailboxes. A `TypedGenServer` stops with `{bad_call, Request}` on an
