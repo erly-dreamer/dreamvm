@@ -186,15 +186,7 @@ pub use dist_spawn_cleanup_limit::{
 // the scheduler's fiber effect arms) should not require a `dreamvm-bif-traits`
 // edge on every consumer.
 pub use dreamvm_bif_traits::KernelMask;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use inbox::InboxEntry;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use inbox::InboxProducer;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use inbox::StagedMsgToken;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use inbox::TakeMatching;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
@@ -235,8 +227,7 @@ pub use inbox::{
     ResidentSystemTaskReplyRecipe, ResidentSystemTaskReplyRecipeFailure,
     SchedulerResidentInboxPostcommitPublication, SelectedInboundDistExitReasonKind,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use inbox::{PrepareExitError, PreparedExitSignals};
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{
@@ -276,9 +267,7 @@ pub use process::PendingInternalSystemCodeCheck;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::PreparedPortMonitorOrigin;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use process::PreparedSpawnParent;
+
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
@@ -290,16 +279,10 @@ pub use process::{
     scheduler_bind_type_is_set, scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode,
     set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use process::{
-    DetachedProcessRootAuthority, OpaqueCaptureMigrationRequiresCompileProof,
-    OpaqueProcessRootAuthority, ProcessGcRootParts,
-};
+
 #[doc(hidden)]
 pub use process::{IntrospectReplyCell, IoReplyCell};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use process::{MailboxAwaitResolution, MailboxAwaitState, MsgToken, SeqTraceToken};
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::{
@@ -324,10 +307,10 @@ pub use process_bif::{
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnAdmission,
     SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
-    SelectedIntrospectRequest, SelectedProcessBifEffect, SelectedProcessBifFn,
-    SelectedProcessBifRegistration, SelectedProcessFlag, SelectedTraceDeliveredRequest,
-    SelectedTraceDeliveredTarget, SelectedLocalSpawnAliasMode, SelectedLocalSpawnLink,
-    SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest, SelectedSpawnTagPath,
+    SelectedIntrospectRequest, SelectedLocalSpawnAliasMode, SelectedLocalSpawnLink,
+    SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest, SelectedProcessBifEffect,
+    SelectedProcessBifFn, SelectedProcessBifRegistration, SelectedProcessFlag,
+    SelectedSpawnTagPath, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
@@ -339,17 +322,6 @@ macro_rules! __dreamvm_selected_process_bif {
     ($($item:tt)*) => { $($item)* };
 }
 
-/// Discard selected process-BIF items outside the resident boundary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __dreamvm_selected_process_bif {
-    ($($item:tt)*) => {};
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub use inbox::RetiredSelectedSystemTaskRequest;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use inbox::{RetiredSelectedIntrospectRequest, SelectedIntrospectSourceRetirement};
@@ -358,8 +330,7 @@ pub use process_services::ProcessServices;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::ProcessTermContext;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use resident_ops::ResidentInfoSnapshot;
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::ResidentWritableAppendFailure;
@@ -369,12 +340,11 @@ pub use resident_ops::SelectedInternalSystemTaskAdmission;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::SelectedIntrospectSignalAdmission;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use resident_ops::{AliasReceiveSnapshot, ResidentExitSignalOutcome};
+
 pub use resident_ops::{
     AtomTable as ResidentAtomTableCallback, CurrentResident,
     ExportLookupCallback as ResidentExportLookupCallback,
-    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot, PreparedReceiveTrace,
+    IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot,
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
     ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
@@ -383,11 +353,7 @@ pub use resident_ops::{
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use resident_ops::{
-    NativeSpawnAuthority, NativeSpawnerCallback as ResidentNativeSpawnerCallback,
-};
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use resident_ops::{
@@ -420,21 +386,15 @@ pub use signal_queue::{MonitorObject, Signal, SystemTaskKind};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use signal_queue::{ResidentSignalExitOrigin, ResidentSignalRoot};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use signals::{ExitDelivery, ExitEnvelope};
+
 pub use signals::{ExitReason, MonitorRef, SignalDispatch};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use table::PendingDistSend;
+
 /// Rustler `enif_send` prepare/trace/commit compatibility token.
 ///
 /// DREAM-native code should use [`ProcessTable::deliver_send`] for BEAM send
 /// semantics or the public native-process messaging APIs.
 #[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use table::PreparedNifSend;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub use table::exit_process;
+
 /// The two complete removal walks, written once against [`ResidentOwner`].
 ///
 /// Both physical owners of a scheduler's residents run these exact bodies, so

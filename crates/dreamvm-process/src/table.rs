@@ -95,20 +95,11 @@ impl SelectedInboundAliasExitTarget {
 /// Resolve the static scheduler chosen for a process at initial placement.
 type PlacementHomeResolver = Box<dyn Fn(&Pid) -> Option<usize> + Send + Sync>;
 
-/// Scheduler-installed hook for ordinary receive tracing at mailbox enqueue.
-///
-/// The process layer owns the single message-visibility point but not trace
-/// term construction or tracer routing. A scheduler installs the trace
-/// implementation from `dreamvm-bif-erlang`; bare `ProcessTable` tests leave
-/// the hook absent.
-pub type ReceiveTraceHook = fn(&mut crate::ResidentOps<'_>, &Pid, &Term);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::OwnedTermFanout;
 use dreamvm_term::{
-    AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, OffHeapTerm, Pid, Port as DreamPort,
-    Ref as DreamRef, ReprView, Term, VmIdentityDomain,
+    AtomIndex, LocalPidIdentityKey, LocalRefIdentityKey, Pid, Port as DreamPort, Ref as DreamRef,
+    VmIdentityDomain,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
@@ -223,124 +214,6 @@ pub struct DistSpawnOptions {
     pub monitor: bool,
     /// Process-creation options for the new child.
     pub spawn_opts: SpawnOpts,
-}
-
-/// Returns `true` when `term` is the atom named `name`.
-fn term_is_atom(term: &Term, name: &str) -> bool {
-    matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == name)
-}
-
-/// Read `{max_heap_size, N | #{...}}`'s value into `out`, OTP-faithfully.
-///
-/// Mirrors `erts_max_heap_size` (`erl_gc.c:3794-3842`): a non-negative small
-/// integer, or a map whose `size` key is mandatory and whose `kill`,
-/// `error_logger` and `include_shared_binaries` keys must each be `true` or
-/// `false`. Anything else is a bad option.
-fn read_max_heap_size(val: &Term, out: &mut SpawnOpts) -> Result<(), BadSpawnOpt> {
-    fn read_bool(v: &Term) -> Result<bool, BadSpawnOpt> {
-        if term_is_atom(v, "true") {
-            Ok(true)
-        } else if term_is_atom(v, "false") {
-            Ok(false)
-        } else {
-            Err(BadSpawnOpt)
-        }
-    }
-    fn apply_size(n: i64, out: &mut SpawnOpts) -> Result<(), BadSpawnOpt> {
-        if n < 0 {
-            return Err(BadSpawnOpt);
-        }
-        out.max_heap_size = (n != 0).then_some(n as usize);
-        Ok(())
-    }
-
-    // The integer form supplies `size` directly; in the map form `size` is
-    // mandatory and every other key is optional.
-    let entries: Vec<(&Term, &Term)> = match val.view() {
-        ReprView::Int(n) => return apply_size(n, out),
-        ReprView::Map(map) => map.iter().map(|(k, v)| (k, v)).collect(),
-        ReprView::HamtMap(map) => map.iter().collect(),
-        _ => return Err(BadSpawnOpt),
-    };
-    let mut saw_size = false;
-    for (k, v) in entries {
-        if term_is_atom(k, "size") {
-            let ReprView::Int(n) = v.view() else {
-                return Err(BadSpawnOpt);
-            };
-            apply_size(n, out)?;
-            saw_size = true;
-        } else if term_is_atom(k, "kill") {
-            out.max_heap_size_kill = Some(read_bool(v)?);
-        } else if term_is_atom(k, "error_logger") {
-            out.max_heap_size_error_logger = Some(read_bool(v)?);
-        } else if term_is_atom(k, "include_shared_binaries") {
-            // Validated and dropped: DREAM's per-spawn opts carry no slot for
-            // it, so the VM-wide default governs.
-            read_bool(v)?;
-        }
-        // Unknown map keys are ignored: `erts_maps_get` only looks up the four
-        // keys above and never sees the rest.
-    }
-    if saw_size { Ok(()) } else { Err(BadSpawnOpt) }
-}
-
-/// Validate a `{link, LinkOpts}` value list.
-///
-/// OTP `erts_link_opts` (`bif.c:670-694`): a proper list whose only accepted
-/// element is the atom `priority`.
-fn validate_link_opts(val: &Term) -> Result<(), BadSpawnOpt> {
-    let mut cur = val;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(head, tail) => {
-                if !term_is_atom(head, "priority") {
-                    return Err(BadSpawnOpt);
-                }
-                cur = tail;
-            }
-            _ => return Err(BadSpawnOpt),
-        }
-    }
-}
-
-/// Validate a `{monitor, MonOpts}` value list.
-///
-/// OTP `erts_monitor_opts` (`bif.c:697-751`): a proper list of the atom
-/// `priority`, `{alias, explicit_unalias | demonitor | reply_demonitor}`, or
-/// `{tag, Term}`. Any other element -- including a tuple of any arity other
-/// than two -- rejects the whole option.
-fn validate_monitor_opts(val: &Term) -> Result<(), BadSpawnOpt> {
-    let mut cur = val;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(head, tail) => {
-                if !term_is_atom(head, "priority") {
-                    let ReprView::Tuple(elems) = head.view() else {
-                        return Err(BadSpawnOpt);
-                    };
-                    if elems.len() != 2 {
-                        return Err(BadSpawnOpt);
-                    }
-                    if term_is_atom(&elems[0], "alias") {
-                        if !term_is_atom(&elems[1], "explicit_unalias")
-                            && !term_is_atom(&elems[1], "demonitor")
-                            && !term_is_atom(&elems[1], "reply_demonitor")
-                        {
-                            return Err(BadSpawnOpt);
-                        }
-                    } else if !term_is_atom(&elems[0], "tag") {
-                        // `{tag, T}` accepts any term as the tag.
-                        return Err(BadSpawnOpt);
-                    }
-                }
-                cur = tail;
-            }
-            _ => return Err(BadSpawnOpt),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -678,60 +551,6 @@ pub enum SendError {
 /// With the snapshot collector, `copy_into` is behaviorally a clone of the
 /// already heap-independent term.
 #[inline]
-
-fn trace_send(caller: &Pid, to: &Term, local_node: &erly_symbols::Atom) {
-    if !tracing::enabled!(target: "dreamvm_process::send", tracing::Level::TRACE) {
-        return;
-    }
-    match to.view() {
-        ReprView::Pid(p) => {
-            let t = p.to_erly();
-            let same = t.node() == local_node;
-            tracing::trace!(
-                target: "dreamvm_process::send",
-                target_node = t.node().as_str(),
-                local = local_node.as_str(),
-                same,
-                from = caller.id(),
-                "deliver_send pid",
-            );
-        }
-        ReprView::Atom(a) => tracing::trace!(
-            target: "dreamvm_process::send",
-            name = a.atom().as_str(),
-            from = caller.id(),
-            "deliver_send atom",
-        ),
-        ReprView::Tuple(t) if t.len() == 2 => {
-            let name = match t[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                _ => "<non-atom>".to_owned(),
-            };
-            let node = match t[1].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                _ => "<non-atom>".to_owned(),
-            };
-            tracing::trace!(
-                target: "dreamvm_process::send",
-                name,
-                node,
-                local = local_node.as_str(),
-                from = caller.id(),
-                "deliver_send tuple",
-            );
-        }
-        ReprView::Ref(_) => tracing::trace!(
-            target: "dreamvm_process::send",
-            from = caller.id(),
-            "deliver_send ref",
-        ),
-        _ => tracing::trace!(
-            target: "dreamvm_process::send",
-            from = caller.id(),
-            "deliver_send other",
-        ),
-    }
-}
 
 /// One selected outbound distribution send with canonical owned roots.
 ///
@@ -2882,10 +2701,6 @@ pub struct ProcessState {
     /// scheduler set enables routes at N>1. Fresh publication and exit change
     /// liveness plus the `(home, producer)` route together.
     inbox_directory: Option<Arc<InboxDirectory>>,
-
-    /// Optional ordinary receive-trace hook, called after a term becomes
-    /// visible in a traced process's mailbox.
-    receive_trace_hook: Option<ReceiveTraceHook>,
 
     /// Caller-thread message counters read only after this table's drive stops.
     #[cfg(feature = "test-observability")]
@@ -7628,7 +7443,6 @@ impl ProcessState {
             resident_home: None,
             cross_sched: None,
             inbox_directory: None,
-            receive_trace_hook: None,
             #[cfg(feature = "test-observability")]
             message_observation: MessageCounters::default(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -7969,23 +7783,6 @@ impl ProcessState {
     #[must_use]
     pub fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
         self.trace_code_barrier.clone()
-    }
-
-    #[doc(hidden)]
-    #[doc(hidden)]
-    #[doc(hidden)]
-    pub fn set_receive_trace_hook(&mut self, hook: ReceiveTraceHook) {
-        self.receive_trace_hook = Some(hook);
-    }
-
-    /// Return the installed receive-trace hook as a copyable operation.
-    ///
-    /// The scheduler invokes it only after restoring any withdrawn peer body,
-    /// so the hook's nested resident-operation scope observes coherent
-    /// membership and cannot reenter a live visitor borrow.
-    #[doc(hidden)]
-    pub fn receive_trace_hook(&self) -> Option<ReceiveTraceHook> {
-        self.receive_trace_hook
     }
 
     #[doc(hidden)]
@@ -8903,12 +8700,6 @@ impl ProcessState {
         process_services::local_node(&self.identity_domain)
     }
 
-    /// Emit the state-owned diagnostic event for one BEAM send attempt.
-    #[doc(hidden)]
-    pub fn trace_send(&self, caller: &Pid, destination: &Term) {
-        trace_send(caller, destination, &self.local_node());
-    }
-
     /// Return whether `node` is this VM's current wire-visible identity.
     #[doc(hidden)]
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
@@ -9080,28 +8871,6 @@ impl ProcessState {
     #[doc(hidden)]
     pub fn live_pids(&self) -> Vec<Pid> {
         self.pid_directory.live_set().snapshot()
-    }
-
-    /// Resolve a fiber timer destination against this VM identity.
-    #[doc(hidden)]
-    pub fn normalize_fiber_timer_dest(&self, dest: &Term) -> Result<Term, SendError> {
-        match dest.view() {
-            ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => {
-                Ok(dest.clone())
-            }
-            ReprView::Atom(_) => Ok(dest.clone()),
-            ReprView::Tuple(elements) if elements.len() == 2 => {
-                match (elements[0].view(), elements[1].view()) {
-                    (ReprView::Atom(_), ReprView::Atom(node))
-                        if self.is_local_node(node.atom()) =>
-                    {
-                        Ok(elements[0].clone())
-                    }
-                    _ => Err(SendError::BadTarget),
-                }
-            }
-            _ => Err(SendError::BadTarget),
-        }
     }
 
     /// Return the name registered by one PID.
@@ -10066,27 +9835,6 @@ impl ProcessState {
         }
     }
 
-    /// Wrap one fired timer payload as `{timeout, Ref, Msg}`.
-    ///
-    /// `erlang:start_timer` wraps; `erlang:send_after` delivers the bare term.
-    ///
-    /// # Panics
-    ///
-    /// Panics if interning the static atom `timeout` fails, which needs the
-    /// VM's atom table to be at capacity.
-    #[doc(hidden)]
-    pub fn timeout_tuple(&self, timer_ref: DreamRef, msg: Term) -> Term {
-        let timeout_atom = self
-            .atom_table
-            .intern("timeout")
-            .expect("interning the static atom \"timeout\" must succeed");
-        Term::tuple(vec![
-            Term::atom_indexed(timeout_atom),
-            Term::reference(timer_ref),
-            msg,
-        ])
-    }
-
     /// Narrow one PID to this VM's identity domain.
     #[doc(hidden)]
     pub fn project_local_pid(&self, pid: &Pid) -> Option<Pid> {
@@ -10223,176 +9971,6 @@ impl ProcessState {
     /// is exactly `erts_no_schedulers == 1`.
     fn scheduler_count(&self) -> usize {
         self.cross_sched.as_ref().map_or(1, |o| o.senders.len())
-    }
-    /// Parse and validate the `Opts` list of an inbound `DOP_SPAWN_REQUEST`.
-    ///
-    /// The receiver accepts a CLOSED set and rejects everything else -- it does
-    /// not skip options it does not understand. The accepted forms are the bare
-    /// atoms `link` and `monitor`, and the two-tuples `{priority, _}`,
-    /// `{async_dist, _}`, `{message_queue_data, _}`, `{min_heap_size, _}`,
-    /// `{max_heap_size, _}`, `{min_bin_vheap_size, _}`, `{fullsweep_after, _}`,
-    /// `{scheduler, _}`, `{link, LinkOpts}` and `{monitor, MonOpts}`, each with
-    /// its own value grammar.
-    ///
-    /// `{reply, _}` and `{reply_tag, _}` are deliberately NOT accepted: they
-    /// govern what the *initiator* delivers to itself locally and have no
-    /// meaning at the target. OTP calls the shared parser from `dist.c` with
-    /// `tag = NULL, message_opt = 0` precisely so both are rejected
-    /// (`erl_process.c:12370-12395`), which is why the sender strips them from
-    /// the list before it reaches the wire.
-    ///
-    /// An improper list is a bad option, not a framing fault: the parser
-    /// returns `1` (`erl_process.c:12425-12427`) and `dist.c` folds every
-    /// non-zero return into `am_badopt`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BadSpawnOpt`] when the list is improper or contains an element
-    /// outside the accepted set, including an accepted key carrying a value
-    /// outside its own grammar (`{priority, sideways}`, `{scheduler, 99}` on a
-    /// VM with fewer schedulers, `{min_heap_size, -1}`).
-    ///
-    /// # OTP citation
-    ///
-    /// `erts_parse_spawn_opts` (`erts/emulator/beam/erl_process.c:12222-12434`),
-    /// called from `dist.c:2930`.
-    pub fn parse_dist_spawn_opts(&self, opts: &Term) -> Result<DistSpawnOptions, BadSpawnOpt> {
-        let mut out = DistSpawnOptions::default();
-        let mut cur = opts;
-        loop {
-            let (head, tail) = match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(head, tail) => (head, tail),
-                // Improper list: `erts_parse_spawn_opts` returns 1, which
-                // `dist.c` maps to `badopt` like every other non-zero return.
-                _ => return Err(BadSpawnOpt),
-            };
-            self.read_one_dist_spawn_opt(head, &mut out)?;
-            cur = tail;
-        }
-
-        // Post-loop consistency check (`erl_process.c:12429-12431`): a finite
-        // max_heap_size below the effective min_heap_size is a bad option. OTP
-        // compares against the *clamped* min, so a `{min_heap_size, N}` below
-        // `H_MIN_SIZE` still floors at `H_MIN_SIZE`.
-        let effective_min = out
-            .spawn_opts
-            .min_heap_size
-            .unwrap_or(0)
-            .max(self.spawn_defaults.get().min_heap_size);
-        if let Some(max) = out.spawn_opts.max_heap_size
-            && max < effective_min
-        {
-            return Err(BadSpawnOpt);
-        }
-        Ok(out)
-    }
-    /// Read one element of a `DOP_SPAWN_REQUEST` option list into `out`.
-    fn read_one_dist_spawn_opt(
-        &self,
-        opt: &Term,
-        out: &mut DistSpawnOptions,
-    ) -> Result<(), BadSpawnOpt> {
-        if term_is_atom(opt, "link") {
-            out.link = true;
-            return Ok(());
-        }
-        if term_is_atom(opt, "monitor") {
-            out.monitor = true;
-            return Ok(());
-        }
-        // Everything else must be a two-tuple: OTP rejects a tuple of any other
-        // arity (`*tp2 != make_arityval(2)` -> `result = -1`) and every
-        // non-tuple, non-`link`/`monitor` term through the final `else` arm.
-        let ReprView::Tuple(elems) = opt.view() else {
-            return Err(BadSpawnOpt);
-        };
-        if elems.len() != 2 {
-            return Err(BadSpawnOpt);
-        }
-        let (key, val) = (&elems[0], &elems[1]);
-        let so = &mut out.spawn_opts;
-
-        if term_is_atom(key, "priority") {
-            so.priority = Some(if term_is_atom(val, "max") {
-                ProcessPriority::Max
-            } else if term_is_atom(val, "high") {
-                ProcessPriority::High
-            } else if term_is_atom(val, "normal") {
-                ProcessPriority::Normal
-            } else if term_is_atom(val, "low") {
-                ProcessPriority::Low
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "async_dist") {
-            so.async_dist = Some(if term_is_atom(val, "true") {
-                true
-            } else if term_is_atom(val, "false") {
-                false
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "message_queue_data") {
-            so.message_queue_data_off_heap = Some(if term_is_atom(val, "off_heap") {
-                true
-            } else if term_is_atom(val, "on_heap") {
-                false
-            } else {
-                return Err(BadSpawnOpt);
-            });
-        } else if term_is_atom(key, "min_heap_size") {
-            // OTP guards this arm on `is_small(val)`, so a bignum or non-integer
-            // falls through to the final reject rather than being clamped.
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.min_heap_size = Some(n as usize);
-        } else if term_is_atom(key, "max_heap_size") {
-            read_max_heap_size(val, so)?;
-        } else if term_is_atom(key, "min_bin_vheap_size") {
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.min_bin_vheap_size = Some(n as usize);
-        } else if term_is_atom(key, "fullsweep_after") {
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            if n < 0 {
-                return Err(BadSpawnOpt);
-            }
-            so.fullsweep_after = Some(n as u32);
-        } else if term_is_atom(key, "scheduler") {
-            // `scheduler < 0 || erts_no_schedulers < scheduler` is a bad option;
-            // `0` means "no binding". DREAM applies scheduler placement above
-            // this layer, so the id is validated and dropped -- the same
-            // treatment `erlang:spawn_opt/4` already gives it locally.
-            let ReprView::Int(n) = val.view() else {
-                return Err(BadSpawnOpt);
-            };
-            let n = usize::try_from(n).map_err(|_| BadSpawnOpt)?;
-            if n > self.scheduler_count() {
-                return Err(BadSpawnOpt);
-            }
-        } else if term_is_atom(key, "link") {
-            validate_link_opts(val)?;
-            out.link = true;
-        } else if term_is_atom(key, "monitor") {
-            validate_monitor_opts(val)?;
-            out.monitor = true;
-        } else {
-            // Includes `{reply, _}` and `{reply_tag, _}`, which are initiator-
-            // local and rejected over distribution.
-            return Err(BadSpawnOpt);
-        }
-        Ok(())
     }
 
     /// Atomically claim retained cleanup for a late reply.
@@ -10610,22 +10188,6 @@ pub struct ProcessTable {
     pending_work: PendingWorkIndex,
 
     /// Custom monitor DOWN tags (OTP 24+ `monitor/3` `{tag, T}` option):
-    /// `monitor_ref -> Tag`. When a monitor fires, its DOWN message uses `Tag`
-    /// as its first element (`{Tag, Ref, process|port, Object, Reason}`) instead
-    /// of the default `'DOWN'` atom. Absent ref -> default `'DOWN'`. The tag is
-    /// retained from `monitor/3` until the monitor fires or is demonitored, so
-    /// it is detached off-heap on insert (it must not share the monitoring
-    /// process's collectable arena -- the ownership-boundary discipline).
-    ///
-    /// Table-level (keyed by ref) rather than a field on `Signal::Down`, because
-    /// the codebase deliberately does not widen the `Down` signal (a cross-crate
-    /// ripple through every producer/consumer); every DOWN-build site has the
-    /// `ProcessTable` and looks the tag up here.
-    ///
-    /// OTP: `ErtsMonitorDataExtended` `u.refc` and the `tag` term; the
-    /// `erts_monitor_opts` `am_tag` option.
-    pub monitor_tags: HashMap<DreamRef, OffHeapTerm>,
-
     /// One-shot signal that the currently-running process called an explicit
     /// self-GC BIF (`erlang:garbage_collect/0` or
     /// `erts_internal:garbage_collect/1`) during this slot.
@@ -10818,13 +10380,6 @@ impl crate::ResidentOwner for ProcessTable {
         }
     }
 
-    fn take_monitor_tag(&mut self, observer: &Pid, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        // One scheduler-global map: the ref alone identifies the tag, so the
-        // observer is only the owner a resident-store owner needs.
-        let _ = observer;
-        self.monitor_tags.remove(monitor_ref)
-    }
-
     fn home_is_local(&self, target: &Pid) -> bool {
         Self::home_is_local(self, target)
     }
@@ -10855,13 +10410,6 @@ impl crate::ResidentOwner for ProcessTable {
         }
         Self::publish_pending_trap(self, pid);
         true
-    }
-
-    fn insert_monitor_tag_of(&mut self, observer: &Pid, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        // One scheduler-global map: the ref alone identifies the tag, so the
-        // observer is only the owner a resident-store owner needs.
-        let _ = observer;
-        self.monitor_tags.insert(monitor_ref, tag);
     }
 
     fn monitor_by_name(&mut self, observer: &Pid, name: &AtomIndex, monitor_ref: DreamRef) -> bool {
@@ -12020,7 +11568,6 @@ impl ProcessState {
             resident_home,
             cross_sched,
             inbox_directory,
-            receive_trace_hook,
             #[cfg(feature = "test-observability")]
             message_observation,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -12078,7 +11625,6 @@ impl ProcessState {
         let _: &Option<usize> = resident_home;
         let _: &Option<CrossSchedOutbox> = cross_sched;
         let _: &Option<Arc<InboxDirectory>> = inbox_directory;
-        let _: &Option<ReceiveTraceHook> = receive_trace_hook;
         #[cfg(feature = "test-observability")]
         let _: &MessageCounters = message_observation;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -12226,11 +11772,6 @@ impl ProcessTable {
         )
     }
 
-    /// Install the scheduler's ordinary receive-trace implementation.
-    pub fn set_receive_trace_hook(&mut self, hook: ReceiveTraceHook) {
-        self.receive_trace_hook = Some(hook);
-    }
-
     /// Snapshot this table's message-path counters after its drive loop stops.
     ///
     /// The counters belong to this table's caller thread. Runtime owners merge
@@ -12306,27 +11847,6 @@ impl ProcessTable {
     #[doc(hidden)]
     pub fn record_selective_receive_removal(&mut self) {
         self.message_observation.record_selective_receive_removal();
-    }
-
-    /// Notify the installed trace implementation that `msg` became visible in
-    /// `target`'s mailbox. Delivery paths that fold signals directly into an
-    /// inbox use this after releasing their process borrow.
-    #[doc(hidden)]
-    pub fn trace_message_enqueued(&mut self, target: &Pid, msg: &Term) {
-        if let Some(prepared) = self.prepare_receive_trace(target) {
-            // The resident table hit is the authority proof for this
-            // source-erased delivery key.
-            prepared.invoke(&mut crate::ResidentOps::bind(self, None), msg);
-        }
-    }
-
-    pub(crate) fn prepare_receive_trace(
-        &self,
-        target: &Pid,
-    ) -> Option<crate::resident_ops::PreparedReceiveTrace> {
-        let hook = self.receive_trace_hook?;
-        let target = self.get(target)?.pid.clone();
-        Some(crate::resident_ops::PreparedReceiveTrace::new(hook, target))
     }
 
     /// Create a table with shared PID state inside an established VM domain.
@@ -12423,7 +11943,6 @@ impl ProcessTable {
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_fiber_apply_cancels: OwnedBatchQueue::new(),
             pending_work: PendingWorkIndex::default(),
-            monitor_tags: HashMap::new(),
             pending_self_gc: false,
             pending_self_system_task: false,
             pending_self_signal_drain: false,
@@ -12678,7 +12197,6 @@ impl ProcessTable {
 
             pending_fiber_apply_cancels,
             pending_work,
-            monitor_tags,
             pending_self_gc,
             pending_self_system_task,
             pending_self_signal_drain,
@@ -12694,7 +12212,6 @@ impl ProcessTable {
         let _: &bool = pending_self_gc;
         let _: &bool = pending_self_system_task;
         let _: &bool = pending_self_signal_drain;
-        let _: &HashMap<DreamRef, dreamvm_term::OffHeapTerm> = monitor_tags;
         let _: &ProcessState = state;
 
         let _: fn(&LocalPidMap) = LocalPidMap::assert_gc_field_contract;
@@ -13142,33 +12659,6 @@ impl ProcessTable {
     /// Whether `node` is the VM domain's current wire-visible identity.
     pub fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
         process_services::is_local_node(&self.identity_domain, node)
-    }
-
-    /// Resolve a fiber timer destination against this VM's live node identity.
-    ///
-    /// Native fibers accept the same typed destination shape as their send and
-    /// call methods. Timers remain local-only, so a local `{Name, Node}` is
-    /// lowered to `Name` before it reaches the ordinary timer wheel while a
-    /// remote pid or node-qualified name is rejected.
-    #[doc(hidden)]
-    pub fn normalize_fiber_timer_dest(&self, dest: &Term) -> Result<Term, SendError> {
-        match dest.view() {
-            ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => {
-                Ok(dest.clone())
-            }
-            ReprView::Atom(_) => Ok(dest.clone()),
-            ReprView::Tuple(elements) if elements.len() == 2 => {
-                match (elements[0].view(), elements[1].view()) {
-                    (ReprView::Atom(_), ReprView::Atom(node))
-                        if self.is_local_node(node.atom()) =>
-                    {
-                        Ok(elements[0].clone())
-                    }
-                    _ => Err(SendError::BadTarget),
-                }
-            }
-            _ => Err(SendError::BadTarget),
-        }
     }
 
     /// Retain a pid only when its opaque provenance belongs to this VM.
@@ -14847,29 +14337,6 @@ impl ProcessTable {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(alias)
-    }
-
-    /// Revalidate an alias signal at its receiver-owned conversion point.
-    ///
-    /// Sender-side resolution only chooses the owner to route to. This second
-    /// lookup decides whether the arrival-ordered signal converts or drops. An
-    /// active result is immediately followed by one receiver-home payload copy
-    /// and one mailbox admission in the interpreter drain.
-    #[doc(hidden)]
-    pub fn revalidate_alias_message(&mut self, owner: &Pid, alias: &DreamRef, msg: &Term) -> bool {
-        let active = self.resolve_alias(alias).is_some();
-        #[cfg(feature = "test-observability")]
-        {
-            self.message_observation
-                .record_alias_revalidation(active, msg.heap_word_size());
-            if active && let Some(process) = self.get(owner) {
-                let state = MailboxTargetState::from_process(process);
-                self.message_observation.record_mailbox_enqueue(state);
-            }
-        }
-        #[cfg(not(feature = "test-observability"))]
-        let _ = (owner, msg);
-        active
     }
 
     /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
