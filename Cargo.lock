@@ -1295,6 +1295,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "ed25519-dalek",
+ "erly-etf",
  "erly-symbols",
  "ghash",
  "hmac",
