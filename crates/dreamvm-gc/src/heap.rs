@@ -2204,6 +2204,131 @@ impl ProcessTermScope<'_> {
         ))
     }
 
+    /// Remove one map key through the complete stopped root inventory.
+    ///
+    /// The owner prepares a point-delete receipt before the atomic install.
+    /// Missing keys leave the current map word and its roots unchanged.
+    #[doc(hidden)]
+    pub fn install_map_remove_point<'roots, Retained, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        hash: u64,
+        route: dreamvm_term::PreparedMapUpdatePointRoute,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, Retained, usize, usize),
+            InventoryError,
+        >,
+    ) -> Result<
+        (Retained, ProcessRegionMapUpdatePointCommit),
+        ProcessRegionMapUpdatePointFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(|rejection| ProcessRegionMapUpdatePointFailure::TermDomain {
+                rejection,
+                promotion: None,
+            })?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, retained, current_map_ordinal, key_ordinal) = build(&mut admission)
+            .map_err(|rejection| ProcessRegionMapUpdatePointFailure::Inventory {
+                rejection,
+                promotion: None,
+            })?;
+        drop(admission);
+        if current_map_ordinal == key_ordinal {
+            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion: None });
+        }
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure { promotion: None }
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(
+                ProcessRegionMapUpdatePointFailure::RootScratchAllocationFailure {
+                    promotion: None,
+                },
+            );
+        }
+        let (Some(&current_map), Some(&key)) = (
+            root_words.get(current_map_ordinal),
+            root_words.get(key_ordinal),
+        ) else {
+            return Err(ProcessRegionMapUpdatePointFailure::CommitInvariant { promotion: None });
+        };
+        let receipt = self
+            .heap
+            .region_set
+            .prepare_map_remove_point_receipt(
+                lease,
+                update_generation,
+                current_map_ordinal,
+                current_map,
+                key_ordinal,
+                key,
+                hash,
+                route,
+            )
+            .map_err(|rejection| ProcessRegionMapUpdatePointFailure::Prepare {
+                rejection,
+                promotion: None,
+            })?;
+        let commit = self
+            .heap
+            .region_set
+            .install_prepared_map_update_point(
+                lease,
+                update_generation,
+                root_words.into_boxed_slice(),
+                receipt,
+            )
+            .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
+        let (rewritten_existing_roots, changed, totals, retirement_incident) = match commit {
+            dreamvm_term::RegionSetMapUpdatePointCommit::NoOp {
+                rewritten_existing_roots,
+                ..
+            } => (rewritten_existing_roots, false, None, false),
+            dreamvm_term::RegionSetMapUpdatePointCommit::Changed {
+                rewritten_existing_roots,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident,
+                ..
+            } => (
+                rewritten_existing_roots,
+                true,
+                Some((replacement_young_binary_words, replacement_old_binary_words)),
+                retirement_incident,
+            ),
+        };
+        for (slot, word) in roots
+            .slots_mut()
+            .zip(rewritten_existing_roots.iter().copied())
+        {
+            **slot = word;
+        }
+        if let Some((young, old)) = totals {
+            self.heap.settle_region_set_binary_usage(young, old);
+        }
+        drop(roots);
+        Ok((
+            retained,
+            ProcessRegionMapUpdatePointCommit {
+                changed,
+                retirement_incident,
+            },
+        ))
+    }
+
     /// Complete one GetMapElements selection without retaining a pin across
     /// its yielding semantic slices.
     #[doc(hidden)]

@@ -83,6 +83,11 @@ holders. It mints and recognizes the interpreter-only non-value sentinel,
 detaches one value or one shared-backing cohort, and unpacks an opaque built
 tuple into a fixed unpublished output array only after validating its complete
 shape. These helpers expose no execution word beyond caller-owned slots.
+Map point deletion uses the same stopped complete-root transaction as point
+update. The scope copies the exact root words, asks the RegionSet owner for a
+source-free removal receipt, and publishes rewritten roots and binary virtual
+heap totals only after the owner commits. A missing key commits a no-op and
+retains the original map root.
 The cohort form can remain in a move-only bounded detach session. Its exact
 root count and mutable visitor join the scheduler inventory, and its
 postcollection refresh rebinds lower publication receipts before the next
