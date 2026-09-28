@@ -19,8 +19,6 @@ use std::sync::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
-use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
@@ -246,12 +244,6 @@ pub struct BifDispatch {
     /// which the pure `BifFn` type cannot accommodate.
     pub process_bif_table: ProcessBifTable,
 
-    /// Higher-order `lists:*` BIF dispatch table.
-    pub lists_ho_bif_table: ListsHoBifTable,
-
-    /// Higher-order `maps:*` BIF dispatch table.
-    pub maps_ho_bif_table: MapsHoBifTable,
-
     /// ETS BIF dispatch table.
     ///
     /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
@@ -292,12 +284,6 @@ impl BifDispatch {
             insert(module, function, arity);
         }
         for (module, function, arity) in self.bif_table.iter_native_mfas() {
-            insert(module, function, arity);
-        }
-        for (module, function, arity) in self.lists_ho_bif_table.iter_native_mfas() {
-            insert(module, function, arity);
-        }
-        for (module, function, arity) in self.maps_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
         for (module, function, arity) in self.ets_bif_table.iter_native_mfas() {
@@ -1010,8 +996,6 @@ impl Environment {
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),
             process_bif_table,
-            lists_ho_bif_table: ListsHoBifTable::new(),
-            maps_ho_bif_table: MapsHoBifTable::new(),
             ets_bif_table: EtsBifTable::new(),
             ets_ho_bif_table: EtsHoBifTable::new(),
             ssl_ho_bif_table: SslHoBifTable::new(),

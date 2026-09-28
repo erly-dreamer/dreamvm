@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dreamvm_code_server::ActivatedExecutionModule;
 use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{
     CurrentProcessSlot, Dispatcher, HibernateContinuation, InterpError, LatencyPolicy,
@@ -5536,8 +5537,6 @@ impl Scheduler {
                                     &slot.env.vm_registries.prepared_code,
                                 ),
                                 code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
-                                lists_ho_bif_table: Some(&slot.env.bifs.lists_ho_bif_table),
-                                maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
                                 ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
                                 ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
                                 resident_ets_registry: Some(Arc::clone(
@@ -5680,8 +5679,6 @@ impl Scheduler {
                     // back at the post-dispatch wakeup loops below.
                     wakeups: slot.take_default_message_wakes(),
                     signal_wakeups: slot.take_default_signal_wakes(),
-                    lists_ho_bif_table: Some(&slot.env.bifs.lists_ho_bif_table),
-                    maps_ho_bif_table: Some(&slot.env.bifs.maps_ho_bif_table),
                     ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
                     ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
                     #[cfg(feature = "term-heap-kernel-migration")]

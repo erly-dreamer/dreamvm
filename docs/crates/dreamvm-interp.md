@@ -526,9 +526,10 @@ external-autoload carrier; the scheduler parks that carrier on the shared
 module flight and slot entry re-resolves the same callback on each wake,
 consuming the exact flight terminal there when one is present. Bounded
 serverless and test-only callers without scheduler context retain synchronous
-fallback. The selected execution-word build bypasses those native higher-order
-tables and
-executes the loaded OTP module bodies through ordinary resident `CallFun`.
+fallback. The selected execution-word build has no separate lists or maps
+higher-order BIF tables. It executes loaded OTP module bodies through ordinary
+resident `CallFun`, while selected lexical BIF rows own the resident list and
+map continuations they admit.
 It compiles no inline-import host or interpreter re-entry override; a future
 generated native statepoint must provide that execution boundary.
 

@@ -125,16 +125,6 @@ use smallvec::SmallVec;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifKind, ProcessBifTable};
-use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
-use dreamvm_bif_lists::{
-    resume_lists_filtermap, resume_lists_merge, resume_lists_sort, resume_lists_zipwith,
-    resume_lists_zipwith3,
-};
-use dreamvm_bif_maps::HoBifTable as MapsHoBifTable;
-use dreamvm_bif_maps::{
-    resume_maps_intersect_with, resume_maps_merge_with, resume_maps_update_with_3,
-    resume_maps_update_with_4,
-};
 use dreamvm_bif_ssl::SslHoBifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
@@ -1527,19 +1517,6 @@ pub struct ProcessBifCtx<'a> {
     /// `erts_proc_notify_new_sig` after inserting into the outer queue).
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub signal_wakeups: Vec<dreamvm_term::Pid>,
-    /// Higher-order `lists:*` BIF dispatch table (v0.4 A4).
-    ///
-    /// Checked as a third fallback in `CallExt` / `CallExtOnly` when neither
-    /// the main `BifTable` nor the `ProcessBifTable` has a match. `None`
-    /// means HO lists BIFs are disabled for this slot: the call falls through
-    /// to user-module dispatch, so a loaded `lists.beam` serves it and an
-    /// absent one raises `undef`.
-    pub lists_ho_bif_table: Option<&'a ListsHoBifTable>,
-    /// Higher-order `maps:*` BIF dispatch table (v0.4 A4).
-    ///
-    /// Same fallback position as `lists_ho_bif_table`. `None` means HO maps
-    /// BIFs are disabled for this slot.
-    pub maps_ho_bif_table: Option<&'a MapsHoBifTable>,
     /// ETS BIF dispatch table (A5: ets:* MFA wiring).
     ///
     /// When `Some`, the dispatch loop routes `ets:*` external calls through
@@ -2339,8 +2316,6 @@ impl<'a> ProcessBifCtx<'a> {
             wakeups: Vec::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups: Vec::new(),
-            lists_ho_bif_table: None,
-            maps_ho_bif_table: None,
             ets_bif_table: None,
             ets_registry: None,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -56900,8 +56875,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let resume_ip = pending.resume_ip;
         let omit_raise_site_frame = pending.omit_raise_site_frame;
 
-        // Every HO-BIF dispatch arm -- lists, maps, AND ETS fold -- pushes the
-        // caller's module onto `ho_caller_modules` at the `ApplyFunCall` site
+        // The remaining native higher-order callback arms push the caller's
+        // module onto `ho_caller_modules` at the `ApplyFunCall` site
         // (the fold closure may run, or tail-call, cross-module: the dialyzer
         // codeserver's `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end,
         // dict:new(), T)` switches cur_module to `dict`). So the resume must
@@ -56913,12 +56888,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // callee module) for any cross-module fold callback (GAP-11).
 
         let bif_result: Result<NativeOutcome, Exception> = match pending.continuation {
-            ApplyFunContinuation::MapsUpdateWith3 { pairs, key, idx } => {
-                resume_maps_update_with_3(pairs, key, idx, closure_result)
-            }
-            ApplyFunContinuation::MapsUpdateWith4 { pairs, key, idx } => {
-                resume_maps_update_with_4(pairs, key, idx, closure_result)
-            }
             ApplyFunContinuation::EtsFold {
                 objects,
                 next_idx,
@@ -56935,132 +56904,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     acc,
                     fun_term,
                     kind,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::ListsFiltermap {
-                input,
-                next_idx,
-                out,
-                pending_elem,
-                fun_term,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_lists_filtermap(
-                    self.process,
-                    ctx,
-                    input,
-                    next_idx,
-                    out,
-                    pending_elem,
-                    fun_term,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::ListsZipwith {
-                xs,
-                ys,
-                next_idx,
-                out,
-                fun_term,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_lists_zipwith(
-                    self.process,
-                    ctx,
-                    xs,
-                    ys,
-                    next_idx,
-                    out,
-                    fun_term,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::ListsZipwith3 {
-                xs,
-                ys,
-                zs,
-                next_idx,
-                out,
-                fun_term,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_lists_zipwith3(
-                    self.process,
-                    ctx,
-                    xs,
-                    ys,
-                    zs,
-                    next_idx,
-                    out,
-                    fun_term,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::ListsMerge {
-                a,
-                b,
-                ai,
-                bi,
-                out,
-                fun_term,
-                dedup,
-                phase,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_lists_merge(
-                    self.process,
-                    ctx,
-                    a,
-                    b,
-                    ai,
-                    bi,
-                    out,
-                    fun_term,
-                    dedup,
-                    phase,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::ListsSort {
-                state,
-                fun_term,
-                post,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_lists_sort(self.process, ctx, state, fun_term, post, closure_result)
-            }
-            ApplyFunContinuation::MapsMergeWith {
-                result,
-                collisions,
-                next_idx,
-                fun_term,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_maps_merge_with(
-                    self.process,
-                    ctx,
-                    result,
-                    collisions,
-                    next_idx,
-                    fun_term,
-                    closure_result,
-                )
-            }
-            ApplyFunContinuation::MapsIntersectWith {
-                shared,
-                next_idx,
-                result,
-                fun_term,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_maps_intersect_with(
-                    self.process,
-                    ctx,
-                    shared,
-                    next_idx,
-                    result,
-                    fun_term,
                     closure_result,
                 )
             }
@@ -71588,51 +71431,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     };
                     return Handled(step);
                 }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if module_name == "lists"
-                && let Some(idx) = ctx
-                    .lists_ho_bif_table
-                    .and_then(|t| t.lookup(module_name, func_name, arity))
-            {
-                // Fallback 2a: higher-order lists BIF (A4 + #54). Capture the
-                // resume IP BEFORE dispatch -- setup_closure_entry overwrites
-                // `ip` with the closure entry.
-                let outer_resume_ip = self.process.ip + 1;
-                let args: Vec<Term> = (0..arg_count)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                let table: &ListsHoBifTable = ctx.lists_ho_bif_table.expect("lookup matched");
-                let result =
-                    table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                return Handled(self.finish_ho_bif_step(
-                    result,
-                    is_tail,
-                    outer_resume_ip,
-                    (module_name, func_name, &args),
-                ));
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if module_name == "maps"
-                && let Some(idx) = ctx
-                    .maps_ho_bif_table
-                    .and_then(|t| t.lookup(module_name, func_name, arity))
-            {
-                // Fallback 2b: higher-order maps BIF (A4, #54 chunk 4). Capture
-                // the resume IP BEFORE dispatch (see the lists arm).
-                let outer_resume_ip = self.process.ip + 1;
-                let args: Vec<Term> = (0..arg_count)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                let table: &MapsHoBifTable = ctx.maps_ho_bif_table.expect("lookup matched");
-                let result =
-                    table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                return Handled(self.finish_ho_bif_step(
-                    result,
-                    is_tail,
-                    outer_resume_ip,
-                    (module_name, func_name, &args),
-                ));
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             if module_name == "ssl"

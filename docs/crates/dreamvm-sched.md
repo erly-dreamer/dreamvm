@@ -1020,6 +1020,11 @@ stateless BIF table and uses that same value to build the process and
 environment poles. Each table stores resolved executable models before the
 shared environment is published; scheduler slots never consult overlay rows.
 
+The BIF inventory includes selected lexical lists and maps rows from the
+ordinary BIF table. The environment carries no separate lists or maps
+higher-order BIF table; their resident continuations settle through the
+selected lexical request path.
+
 Under `term-heap-kernel-migration`, a selected stateless BIF request is handled
 while the process slot remains withdrawn. The scheduler imports the request's
 activated literals through a complete running `RootInventory`, invokes the
