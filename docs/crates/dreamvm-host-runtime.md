@@ -389,14 +389,10 @@ values before the runtime thread starts and before `Node` publication. Host
 runtime does not acquire `ProcessState` or `ResidentStore` or call a
 post-construction policy setter on either path.
 
-In the default owning-term composition, BEAM boot-time app-env registration
-validation asks the scheduler for one owned resident identity before it
-borrows atom or protected ETS state. Host runtime does not bind `ResidentOps`
-or reach through the scheduler to resident storage for this snapshot. The
-scheduler remains responsible for preserving the Store's resident iteration
-order. Selected registration reports contain imports only; selected app-env
-validation remains absent with the public accessor surface until a bounded
-resident ETS lookup and typed decode continuation exists.
+Boot-time native registration validation checks imports only. Application
+environment accessor validation remains absent with the selected public
+accessor surface until a bounded resident ETS lookup and typed decode
+continuation exists.
 
 BEAM-enabled startup assembles its scheduler from `dreamvm::SchedulerSeed`, a
 runtime-free code, registry, and checked-policy image. The scheduler then runs
@@ -448,13 +444,7 @@ The `beam` configuration additionally owns:
 
 Boot-time native import failures expose their missing targets as sorted typed
 module/function/arity values rather than one comma-separated diagnostic.
-Default app-env registration validation obtains its protected `ac_tab` caller
-identity through one call-scoped `ResidentOps` snapshot and ends resident
-authority before borrowing atom or ETS state. The snapshot transiently clones
-one PID per boot-time resident and retains nothing after selecting the first
-identity. That O(n) work runs once before readiness and adds no scheduler-loop
-probe, cache, or resident field. Selected registration validation reports only
-imports and performs no legacy ETS lookup.
+Registration validation reports only imports and performs no ETS lookup.
 Application startup follows the same rule. `BootError` has one matchable shape
 in native-only and feature-unified builds: common lifecycle and runtime failures
 stay flat, while `BootError::Beam` carries an opaque `BeamBootError`.
