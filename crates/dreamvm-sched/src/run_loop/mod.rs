@@ -2240,8 +2240,11 @@ impl Scheduler {
     ) -> Result<EntryPoint, DirectSpawnError> {
         use dreamvm_etf::{SelectedEtfTermBuildLimits, SelectedEtfTermBuildRecipe};
 
+        // A direct entry may carry a large proper list. Count every list cell
+        // and element while keeping a finite admission bound; the reduction
+        // oracle passes lists with 200,000 elements through this boundary.
         const LIMITS: SelectedEtfTermBuildLimits =
-            SelectedEtfTermBuildLimits::new(65_536, 32 * 1024 * 1024);
+            SelectedEtfTermBuildLimits::new(1_048_576, 32 * 1024 * 1024);
 
         let mut arguments = Vec::new();
         arguments
