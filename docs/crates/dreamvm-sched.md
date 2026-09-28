@@ -636,10 +636,11 @@ so each is reached directly through the store. That is why one enum is
 preferable to deriving the callbacks a second time. Peer visitors therefore
 hand the current resident to their closure as an `Option`, and a branch that
 reads it is one the caller
-already established is current. Self-directed state (custom monitor tags and
-the three one-shot self requests) lives in the current resident's body and is
-produced only by a BIF running in that resident, so an unleased context
-reaching one panics rather than inventing an owner.
+already established is current. The three one-shot self requests live in the
+current resident's body and are produced only by a BIF running there, so an
+unleased context reaching one panics rather than inventing an owner. Custom
+monitor tags are owned by the observing process's rare state and are retired
+through its selected process owner on demonitor or process exit.
 
 The two owners encode a wake differently, and the difference is a design
 choice rather than an artefact. The standalone table records a wake candidate
@@ -660,11 +661,9 @@ owners agree.
 
 `assert_backends_agree` runs every script through both bindings against the
 same table reference, which is what makes the boundary path as covered as the
-run-slice path. It also seeds a custom monitor DOWN tag on a named resident,
-because the two owners store tags in different places: the table keeps one
-global map keyed by ref, while the store keeps them in the observing
-resident's body. An immediate DOWN for a peer observer is the case that
-separates them.
+run-slice path. The selected custom DOWN tag is a process-owned `OwnedTerm`;
+the Store has no detached-term tag map. Selected monitor establishment and
+terminal paths inspect or retire that same rare-state owner.
 
 The scheduler-facing `DriveRustProcess::drive` signature receives concrete
 `&mut ResidentOps`. Resident authority for a host drive belongs to the kernel:

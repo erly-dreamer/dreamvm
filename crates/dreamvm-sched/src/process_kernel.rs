@@ -1926,76 +1926,6 @@ impl ResidentAccess<'_> {
         panic!("{operation} is nonresident boundary work and cannot run under a leased resident")
     }
 
-    fn insert_monitor_tag(&mut self, _monitor_ref: DreamRef, _tag: OffHeapTerm) {
-        match self {
-            Self::Current(lease) => lease.insert_monitor_tag(_monitor_ref, _tag),
-            Self::Unleased(_) => Self::no_leased_owner("a custom monitor tag"),
-        }
-    }
-
-    fn take_monitor_tag(&mut self, _monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        match self {
-            Self::Current(lease) => lease.take_monitor_tag(_monitor_ref),
-            Self::Unleased(_) => Self::no_leased_owner("taking a custom monitor tag"),
-        }
-    }
-
-    /// Retain a custom DOWN tag in the body of the resident that established
-    /// the monitor.
-    ///
-    /// The mirror of [`Self::take_monitor_tag_of`], and it exists for the same
-    /// reason: tags live in the observing resident's body, and a boundary
-    /// drain installing one has no leased resident at all, so the self-only
-    /// insert cannot serve it.
-    fn insert_monitor_tag_of(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: DreamRef,
-        tag: OffHeapTerm,
-    ) {
-        if self.is_current_pid(observer) {
-            self.insert_monitor_tag(monitor_ref, tag);
-            return;
-        }
-        self.with_noncurrent_body_mut(observer, |_, observer| {
-            observer.monitor_tags.insert(monitor_ref, tag);
-            ((), PeerDisposition::Restore)
-        })
-        .expect("a monitor tag insert observes a coherent resident address");
-    }
-
-    /// Take the custom DOWN tag one exact observer retained for a monitor.
-    ///
-    /// Tags live in the observing resident's own body, so a lookup that only
-    /// consults the leased resident finds nothing whenever the observer is a
-    /// peer. The standalone `ProcessTable` keeps one scheduler-global map and
-    /// cannot notice the difference; the Store keeps tags in each resident,
-    /// and this surface preserves the same semantic answer.
-    fn take_monitor_tag_of(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-    ) -> Option<OffHeapTerm> {
-        if self.is_current_pid(observer) {
-            return self.take_monitor_tag(monitor_ref);
-        }
-        self.with_noncurrent_body_mut(observer, |_, observer| {
-            (
-                observer.monitor_tags.remove(monitor_ref),
-                PeerDisposition::Restore,
-            )
-        })
-        .expect("a monitor tag lookup observes a coherent resident address")
-        .flatten()
-    }
-
-    fn remove_monitor_tag(&mut self, _monitor_ref: &DreamRef) {
-        match self {
-            Self::Current(lease) => lease.remove_monitor_tag(_monitor_ref),
-            Self::Unleased(_) => Self::no_leased_owner("dropping a custom monitor tag"),
-        }
-    }
-
     fn request_self_gc(&mut self) {
         match self {
             Self::Current(lease) => lease.request_self_gc(),
@@ -3378,10 +3308,6 @@ impl ResidentCallbackContext<'_, '_> {
                 request_internal_system_code_check: Self::request_internal_system_code_check,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 publish_hard_purge_kills: Self::publish_hard_purge_kills,
-                insert_monitor_tag: Self::insert_monitor_tag,
-                take_monitor_tag: Self::take_monitor_tag,
-                take_monitor_tag_of: Self::take_monitor_tag_of,
-                remove_monitor_tag: Self::remove_monitor_tag,
                 subscribe_signal: Self::subscribe_signal,
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 arm_native_timer: Self::arm_native_timer,
@@ -4244,26 +4170,6 @@ impl ResidentCallbackContext<'_, '_> {
         Ok(retirement_incident)
     }
 
-    fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.residents.insert_monitor_tag(monitor_ref, tag);
-    }
-
-    fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.residents.take_monitor_tag(monitor_ref)
-    }
-
-    fn take_monitor_tag_of(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-    ) -> Option<OffHeapTerm> {
-        self.residents.take_monitor_tag_of(observer, monitor_ref)
-    }
-
-    fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.residents.remove_monitor_tag(monitor_ref);
-    }
-
     fn clear_slot_entry_one_shots(&mut self) {
         let lease = &mut self.residents;
         let _ = lease.take_self_gc();
@@ -4721,7 +4627,6 @@ impl ResidentCallbackContext<'_, '_> {
                                     if removed {
                                         observer.process.remove_incoming_monitor(&monitor_ref.0);
                                     }
-                                    observer.monitor_tags.remove(&monitor_ref.0);
                                     (true, crate::resident_store::PeerDisposition::Restore)
                                 })
                                 .expect("self-monitor observer retains a coherent address")
@@ -4747,7 +4652,6 @@ impl ResidentCallbackContext<'_, '_> {
                                             &monitor_ref,
                                             true,
                                         );
-                                        observer.monitor_tags.remove(&monitor_ref.0);
                                         true
                                     },
                                 )
@@ -4760,7 +4664,6 @@ impl ResidentCallbackContext<'_, '_> {
                                                 &monitor_ref,
                                                 true,
                                             );
-                                            observer.monitor_tags.remove(&monitor_ref.0);
                                             (true, crate::resident_store::PeerDisposition::Restore)
                                         })
                                         .expect("I/O-reply observer retains a coherent address")
@@ -5563,7 +5466,7 @@ impl ResidentCallbackContext<'_, '_> {
         let current_is_observer = self.residents.is_current_pid(observer);
         let current_is_target = self.residents.is_current_pid(target);
         if observer == target {
-            let (accepted, tag_on_current) = if current_is_observer {
+            let (accepted, _tag_on_current) = if current_is_observer {
                 (
                     self.write_process(observer, |process| {
                         let Some(process) = process else {
@@ -5596,7 +5499,6 @@ impl ResidentCallbackContext<'_, '_> {
                             if removed {
                                 observer.process.remove_incoming_monitor(&monitor_ref.0);
                             }
-                            observer.monitor_tags.remove(&monitor_ref.0);
                             (true, crate::resident_store::PeerDisposition::Restore)
                         })
                         .expect("self-monitor observer retains a coherent resident address")
@@ -5605,9 +5507,6 @@ impl ResidentCallbackContext<'_, '_> {
                 )
             };
             if accepted {
-                if tag_on_current {
-                    self.residents.remove_monitor_tag(&monitor_ref.0);
-                }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 self.retire_selected_monitor_tag(observer, &monitor_ref.0);
                 self.record_demonitor();
@@ -5627,7 +5526,6 @@ impl ResidentCallbackContext<'_, '_> {
                         monitor_ref,
                         flush,
                     );
-                    observer.monitor_tags.remove(&monitor_ref.0);
                     true
                 })
                 .expect("demonitor endpoints retain coherent resident addresses");
@@ -5641,7 +5539,6 @@ impl ResidentCallbackContext<'_, '_> {
                             monitor_ref,
                             flush,
                         );
-                        observer.monitor_tags.remove(&monitor_ref.0);
                         ((), crate::resident_store::PeerDisposition::Restore)
                     })
                     .expect("demonitor endpoints retain coherent resident addresses")
@@ -5654,7 +5551,7 @@ impl ResidentCallbackContext<'_, '_> {
             }
             return accepted;
         }
-        let (accepted, tag_on_current) = if current_is_observer {
+        let (accepted, _tag_on_current) = if current_is_observer {
             let peer = self
                 .residents
                 .with_noncurrent_process_mut(target, |observer, target| {
@@ -5690,7 +5587,6 @@ impl ResidentCallbackContext<'_, '_> {
                         monitor_ref,
                         flush,
                     );
-                    observer.monitor_tags.remove(&monitor_ref.0);
                     (true, crate::resident_store::PeerDisposition::Restore)
                 })
                 .expect("demonitor endpoints retain coherent resident addresses")
@@ -5698,9 +5594,6 @@ impl ResidentCallbackContext<'_, '_> {
             (accepted, false)
         };
         if accepted {
-            if tag_on_current {
-                self.residents.remove_monitor_tag(&monitor_ref.0);
-            }
             #[cfg(feature = "term-heap-kernel-migration")]
             self.retire_selected_monitor_tag(observer, &monitor_ref.0);
             self.record_demonitor();
@@ -5725,7 +5618,7 @@ impl ResidentCallbackContext<'_, '_> {
         if flush {
             self.ingest(observer);
         }
-        let (accepted, tag_on_current) = if self.residents.is_current_pid(observer) {
+        let (accepted, _tag_on_current) = if self.residents.is_current_pid(observer) {
             (
                 self.write_process(observer, |process| {
                     let Some(process) = process else {
@@ -5741,7 +5634,6 @@ impl ResidentCallbackContext<'_, '_> {
                 .residents
                 .with_noncurrent_body_mut(observer, |_, observer| {
                     SignalDispatch::demonitor_observer(&mut observer.process, monitor_ref, flush);
-                    observer.monitor_tags.remove(&monitor_ref.0);
                     (true, crate::resident_store::PeerDisposition::Restore)
                 })
                 .expect("demonitor observer retains a coherent resident address")
@@ -5749,9 +5641,6 @@ impl ResidentCallbackContext<'_, '_> {
             (accepted, false)
         };
         if accepted {
-            if tag_on_current {
-                self.residents.remove_monitor_tag(&monitor_ref.0);
-            }
             #[cfg(feature = "term-heap-kernel-migration")]
             self.retire_selected_monitor_tag(observer, &monitor_ref.0);
             self.record_demonitor();
@@ -5861,16 +5750,7 @@ impl ResidentCallbackContext<'_, '_> {
         let reason = Term::atom_indexed(AtomIndex::pack(reason, 0, 0));
         let object =
             dreamvm_process::signal_queue::name_node_object(name, &self.state.local_node());
-        let down = match self.take_monitor_tag_of(observer, monitor_ref) {
-            Some(tag) => dreamvm_process::signal_queue::down_message_with_object_tagged(
-                monitor_ref,
-                tag.into_term(),
-                object,
-                reason,
-                self.state.atom_table(),
-            ),
-            None => down_message_with_object(monitor_ref, object, reason, self.state.atom_table()),
-        };
+        let down = down_message_with_object(monitor_ref, object, reason, self.state.atom_table());
         let Some(outcome) =
             self.admit_resident_message(observer, &down, MsgToken::Undefined, false, true)
         else {
@@ -6401,14 +6281,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         }))
     }
 
-    fn take_monitor_tag(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: &DreamRef,
-    ) -> Option<OffHeapTerm> {
-        self.residents.take_monitor_tag_of(observer, monitor_ref)
-    }
-
     fn home_is_local(&self, target: &DreamPid) -> bool {
         Self::target_is_home_local(self, target)
     }
@@ -6542,16 +6414,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
             let _ = (opts, intent);
             Err(dreamvm_process::SpawnLimitError)
         }
-    }
-
-    fn insert_monitor_tag_of(
-        &mut self,
-        observer: &DreamPid,
-        monitor_ref: DreamRef,
-        tag: OffHeapTerm,
-    ) {
-        self.residents
-            .insert_monitor_tag_of(observer, monitor_ref, tag);
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -51607,10 +51469,17 @@ impl ProcessKernel {
             })
             .unwrap_or(false);
         assert!(removed, "a prepared reply-demonitor retains its origin");
-        let _ = self.with_resident_owner(|resident_owner| {
-            ResidentOwner::take_monitor_tag(resident_owner, owner, &reference)
-        });
+        let selected_tag = self
+            .with_resident_mut(owner, |process| {
+                process
+                    .rare_opt_mut()
+                    .and_then(|rare| rare.selected_monitor_tags.remove(&reference))
+            })
+            .flatten();
         self.state_mut().remove_alias(alias);
+        if let Some(incident) = retire_selected_send_values(selected_tag) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
         Ok(())
     }
 

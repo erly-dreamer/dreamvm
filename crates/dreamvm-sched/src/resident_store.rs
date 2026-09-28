@@ -34,7 +34,7 @@ use dreamvm_process::{ProcessState, SpawnOpts};
 use dreamvm_process::{SpawnIntent, SpawnLimitError};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedBatchQueue, PreparedOwnedBatch};
-use dreamvm_term::{OffHeapTerm, Pid, Ref as DreamRef, VmIdentityDomain};
+use dreamvm_term::{Pid, Ref as DreamRef, VmIdentityDomain};
 
 #[cfg(feature = "beam")]
 use crate::Task;
@@ -746,10 +746,6 @@ pub(crate) struct ResidentBody {
     /// Execution and every detached root precede `process` so terminal drop
     /// retires tasks and attachment associations before their heap owner.
     execution: ResidentExecution,
-    /// Monitor tags move with their owning resident. Keeping these tags in a
-    /// scheduler-global map made the previous split-record migration lose
-    /// resident-owned detached terms.
-    pub(crate) monitor_tags: HashMap<DreamRef, OffHeapTerm>,
     /// Exact startup terminal after PendingSpawn activation and before ready.
     pub(crate) startup_cleanup: Option<ExactChildCleanup>,
     pub(crate) startup_drive_gate: Option<ChildDriveGate>,
@@ -959,7 +955,6 @@ impl ResidentBody {
             #[cfg(test)]
             drop_probe,
             execution,
-            monitor_tags,
             startup_cleanup,
             startup_drive_gate,
             pending_self_gc,
@@ -980,7 +975,6 @@ impl ResidentBody {
         #[cfg(test)]
         let _: &Option<ResidentDropProbe> = drop_probe;
         let _: &ResidentExecution = execution;
-        let _: &HashMap<DreamRef, OffHeapTerm> = monitor_tags;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &Option<ChildDriveGate> = startup_drive_gate;
         let _: &bool = pending_self_gc;
@@ -1048,7 +1042,6 @@ impl ResidentBody {
             #[cfg(test)]
             drop_probe: None,
             execution,
-            monitor_tags: HashMap::new(),
             startup_cleanup,
             startup_drive_gate,
             pending_self_gc: false,
@@ -5500,7 +5493,6 @@ impl<'store> RunLease<'store> {
             #[cfg(test)]
             drop_probe,
             execution: _,
-            monitor_tags,
             startup_cleanup,
             startup_drive_gate,
             pending_self_gc,
@@ -5520,7 +5512,6 @@ impl<'store> RunLease<'store> {
         let _: &Option<Arc<std::sync::atomic::AtomicBool>> = terminal_status_drop_probe;
         #[cfg(test)]
         let _: &Option<ResidentDropProbe> = drop_probe;
-        let _: &HashMap<DreamRef, OffHeapTerm> = monitor_tags;
         let _: &Option<ExactChildCleanup> = startup_cleanup;
         let _: &Option<ChildDriveGate> = startup_drive_gate;
         let _: &bool = pending_self_gc;
@@ -5574,7 +5565,6 @@ impl<'store> RunLease<'store> {
             #[cfg(test)]
                 drop_probe: _,
             execution,
-            monitor_tags,
             startup_cleanup,
             startup_drive_gate: _,
             pending_self_gc,
@@ -5613,7 +5603,6 @@ impl<'store> RunLease<'store> {
                     execution_kind: ResidentExecutionKind::Beam,
                     startup_child_kind,
                     terminal_attachment: ResidentTerminalAttachment::None,
-                    monitor_tags,
                     startup_cleanup,
                     pending_self_gc,
                     pending_self_system_task,
@@ -5639,7 +5628,6 @@ impl<'store> RunLease<'store> {
                 execution_kind: ResidentExecutionKind::Beam,
                 startup_child_kind,
                 terminal_attachment: ResidentTerminalAttachment::None,
-                monitor_tags,
                 startup_cleanup,
                 pending_self_gc,
                 pending_self_system_task,
@@ -5963,7 +5951,6 @@ impl<'store> RunLease<'store> {
             execution,
             #[cfg(not(feature = "beam"))]
                 execution: _,
-            monitor_tags,
             #[cfg(feature = "beam")]
             startup_cleanup,
             #[cfg(not(feature = "beam"))]
@@ -5984,7 +5971,6 @@ impl<'store> RunLease<'store> {
             #[cfg(feature = "beam")]
             startup_child_kind,
             terminal_attachment,
-            monitor_tags,
             #[cfg(feature = "beam")]
             startup_cleanup,
             pending_self_gc,
@@ -6061,7 +6047,6 @@ impl<'store> RunLease<'store> {
             execution,
             #[cfg(not(feature = "beam"))]
                 execution: _,
-            monitor_tags,
             #[cfg(feature = "beam")]
             startup_cleanup,
             #[cfg(not(feature = "beam"))]
@@ -6088,7 +6073,6 @@ impl<'store> RunLease<'store> {
                     #[cfg(feature = "beam")]
                     startup_child_kind,
                     terminal_attachment,
-                    monitor_tags,
                     #[cfg(feature = "beam")]
                     startup_cleanup,
                     pending_self_gc,
@@ -6690,10 +6674,6 @@ impl<'store> RunLease<'store> {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.body_mut().monitor_tags.insert(monitor_ref, tag);
-    }
-
     #[cfg(test)]
     pub(crate) fn request_self_gc(&mut self) {
         self.body_mut().pending_self_gc = true;
@@ -7136,7 +7116,6 @@ pub(crate) struct ActiveBeamResidentScope<'scope> {
     #[cfg(feature = "beam")]
     startup_child_kind: Option<crate::spawn_child::ChildExecutionKind>,
     terminal_attachment: ResidentTerminalAttachment,
-    monitor_tags: &'scope mut HashMap<DreamRef, OffHeapTerm>,
     #[cfg(feature = "beam")]
     startup_cleanup: &'scope mut Option<ExactChildCleanup>,
     pending_self_gc: &'scope mut bool,
@@ -7789,18 +7768,6 @@ impl ActiveBeamResidentScope<'_> {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_prepared_fiber_apply_cancels(&mut self, runners: PreparedOwnedBatch<Pid>) {
         self.store.commit_prepared_fiber_apply_cancels(runners);
-    }
-
-    pub(crate) fn insert_monitor_tag(&mut self, monitor_ref: DreamRef, tag: OffHeapTerm) {
-        self.monitor_tags.insert(monitor_ref, tag);
-    }
-
-    pub(crate) fn take_monitor_tag(&mut self, monitor_ref: &DreamRef) -> Option<OffHeapTerm> {
-        self.monitor_tags.remove(monitor_ref)
-    }
-
-    pub(crate) fn remove_monitor_tag(&mut self, monitor_ref: &DreamRef) {
-        self.monitor_tags.remove(monitor_ref);
     }
 
     pub(crate) fn request_self_gc(&mut self) {
@@ -8775,7 +8742,6 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
         #[cfg(test)]
         drop_probe,
         execution,
-        monitor_tags,
         startup_cleanup,
         startup_drive_gate,
         pending_self_gc: _,
@@ -8809,7 +8775,6 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
     #[cfg(test)]
     catch_terminal_drop(drop_probe, &mut first);
     catch_terminal_drop(execution, &mut first);
-    catch_terminal_drop(monitor_tags, &mut first);
     catch_terminal_drop(startup_cleanup, &mut first);
     catch_terminal_drop(startup_drive_gate, &mut first);
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -9345,11 +9310,6 @@ mod tests {
     #[cfg(feature = "beam")]
     fn test_spawn_intent() -> SpawnIntent {
         SpawnIntent::BadFunTuple {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            tuple: OffHeapTerm::detach(&dreamvm_term::Term::atom(erly_symbols::Atom::known(
-                "child",
-            ))),
-            #[cfg(feature = "term-heap-kernel-migration")]
             tuple: dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("child")),
         }
     }
