@@ -80,7 +80,6 @@ unsafe-arena = [
 # homes. BEAM-only providers are forwarded by `beam` above.
 term-heap-kernel-migration = [
     "dreamvm-fiber/term-heap-kernel-migration",
-    "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
