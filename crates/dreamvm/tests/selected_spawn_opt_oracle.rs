@@ -11,6 +11,7 @@ use dreamvm_test_toolchain::OtpInstallation;
 
 const MODULE: &str = "selected_spawn_opt_oracle";
 const MARKER: &str = "DREAM-SPAWN-ETF:";
+const REFS_MARKER: &str = "DREAM-SPAWN-REFS-ETF:";
 
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2));
@@ -29,7 +30,9 @@ fn local_spawn_opt_matches_pinned_otp() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../dreamvm-test-fixtures/fixtures");
     let eval = format!(
         "Bin = term_to_binary({MODULE}:run()), \
-         io:format(\"~s~s~n\", [\"{MARKER}\",binary:encode_hex(Bin)]), halt()."
+         io:format(\"~s~s~n\", [\"{MARKER}\",binary:encode_hex(Bin)]), \
+         RefsBin = term_to_binary({MODULE}:reference_words()), \
+         io:format(\"~s~s~n\", [\"{REFS_MARKER}\",binary:encode_hex(RefsBin)]), halt()."
     );
     let output = Command::new(otp.executable("erl").expect("pinned erl executable"))
         .arg("-noshell")
@@ -53,6 +56,12 @@ fn local_spawn_opt_matches_pinned_otp() {
         .find_map(|line| line.trim().strip_prefix(MARKER))
         .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
     let expected = erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP spawn ETF");
+    let refs_hex = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix(REFS_MARKER))
+        .unwrap_or_else(|| panic!("OTP emitted no marked reference ETF: {stdout}"));
+    let expected_refs =
+        erly_etf::decode_with_prefix(&decode_hex(refs_hex)).expect("decode OTP reference ETF");
 
     let mut vm = Vm::new();
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE))
@@ -66,4 +75,47 @@ fn local_spawn_opt_matches_pinned_otp() {
     let actual = dreamvm_etf::etf_to_dream(&actual, &atoms).expect("decode DREAM result");
     let expected = dreamvm_etf::etf_to_dream(&expected, &atoms).expect("decode OTP result");
     assert_eq!(actual, expected, "local spawn_opt/4 diverged");
+
+    let actual_refs = vm
+        .run_scheduled(MODULE, "reference_words", &[])
+        .expect("run ordinary reference fixture bytecode");
+    let actual_refs = dreamvm_etf::owned_to_etf(actual_refs).expect("portable reference result");
+    for (source, refs) in [("OTP", &expected_refs), ("DREAM", &actual_refs)] {
+        let erly_etf::Term::Tuple(parts) = refs else {
+            panic!("{source} reference fixture returned no tuple");
+        };
+        let [
+            erly_etf::Term::Pid(parent),
+            erly_etf::Term::Reference(ordinary),
+            erly_etf::Term::Reference(alias),
+        ] = parts.as_slice()
+        else {
+            panic!("{source} reference fixture returned the wrong shape");
+        };
+        assert_eq!(ordinary.ids().len(), 3, "{source} ordinary monitor ref");
+        assert_eq!(alias.ids().len(), 5, "{source} alias monitor PID ref");
+        assert_ne!(alias.ids()[1] & (1 << 16), 0, "{source} PID marker");
+        if source == "DREAM" {
+            assert_eq!(alias.ids()[3], (parent.id() << 4) | 3);
+            assert_eq!(alias.ids()[4], parent.serial());
+        }
+    }
+}
+
+#[test]
+fn local_alias_demonitor_probe() {
+    let mut vm = Vm::new();
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE))
+        .expect("load committed spawn oracle");
+    let result = vm
+        .run_scheduled(MODULE, "alias_demonitor_probe", &[])
+        .expect("complete alias demonitor without alias send");
+    let result = dreamvm_etf::owned_to_etf(result).expect("portable demonitor result");
+    assert_eq!(
+        result,
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("done")),
+        ])
+    );
 }

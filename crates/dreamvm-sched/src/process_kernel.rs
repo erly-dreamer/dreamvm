@@ -143,8 +143,11 @@ use dreamvm_node_substrate::{
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_node_substrate::{
-    OffVmCallSource, ProcessEffectAck, SelectedHostSendSource, SelectedNativeExitSource,
-    SelectedNativeTimerDestination, SelectedOffVmCallSealFailure,
+    OffVmCallSource, SelectedNativeExitSource, SelectedOffVmCallSealFailure,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_node_substrate::{
+    ProcessEffectAck, SelectedHostSendSource, SelectedNativeTimerDestination,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
@@ -168,10 +171,12 @@ use dreamvm_process::{
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
-    DirectoryGeneration, DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget,
-    PendingOffVmRemoteChannelMonitor, ResidentOwnedSendPayload,
+    DistSendTarget, OffVmRemoteAction, OffVmRemoteChannelTarget, PendingOffVmRemoteChannelMonitor,
+    ResidentOwnedSendPayload,
     SelectedMonitoredChannelAliasAdmissionFailure,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::DirectoryGeneration;
 use dreamvm_process::{
     ExitReason, ExitStatusReason, MonitorRef, NameRegError, PendingWorkDefaultsStore,
     PendingWorkLimits, PreparedReceiveTrace, ProcessLimit, ProcessServices, ProcessState,
@@ -285,23 +290,26 @@ enum PendingSelectedOffVmCallState {
 /// Each state transition consumes its predecessor. Allocation pressure
 /// restores the exact current state, so semantic encoding, owner construction,
 /// and destination publication are each performed at most once.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct PendingSelectedOffVmSend {
     from: DreamPid,
     purpose: PendingSelectedHostPublicationPurpose,
     state: PendingSelectedOffVmSendState,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedHostPublicationPurpose {
+    #[cfg(feature = "beam")]
     Send {
         dest: SendDest,
     },
+    #[cfg(feature = "beam")]
     Exit {
         to: DreamPid,
         generation: DirectoryGeneration,
         ack: Option<ProcessEffectAck>,
     },
+    #[cfg(feature = "beam")]
     NativeExit {
         generation: DirectoryGeneration,
         disposition: SelectedNativeExitDisposition,
@@ -333,7 +341,7 @@ struct PendingSelectedNativeStartup {
     ticket: Arc<crate::spawn_child::StartupCloseTicket>,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingSelectedOffVmSendState {
     Semantic(SelectedHostSendSource),
     Build {
@@ -5743,10 +5751,16 @@ impl ResidentCallbackContext<'_, '_> {
         {
             return false;
         }
-        let active = self.read_process(observer, |process| {
+        let (active, auto_alias) = self.read_process(observer, |process| {
             process
                 .and_then(dreamvm_process::Process::rare_opt)
-                .is_some_and(|rare| rare.monitors_out.contains_key(monitor_ref))
+                .map(|rare| {
+                    (
+                        rare.monitors_out.contains_key(monitor_ref),
+                        rare.alias_monitors_out.contains_key(monitor_ref),
+                    )
+                })
+                .unwrap_or((false, false))
         });
         if active {
             if target == Some(observer) {
@@ -5779,6 +5793,11 @@ impl ResidentCallbackContext<'_, '_> {
             });
         }
         if active {
+            // OTP bif.c::demonitor keeps explicit_unalias aliases, but
+            // demonitor and reply_demonitor aliases cease to accept sends.
+            if auto_alias {
+                self.state.remove_alias(monitor_ref);
+            }
             self.retire_selected_monitor_tag(observer, monitor_ref);
             self.record_demonitor();
         }
@@ -27310,16 +27329,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .reserve_child_process(opts, home)
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         let child = reserved.pid().clone();
-        let monitor_ref = if monitor.is_some() {
-            Some(
-                self.context
-                    .state
-                    .identity_domain()
-                    .mint_ref(dreamvm_term::ref_counter_words(
-                        dreamvm_term::next_ref_counter(),
-                    ))
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-            )
+        let monitor_ref = if let Some(monitor) = monitor {
+            let domain = self.context.state.identity_domain();
+            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+            let reference = if monitor.alias.is_some() {
+                let (number, serial) = self
+                    .process()
+                    .pid
+                    .local_parts(domain)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                // OTP erl_process.c::erl_create_process uses
+                // erts_make_pid_ref(parent) for an alias monitor. Its final
+                // two words embed the tagged internal parent PID.
+                domain.mint_pid_ref([
+                    words[0],
+                    words[1] | (1 << 16),
+                    words[2],
+                    (number << 4) | 0x03,
+                    serial,
+                ])
+            } else {
+                domain.mint_ref(words)
+            };
+            Some(reference.map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?)
         } else {
             None
         };
@@ -33332,7 +33364,7 @@ impl Drop for PendingSelectedTimerDelivery {
 
 /// One fully built native-host timer held off-wheel until its FIFO-ordered
 /// commit operation arrives.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct PreparedSelectedNativeTimer {
     owner: DreamPid,
     generation: DirectoryGeneration,
@@ -33345,14 +33377,14 @@ struct PreparedSelectedNativeTimer {
 
 /// Scalar ownership index for a selected native timer already published to
 /// the scheduler wheel.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedNativeTimerOwner {
     owner: DreamPid,
     generation: DirectoryGeneration,
     timer_ref: DreamRef,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedSelectedNativeTimer {
     fn into_parts(
         mut self,
@@ -33381,7 +33413,7 @@ impl PreparedSelectedNativeTimer {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PreparedSelectedNativeTimer {
     fn drop(&mut self) {
         if let Some(payload) = self.payload.take()
@@ -33417,11 +33449,11 @@ pub struct ProcessKernel {
     pending_selected_timer_delivery: Option<PendingSelectedTimerDelivery>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_call: Option<PendingSelectedOffVmCall>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pending_selected_off_vm_send: Option<PendingSelectedOffVmSend>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     prepared_selected_native_timers: Vec<PreparedSelectedNativeTimer>,
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     selected_native_timer_owners: Vec<SelectedNativeTimerOwner>,
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_selected_off_vm_eval: Option<PendingSelectedOffVmEval>,
@@ -33896,19 +33928,22 @@ impl ProcessKernel {
         self.spawn_child_tx = spawn_child_tx;
         let spawn_child_rx = std::mem::replace(&mut self.spawn_child_rx, spawn_child_rx);
 
-        #[cfg(feature = "beam")]
         if let Some(pending) = self.pending_selected_off_vm_send.take() {
             let PendingSelectedOffVmSend {
                 from: _,
                 purpose,
                 state,
             } = pending;
+            #[cfg(feature = "beam")]
             let startup = match purpose {
+                #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::NativeExit { startup, .. } => startup,
+                #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
                     ack.complete(Err(ProcessEffectError::ProcessGone));
                     None
                 }
+                #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::Send { .. }
                 | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => None,
                 PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
@@ -33918,6 +33953,12 @@ impl ProcessKernel {
                     None
                 }
             };
+            #[cfg(not(feature = "beam"))]
+            let PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } = purpose;
+            #[cfg(not(feature = "beam"))]
+            if let Some(ack) = ack {
+                ack.complete(Err(ProcessEffectError::VmStopped));
+            }
             let exact_reason = match state {
                 PendingSelectedOffVmSendState::Owned(reason) => Some(reason),
                 PendingSelectedOffVmSendState::Semantic(source) => {
@@ -33941,6 +33982,7 @@ impl ProcessKernel {
                     None
                 }
             };
+            #[cfg(feature = "beam")]
             if let Some(startup) = startup {
                 match exact_reason {
                     Some(reason) => startup.ticket.store_selected_reason(reason),
@@ -33955,11 +33997,16 @@ impl ProcessKernel {
             {
                 crate::host_attachment::retire_panic_contained(incident);
             }
+            #[cfg(not(feature = "beam"))]
+            if let Some(reason) = exact_reason
+                && let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
         }
 
-        #[cfg(feature = "beam")]
         self.prepared_selected_native_timers.clear();
-        #[cfg(feature = "beam")]
         for timer in std::mem::take(&mut self.selected_native_timer_owners) {
             if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _ = self.state.access_native_timer(&timer.timer_ref, true);
@@ -40474,11 +40521,11 @@ impl ProcessKernel {
             pending_selected_timer_delivery: None,
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_call: None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             pending_selected_off_vm_send: None,
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             prepared_selected_native_timers: Vec::new(),
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             selected_native_timer_owners: Vec::new(),
             #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_selected_off_vm_eval: None,
@@ -41695,7 +41742,6 @@ impl ProcessKernel {
         );
         drop(reason);
         let pid = prepared.pid.clone();
-        #[cfg(feature = "beam")]
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
@@ -43329,7 +43375,6 @@ impl ProcessKernel {
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
-        #[cfg(feature = "beam")]
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
@@ -43415,7 +43460,6 @@ impl ProcessKernel {
         } = selected;
         drop(retry);
         let pid = prepared.pid.clone();
-        #[cfg(feature = "beam")]
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
@@ -44440,7 +44484,7 @@ impl ProcessKernel {
     /// Retain one generation-bound native timer source at the HostOp FIFO
     /// cutoff. The deadline and local destination are frozen before semantic
     /// preparation so retries cannot observe a later clock or name shape.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn accept_selected_native_timer_source(
         &mut self,
@@ -44602,7 +44646,7 @@ impl ProcessKernel {
     }
 
     /// Advance one bounded selected fire-and-forget send state transition.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn drive_selected_off_vm_send(&mut self) -> bool {
         let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
             return false;
@@ -44678,14 +44722,17 @@ impl ProcessKernel {
             },
             PendingSelectedOffVmSendState::Owned(message) => {
                 return match pending.purpose {
+                    #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Send { dest } => {
                         self.settle_selected_off_vm_send(pending.from, dest, message)
                     }
+                    #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Exit {
                         to,
                         generation,
                         ack,
                     } => self.settle_selected_host_exit(pending.from, generation, to, message, ack),
+                    #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::NativeExit {
                         generation,
                         disposition,
@@ -44723,7 +44770,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn complete_selected_host_publication_failure(
         &mut self,
         pid: DreamPid,
@@ -44731,9 +44778,11 @@ impl ProcessKernel {
         failure: ProcessEffectError,
     ) {
         match purpose {
+            #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
                 ack.complete(Err(failure));
             }
+            #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::NativeExit {
                 generation,
                 startup,
@@ -44752,6 +44801,7 @@ impl ProcessKernel {
                     self.exit_process(&pid, ExitReason::SystemLimit);
                 }
             }
+            #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::Send { .. }
             | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
             PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
@@ -44762,7 +44812,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[allow(clippy::too_many_arguments)]
     fn settle_selected_native_timer(
         &mut self,
@@ -44878,7 +44928,7 @@ impl ProcessKernel {
 
     /// Move one prepared timer back to the FIFO cutoff for allocation-free
     /// wheel publication.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn commit_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -44926,7 +44976,7 @@ impl ProcessKernel {
 
     /// Read or cancel one generation-bound native timer, including a payload
     /// which is prepared but not yet published to the wheel.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn access_selected_native_timer(
         &mut self,
         owner: DreamPid,
@@ -44976,7 +45026,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn forget_selected_native_timer_owner(&mut self, timer_ref: &DreamRef) {
         self.selected_native_timer_owners
             .retain(|timer| timer.timer_ref != *timer_ref);
@@ -44985,7 +45035,7 @@ impl ProcessKernel {
     /// Retire every native timer state owned by one disappearing process
     /// generation. Published wheel payloads are cancelled under destructor
     /// containment; prepared and in-flight owners never escape their wrappers.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn retire_selected_native_timers_for(
         &mut self,
         owner: &DreamPid,
@@ -46594,7 +46644,7 @@ impl ProcessKernel {
             }
             #[cfg(not(feature = "beam"))]
             {
-                false
+                self.pending_selected_off_vm_send.is_some()
             }
         }
     }
@@ -47381,7 +47431,6 @@ impl ProcessKernel {
             let mut external_taken = 0usize;
             loop {
                 let mut round_progressed = false;
-                #[cfg(feature = "beam")]
                 if self.drive_selected_off_vm_send() {
                     progressed = true;
                     round_progressed = true;
@@ -47469,6 +47518,46 @@ impl ProcessKernel {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                         }
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ArmNativeTimerSource {
+                        ref_,
+                        destination,
+                        after_ms,
+                        source,
+                        wrapped,
+                        deferred,
+                        ack,
+                    } => {
+                        self.accept_selected_native_timer_source(
+                            subject,
+                            generation,
+                            ref_,
+                            destination,
+                            after_ms,
+                            source,
+                            wrapped,
+                            deferred,
+                            ack,
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CommitNativeTimer { ref_ } => {
+                        self.commit_selected_native_timer(subject, generation, ref_);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::CancelNativeTimer { ref_, ack } => {
+                        self.access_selected_native_timer(subject, generation, ref_, true, ack);
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::ReadNativeTimer { ref_, ack } => {
+                        self.access_selected_native_timer(
+                            subject,
+                            generation,
+                            ref_,
+                            false,
+                            Some(ack),
+                        );
                         return;
                     }
                     op => op,
@@ -47911,6 +48000,7 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ArmNativeTimer {
                 ref_,
                 dest,
@@ -47943,6 +48033,7 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitNativeTimer { ref_ } => {
                 self.state_mut().commit_prepared_native_timer(&ref_);
             }
@@ -47979,6 +48070,7 @@ impl ProcessKernel {
                     None => ack.complete(dreamvm_node_substrate::SubstrateTimerOutcome::Rejected),
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CancelNativeTimer { ref_, ack } => {
                 let remaining = self.state_mut().access_native_timer(&ref_, true);
                 if let Some(ack) = ack {
@@ -47995,6 +48087,7 @@ impl ProcessKernel {
                     remaining,
                 ));
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::ReadNativeTimer { ref_, ack } => {
                 let remaining = self.state_mut().access_native_timer(&ref_, false);
                 ack.complete(Ok(ProcessEffectOutcome::TimerAccess(remaining)));

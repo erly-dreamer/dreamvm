@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-28T11:06:53Z"
-git_commit       = "f4695ecf2c09ac2849b84062da7e4c2f4080b951"
+generated_at     = "2026-09-28T11:55:31Z"
+git_commit       = "af24c55b6f3e0f4380e7216e8a701ece2aeb1276"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -344,7 +344,7 @@ selected_process_dictionary = "37093b08fe1106f2a6125d93a3f403d79b89e09a01b112582
 selected_receive_candidate_source_stability = "e03bf347c03b80f56e345eeea007d338068f3ee3c6197cce8267e1a195c4b780"
 selected_self_gc_settlement = "70ff5115f4800bd5261fbbe5529ece71cf3d9bd40f48102c61b60772275d7539"
 selected_send_destinations = "324f15012dc63c4c72a35bf0136e4d65c128c28c0524d2e6a17dd26c1ea39ae0"
-selected_spawn_opt_oracle = "6c4d35a45d59a5eb43e58cfb402a30e7b8cda9b5573e678b66c259ff1054fffa"
+selected_spawn_opt_oracle = "24e96743d196ed7f736ebca31ae51de0828795d2b8453dd7e57c4a600c4b594c"
 selected_yield_settlement = "85992c42a9d115d647f25a23d52c1388cdc53eeb74ef1ff120fea44e1f43e856"
 self_node_routing = "97e1cc35ac5665636f907d65c966d6bd1599f8dd8b90329fe48c1f0f5c1b7646"
 seq_trace_events = "8a9617ca08c1604465df1f29b076953532bf6334eb079ec05d786ef916ab9df3"

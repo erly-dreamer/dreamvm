@@ -1298,6 +1298,10 @@ The native-only `ProcessKernel` owns one ProcessState and ResidentStore, native
 hosts, fibers, timers, resource-owner cleanup, and host/query ingress. `run_one`
 performs a bounded pass and returns `Progress` or `Drained`. It does not pretend
 to provide BEAM code, distribution, ports, or OTP services.
+Its selected native timer source enters the same scheduler-owned HostOp FIFO
+transaction as a BEAM host source. The kernel retains the pending timer and
+acknowledgement until destination publication or exact owner-exit cleanup;
+the worker never publishes a process timer from outside its resident home.
 
 Its construction boundary accepts the checked process ceiling and compact
 pending-work defaults together with the atom table. ProcessState is born with

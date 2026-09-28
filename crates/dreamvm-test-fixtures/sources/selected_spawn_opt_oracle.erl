@@ -1,6 +1,7 @@
 %% Local spawn_opt/4 admission and option semantics against pinned OTP.
 -module(selected_spawn_opt_oracle).
--export([run/0, child/1, idle/0]).
+-export([run/0, reference_words/0, alias_after_demonitor/1,
+         alias_demonitor_probe/0, child/1, idle/0]).
 
 child(Parent) ->
     receive
@@ -31,6 +32,41 @@ badarg(Fun) ->
         error:badarg -> badarg;
         error:system_limit -> system_limit
     end.
+
+alias_after_demonitor(Mode) ->
+    {Pid, Ref} = erlang:spawn_opt(?MODULE, child, [self()],
+                                  [{monitor, [{alias, Mode}]}]),
+    WasActive = erlang:demonitor(Ref, [info]),
+    Ref ! {alias_ping, Mode},
+    self() ! alias_probe_end,
+    Delivered = receive
+        {alias_ping, Mode} ->
+            receive alias_probe_end -> true end;
+        alias_probe_end -> false
+    end,
+    Pid ! go,
+    Done = receive
+        {child_done, Pid} -> done
+    after 5000 -> timeout
+    end,
+    {WasActive, Delivered, Done}.
+
+alias_demonitor_probe() ->
+    {Pid, Ref} = erlang:spawn_opt(?MODULE, child, [self()],
+                                  [{monitor, [{alias, demonitor}]}]),
+    WasActive = erlang:demonitor(Ref, [info]),
+    Pid ! go,
+    Done = receive
+        {child_done, Pid} -> done
+    after 5000 -> timeout
+    end,
+    {WasActive, Done}.
+
+reference_words() ->
+    {_, Ordinary} = erlang:spawn_opt(?MODULE, idle, [], [monitor]),
+    {_, Alias} = erlang:spawn_opt(?MODULE, idle, [],
+                                  [{monitor, [{alias, demonitor}]}]),
+    {self(), Ordinary, Alias}.
 
 run() ->
     Basic = observed([link], 'DOWN'),
