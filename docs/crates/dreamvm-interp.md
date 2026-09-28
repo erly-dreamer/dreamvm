@@ -642,10 +642,13 @@ or process-owned scheduler services restore the original `Fun` and `Args`
 registers for same-IP replay. A pending callable purge first rebases its direct
 X0 sidecar to the outer fun. A committed resident exception keeps the expanded
 arguments rooted and proceeds directly to unwind instead of invoking `apply/2`
-again. Persistent-term settlement, ETS settlement, lexical semantic workspace,
-root, and service stages, and the initial trace-pattern source request still
-retain expanded target registers as their only source until the scheduler
-transfers them, so dynamic apply does not restore over those requests yet.
+again. For persistent-term and ETS settlement, lexical semantic workspace,
+root, and service stages, and the initial trace-pattern source request, the
+interpreter keeps each enclosing `apply/2,3` input frame in process-owned
+`PendingApply` roots while the scheduler consumes expanded target registers.
+Collection rewrites those frames. A same-IP replay restores the outermost
+frame once after settlement; an exception terminal or inline abort retires
+the frames without replay.
 
 Both compositions configure the process handler through the caller's real
 `process_flag(error_handler, Module)` call. In the selected composition that

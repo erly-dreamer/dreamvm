@@ -13445,6 +13445,18 @@ struct PendingCallableAdmissionRetry {
     direct: bool,
 }
 
+/// Outer lexical inputs of a selected dynamic apply whose target operands may
+/// be detached by a scheduler settlement. Nested apply intercepts retain one
+/// frame each, in outer-to-inner order, until that settlement can replay the
+/// original instruction or commit its terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDynamicApplyOuter {
+    resume_ip: usize,
+    owner: ExecutionModuleCatchOwner,
+    roots: [ProcessWord; 3],
+    arity: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ModuleActivationRetryOperation {
     OrdinaryPurge {
@@ -13913,6 +13925,13 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pub pending_callable_admission_root: Option<ProcessWord>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_callable_admission_root: Option<ProcessWord>,
+    /// Original `apply/2,3` inputs retained while a source-detaching target
+    /// operation owns the expanded X prefix. The `PendingApply` root role
+    /// inventories every frame, including nested dynamic apply calls.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_dynamic_apply_outer: Vec<SelectedDynamicApplyOuter>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_dynamic_apply_replay: bool,
     /// Exact direct runtime operation parked behind a module activation.
     pending_module_activation_retry: Option<PendingModuleActivationRetry>,
     /// Nested-`apply_fun` recursion depth.
@@ -14977,6 +14996,14 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
     let _ = (&*process, &ctx, inline_owner, inline_resume_ip);
     #[cfg(feature = "term-heap-kernel-migration")]
     let mut ctx = ctx;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        // Inline apply has no scheduler continuation to accept a detached
+        // source. Its exact abort below retires the producer, so the lexical
+        // outer-input frames cannot remain armed for a later slot.
+        process.pending_dynamic_apply_outer.clear();
+        process.pending_dynamic_apply_replay = false;
+    }
     let suspended = || inline_apply_suspended_exception(module, function, arity);
     match error {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -22865,6 +22892,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 resident_lexical_semantic: _resident_lexical_semantic,
             #[cfg(feature = "term-heap-kernel-migration")]
+                pending_dynamic_apply_outer: _pending_dynamic_apply_outer,
+            #[cfg(feature = "term-heap-kernel-migration")]
+                pending_dynamic_apply_replay: _pending_dynamic_apply_replay,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 resident_ets: _resident_ets,
             #[cfg(feature = "term-heap-kernel-migration")]
                 parked_resident_ets_folds: _parked_resident_ets_folds,
@@ -22993,6 +23024,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         let _: &Option<PendingCallableAdmissionRetry> = _pending_callable_admission;
         let _: &Option<ProcessWord> = _pending_callable_admission_root;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Vec<SelectedDynamicApplyOuter> = _pending_dynamic_apply_outer;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
@@ -23270,6 +23303,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             on_load_coordinator: None,
             pending_callable_admission: None,
             pending_callable_admission_root: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dynamic_apply_outer: Vec::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dynamic_apply_replay: false,
             pending_module_activation_retry: None,
             pdict: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -45776,6 +45813,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 if let Some(slot) = self.pending_callable_admission_root.as_mut() {
                     visit(InterpreterExecutionRootRole::PendingApply, slot);
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                for outer in &mut self.pending_dynamic_apply_outer {
+                    for slot in &mut outer.roots[..outer.arity] {
+                        visit(InterpreterExecutionRootRole::PendingApply, slot);
+                    }
+                }
                 if let Some(slot) = self
                     .pending_module_activation_retry
                     .as_mut()
@@ -45793,6 +45836,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.pending_callable_admission_root.is_none(),
                     "hibernate/3 root scope excludes callable-admission roots"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.pending_dynamic_apply_outer.is_empty(),
+                    "hibernate/3 root scope excludes dynamic apply inputs"
                 );
                 assert!(
                     self.pending_module_activation_retry.is_none(),
@@ -46102,7 +46150,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .checked_add(usize::from(self.pending_callable_admission_root.is_some()))
                     .expect("callable admission root count overflowed");
                 #[cfg(feature = "term-heap-kernel-migration")]
-                let pending = usize::from(self.pending_callable_admission_root.is_some());
+                let pending = self
+                    .pending_dynamic_apply_outer
+                    .iter()
+                    .map(|outer| outer.arity)
+                    .try_fold(
+                        usize::from(self.pending_callable_admission_root.is_some()),
+                        usize::checked_add,
+                    )
+                    .expect("dynamic apply root count fits usize");
                 counts[InterpreterExecutionRootRole::PendingApply as usize] = pending;
                 counts[InterpreterExecutionRootRole::ModuleActivationRetry as usize] =
                     self.pending_module_activation_retry_root_count();
@@ -46116,6 +46172,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 assert!(
                     self.pending_callable_admission_root.is_none(),
                     "hibernate/3 root scope excludes callable-admission roots"
+                );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(
+                    self.pending_dynamic_apply_outer.is_empty(),
+                    "hibernate/3 root scope excludes dynamic apply inputs"
                 );
                 assert!(
                     self.pending_module_activation_retry.is_none(),
@@ -46171,6 +46232,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             self.exception.is_none(),
             "resident exception publication cannot overwrite a live holder"
         );
+        self.pending_dynamic_apply_outer.clear();
+        self.pending_dynamic_apply_replay = false;
         self.exception = Some(exception);
     }
 
@@ -46185,6 +46248,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn finish_resident_transaction_failure(&mut self, exception: ResidentException) {
+        self.pending_dynamic_apply_outer.clear();
+        self.pending_dynamic_apply_replay = false;
         self.pending_resident_exception_materialization = None;
         self.pending_resident_exception_unwind = None;
         if let Some(holder) = self.resident_map_update.take() {
@@ -49544,8 +49609,8 @@ fn runtime_dispatch_requires_register_restore(step: &Result<DispatchStep, Interp
 /// Persistent-term and ETS settlements, lexical semantic workspace, root, and
 /// service requests, and the initial trace-pattern source request are
 /// deliberately absent: their schedulers still borrow the expanded X prefix
-/// until settlement, so an outer-register restore would destroy their sole
-/// source authority.
+/// until settlement. The original outer inputs instead remain in the
+/// process-owned dynamic-apply frames and are restored at the next slot entry.
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_dynamic_mfa_requires_register_restore(
     step: &Result<DispatchStep, InterpError>,
@@ -49560,6 +49625,22 @@ fn selected_dynamic_mfa_requires_register_restore(
                 | InterpError::SelectedTraceSemanticService { .. }
                 | InterpError::RuntimeDebuggerSendRequested { .. })
         )
+}
+
+/// These same-IP services still consume the expanded target X prefix as their
+/// source. Keep every enclosing dynamic apply frame in process-owned roots
+/// until the scheduler settles or aborts the source transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dynamic_apply_retains_outer(step: &Result<DispatchStep, InterpError>) -> bool {
+    matches!(
+        step,
+        Err(InterpError::PersistentTermSettlementRequested { .. }
+            | InterpError::EtsSettlementRequested { .. }
+            | InterpError::LexicalSemanticWorkspaceRequested { .. }
+            | InterpError::LexicalSemanticRootRequested { .. }
+            | InterpError::LexicalSemanticService { .. }
+            | InterpError::SelectedTracePatternSourceRequested { .. })
+    )
 }
 
 /// Outcome of [`Dispatcher::dispatch_resolved_mfa`].
@@ -50761,6 +50842,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 other => return self.finalize_step(other),
             }
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if self.process.pending_dynamic_apply_replay {
+            let retry = self.process.pending_dynamic_apply_outer.first();
+            if let Some(outer) = retry
+                && self.process.exception.is_none()
+                && outer.resume_ip == self.process.ip
+                && outer.owner.same_owner(self.cur_module.owner())
+            {
+                self.process.x_regs[..outer.arity].copy_from_slice(&outer.roots[..outer.arity]);
+            }
+            self.process.pending_dynamic_apply_outer.clear();
+            self.process.pending_dynamic_apply_replay = false;
         }
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some() {
@@ -67667,6 +67761,58 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
     }
 
+    /// Root one outer dynamic-apply input frame before target dispatch may
+    /// replace X registers. The fallible host allocation precedes every
+    /// source-detaching BIF request, so retaining the frame after such a
+    /// request cannot fail.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn push_selected_dynamic_apply_outer(
+        &mut self,
+        roots: [ProcessWord; 3],
+        arity: usize,
+    ) -> Result<(), InterpError> {
+        debug_assert!(arity == 2 || arity == 3);
+        self.process
+            .pending_dynamic_apply_outer
+            .try_reserve(1)
+            .map_err(|_| {
+                self.process
+                    .request_system_limit_materialization()
+                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+            })?;
+        self.process
+            .pending_dynamic_apply_outer
+            .push(SelectedDynamicApplyOuter {
+                resume_ip: self.process.ip,
+                owner: ExecutionModuleCatchOwner(Arc::clone(&self.cur_module.owner().record)),
+                roots,
+                arity,
+            });
+        Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn finish_selected_dynamic_apply_outer(&mut self, step: &Result<DispatchStep, InterpError>) {
+        if self.process.pending_dynamic_apply_outer.is_empty() {
+            // A target may install its exception terminal before returning to
+            // this dispatch site; that terminal already retired every frame.
+            return;
+        }
+        if selected_dynamic_apply_retains_outer(step) {
+            self.process.pending_dynamic_apply_replay = true;
+        } else if self.process.pending_dynamic_apply_replay {
+            // A nested source request was converted into a terminal by this
+            // outer dispatch. The scheduler will not replay it.
+            self.process.pending_dynamic_apply_outer.clear();
+            self.process.pending_dynamic_apply_replay = false;
+        } else {
+            self.process
+                .pending_dynamic_apply_outer
+                .pop()
+                .expect("dynamic apply returns with its outer input frame");
+        }
+    }
+
     /// Dispatch the centrally admitted `erlang:apply/3` intercept.
     ///
     /// [`native_entry_intercept_kind`] selects this body from the same ordered
@@ -67753,9 +67899,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(error) => return Some(Err(error)),
         };
-        if let Err(error) = self.project_selected_apply_arguments(apply_a, argument_count) {
-            return Some(Err(error));
-        }
         let argument_count = match u32::try_from(argument_count) {
             Ok(argument_count) => argument_count,
             Err(_) => {
@@ -67767,6 +67910,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )));
             }
         };
+        if let Err(error) = self.push_selected_dynamic_apply_outer([apply_m, apply_f, apply_a], 3) {
+            return Some(Err(error));
+        }
+        if let Err(error) = self.project_selected_apply_arguments(apply_a, argument_count as usize)
+        {
+            self.process.pending_dynamic_apply_outer.pop();
+            return Some(Err(error));
+        }
         let site = DispatchSite::Apply3 { is_tail };
         let label = if is_tail {
             "CallExtOnlyApply3"
@@ -67774,6 +67925,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             "CallExtApply3"
         };
         let step = self.dispatch_selected_apply_mfa(module, function, argument_count, site, label);
+        self.finish_selected_dynamic_apply_outer(&step);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
         let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
         let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
@@ -68046,7 +68198,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// purge first rebases its armed direct X0 sidecar to that outer fun. A
     /// resident exception request is already the committed call terminal and
     /// proceeds to unwind without replay. Source-detaching requests retain the
-    /// expanded target registers until their scheduler holder accepts them.
+    /// expanded target registers until their scheduler holder accepts them,
+    /// while process-owned `PendingApply` frames retain the outer inputs.
     #[cfg(feature = "term-heap-kernel-migration")]
     fn try_intercept_apply2(
         &mut self,
@@ -68112,7 +68265,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 reg: Register::X(u16::try_from(fun_ordinal).unwrap_or(u16::MAX)),
             }));
         }
+        if let Err(error) = self.push_selected_dynamic_apply_outer(
+            [apply_fun, apply_arguments, self.process.nil_word],
+            2,
+        ) {
+            return Some(Err(error));
+        }
         if let Err(error) = self.project_selected_apply_arguments(apply_arguments, argument_count) {
+            self.process.pending_dynamic_apply_outer.pop();
             return Some(Err(error));
         }
         self.process.x_regs[fun_ordinal] = apply_fun;
@@ -68120,6 +68280,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             u16::try_from(fun_ordinal).expect("selected apply/2 reserves a bounded X coordinate"),
         );
         if usize::try_from(metadata.arity).ok() != Some(argument_count) {
+            self.process.pending_dynamic_apply_outer.pop();
             return Some(Err(self
                 .process
                 .request_call_fun_exception_materialization(
@@ -68150,6 +68311,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             self.dispatch_selected_call_fun(fun_register, argument_count, label, site, None)
         };
+        self.finish_selected_dynamic_apply_outer(&step);
         let activation_pending = matches!(&step, Err(InterpError::ModuleActivationPending { .. }));
         let callable_pending = matches!(&step, Err(InterpError::CallablePurgePending { .. }));
         let retry_same_instruction = selected_dynamic_mfa_requires_register_restore(&step);
@@ -92639,6 +92801,81 @@ mod tests {
 
     fn make_process() -> Process {
         Process::new(test_pid())
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn nested_dynamic_apply_retains_rewritable_outer_roots_until_exception() {
+        let owner = ExecutionModuleOwner::activated(minimal_module(vec![Instruction::Return]));
+        let proof = dreamvm_term::execution_word_proof();
+        let roots = [
+            proof.small(11).unwrap(),
+            proof.small(12).unwrap(),
+            proof.small(13).unwrap(),
+        ];
+        let replacement = proof.small(42).unwrap();
+        let mut process = make_process();
+        process
+            .pending_dynamic_apply_outer
+            .push(SelectedDynamicApplyOuter {
+                resume_ip: 0,
+                owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+                roots,
+                arity: 3,
+            });
+        process
+            .pending_dynamic_apply_outer
+            .push(SelectedDynamicApplyOuter {
+                resume_ip: 0,
+                owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+                roots: [roots[1], roots[0], process.nil_word],
+                arity: 2,
+            });
+        process.pending_dynamic_apply_replay = true;
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 0,
+            y_extent: 0,
+        };
+        assert_eq!(
+            process
+                .execution_root_counts(lifecycle, true)
+                .get(InterpreterExecutionRootRole::PendingApply),
+            5,
+        );
+        let mut visited = Vec::new();
+        process.visit_execution_roots_mut(
+            lifecycle,
+            |role, slot| {
+                if role == InterpreterExecutionRootRole::PendingApply {
+                    visited.push(*slot);
+                    if *slot == roots[1] {
+                        *slot = replacement;
+                    }
+                }
+            },
+            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _source, _start, _semantic, _workspace| {},
+            |_generation, _left, _right, _start, _semantic, _workspace| {},
+        );
+        assert_eq!(
+            visited,
+            vec![roots[0], roots[1], roots[2], roots[1], roots[0]]
+        );
+        assert_eq!(process.pending_dynamic_apply_outer[0].roots[1], replacement);
+        assert_eq!(process.pending_dynamic_apply_outer[1].roots[0], replacement);
+
+        let exception = inline_test_exception(&process);
+        process.install_resident_exception(exception);
+        assert!(process.pending_dynamic_apply_outer.is_empty());
+        assert!(!process.pending_dynamic_apply_replay);
+        assert_eq!(
+            process
+                .execution_root_counts(lifecycle, true)
+                .get(InterpreterExecutionRootRole::PendingApply),
+            0,
+        );
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
