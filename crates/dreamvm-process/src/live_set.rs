@@ -32,6 +32,8 @@ use crate::inbox::ArrivalIngress;
 const NUM_SHARDS: usize = 16;
 const SHARD_MASK: usize = NUM_SHARDS - 1;
 
+type CloseObserver = Arc<dyn Fn(&Pid) + Send + Sync>;
+
 fn checked_route_home(home: usize) -> Result<u16, RouteUpdateError> {
     u16::try_from(home).map_err(|_| RouteUpdateError::HomeOutOfRange)
 }
@@ -531,6 +533,7 @@ struct ProcessPublication {
     next_generation: AtomicU64,
     routes_enabled: AtomicBool,
     native_resource_domain: OnceLock<Arc<dreamvm_resources::NativeResourceDomain>>,
+    close_observer: OnceLock<CloseObserver>,
     #[cfg(feature = "test-observability")]
     lifecycle_counters: LifecycleCounters,
     #[cfg(test)]
@@ -545,6 +548,7 @@ impl ProcessPublication {
             next_generation: AtomicU64::new(1),
             routes_enabled: AtomicBool::new(false),
             native_resource_domain: OnceLock::new(),
+            close_observer: OnceLock::new(),
             #[cfg(feature = "test-observability")]
             lifecycle_counters: LifecycleCounters::default(),
             #[cfg(test)]
@@ -559,6 +563,7 @@ impl ProcessPublication {
             next_generation,
             routes_enabled,
             native_resource_domain,
+            close_observer,
             #[cfg(feature = "test-observability")]
             lifecycle_counters,
             #[cfg(test)]
@@ -569,6 +574,7 @@ impl ProcessPublication {
         let _: &AtomicU64 = next_generation;
         let _: &AtomicBool = routes_enabled;
         let _: &OnceLock<Arc<dreamvm_resources::NativeResourceDomain>> = native_resource_domain;
+        let _: &OnceLock<CloseObserver> = close_observer;
         #[cfg(feature = "test-observability")]
         let _: &LifecycleCounters = lifecycle_counters;
         #[cfg(test)]
@@ -756,6 +762,9 @@ impl ProcessPublication {
             && let Some(domain) = self.native_resource_domain.get()
         {
             domain.process_exited(pid);
+        }
+        if newly_closing && let Some(observer) = self.close_observer.get() {
+            observer(pid);
         }
         Some(closing)
     }
@@ -968,6 +977,9 @@ impl ProcessPublication {
             }
             if let Some(domain) = self.native_resource_domain.get() {
                 domain.process_exited(pid);
+            }
+            if let Some(observer) = self.close_observer.get() {
+                observer(pid);
             }
             return Err(RouteMigrationError::RouteEpochExhausted);
         };
@@ -1911,6 +1923,20 @@ impl LiveSet {
         }
     }
 
+    /// Bind the one VM-local observer of a process's first Closing transition.
+    ///
+    /// Register during VM construction, before any process can acquire an
+    /// observed resource. The callback runs after the publication shard and
+    /// arrival-state locks have been released, so it may query this live set
+    /// and acquire its own resource locks. A later cleanup claim does not
+    /// notify again.
+    pub fn register_close_observer(&self, observer: Arc<dyn Fn(&Pid) + Send + Sync>) {
+        assert!(
+            self.publication.close_observer.set(observer).is_ok(),
+            "one VM live set cannot bind multiple close observers"
+        );
+    }
+
     pub(crate) fn enable_routes(&self) {
         self.publication.enable_routes();
     }
@@ -2726,6 +2752,44 @@ mod tests {
         assert!(replacement.publish_dead());
         drop(replacement);
         assert!(!set.directory_entry_exists(&target));
+    }
+
+    #[test]
+    fn close_observer_sees_closing_without_publication_locks() {
+        let domain = VmIdentityDomain::new();
+        let set = Arc::new(LiveSet::new(domain.clone()));
+        let target = pid(&domain, 306, 0);
+        let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        set.register_close_observer({
+            let set = Arc::downgrade(&set);
+            let observed = Arc::clone(&observed);
+            Arc::new(move |pid| {
+                let set = set
+                    .upgrade()
+                    .expect("the closing owner retains its live set");
+                let key = set.publication.local_key(pid).unwrap();
+                let Ok(shard) = set.publication.shards[shard_of_key(key)].try_read() else {
+                    panic!("close observer must run after the shard lock is released");
+                };
+                let cell = shard.entries.get(&key).unwrap().live().unwrap();
+                let Ok(state) = cell.state.try_read() else {
+                    panic!("close observer must run after the arrival lock is released");
+                };
+                assert_eq!(cell.decode(&state).unwrap().phase, ArrivalPhase::Closing);
+                drop(state);
+                drop(shard);
+                assert!(!set.contains(pid));
+                observed.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        publish(&set, target.clone());
+
+        let first = set.begin_close(&target, None, false).unwrap();
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        drop(first);
+        let mut second = set.begin_close(&target, None, false).unwrap();
+        assert_eq!(observed.load(Ordering::Relaxed), 1);
+        assert!(second.publish_dead());
     }
 
     #[test]

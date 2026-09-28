@@ -1902,15 +1902,27 @@ impl Scheduler {
             Arc::new(move || epoch.bump())
         });
         let slot_context_cache = SlotContextCache::new(&env);
+        // Finish both sides of the controller transfer/exit handshake before
+        // any BEAM process can open or transfer a socket in this VM.
+        let live_set = kernel.state().live_set_handle();
+        live_set.register_close_observer({
+            let sockets = Arc::downgrade(&env.prim_socket_registry);
+            Arc::new(move |pid| {
+                if let Some(sockets) = sockets.upgrade() {
+                    sockets.close_owned_by(pid);
+                }
+            })
+        });
+        env.prim_socket_registry.bind_process_liveness({
+            let live_set = Arc::clone(&live_set);
+            Arc::new(move |pid| live_set.contains(pid))
+        });
         let native_resource_domain = env
             .code_server
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .native_resource_domain();
-        native_resource_domain.bind_process_liveness(
-            kernel.services.local_pid_domain(),
-            kernel.state().live_set_handle(),
-        );
+        native_resource_domain.bind_process_liveness(kernel.services.local_pid_domain(), live_set);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(true, Arc::clone(&io.sched_inbox_notify));
         kernel.set_gc_accounting(Arc::clone(&env.vm_registries.gc_accounting));

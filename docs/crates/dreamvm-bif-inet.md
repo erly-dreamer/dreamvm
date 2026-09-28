@@ -744,10 +744,14 @@ after checking the current controller and a local target PID. It installs
 owner-exit reclamation. Reader and writer select requests keep their own
 requestor PIDs through that move. A malformed target yields the wrapper's
 `{error, {invalid, {socket_option, Option, Value}}}`; a different caller gets
-`{error, {invalid, not_owner}}`. The selected BIF boundary currently has no
-process-liveness receipt for an already dead target. OTP immediately closes
-such a transferred descriptor after its new monitor reports DOWN; DREAM still
-needs that exact liveness check before claiming dead-target parity.
+`{error, {invalid, not_owner}}`. A VM-bound liveness view is read under the
+socket registry lock before the return terminal and owner publication. An
+already dead target receives `ok` while the exact descriptor is removed and
+closed, with no closed-info snapshot for the dead owner. Process-close
+observation uses the same registry lock: if the target begins closing after
+the liveness read, it closes the published controller's descriptor. Pending
+reader and writer requests retain their original requestor PIDs and follow
+the ordinary controller-exit cancellation order.
 The selected send and sendv leaves treat an interrupted write like a
 temporarily unavailable descriptor, preserving the writer's FIFO slot and
 arming the same readiness retry as the pinned OTP send path.

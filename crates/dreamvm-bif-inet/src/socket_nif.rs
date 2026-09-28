@@ -1369,6 +1369,10 @@ struct ClosedInfo {
 pub struct PrimSocketRegistry {
     identity_domain: dreamvm_term::VmIdentityDomain,
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
+    /// VM-local PID liveness, bound before selected socket dispatch. A
+    /// controller transfer checks this under `slots`, the same lock used by
+    /// owner-exit reclamation after the live set begins closing a PID.
+    process_liveness: OnceLock<Arc<dyn Fn(&Pid) -> bool + Send + Sync>>,
     /// Closed-socket snapshots retained for `socket:info/1` after `close`, keyed
     /// by the same ref. Held out of `slots` so no other operation or count sees
     /// them; reclaimed when the owning process exits (`close_owned_by`).
@@ -1401,8 +1405,27 @@ impl PrimSocketRegistry {
         Self {
             identity_domain,
             slots: Mutex::new(HashMap::new()),
+            process_liveness: OnceLock::new(),
             closed: Mutex::new(HashMap::new()),
             default_use_registry: AtomicBool::new(true),
+        }
+    }
+
+    /// Bind the VM's exact local-process liveness view before selected socket
+    /// operations begin. The view must use the same PID identity domain as
+    /// this registry; the scheduler owns that construction invariant.
+    #[doc(hidden)]
+    pub fn bind_process_liveness(&self, probe: Arc<dyn Fn(&Pid) -> bool + Send + Sync>) {
+        if let Some(bound) = self.process_liveness.get() {
+            assert!(
+                Arc::ptr_eq(bound, &probe),
+                "prim_socket registry cannot replace its process-liveness view"
+            );
+        } else {
+            assert!(
+                self.process_liveness.set(probe).is_ok(),
+                "prim_socket registry process-liveness bind raced another binder"
+            );
         }
     }
 
@@ -1525,36 +1548,7 @@ impl PrimSocketRegistry {
         };
         let mut closed = 0;
         for slot in victims {
-            stop_queue_on_controller_exit(
-                &slot.accept_queue,
-                &slot.pending_accept,
-                &slot.registry.socket_ref,
-            );
-            stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
-            stop_queue_on_controller_exit(
-                &slot.read_queue,
-                &slot.pending_recv,
-                &slot.registry.socket_ref,
-            );
-            stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
-            stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
-            stop_queue_on_controller_exit(
-                &slot.write_queue,
-                &slot.pending_send,
-                &slot.registry.socket_ref,
-            );
-            slot.active_sendfile
-                .lock()
-                .expect("active sendfile poisoned")
-                .take();
-            close_slot_state(&slot);
-            if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
-                notify_socket_registry(
-                    &slot.registry.registry_inbox,
-                    "del",
-                    &slot.registry.socket_ref,
-                );
-            }
+            close_slot_after_controller_exit(&slot);
             closed += 1;
         }
         // Reclaim retained closed-socket snapshots owned by the exiting process,
@@ -1983,6 +1977,42 @@ fn stop_queue_on_controller_exit(
                 SelectNotification::Abort(Atom::from_utf8(b"closed").expect("valid closed atom")),
             );
         }
+    }
+}
+
+/// Finish one descriptor already removed from the VM registry by controller
+/// exit. This also serves a transfer to a PID observed dead while the
+/// registry lock is held: no closed-info snapshot is retained for that PID.
+fn close_slot_after_controller_exit(slot: &Slot) {
+    stop_queue_on_controller_exit(
+        &slot.accept_queue,
+        &slot.pending_accept,
+        &slot.registry.socket_ref,
+    );
+    stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
+    stop_queue_on_controller_exit(
+        &slot.read_queue,
+        &slot.pending_recv,
+        &slot.registry.socket_ref,
+    );
+    stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
+    stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
+    stop_queue_on_controller_exit(
+        &slot.write_queue,
+        &slot.pending_send,
+        &slot.registry.socket_ref,
+    );
+    slot.active_sendfile
+        .lock()
+        .expect("active sendfile poisoned")
+        .take();
+    close_slot_state(slot);
+    if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
+        notify_socket_registry(
+            &slot.registry.registry_inbox,
+            "del",
+            &slot.registry.socket_ref,
+        );
     }
 }
 
@@ -9138,7 +9168,10 @@ fn selected_set_controller<'call>(
     if caller.local_parts(&registry.identity_domain).is_none() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
-    let slots = registry
+    let Some(process_liveness) = registry.process_liveness.get() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    let mut slots = registry
         .slots
         .lock()
         .expect("prim_socket registry poisoned");
@@ -9161,17 +9194,35 @@ fn selected_set_controller<'call>(
         Ok(None) => return selected_open_result(call, args, "invalid", "value"),
         Err(exception) => return selected_socket_raise(call, exception),
     };
+    // The LiveSet close observer obtains `slots` after marking a PID closing.
+    // A dead-before-transfer target closes here; a death after this read
+    // waits for this lock and closes the newly published controller instead.
+    let target_alive = process_liveness(&target);
     let outcome = call
         .return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|failure| {
             selected_socket_raise(call, selected_socket_install_failure(failure))
         });
-    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        *owner = Some(target);
-    }
+    let dead_slot = if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        if target_alive {
+            *owner = Some(target);
+            None
+        } else {
+            Some(
+                slots
+                    .remove(&key)
+                    .expect("validated socket must remain under the registry lock"),
+            )
+        }
+    } else {
+        None
+    };
     drop(owner);
     drop(state);
     drop(slots);
+    if let Some(dead_slot) = dead_slot {
+        close_slot_after_controller_exit(&dead_slot);
+    }
     outcome
 }
 

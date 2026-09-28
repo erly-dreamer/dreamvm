@@ -1495,6 +1495,14 @@ barrier: a victim leaves the set only when exit cleanup has reaped its
 lifecycle record. This lets the purger wait without sharing process records or
 blocking a scheduler thread.
 
+The live set also accepts one VM-local close observer during construction.
+Its callback runs after the first Closing publication releases the shard and
+arrival-state locks. A resource registry can therefore check liveness while
+holding its own lock during an ownership transfer, then reclaim resources
+after a concurrent process close without reversing that lock order. A later
+cleanup claim does not notify twice. The process crate retains no dependency
+on the observing resource registry.
+
 Every shared lock in this crate guards a critical section that only performs
 plain container operations: the name and alias registries, the joined process-
 publication shards, the cross-scheduler staging mutex, and the spawn-defaults

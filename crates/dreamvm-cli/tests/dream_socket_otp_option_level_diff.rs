@@ -61,6 +61,7 @@ main(_) ->
     p("meta_follows_owner", fun meta_follows_owner/0),
     p("owner_transfer_outlives_opener", fun owner_transfer_outlives_opener/0),
     p("owner_death_closes", fun owner_death_closes/0),
+    p("dead_target_closes", fun dead_target_closes/0),
     p("unknown_option", fun unknown_option/0),
     p("setopt_domain_raises", fun setopt_domain_raises/0),
     p("setopt_fd_raises", fun setopt_fd_raises/0),
@@ -288,6 +289,14 @@ owner_death_closes() ->
     timer:sleep(300),
     socket:bind(S, #{family => inet, addr => loopback, port => 0}).
 
+dead_target_closes() ->
+    {Pid, Monitor} = spawn_monitor(fun() -> ok end),
+    receive {'DOWN', Monitor, process, Pid, _} -> ok after 2000 -> timeout end,
+    S = open(),
+    A = socket:setopt(S, {otp, controlling_process}, Pid),
+    B = socket:bind(S, #{family => inet, addr => loopback, port => 0}),
+    {A, B}.
+
 %% --- refused ---------------------------------------------------------------
 
 unknown_option() ->
@@ -447,7 +456,7 @@ fn dream_socket_otp_option_level_matches_otp() {
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 31, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 32, "OTP probe did not complete:\n{otp}");
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
