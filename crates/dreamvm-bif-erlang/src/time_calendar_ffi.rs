@@ -69,3 +69,33 @@ pub(crate) fn local_to_utc_seconds(
     }
     i64::try_from(clock).ok()
 }
+
+/// Convert a validated UTC calendar to local fields using OTP's
+/// `erl_time_sup.c::univ_to_local` host operation.
+pub(crate) fn utc_to_local_fields(
+    (year, month, day, hour, minute, second): (i64, u32, u32, u32, u32, u32),
+) -> Option<[i64; 6]> {
+    let seconds = crate::time_calendar::calendar_to_posix(year, month, day, hour, minute, second);
+    let clock = libc::time_t::try_from(seconds).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `tzset` initializes libc's process-global timezone table
+        // before the same libc resolves this UTC instant as local time.
+        unsafe { tzset() };
+    }
+    // SAFETY: `clock` is a valid scalar `time_t`; `local` is writable and
+    // initialized. `localtime_r` retains neither pointer and reports failure
+    // with a null pointer, which we reject before reading any output field.
+    let mut local: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&clock, &mut local) }.is_null() {
+        return None;
+    }
+    Some([
+        i64::from(local.tm_year) + 1900,
+        i64::from(local.tm_mon) + 1,
+        i64::from(local.tm_mday),
+        i64::from(local.tm_hour),
+        i64::from(local.tm_min),
+        i64::from(local.tm_sec),
+    ])
+}

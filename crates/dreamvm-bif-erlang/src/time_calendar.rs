@@ -501,7 +501,7 @@ pub fn bif_erlang_universaltime_0_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_datetime_result<'call>(
+pub(crate) fn selected_datetime_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     fields: [i64; 6],
@@ -864,7 +864,7 @@ fn selected_calendar_exception<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_datetime_fields(
+pub(crate) fn selected_datetime_fields(
     datetime: TermRef<'_>,
 ) -> Result<Option<(i64, u32, u32, u32, u32, u32)>, RegionSetTermProjectionRejection> {
     if datetime.tuple_arity()? != Some(2) {
