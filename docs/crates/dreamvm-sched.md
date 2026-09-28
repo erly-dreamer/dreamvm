@@ -42,8 +42,10 @@ a bounded immutable snapshot of the resident `ac_tab`, comparing exact atom
 tuple keys and returning independently owned values. Synthetic `ac_tab`
 publication builds its fixed rows through a private off-VM term owner and
 commits a complete resident table draft before the name is visible. Synthetic
-logger publication and crashdump helpers still require resident boundaries
-before their old term-based paths can be removed. The direct
+logger publication builds its primary config row off-VM and commits the
+complete resident table before its name is visible. Break-handler and
+crashdump table observations copy plain metadata from the resident directory.
+The direct
 shutdown fallback scans application-master rows through the resident table
 owner and checks typed PIDs against the VM-wide live-pid set; observation
 failure keeps shutdown pending.

@@ -5712,148 +5712,123 @@ impl Scheduler {
         }
     }
 
-    /// Initialize the OTP `logger` ETS named table with a default primary
-    /// config, mimicking the ETS setup that `logger_server:init/1` performs.
+    /// Publish an isolated-boot `logger` table with OTP's primary config row.
     ///
-    /// This is called automatically by `Vm::run_scheduled` when `logger.beam`
-    /// is loaded (detected by the presence of the module in the module table),
-    /// so that `proc_lib:crash_report` -> `logger:macro_log` -> `logger.beam`
-    /// -> `logger_config:get(Tid, primary)` does not fail with `badarg` when
-    /// `logger_server` has not been started as a gen_server process.
-    ///
-    /// The table is created only once (if `logger` already exists, the call is
-    /// a no-op so that `Scheduler::new` can call it unconditionally and
-    /// `logger_server:start_link` can still create it for the full OTP path).
-    ///
-    /// OTP source: `logger_server.erl:init/1` (ETS + primary config creation).
-    ///
-    /// # Panics
-    ///
-    /// Panics if interning any of the fixed literal atoms this function
-    /// creates (`"logger"`, `"level"`, `"notice"`, `"filter_default"`,
-    /// `"$primary_config$"`, and friends) fails. Every name is a short,
-    /// hardcoded ASCII literal, so the only failure mode is
-    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] -- this VM's atom
-    /// table already at its configured cap when this boot-time call runs.
-    /// Reached automatically once per VM (see above), before user code can
-    /// register enough distinct atoms to threaten a realistic cap.
+    /// Full OTP boot removes this helper-owned table before `logger_server`
+    /// creates its own. The entire row enters an unpublished resident table.
     pub fn init_otp_logger_ets(&mut self) {
-        use dreamvm_ets::{TableOptions, TableType, WriteConcurrency};
-        use dreamvm_term::Term;
+        use dreamvm_ets::ResidentEtsTableLookup;
+        use dreamvm_term::{CanonicalMapBuildBudget, OwnedTermRolePath, PreparedTermBuildPlan};
 
-        // Check if the `logger` named table already exists (read lock).
-        if self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_by_name("logger")
-            .is_some()
-        {
+        let atoms = &self.env.atom_table;
+        let logger = atoms
+            .intern("logger")
+            .expect("atom table cap")
+            .atom()
+            .clone();
+        if matches!(
+            self.env.resident_ets_registry.resolve_name(&logger),
+            ResidentEtsTableLookup::Live(_)
+        ) {
             return;
         }
-
-        let logger_atom = self
-            .env
-            .atom_table
-            .intern("logger")
-            .expect("atom table cap exceeded for 'logger'");
-        let logger_term = Term::atom_indexed(logger_atom);
-
-        // The task-less runtime helper owns synthetic runtime tables until OTP
-        // replaces them with its real services.
-        let owner = self.runtime_helper_pid.clone();
-
-        let opts = TableOptions {
-            table_type: TableType::Set,
-            named_table: true,
-            read_concurrency: true,
-            write_concurrency: WriteConcurrency::On,
-            ..TableOptions::default()
+        let named = |name: &'static str| atoms.intern(name).expect("atom table cap").atom().clone();
+        let primary_key = named("$primary_config$");
+        let level = named("level");
+        let notice = named("notice");
+        let filter_default = named("filter_default");
+        let log = named("log");
+        let filters = named("filters");
+        let handlers = named("handlers");
+        let metadata = named("metadata");
+        let key_hash = dreamvm_term::exact_hash_atom(&primary_key);
+        let budget = CanonicalMapBuildBudget::new(5, 64, 100_000, 65_536);
+        let plan = match PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let primary_key = builder.atom(primary_key)?;
+            let level = builder.atom(level)?;
+            let notice = builder.atom(notice)?;
+            let filter_default = builder.atom(filter_default)?;
+            let log = builder.atom(log)?;
+            let filters = builder.atom(filters)?;
+            let handlers = builder.atom(handlers)?;
+            let metadata = builder.atom(metadata)?;
+            let nil = builder.nil()?;
+            let empty_map = builder.canonical_map(&[], budget)?;
+            let config = builder.canonical_map(
+                &[
+                    (level, notice),
+                    (filter_default, log),
+                    (filters, nil),
+                    (handlers, nil),
+                    (metadata, empty_map),
+                ],
+                budget,
+            )?;
+            let row = builder.tuple(&[primary_key, config])?;
+            builder.select_result(row)
+        }) {
+            Ok(plan) => plan,
+            Err(reason) => {
+                tracing::warn!(?reason, "the isolated logger row could not be planned");
+                return;
+            }
         };
-
-        // new_table mutates the directory: write lock.
-        let tid = match self
-            .env
-            .ets_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .new_table(logger_term, opts, owner.clone())
-        {
-            Ok(tid) => tid,
-            Err(_) => return, // already exists or other error: skip
+        let (row, retirement_incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+            self.kernel.state().term_domain_lease(),
+            plan,
+            |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+        ) {
+            Ok(built) => built,
+            Err(reason) => {
+                tracing::warn!(?reason, "the isolated logger row could not be built");
+                return;
+            }
         };
-
-        // Build the OTP `$primary_config$` key atom and a minimal primary
-        // config map: `#{level => notice, filter_default => log, filters => [],
-        //               handlers => [], metadata => #{}}`.
-        // This is the subset that `logger.erl::log_allowed` reads via
-        // `logger_config:get(Tid, primary)`.
-        let mk_atom = |s: &str| -> Term {
-            let idx = self.env.atom_table.intern(s).expect("static atom");
-            Term::atom_indexed(idx)
+        if retirement_incident {
+            tracing::warn!("the isolated logger row could not be retired safely");
+            return;
+        }
+        let key_path = match OwnedTermRolePath::root().tuple_field(0) {
+            Ok(path) => path,
+            Err(reason) => {
+                tracing::warn!(?reason, "the isolated logger key path is invalid");
+                return;
+            }
         };
-
-        let primary_key = Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern("$primary_config$")
-                .expect("atom cap"),
-        );
-
-        let primary_config = Term::map_from_pairs(vec![
-            (mk_atom("level"), mk_atom("notice")),
-            (mk_atom("filter_default"), mk_atom("log")),
-            (mk_atom("filters"), Term::nil()),
-            (mk_atom("handlers"), Term::nil()),
-            // SAFETY: empty Vec is trivially in sorted order.
-            (
-                mk_atom("metadata"),
-                Term::map_from_sorted_unchecked(Vec::new()),
-            ),
-        ]);
-
-        let row = Term::tuple(vec![primary_key, primary_config]);
-
-        // insert is &self (per-table lock only): read lock.
-        let tid_term = dreamvm_ets::TableId(tid.0).to_term();
-        let _ = self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(&tid_term, &owner, row);
-        // Note: `logger_config:allow/1` uses `persistent_term:get({logger_config,
-        // primary_key}, ?NOTICE)` (with default ?NOTICE = 5) before checking ETS.
-        // DREAM's `persistent_term:get/2` returns the default when the key is
-        // absent, so no additional setup is needed for the allow gate.
+        let key = match row.clone().select_same_backing_roles(Box::new([key_path])) {
+            Ok(selected) => {
+                let mut roles = selected.into_roles().into_iter();
+                roles.next().filter(|_| roles.next().is_none())
+            }
+            Err(reason) => {
+                tracing::warn!(?reason, "the isolated logger key could not be selected");
+                return;
+            }
+        };
+        let Some(key) = key else {
+            tracing::warn!("the isolated logger key selection was incomplete");
+            return;
+        };
+        if let Err(reason) = self.env.resident_ets_registry.publish_synthetic_logger(
+            self.runtime_helper_pid.clone(),
+            key,
+            row,
+            key_hash,
+        ) {
+            tracing::warn!(?reason, "the isolated logger table could not be published");
+        }
     }
 
-    /// Remove the synthetic logger table before starting OTP's real
-    /// `logger_server`.
-    ///
-    /// [`Self::init_otp_logger_ets`] keeps isolated module calls usable when no
-    /// application system exists. A full application boot must hand ownership
-    /// back to `logger_server:init/1`, which creates the same named table. Call
-    /// this only during fresh VM boot, before application code can observe the
-    /// table.
+    /// Remove only the helper-owned logger table before full OTP boot.
     #[doc(hidden)]
     pub fn remove_synthetic_otp_logger_ets(&mut self) {
-        use dreamvm_term::Term;
-
-        let logger = Term::atom_indexed(
-            self.env
-                .atom_table
-                .intern("logger")
-                .expect("atom table cap exceeded for 'logger'"),
-        );
-        let owner = self.runtime_helper_pid.clone();
-        let _ = self
+        if let Err(reason) = self
             .env
-            .ets_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .delete(&logger, &owner);
+            .resident_ets_registry
+            .remove_synthetic_logger(&self.runtime_helper_pid)
+        {
+            tracing::warn!(?reason, "the synthetic logger table could not be removed");
+        }
     }
 
     /// Publish the isolated-boot `ac_tab` through one unpublished resident
@@ -6109,22 +6084,27 @@ impl Scheduler {
             dump.modules = modules;
         }
 
-        // ETS table snapshot (read lock: ets_snapshot is &self).
-        dump.ets_tables = self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ets_snapshot()
-            .into_iter()
-            .map(|s| EtsTableInfo {
-                owner: s.owner,
-                name: s.name,
-                table_type: s.table_type,
-                object_count: Some(s.object_count),
-                words: None,
-            })
-            .collect();
+        match self.env.resident_ets_registry.snapshot_host_table_infos() {
+            Ok(tables) => {
+                dump.ets_tables = tables
+                    .into_iter()
+                    .map(|table| EtsTableInfo {
+                        owner: table.owner.to_string(),
+                        name: table.name.to_string(),
+                        table_type: match table.table_type {
+                            dreamvm_ets::TableType::Set => "set",
+                            dreamvm_ets::TableType::OrderedSet => "ordered_set",
+                            dreamvm_ets::TableType::Bag => "bag",
+                            dreamvm_ets::TableType::DuplicateBag => "duplicate_bag",
+                        }
+                        .to_owned(),
+                        object_count: Some(table.object_count as u64),
+                        words: None,
+                    })
+                    .collect();
+            }
+            Err(reason) => tracing::warn!(?reason, "ETS crashdump snapshot unavailable"),
+        }
 
         // Port snapshot (`=port:<Id>`). The scheduler is the sole owner of the
         // `PortTable`; `port_snapshot` is a read-only pass over its in-memory

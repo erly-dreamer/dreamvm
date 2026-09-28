@@ -155,13 +155,7 @@ impl Scheduler {
         let modules = self.module_size_set();
         let module_count = modules.len() as u64;
         let code_words: u64 = modules.iter().map(|(_, c, _)| *c).sum::<u64>() / 8;
-        let ets_tables = self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ets_snapshot()
-            .len() as u64;
+        let ets_tables = self.env.resident_ets_registry.table_count() as u64;
         SystemInfoShared::new(atoms, module_count, ets_tables, code_words)
     }
 
@@ -293,12 +287,15 @@ impl Scheduler {
 
     /// Snapshot the shared ETS registry once for a node-wide `D` query.
     pub(crate) fn render_break_db_table_entries(&self) -> Vec<BreakInfoEntry> {
-        let tables = self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ets_snapshot();
+        let tables = match self.env.resident_ets_registry.snapshot_host_table_infos() {
+            Ok(tables) => tables,
+            Err(reason) => {
+                return vec![BreakInfoEntry {
+                    sort_key: 0,
+                    info: format!("=ets:snapshot_unavailable\nReason: {reason:?}\n"),
+                }];
+            }
+        };
         tables
             .into_iter()
             .enumerate()
@@ -308,7 +305,16 @@ impl Scheduler {
                 let _ = writeln!(info, "Table: {}", table.name);
                 let _ = writeln!(info, "Name: {}", table.name);
                 let _ = writeln!(info, "Objects: {}", table.object_count);
-                let _ = writeln!(info, "Type: {}", table.table_type);
+                let _ = writeln!(
+                    info,
+                    "Type: {}",
+                    match table.table_type {
+                        dreamvm_ets::TableType::Set => "set",
+                        dreamvm_ets::TableType::OrderedSet => "ordered_set",
+                        dreamvm_ets::TableType::Bag => "bag",
+                        dreamvm_ets::TableType::DuplicateBag => "duplicate_bag",
+                    }
+                );
                 BreakInfoEntry {
                     sort_key: position as u64,
                     info,

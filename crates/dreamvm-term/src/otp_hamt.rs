@@ -153,6 +153,15 @@ pub(crate) fn lexical_tuple_hasher(arity: usize) -> MapKeyHasher64 {
     hasher
 }
 
+/// Hash a canonical atom with the selected ETS exact-key semantic stream.
+#[doc(hidden)]
+#[must_use]
+pub fn exact_hash_atom(atom: &Atom) -> u64 {
+    let mut scalar = lexical_atom_hasher();
+    atom.as_str().hash(&mut scalar);
+    scalar.finish()
+}
+
 /// Hash a fixed atom triple with the selected ETS exact-key semantic stream.
 ///
 /// This uses the same atom and tuple framing as the bounded resident lexical

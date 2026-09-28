@@ -83,9 +83,9 @@ pub use execution_word::{
     FragmentObjectStart, FragmentOwnerGeneration, FragmentReference, FragmentReferenceKind,
     FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
     FragmentShareRejection, FragmentStorageSealCandidate, FragmentStorageWord,
-    FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, LexicalBoundedMapField, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, LocalFragmentBuilding, LocalFragmentManifest,
-    MAX_DEFERRED_MAGIC_REFERENCE_SAVES, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
+    FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, LexicalBoundedMapField,
+    LexicalFconvF64, LexicalFunctionArityArgument, LexicalTermClass, LocalFragmentBuilding,
+    LocalFragmentManifest, MAX_DEFERRED_MAGIC_REFERENCE_SAVES, MAX_EXECUTION_EXTERNAL_OFFSET_WORDS,
     MAX_EXECUTION_EXTERNAL_OWNER_SLOT, MAX_FRAGMENT_SEGMENT_ID, MAX_FRAGMENT_SEGMENT_WORDS,
     MAX_FRAGMENT_WORD_OFFSET, MAX_OBJECT_HEADER_PAYLOAD_WORDS, ModuleLiteralActivationIdentity,
     ModuleLiteralActivationRejection, ModuleLiteralAtomResolver, ModuleLiteralInput,
@@ -123,15 +123,14 @@ pub use execution_word::{
     PrimLoaderPersistentTermSeedRejection, RecoverableOwnedTermTermBuildPreparationFailure,
     RecoverablePreparedOwnedTermTermBuild, RegionOwnerGeneration, RegionRootLocus,
     RegionRootScanIdentity, RegionRootValidationRejection, RegionSetBinarySizeInteger,
-    RegionSetBoundedMapProjection,
-    RegionSetCollectionCommit, RegionSetCollectionExcludedReachability, RegionSetCollectionKind,
-    RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetCollectionRootRange,
-    RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
-    RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
-    RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCapacityNeed,
-    RegionSetFragmentDetachCommit, RegionSetFragmentDetachProgress,
-    RegionSetFragmentDetachRejection, RegionSetFragmentDetachReport,
-    RegionSetFragmentDetachSession, RegionSetFragmentInstallCommit,
+    RegionSetBoundedMapProjection, RegionSetCollectionCommit,
+    RegionSetCollectionExcludedReachability, RegionSetCollectionKind, RegionSetCollectionRejection,
+    RegionSetCollectionReport, RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort,
+    RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,
+    RegionSetDetachedTermDetachRejection, RegionSetDetachedTermInstallCommit,
+    RegionSetFragmentDetachCapacityNeed, RegionSetFragmentDetachCommit,
+    RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
+    RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallCommit,
     RegionSetFragmentInstallFailure, RegionSetFragmentInstallRejection,
     RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase, RegionSetFunMetadata,
     RegionSetIntegerSignMagnitude, RegionSetListItem, RegionSetListVisit,
@@ -199,7 +198,7 @@ pub use native_resource::{
 };
 pub use otp_hamt::MapKeyHasher64;
 #[doc(hidden)]
-pub use otp_hamt::exact_hash_atom_tuple3;
+pub use otp_hamt::{exact_hash_atom, exact_hash_atom_tuple3};
 pub use resource::{ErasedResource, ResourceRef};
 #[doc(hidden)]
 pub use vm_identity::{

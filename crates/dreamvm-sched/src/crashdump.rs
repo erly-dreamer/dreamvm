@@ -217,20 +217,33 @@ impl CrashDumpHandle {
             .modules
             .sort_by(|left, right| left.name.cmp(&right.name));
 
-        if deadline.is_none_or(|end| Instant::now() < end)
-            && let Ok(ets) = self.inner.env.ets_registry.try_read()
-        {
-            snapshot.ets_tables = ets
-                .ets_snapshot()
-                .into_iter()
-                .map(|table| EtsTableInfo {
-                    owner: table.owner,
-                    name: table.name,
-                    table_type: table.table_type,
-                    object_count: Some(table.object_count),
-                    words: None,
-                })
-                .collect();
+        if deadline.is_none_or(|end| Instant::now() < end) {
+            match self
+                .inner
+                .env
+                .resident_ets_registry
+                .snapshot_host_table_infos()
+            {
+                Ok(tables) => {
+                    snapshot.ets_tables = tables
+                        .into_iter()
+                        .map(|table| EtsTableInfo {
+                            owner: table.owner.to_string(),
+                            name: table.name.to_string(),
+                            table_type: match table.table_type {
+                                dreamvm_ets::TableType::Set => "set",
+                                dreamvm_ets::TableType::OrderedSet => "ordered_set",
+                                dreamvm_ets::TableType::Bag => "bag",
+                                dreamvm_ets::TableType::DuplicateBag => "duplicate_bag",
+                            }
+                            .to_owned(),
+                            object_count: Some(table.object_count as u64),
+                            words: None,
+                        })
+                        .collect();
+                }
+                Err(reason) => tracing::warn!(?reason, "ETS crashdump snapshot unavailable"),
+            }
         }
         snapshot
     }
