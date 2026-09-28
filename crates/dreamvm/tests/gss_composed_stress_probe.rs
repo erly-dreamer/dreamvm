@@ -128,7 +128,7 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
 
     // The composed legs involve deep selective receives (every gen:call), so
     // spawn + drive on a large-stack thread (the R2 probe pattern).
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<OwnedTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("gss-composed-stress-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
