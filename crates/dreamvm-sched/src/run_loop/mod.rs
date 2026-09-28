@@ -5537,11 +5537,14 @@ impl Scheduler {
                                     &slot.env.vm_registries.prepared_code,
                                 ),
                                 code_load_epoch: Arc::clone(&slot.env.code_load_epoch),
+                                #[cfg(not(feature = "term-heap-kernel-migration"))]
                                 ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
+                                #[cfg(not(feature = "term-heap-kernel-migration"))]
                                 ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
                                 resident_ets_registry: Some(Arc::clone(
                                     &slot.env.resident_ets_registry,
                                 )),
+                                #[cfg(not(feature = "term-heap-kernel-migration"))]
                                 ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
                                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                                 ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
@@ -5680,10 +5683,13 @@ impl Scheduler {
                     // back at the post-dispatch wakeup loops below.
                     wakeups: slot.take_default_message_wakes(),
                     signal_wakeups: slot.take_default_signal_wakes(),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ets_bif_table: Some(&slot.env.bifs.ets_bif_table),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ets_registry: Some(Arc::clone(&slot.env.ets_registry)),
                     #[cfg(feature = "term-heap-kernel-migration")]
                     resident_ets_registry: Some(Arc::clone(&slot.env.resident_ets_registry)),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
                     #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
