@@ -39,6 +39,10 @@ alternated interpreter and JIT order, subtracted a same-mode zero-iteration
 control, and required every hardware event to run at least 99% of the time.
 Each invocation extracted 16,777,216 fields.
 
+The following command records the original measurement. The legacy probe and
+harness were retired with owning-term generated execution; their source remains
+in Git history for reproducing this historical run.
+
 ```console
 cargo build --release -p dreamvm-jit-cranelift \
   --example bitmatch_walk_probe \

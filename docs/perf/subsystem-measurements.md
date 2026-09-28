@@ -77,34 +77,11 @@ revision, not current status.
 ## Isolate the bit-match walk
 
 The broad `binary_parse` row remains the acceptance-level comparison with OTP.
-When attribution points specifically at the full 32-bit field walk, use the
-focused interpreter and live-JIT probe:
-
-```console
-cargo build --release -p dreamvm-jit-cranelift \
-  --example bitmatch_walk_probe \
-  --features unsafe-jit,test-observability
-REPEAT=3 scripts/perf_bitmatch_walk.py
-```
-
-Both modes load the committed `jit_bitmatch.beam` fixture, use the same module
-generation and BIF table, and run the same short warmup. Each measured process
-has a matching zero-iteration control, so subtraction removes loading,
-lowering, compilation, and warmup work before the script reports counters per
-32-bit field. The result must remain identical, interpreter native counters
-must stay at zero, and every JIT process must prove both a cache insertion and
-native completion. These checks prevent interpreter fallback from being
-reported as JIT work. The opt-in dispatch counters also require every complete
-field to have one match attempt, helper entry, unique-context projection, and
-cursor commit. Each full walk adds one terminal attempt and rollback, while a
-shared-context fallback fails the measurement. Allocation and re-box evidence
-remains in the focused `stats_alloc` meter rather than these event counters.
-
-Instructions can guide preliminary work while the host has light concurrent
-activity. Treat cycles, branch misses, task clock, and any final conclusion as
-quiet-host evidence. A retained performance decision still needs repeated
-quiet samples, the broad `binary_parse` comparison, and any allocation or
-helper-event counters relevant to the proposed change.
+The former interpreter and live-JIT field-walk probe was retired with the
+owning-term generated execution entry. Its method, counter checks, and results
+remain in the [ownership repair run](runs/bitmatch-ownership-repair-2026-08-02.md)
+and [shared-command rejection run](runs/bitmatch-shared-command-rejection-2026-08-02.md).
+Any new focused measurement needs a probe on the selected resident runtime.
 
 ## Rows still to add
 

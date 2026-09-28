@@ -22,8 +22,6 @@ The maintained entry points are:
 - `scripts/perf-throughput.sh` for compute and process microbenchmarks;
 - `scripts/perf-counters.sh` for instruction and hardware-counter comparisons;
 - `scripts/perf-subsystems.sh` for networking, codecs, timers, and counters;
-- `scripts/perf_bitmatch_walk.py` for a tier-proven, walk-only comparison of
-  `jit_bitmatch:sum32/2` in the interpreter and live JIT;
 - `scripts/perf-daemon.sh` for scheduler-count comparisons through the daemon
   path;
 - `scripts/perf-app-latency.sh` and

@@ -55,7 +55,9 @@ order also alternated. Every measured invocation walked a 1 MiB binary 64
 times, extracting 16,777,216 fields. A matched zero-iteration process removed
 loader, compiler, warmup, and process startup work from each sample.
 
-The measurement used the validation and subtraction rules from:
+The command below records the original validation and subtraction method. The
+legacy probe and harness were retired with owning-term generated execution;
+their source remains in Git history for reproducing this historical result.
 
 ```console
 BITMATCH_PROBE_BIN=<exact-binary> \
