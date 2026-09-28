@@ -87,6 +87,7 @@
 mod backend;
 mod certificate_result;
 mod cipher;
+mod der;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
 #[cfg(feature = "term-heap-kernel-migration")]

@@ -35,7 +35,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::verify::verify_signature as x509_verify_signature;
 use x509_parser::x509::AlgorithmIdentifier;
 
-use crate::pki::{DerErr, DerTlv, der_tlv};
+use crate::der::{DerErr, DerTlv, der_tlv};
 
 /// The revocation verdict for a present OCSP staple, mirroring the three
 /// observable outcomes of OTP's `public_key:pkix_ocsp_validate/5`.
