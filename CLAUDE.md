@@ -350,13 +350,10 @@ tests               test (nextest), dreamvm-process standalone default
                     tests, doctest, native boundary benchmark smoke
 SDK consumers       default, native-only, and feature-unified Rust
                     consumers; native SDK lints
-worked examples     supervised counter, Erlang interop, native extension,
-                    ported NIF differential, Gleam interop
+Rustler oracle      stock BEAM NIF differential
 JIT                 unsafe-jit clippy, unsafe-jit test, sieve
                     stack-overflow regression (release, unsafe-jit)
-default-off matrix  term-heap kernel migration matrix (the
-                    `term-heap-kernel-migration` composition, which every
-                    other stage compiles without)
+migration matrix    temporary term-heap kernel composition check
 integrity           corpus-status, check-ecosystem-anchors,
                     check-layers, check-version-stamps,
                     check-bif-duplicates, check-shim-callers,
@@ -372,9 +369,10 @@ Unix-only           pinned launcher compatibility differential, interactive
                     single-threaded; skipped with a notice off Unix)
 ```
 
-The worked-example stages each assemble a real executable, so preflight is
-much longer than `just gate`. When something fails, run that one stage
-directly rather than re-running the sweep.
+The selected C1 composition is now an ordinary product default. The migration
+matrix remains a temporary preflight stage while its obsolete feature
+assumptions are removed. When a stage fails, run that stage directly rather
+than re-running the sweep.
 
 The `feature skew` stage is the one build stage that is NOT a workspace build.
 `cargo build`/`clippy --workspace` unify features, so a crate and its

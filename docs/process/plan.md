@@ -43,10 +43,10 @@ on stock Rustler and DREAM. The safe high-level surface, resource
 lifecycle, realistic ports, explicit identity provenance, default-unbounded
 codec work, weak same-VM resource recovery, `LOCAL_EXT`, aggregate identity
 ordering, retained-resource reload, and terminal teardown evidence are
-implemented and certified. The integrated workspace gate and fresh
-unchanged-source ported-NIF comparison pass. The general C NIF ABI, handleless
-environments, arbitrary-thread send, and retrofitted cancellation into
-unmodified dirty bodies remain permanently declined. See the
+implemented and certified. The integrated workspace gate and retained
+stock BEAM Rustler NIF oracle cover this boundary. The general C NIF ABI,
+handleless environments, arbitrary-thread send, and retrofitted cancellation
+into unmodified dirty bodies remain permanently declined. See the
 [Rustler plan](../plans/rustler-compatibility.md) and authoritative
 [compatibility ledger](../plans/rustler-shim-ledger.md).
 
@@ -87,8 +87,10 @@ resume, and typed fallback have generated and focused certification. One
 ordinary generated workload proves retained AOT, cold typed bytecode, and hot
 dynamic JIT produce the pinned OTP result with exact tier evidence. The
 quiet-host build, size, readiness, fault, RSS, and instruction inventory is
-complete. The admitted semantic matrix and product decision are complete. AOT
-is also the deterministic inspection surface for the shared AOT/JIT lowering
+complete. The admitted semantic matrix and product decision are complete. The
+selected C1 default disables generated execution; this earlier work remains a
+private inspection and historical evidence surface until C5. AOT is also the
+deterministic inspection surface for the shared AOT/JIT lowering
 pipeline, with per-definition BEAM source attribution, matched static and live
 capture, and a completed profile-attributed optimization loop. That first loop
 rejects a local compiler specialization and routes the residual to match
@@ -129,23 +131,23 @@ belong to this closeout.
 C1's selected composition has the chosen B5 `ProcessHeap`, opaque
 `ExecutionWord` roots, complete scheduler `RootInventory`,
 destination-owned build and collection transactions, and canonical Fragment
-transfer. Concrete selected verticals prove those mechanisms, but the
-`term-heap-kernel-migration` composition is still not the ordinary product.
-The default collector and reachable owning-`Term` and `OffHeapTerm`
-authorities therefore remain the active boundary.
+transfer. The selected composition is now wired into ordinary runtime and
+facade defaults. Its old owning-`Term` and `OffHeapTerm` authority and the
+temporary migration feature still need deletion and integrated validation
+before file 02 can be accepted.
 
-Finish C1 through direct, complete producer-holder-consumer cuts. The remaining
-switch must cover every reachable durable process value and root, including
+Finish C1 through direct, complete producer-holder-consumer cuts. Acceptance
+must cover every reachable durable process value and root, including
 unrestricted graphs and the production map adapter, remaining Resource and Fun
 holders, binary and literal transfer, native and trap completion, messages,
 signals, distribution, timers, ETS, persistent terms, I/O, ports, sockets,
 configuration, tracing, registries, loader and code-server state, and public
 egress. Each cut removes the default callback, carrier, adapter, or fallback it
-replaces. Existing selected-only verticals are evidence for that switch, not
+replaces. Existing selected verticals are evidence for that switch, not
 separate completion arcs.
 
-The final switch makes the safe C1 heap and root authority the runtime and
-facade default, deletes the incompatible old collector and owning-term
+The accepted result keeps the safe C1 heap and root authority as the runtime
+and facade default, deletes the incompatible old collector and owning-term
 carriers, disables the legacy generated product, and removes migration
 selectors and scaffolding that no longer protect a unique risk. A stale product
 tag may remain only to reject old artifacts. Repository history supplies
@@ -227,12 +229,12 @@ behaviour and DREAM already runs it: one unmodified OTP suite produced four
 unregistered findings, and 843 suites exist, including a 15,780-line socket
 suite aimed at the largest open register row.
 
-Two structural problems block consuming it. Engine resolution is duplicated
-dozens of times, falls back to whatever is on `PATH`, and enforces no version,
-while DREAM itself ships same-named compatibility entries - so a differential can
-silently compare DREAM against itself. And the release sweep is a flat stage list
-where two stages are half its wall time, five independent worked examples run in
-series, and the seconds-long integrity checks run last.
+One structural problem blocks consuming it reliably. Engine resolution is
+duplicated dozens of times, falls back to whatever is on `PATH`, and enforces
+no version, while DREAM itself ships same-named compatibility entries - so a
+differential can silently compare DREAM against itself. The release sweep now
+reports tiers and runs integrity checks first; its budgets need remeasurement
+after the C1 default switch and retired example gates.
 
 The program adopts the upstream corpora fetched by immutable commit and recorded
 in the toolchain manifest rather than a parallel lock file, makes engine identity

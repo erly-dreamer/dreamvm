@@ -153,24 +153,14 @@ Layer + integrity gates (wired into `just gate`):
   alike, so it surfaces as a stale report that regenerating does not clear.
   Wired into `just gate`.
 
-External example gates (wired into preflight and exposed as `just` recipes):
+External consumer and oracle gates:
 
 - `check-sdk-consumer`: compile and test the public Rust facade from
   standalone consumer workspaces. It covers the default, native-only, and
   feature-unified application shapes, a test helper that depends only on
   `dreamvm-test`, and the Rust-first examples.
-- `check-supervised-counter`, `check-erlang-interop`,
-  `check-native-extension`, and `check-gleam-interop`: assemble the checked
-  mixed-language examples with the pinned producer tools. The Erlang, native
-  extension, and Gleam checks copy only the resulting executable to a clean
-  directory and exercise the BEAM-to-Rust boundary with no language tool or
-  source tree available. The Erlang check also runs its pinned rebar3 archive
-  through the assembled executable twice, changing source and `priv` data
-  between runs while the host `PATH` is empty. The Gleam check runs two
-  equivalent source and `priv` revisions with only the assembled executable's
-  BEAM tool entries on `PATH`.
-- `check-ported-nif`: compare a Rustler NIF with its DREAM-native port under
-  stock BEAM.
+- `check-rustler-oracle`: validate the retained Rustler NIF oracle under stock
+  BEAM. This is a preflight stage.
 
 Oracle generation + verification (ADR 0008):
 
@@ -491,10 +481,11 @@ baseline without measuring anything more.
   then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
-  launcher differential, the JIT `unsafe-jit` stages, and the full `just gate`
-  integrity set. Its "all required gates green" claim covers every gate `just
-  gate` treats as mandatory; missing release prerequisites are errors, not
-  skips.
+  launcher differential, the stock BEAM Rustler oracle, the JIT `unsafe-jit`
+  stages, and the full `just gate` integrity set. The temporary term-heap
+  composition matrix still runs here while its old feature assumptions are
+  retired. Its "all required gates green" claim covers every gate `just gate`
+  treats as mandatory; missing release prerequisites are errors, not skips.
 - `check-preflight-prerequisites`: run only the strict, read-only environment
   check used after `preflight` prepares dependencies. Useful after setting up
   or changing a machine.
