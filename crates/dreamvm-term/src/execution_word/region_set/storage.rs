@@ -6379,7 +6379,8 @@ enum PreparedMapUpdateHybridScheduleState {
     },
     Order {
         sorted: usize,
-        cursor: usize,
+        low: usize,
+        high: usize,
     },
     ReadyOrdered,
     ReadyUnordered,
@@ -7099,11 +7100,12 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
             }
-            PreparedMapUpdateHybridScheduleState::Order { sorted, cursor } => {
+            PreparedMapUpdateHybridScheduleState::Order { sorted, low, high } => {
                 if schedule.entries.len() != schedule.version.logical_len
                     || sorted == 0
                     || sorted >= schedule.entries.len()
-                    || cursor > sorted
+                    || low >= high
+                    || high > sorted
                 {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
@@ -7449,7 +7451,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                                 } else {
                                     PreparedMapUpdateHybridScheduleState::Order {
                                         sorted: 1,
-                                        cursor: 1,
+                                        low: 0,
+                                        high: 1,
                                     }
                                 }
                             }
@@ -7555,7 +7558,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .get(&parent_role)
             .copied()
             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-        let (sorted, cursor, semantic_clear, pending_pair_capacity, pair_capacity) = {
+        let (sorted, low, high, semantic_clear, pending_pair_capacity, pair_capacity) = {
             let schedule = self
                 .hybrid_schedules
                 .get(schedule_index)
@@ -7564,13 +7567,14 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                         && schedule.mode == PreparedMapUpdateHybridScheduleMode::Ordered
                 })
                 .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-            let PreparedMapUpdateHybridScheduleState::Order { sorted, cursor } = schedule.state
+            let PreparedMapUpdateHybridScheduleState::Order { sorted, low, high } = schedule.state
             else {
                 return Ok(PreparedRootedSemanticChildPreflight::Ready);
             };
             (
                 sorted,
-                cursor,
+                low,
+                high,
                 schedule.order_semantic.is_clear(),
                 schedule.order_semantic.pending_pair_capacity(),
                 schedule.order_semantic.pair_tasks.capacity(),
@@ -7595,9 +7599,14 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             });
         }
         if semantic_clear {
-            if sorted == 0 || sorted >= self.hybrid_schedules[schedule_index].entries.len() {
+            if sorted == 0
+                || sorted >= self.hybrid_schedules[schedule_index].entries.len()
+                || low >= high
+                || high > sorted
+            {
                 return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
             }
+            let midpoint = low + (high - low) / 2;
             let observed = owner
                 .lexical_root_scan_identity(capability.vm())
                 .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
@@ -7612,13 +7621,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 .push(PreparedLexicalSemanticPairTask::Values {
                     left: PreparedLexicalSemanticValueLocus::Child {
                         object: PreparedLexicalSemanticObjectLocus::RootedResident(parent_role),
-                        index: cursor,
+                        index: sorted,
                     },
                     right: PreparedLexicalSemanticValueLocus::Child {
                         object: PreparedLexicalSemanticObjectLocus::RootedResident(parent_role),
-                        index: cursor
-                            .checked_sub(1)
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                        index: midpoint,
                     },
                     relation: PreparedLexicalSemanticRelation::TotalOrder,
                 });
@@ -7713,49 +7720,41 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     .get_mut(schedule_index)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                 if schedule.state
-                    != (PreparedMapUpdateHybridScheduleState::Order { sorted, cursor })
+                    != (PreparedMapUpdateHybridScheduleState::Order { sorted, low, high })
                     || !schedule.order_semantic.is_clear()
                 {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                 }
-                match order {
+                let midpoint = low + (high - low) / 2;
+                let (next_low, next_high) = match order {
                     Ordering::Equal => {
                         return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                     }
-                    Ordering::Less => {
-                        schedule.entries.swap(cursor, cursor - 1);
-                        if cursor > 1 {
-                            schedule.state = PreparedMapUpdateHybridScheduleState::Order {
-                                sorted,
-                                cursor: cursor - 1,
-                            };
-                        } else {
-                            let next_sorted = sorted
-                                .checked_add(1)
-                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                            schedule.state = if next_sorted == schedule.entries.len() {
-                                PreparedMapUpdateHybridScheduleState::ReadyOrdered
-                            } else {
-                                PreparedMapUpdateHybridScheduleState::Order {
-                                    sorted: next_sorted,
-                                    cursor: next_sorted,
-                                }
-                            };
+                    Ordering::Less => (low, midpoint),
+                    Ordering::Greater => (midpoint + 1, high),
+                };
+                if next_low == next_high {
+                    // Move only the source-free schedule entry. The rooted map
+                    // and its semantic children remain unchanged.
+                    schedule.entries[next_low..=sorted].rotate_right(1);
+                    let next_sorted = sorted
+                        .checked_add(1)
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                    schedule.state = if next_sorted == schedule.entries.len() {
+                        PreparedMapUpdateHybridScheduleState::ReadyOrdered
+                    } else {
+                        PreparedMapUpdateHybridScheduleState::Order {
+                            sorted: next_sorted,
+                            low: 0,
+                            high: next_sorted,
                         }
-                    }
-                    Ordering::Greater => {
-                        let next_sorted = sorted
-                            .checked_add(1)
-                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
-                        schedule.state = if next_sorted == schedule.entries.len() {
-                            PreparedMapUpdateHybridScheduleState::ReadyOrdered
-                        } else {
-                            PreparedMapUpdateHybridScheduleState::Order {
-                                sorted: next_sorted,
-                                cursor: next_sorted,
-                            }
-                        };
-                    }
+                    };
+                } else {
+                    schedule.state = PreparedMapUpdateHybridScheduleState::Order {
+                        sorted,
+                        low: next_low,
+                        high: next_high,
+                    };
                 }
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule)
             }

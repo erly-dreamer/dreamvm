@@ -887,6 +887,11 @@ resident operands and any admitted Hybrid descendants in one process-owned
 holder while the shared bounded semantic schedule merges the immutable base
 and current overlay. Collection rewrites those roots and refreshes the
 schedule's publication-relative bindings without replaying completed work.
+The ordered Hybrid schedule inserts each entry by binary search over its
+sorted prefix. Each comparison uses the exact rooted `TotalOrder` relation;
+after the position is known, the owner rotates only source-free schedule
+entries. Duplicate keys still reject the source, and collection retains the
+search bounds and pending semantic task.
 For an immediate-only changed Hybrid point, the owner stages the result and
 origin records in reserved coallocated tail space, then publishes their slots
 and complete root after fallible checks. Targeted source projection avoids a
