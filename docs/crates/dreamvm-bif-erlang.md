@@ -100,6 +100,12 @@ violations return `StatelessDispatchFault`; selected dirty rows are rejected
 at admission. Process, environment, apply-fun, and mailbox operations retain
 their separate poles.
 
+The selected `dreamvm:build_info/0` leaf reads the immutable executable
+provenance registry and builds its nested maps and ordered application and
+native lists directly in the destination transaction. A plain executable
+still returns `generated => false`, undefined provenance fields, and empty
+lists; an assembled executable keeps manifest order in both lists.
+
 The seven process-dictionary MFAs retain public stateless registrations for
 lowering and builtin-query compatibility, but their bodies are deliberate
 misroute terminals. Default registers the legacy `Term` signatures and raises

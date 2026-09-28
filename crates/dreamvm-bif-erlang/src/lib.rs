@@ -126,6 +126,8 @@ mod decode_packet;
 pub mod dirty_rustler_vm;
 mod dispatch;
 mod dist_ctrl;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod dreamvm_build_info_selected;
 mod dreamvm_mod;
 mod dreamvm_test;
 mod erl_debugger;
@@ -234,6 +236,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         time_units_selected::bif_erts_internal_time_unit_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
+        dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
         stdlib::bif_and_selected_shim as *const (),
         stdlib::bif_append_op_selected_shim as *const (),

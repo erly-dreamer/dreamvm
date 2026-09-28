@@ -28,9 +28,9 @@ use dreamvm_error::{
 };
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
-use dreamvm_resources::{
-    ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_resources::{ApplicationBuildInfo, NativeCrate, build_info};
+use dreamvm_resources::{resource_info_all, resource_info_one};
 use dreamvm_term::{OffHeapTerm, Pid, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
@@ -47,6 +47,7 @@ fn atom(name: &str) -> Term {
 /// carries hashes, crate names, and version strings as binaries (the modern
 /// Elixir-facing convention) rather than charlists or atoms -- 64-char hex
 /// hashes have no business in the atom table.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn binary(s: &str) -> Term {
     Term::binary(s.as_bytes().to_vec())
 }
@@ -444,6 +445,7 @@ pub fn bif_dreamvm_resource_info_1_selected<'call>(
 /// OTP has no corresponding BIF.
 ///
 /// stability: experimental
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
     let pairs = match build_info() {
@@ -742,6 +744,7 @@ fn error_tuple(reason: Term) -> Term {
 /// `#{name => B, source => B, rustler_shim => boolean()}` maps in manifest
 /// order. Folded from the tail so the emitted list preserves the declared
 /// order.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn native_list(natives: &[NativeCrate]) -> Term {
     let mut list = Term::nil();
     for nc in natives.iter().rev() {
@@ -758,6 +761,7 @@ fn native_list(natives: &[NativeCrate]) -> Term {
     list
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn application_list(applications: &[ApplicationBuildInfo]) -> Term {
     let mut list = Term::nil();
     for application in applications.iter().rev() {
@@ -934,6 +938,7 @@ mod tests {
 
     // nextest isolates each test in its own process, so the build-info registry
     // is unstamped here: the BIF must report a plain, non-generated binary.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn build_info_reports_non_generated_binary_when_unstamped() {
         let info = bif_dreamvm_build_info_0_inner().expect("build_info/0 never raises");
@@ -959,6 +964,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn native_build_info_preserves_the_rustler_shim_choice() {
         let entries = native_list(&[
