@@ -62067,7 +62067,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         if matches!(
             (func_name, arity),
-            ("read_file" | "read_file_info" | "read_link_info", 1)
+            ("read_file", 1) | ("read_file_info" | "read_link_info", 1 | 2)
         ) {
             let terms = self.proc_ctx.as_deref()?.term_context?;
             let atom_name = with_selected_resident_term(terms, self.process.x_regs[0], |value| {

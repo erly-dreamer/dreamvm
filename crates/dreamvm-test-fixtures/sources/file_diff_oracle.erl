@@ -60,6 +60,15 @@ run(Sandbox) ->
         {prim_read_file_info_atom, prim_file:read_file_info(AtomFile)},
         {read_link_info_atom, info_size(file:read_link_info(AtomFile))},
         {prim_read_link_info_atom, prim_file:read_link_info(AtomFile)},
+        {read_file_info2_atom,
+         info_size(file:read_file_info(AtomFile, [{time, posix}]))},
+        {prim_read_file_info2_atom,
+         prim_file:read_file_info(AtomFile, [{time, posix}])},
+        {read_link_info2_atom,
+         info_size(file:read_link_info(AtomFile, [{time, posix}]))},
+        {prim_read_link_info2_atom,
+         prim_file:read_link_info(AtomFile, [{time, posix}])},
+        {metadata_option_edges, metadata_option_edges(File, Sandbox)},
         {read_file_info_local, info_projection(File, local)},
         {read_file_info_universal, info_projection(File, universal)},
         {read_file_info_posix, info_projection(File, posix)},
@@ -76,6 +85,30 @@ info_size({ok, FI}) ->
     {ok, FI#file_info.size};
 info_size(Other) ->
     Other.
+
+metadata_option_edges(File, Sandbox) ->
+    Missing = filename:join(Sandbox, "missing_metadata_option"),
+    [
+        {bare_time, metadata_option_result(read_file_info, File, [time])},
+        {unknown_time_missing,
+         metadata_option_result(read_file_info, Missing, [{time, unknown}])},
+        {improper_options,
+         metadata_option_result(read_file_info, File, [foo | bar])},
+        {link_unknown_time,
+         metadata_option_result(read_link_info, File, [{time, unknown}])},
+        {link_unknown_time_missing,
+         metadata_option_result(read_link_info, Missing, [{time, unknown}])},
+        {first_time_wins,
+         info_size(prim_file:read_file_info(File,
+                                            [{time, posix}, {time, unknown}]))}
+    ].
+
+metadata_option_result(Function, File, Options) ->
+    try apply(prim_file, Function, [File, Options]) of
+        Result -> Result
+    catch
+        error:Reason -> {raised, Reason}
+    end.
 
 %% Project the deterministic, conversion-critical fields of #file_info{} plus the
 %% STRUCTURAL SHAPE of the mtime field under the requested time mode.
