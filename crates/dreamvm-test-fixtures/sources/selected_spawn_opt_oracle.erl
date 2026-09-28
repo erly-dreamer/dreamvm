@@ -1,7 +1,6 @@
 %% Local spawn_opt/4 admission and option semantics against pinned OTP.
 -module(selected_spawn_opt_oracle).
--export([run/0, reference_words/0, alias_after_demonitor/1,
-         alias_demonitor_probe/0, child/1, idle/0]).
+-export([run/0, reference_words/0, child/1, idle/0]).
 
 child(Parent) ->
     receive
@@ -37,30 +36,19 @@ alias_after_demonitor(Mode) ->
     {Pid, Ref} = erlang:spawn_opt(?MODULE, child, [self()],
                                   [{monitor, [{alias, Mode}]}]),
     WasActive = erlang:demonitor(Ref, [info]),
+    {message_queue_len, Before} = erlang:process_info(self(), message_queue_len),
     Ref ! {alias_ping, Mode},
+    %% The marker from this sender follows any accepted alias signal.
     self() ! alias_probe_end,
-    Delivered = receive
-        {alias_ping, Mode} ->
-            receive alias_probe_end -> true end;
-        alias_probe_end -> false
-    end,
+    receive alias_probe_end -> ok end,
+    {message_queue_len, After} = erlang:process_info(self(), message_queue_len),
+    Delivered = After =:= Before + 1,
     Pid ! go,
     Done = receive
         {child_done, Pid} -> done
     after 5000 -> timeout
     end,
     {WasActive, Delivered, Done}.
-
-alias_demonitor_probe() ->
-    {Pid, Ref} = erlang:spawn_opt(?MODULE, child, [self()],
-                                  [{monitor, [{alias, demonitor}]}]),
-    WasActive = erlang:demonitor(Ref, [info]),
-    Pid ! go,
-    Done = receive
-        {child_done, Pid} -> done
-    after 5000 -> timeout
-    end,
-    {WasActive, Done}.
 
 reference_words() ->
     {_, Ordinary} = erlang:spawn_opt(?MODULE, idle, [], [monitor]),
@@ -94,4 +82,7 @@ run() ->
                           erlang:spawn_opt(?MODULE, idle, [],
                                            [{monitor, [{alias, bad}]}])
                       end)},
-    {Basic, Tagged, Scalars, Invalid}.
+    AliasLifetime = {alias_after_demonitor(demonitor),
+                     alias_after_demonitor(reply_demonitor),
+                     alias_after_demonitor(explicit_unalias)},
+    {Basic, Tagged, Scalars, Invalid, AliasLifetime}.

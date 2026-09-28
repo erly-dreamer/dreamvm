@@ -101,21 +101,3 @@ fn local_spawn_opt_matches_pinned_otp() {
         }
     }
 }
-
-#[test]
-fn local_alias_demonitor_probe() {
-    let mut vm = Vm::new();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(MODULE))
-        .expect("load committed spawn oracle");
-    let result = vm
-        .run_scheduled(MODULE, "alias_demonitor_probe", &[])
-        .expect("complete alias demonitor without alias send");
-    let result = dreamvm_etf::owned_to_etf(result).expect("portable demonitor result");
-    assert_eq!(
-        result,
-        erly_etf::Term::Tuple(vec![
-            erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
-            erly_etf::Term::Atom(erly_symbols::Atom::known("done")),
-        ])
-    );
-}
