@@ -188,8 +188,9 @@ typed projection before the inverse callback can be deleted.
 The selected `connect/3,4` path detaches host, port, options, and an optional
 local bind before its DNS and connect trap. It publishes the connected typed
 resource after the destination accepts `{ok, Socket}`. The default-connect
-environment and overloaded sockaddr-map form still need the same typed
-admission work before the inverse route is removed.
+environment still needs the same typed admission work before the inverse route
+is removed. The selected `connect/3` also accepts OTP's overloaded sockaddr
+map form, while its address guard distinguishes binary input from `connect/4`.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,

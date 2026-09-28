@@ -3478,6 +3478,23 @@ fn selected_tcp_connect<'call>(
         Ok(Err(reason)) => return selected_tcp_raise(call, reason),
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
     };
+    selected_tcp_connect_ready(
+        call,
+        args,
+        SelectedTcpConnectTarget::Host(host, port),
+        options,
+        timeout,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect_ready<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    target: SelectedTcpConnectTarget,
+    options: SelectedTcpListenOptions,
+    timeout: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
         Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
@@ -3495,7 +3512,7 @@ fn selected_tcp_connect<'call>(
     let task_meta = meta.clone();
     match trap_io_build(
         async move {
-            let connect = selected_tcp_connect_attempt(host, port, &options);
+            let connect = selected_tcp_connect_attempt(target, &options);
             match timeout {
                 None => connect.await,
                 Some(ms) => {
@@ -3543,6 +3560,45 @@ pub fn bif_connect_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let shape = match args.with_term_ref(0, |host| selected_tcp_projection(host.class())) {
+        Ok(Ok(shape)) => shape,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    if matches!(shape, dreamvm_term::LexicalTermClass::Map { .. }) {
+        let address = match args.with_term_ref(0, selected_tcp_sockaddr_map) {
+            Ok(Ok(Some(address))) => address,
+            Ok(Ok(None)) => return dreamvm_bif_traits::NativeOutcome::NotHandled,
+            Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+            Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+        };
+        let options = match args.with_term_ref(1, |value| selected_tcp_listen_options(value, 0)) {
+            Ok(Ok(options)) => options,
+            Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+            Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+        };
+        let timeout = match args.with_term_ref(2, selected_tcp_accept_timeout) {
+            Ok(Ok(timeout)) => timeout,
+            Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+            Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+        };
+        return selected_tcp_connect_ready(
+            call,
+            args,
+            SelectedTcpConnectTarget::SocketAddr(address),
+            options,
+            timeout,
+        );
+    }
+    if !matches!(
+        shape,
+        dreamvm_term::LexicalTermClass::Tuple { .. }
+            | dreamvm_term::LexicalTermClass::ListCell
+            | dreamvm_term::LexicalTermClass::Nil
+            | dreamvm_term::LexicalTermClass::Atom
+    ) {
+        return dreamvm_bif_traits::NativeOutcome::NotHandled;
+    }
     selected_tcp_connect(call, args, None)
 }
 
@@ -3681,9 +3737,103 @@ pub(crate) enum ConnectHost {
     Unix(Vec<u8>),
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTcpConnectTarget {
+    Host(ConnectHost, u16),
+    SocketAddr(SocketAddr),
+}
+
+/// Project the public `connect/3` sockaddr overload without retaining any
+/// resident map node across the host operation.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, ExceptionSpec> {
+    use dreamvm_term::{LexicalBoundedMapField as Field, RegionSetBoundedMapProjection};
+
+    let pairs = match selected_tcp_projection(value.bounded_map_pairs(usize::MAX, 8))? {
+        RegionSetBoundedMapProjection::Pairs(pairs) => pairs,
+        RegionSetBoundedMapProjection::NotMap => return Ok(None),
+        RegionSetBoundedMapProjection::Limit { .. } => return Err(ExceptionSpec::SystemLimit),
+    };
+    let field = |name: &str| {
+        pairs.iter().find_map(|(key, value)| match key {
+            Field::Atom(key) if key.as_str() == name => Some(value),
+            _ => None,
+        })
+    };
+    if pairs.iter().any(|(key, _)| match key {
+        Field::Atom(key) => !matches!(
+            key.as_str(), "family" | "addr" | "port" | "flowinfo" | "scope_id"
+        ),
+        _ => true,
+    }) {
+        return Ok(None);
+    }
+    let family = match field("family") {
+        Some(Field::Atom(atom)) if atom.as_str() == "inet" => false,
+        Some(Field::Atom(atom)) if atom.as_str() == "inet6" => true,
+        _ => return Ok(None),
+    };
+    let port = match field("port") {
+        Some(Field::Small(port)) => match u16::try_from(*port) {
+            Ok(port) => port,
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let address = match (family, field("addr")) {
+        (false, Some(Field::SmallTuple(parts))) if parts.len() == 4 => {
+            let mut octets = [0u8; 4];
+            for (octet, part) in octets.iter_mut().zip(parts.iter()) {
+                *octet = match u8::try_from(*part) {
+                    Ok(octet) => octet,
+                    Err(_) => return Ok(None),
+                };
+            }
+            IpAddr::V4(Ipv4Addr::from(octets))
+        }
+        (true, Some(Field::SmallTuple(parts))) if parts.len() == 8 => {
+            let mut segments = [0u16; 8];
+            for (segment, part) in segments.iter_mut().zip(parts.iter()) {
+                *segment = match u16::try_from(*part) {
+                    Ok(segment) => segment,
+                    Err(_) => return Ok(None),
+                };
+            }
+            IpAddr::V6(Ipv6Addr::from(segments))
+        }
+        (false, Some(Field::Atom(atom))) if atom.as_str() == "loopback" => {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        }
+        (true, Some(Field::Atom(atom))) if atom.as_str() == "loopback" => {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        }
+        _ => return Ok(None),
+    };
+    if let IpAddr::V6(address) = address {
+        let scalar = |name: &str| match field(name) {
+                Some(Field::Small(value)) => u32::try_from(*value).ok(),
+                None => Some(0),
+                _ => None,
+            };
+        let (Some(flowinfo), Some(scope_id)) = (scalar("flowinfo"), scalar("scope_id")) else {
+            return Ok(None);
+        };
+        return Ok(Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+            address,
+            port,
+            flowinfo,
+            scope_id,
+        ))));
+    }
+    Ok(Some(SocketAddr::new(address, port)))
+}
+
 /// Detach a selected connect host before any DNS or descriptor work begins.
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_tcp_connect_host(value: TermRef<'_>) -> Result<ConnectHost, ExceptionSpec> {
+    if selected_tcp_projection(value.bitstring_bit_len())?.is_some() {
+        return Err(ExceptionSpec::ExitBadarg);
+    }
     if let Some(arity) = selected_tcp_projection(value.tuple_arity())? {
         return match arity {
             2 | 4 | 8 => match selected_tcp_ip(value)? {
@@ -3742,12 +3892,18 @@ fn selected_tcp_local_bind(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 async fn selected_tcp_connect_attempt(
-    host: ConnectHost,
-    port: u16,
+    target: SelectedTcpConnectTarget,
     config: &SelectedTcpListenOptions,
 ) -> Result<AcceptedStream, ConnectError> {
-    match host {
-        ConnectHost::Ip(ip) => {
+    match target {
+        SelectedTcpConnectTarget::SocketAddr(address) => {
+            let local = selected_tcp_local_bind(config, address).map_err(ConnectError::Io)?;
+            connect_tcp(config.netns.as_deref(), address, local, &config.kernel)
+                .await
+                .map(AcceptedStream::Tcp)
+                .map_err(ConnectError::Io)
+        }
+        SelectedTcpConnectTarget::Host(ConnectHost::Ip(ip), port) => {
             let address = SocketAddr::new(ip, port);
             let local = selected_tcp_local_bind(config, address).map_err(ConnectError::Io)?;
             connect_tcp(config.netns.as_deref(), address, local, &config.kernel)
@@ -3755,7 +3911,7 @@ async fn selected_tcp_connect_attempt(
                 .map(AcceptedStream::Tcp)
                 .map_err(ConnectError::Io)
         }
-        ConnectHost::Unix(path) => {
+        SelectedTcpConnectTarget::Host(ConnectHost::Unix(path), _) => {
             let local = match &config.address {
                 SelectedTcpListenAddress::Any => None,
                 SelectedTcpListenAddress::Unix(path) => Some(path.as_slice()),
@@ -3767,7 +3923,7 @@ async fn selected_tcp_connect_attempt(
             };
             connect_unix(&path, local, &config.kernel).await
         }
-        ConnectHost::Name(name) => {
+        SelectedTcpConnectTarget::Host(ConnectHost::Name(name), port) => {
             let addresses = tokio::net::lookup_host((name.as_str(), port))
                 .await
                 .map_err(|_| ConnectError::NxDomain)?;
