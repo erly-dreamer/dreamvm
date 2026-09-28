@@ -148,12 +148,16 @@ use dreamvm_node_substrate::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ProcessStateRootAuthorities;
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 #[cfg(feature = "beam")]
 use dreamvm_process::ResidentCallbackBackend;
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ResidentRootlessStagedFrontPreparation;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::StagedEntry;
 use dreamvm_process::signal_queue::Signal;
 #[cfg(feature = "beam")]
 use dreamvm_process::signal_queue::SystemTaskKind;
@@ -183,8 +187,6 @@ use dreamvm_process::{
     ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
     SchedulerResidentInboxPostcommitPublication,
 };
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ResidentRootlessStagedFrontPreparation, StagedEntry};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::RustPanicMessage;
 use dreamvm_resources::cross_sched::{
@@ -208,7 +210,7 @@ use erly_symbols::Pid as ErlPid;
 use futures_util::task::noop_waker_ref;
 
 use crate::SpawnChildRequest;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 use crate::host_attachment::RustHostAttachmentRootAuthority;
 use crate::host_attachment::{
     CommittedActiveHostAttachment, CommittedPendingHostAttachment, DetachedHostAttachment,
@@ -216,6 +218,8 @@ use crate::host_attachment::{
     PreparedHostAttachment, PreparedHostTerminalAttachment,
 };
 use crate::resident_store::ActiveBeamResidentScope;
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+use crate::resident_store::NativeSelectedResidentStoreRootAuthority;
 #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::resident_store::PendingResidentKind;
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -6907,7 +6911,23 @@ impl NativeFiber {
     }
 }
 
-#[cfg(feature = "beam")]
+#[cfg(feature = "term-heap-kernel-migration")]
+impl NativeFiber {
+    fn assert_selected_gc_field_contract(&self) {
+        let Self {
+            future,
+            resume,
+            park,
+            #[cfg(test)]
+                terminal_drop_probe: _,
+        } = self;
+        let _: &FiberFuture = future;
+        let _: &Resume = resume;
+        park.assert_gc_field_contract();
+    }
+}
+
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiber {
     /// Compile-time tripwire for native-fiber execution storage.
     ///
@@ -6940,7 +6960,7 @@ struct NativeFiberEntry {
     fiber: NativeFiber,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberEntry {
     fn assert_gc_field_contract(&mut self) {
         let Self {
@@ -7128,7 +7148,7 @@ struct NativeFiberRegistry {
     next_attachment: FiberAttachmentGeneration,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberRegistry {
     /// Compile-time tripwire for the registry owner shape.
     fn assert_gc_field_contract(&mut self) {
@@ -7322,10 +7342,20 @@ impl NativeFiberRegistry {
         self.entries.values().map(|entry| &entry.pid)
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn contains(&self, pid: &DreamPid) -> bool {
         self.key(pid)
             .is_some_and(|key| self.entries.contains_key(&key))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn exact_selected_root_authority(
+        &self,
+        pid: &DreamPid,
+        directory: dreamvm_process::DirectoryGeneration,
+    ) -> Option<&NativeFiberEntry> {
+        let entry = self.entries.get(&self.key(pid)?)?;
+        (entry.pid == *pid && entry.directory == directory).then_some(entry)
     }
 }
 
@@ -7588,7 +7618,7 @@ pub(crate) enum SelectedInboundChannelAliasPublication {
 }
 
 /// Owner-side result of consuming one selected arrival front.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum ResidentStagedDrainOutcome {
     /// The exact resident no longer exists.
     Missing,
@@ -7678,12 +7708,12 @@ impl SelectedIntrospectCompletion {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentStagedProducerClosed;
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct ResidentStagedSourceRetired;
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct ResidentRootlessStagedFatalContainment {
     _producer_closed: ResidentStagedProducerClosed,
     _source_retired: ResidentStagedSourceRetired,
@@ -7704,7 +7734,7 @@ enum ActiveSelectedStagingDrain {
     Fatal(ResidentRootlessStagedFatalContainment),
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn contain_failed_resident_staged_front(
     retired: Vec<StagedEntry>,
     current_system_task_failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -7719,7 +7749,7 @@ pub(crate) fn contain_failed_resident_staged_front(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn commit_contained_staged_failures(
     owner: &mut impl dreamvm_process::ResidentOwner,
     containment: &mut ResidentRootlessStagedFatalContainment,
@@ -7776,7 +7806,7 @@ pub(crate) fn commit_contained_staged_failures(
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn commit_retired_system_task_request(
     owner: &mut impl dreamvm_process::ResidentOwner,
     retired: dreamvm_process::RetiredSelectedSystemTaskRequest,
@@ -8152,11 +8182,78 @@ where
     })
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-fn recover_running_resident_inbox_front(
-    failure: ResidentInboxPublicationInstallFailure<
-        crate::root_inventory::RootInventoryAdmissionError,
-    >,
+/// Install one native-only selected arrival against the exact process word
+/// census and its retained Store, state, and execution-owner proofs.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+fn install_native_selected_resident_inbox_publication<'roots, 'owner>(
+    publication: PrevalidatedResidentStagedPublication,
+    process: &'roots mut dreamvm_process::Process,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    atom_table: &AtomTable,
+    state: ProcessStateRootAuthorities,
+    store: NativeSelectedResidentStoreRootAuthority<'roots>,
+    holder: NativeSelectedHolderRootAuthority<'owner>,
+) -> Result<
+    (
+        SchedulerResidentInboxPostcommitPublication,
+        Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    ),
+    (
+        ResidentInboxPublicationInstallFailure<()>,
+        Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    ),
+> {
+    let (publication, system_task_failure) = publication.into_selected_system_task_install_parts();
+    let mut retained_zero_roots = None;
+    macro_rules! install {
+        ($publication:expr) => {
+            $publication.install_for_scheduler_terminal(
+                heap_scope,
+                term_lease,
+                atom_table,
+                |admission| {
+                    let (roots, zero) = admit_native_selected_process_roots(
+                        process, state, store, holder, admission,
+                    )?;
+                    retained_zero_roots = Some(zero);
+                    Ok::<_, ()>(roots)
+                },
+            )
+        };
+    }
+    let installed = match publication {
+        PrevalidatedResidentStagedPublication::Message(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Signal(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::Identity(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SystemTaskReply(publication) => {
+            install!(publication)
+        }
+        PrevalidatedResidentStagedPublication::CallTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SendTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SeqTraceSend(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::ExitTrace(publication) => install!(publication),
+        PrevalidatedResidentStagedPublication::SeqTraceReceive(publication) => {
+            install!(publication)
+        }
+        PrevalidatedResidentStagedPublication::SystemTaskRequest { .. } => {
+            unreachable!("the selected system task fallback separates before installation")
+        }
+    };
+    let postcommit = match installed {
+        Ok(postcommit) => postcommit,
+        Err(failure) => return Err((failure, system_task_failure)),
+    };
+    let retained_zero_roots =
+        retained_zero_roots.expect("a native inbox install admits one complete process inventory");
+    retained_zero_roots.retain();
+    drop(retained_zero_roots);
+    Ok((postcommit, system_task_failure))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn recover_running_resident_inbox_front<InventoryError>(
+    failure: ResidentInboxPublicationInstallFailure<InventoryError>,
 ) -> Result<StagedEntry, ()> {
     match failure {
         ResidentInboxPublicationInstallFailure::RetryMessage { message, .. } => {
@@ -11451,8 +11548,14 @@ enum NativeFiberPark {
     MultiCall {
         servers: Vec<DreamPid>,
         pending: Vec<(usize, DreamRef, DreamPid)>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         replies: Vec<(usize, OffHeapTerm)>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        replies: Vec<(usize, OwnedTerm)>,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         server_down: Vec<(usize, OffHeapTerm)>,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        server_down: Vec<(usize, OwnedTerm)>,
         unroutable: Vec<usize>,
         timed_out: Vec<usize>,
         deadline: Option<u64>,
@@ -11466,10 +11569,39 @@ enum NativeFiberPoll {
     Closed,
 }
 
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl NativeFiberPark {
     fn assert_gc_field_contract(&self) {
-        let Self::Ready = self;
+        match self {
+            Self::Ready => {}
+            #[cfg(not(feature = "beam"))]
+            Self::StartupWaiting | Self::StartupReleased | Self::RecvRefs => {}
+            #[cfg(not(feature = "beam"))]
+            Self::Sleep(_) | Self::RecvAny(_) => {}
+            #[cfg(not(feature = "beam"))]
+            Self::GenCall { reply_ref, server } => {
+                let _: &DreamRef = reply_ref;
+                let _: &DreamPid = server;
+            }
+            #[cfg(not(feature = "beam"))]
+            Self::MultiCall {
+                servers,
+                pending,
+                replies,
+                server_down,
+                unroutable,
+                timed_out,
+                deadline,
+            } => {
+                let _: &Vec<DreamPid> = servers;
+                let _: &Vec<(usize, DreamRef, DreamPid)> = pending;
+                let _: &Vec<(usize, OwnedTerm)> = replies;
+                let _: &Vec<(usize, OwnedTerm)> = server_down;
+                let _: &Vec<usize> = unroutable;
+                let _: &Vec<usize> = timed_out;
+                let _: &Option<u64> = deadline;
+            }
+        }
     }
 }
 
@@ -11503,6 +11635,143 @@ impl NativeOwnerAbsence<'_> {
             fibers: self.fibers,
         }
     }
+}
+
+/// Exact native execution owner held while one selected process root set is
+/// admitted. Opaque Rust state retains independently owned values; the only
+/// movable process words are visited through `Process` below.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum NativeSelectedHolderRootAuthority<'owner> {
+    Taskless {
+        hosts: &'owner HostAttachmentStore,
+        fibers: &'owner NativeFiberRegistry,
+        pid: &'owner DreamPid,
+    },
+    RustHost {
+        attachment: RustHostAttachmentRootAuthority<'owner>,
+        fibers: &'owner NativeFiberRegistry,
+        pid: &'owner DreamPid,
+    },
+    Fiber {
+        entry: &'owner NativeFiberEntry,
+        hosts: &'owner HostAttachmentStore,
+        pid: &'owner DreamPid,
+    },
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl NativeSelectedHolderRootAuthority<'_> {
+    fn retain(&self) {
+        match self {
+            Self::Taskless { hosts, fibers, pid } => {
+                assert!(!hosts.contains(pid) && !fibers.contains(pid));
+            }
+            Self::RustHost {
+                attachment,
+                fibers,
+                pid,
+            } => {
+                attachment.retain();
+                assert!(!fibers.contains(pid));
+            }
+            Self::Fiber { entry, hosts, pid } => {
+                assert!(!hosts.contains(pid));
+                entry.fiber.assert_selected_gc_field_contract();
+            }
+        }
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+fn native_selected_holder_root_authority<'owner>(
+    kind: ResidentExecutionKind,
+    pid: &'owner DreamPid,
+    directory: dreamvm_process::DirectoryGeneration,
+    hosts: &'owner HostAttachmentStore,
+    fibers: &'owner NativeFiberRegistry,
+) -> Option<NativeSelectedHolderRootAuthority<'owner>> {
+    match kind {
+        ResidentExecutionKind::Taskless => {
+            Some(NativeSelectedHolderRootAuthority::Taskless { hosts, fibers, pid })
+        }
+        ResidentExecutionKind::RustHost => Some(NativeSelectedHolderRootAuthority::RustHost {
+            attachment: hosts.exact_active_root_authority(pid, directory)?,
+            fibers,
+            pid,
+        }),
+        ResidentExecutionKind::Fiber => Some(NativeSelectedHolderRootAuthority::Fiber {
+            entry: fibers.exact_selected_root_authority(pid, directory)?,
+            hosts,
+            pid,
+        }),
+        ResidentExecutionKind::PendingSpawn => None,
+    }
+}
+
+/// Zero-root proofs retained beside the exact mutable process-word slots
+/// until the selected destination publication finishes.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct NativeSelectedZeroRoots<'roots, 'owner> {
+    detached: dreamvm_process::ProcessStateDetachedRootAuthority,
+    distribution: dreamvm_process::OutboundDistributionRootAuthority,
+    timers: dreamvm_timer::TimerRootAuthority,
+    store: NativeSelectedResidentStoreRootAuthority<'roots>,
+    holder: NativeSelectedHolderRootAuthority<'owner>,
+    census: dreamvm_process::ProcessSelectedExecutionRootCensus,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl NativeSelectedZeroRoots<'_, '_> {
+    fn retain(&self) {
+        self.detached.retain();
+        self.distribution.retain();
+        self.timers.retain();
+        self.store.retain();
+        self.holder.retain();
+        self.census.retain_selected();
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+fn admit_native_selected_process_roots<'roots, 'owner>(
+    process: &'roots mut dreamvm_process::Process,
+    state: ProcessStateRootAuthorities,
+    store: NativeSelectedResidentStoreRootAuthority<'roots>,
+    holder: NativeSelectedHolderRootAuthority<'owner>,
+    admission: &mut dreamvm_gc::ProcessRegionRootAdmission<'_>,
+) -> Result<
+    (
+        dreamvm_gc::Rootset<'roots>,
+        NativeSelectedZeroRoots<'roots, 'owner>,
+    ),
+    (),
+> {
+    let expected = process.execution_root_counts().total();
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(expected).map_err(|_| ())?;
+    if slots.capacity() < expected {
+        return Err(());
+    }
+    let mut invalid = false;
+    let census = process.visit_execution_roots_mut(|_, slot| {
+        invalid |= admission.admit(*slot).is_err();
+        slots.push(Some(slot));
+    });
+    if invalid || slots.len() != expected {
+        return Err(());
+    }
+    let roots = dreamvm_gc::Rootset::from_complete_slots(slots).ok_or(())?;
+    let (detached, distribution, timers) = state.into_parts();
+    let zero = NativeSelectedZeroRoots {
+        detached,
+        distribution,
+        timers,
+        store,
+        holder,
+        census,
+    };
+    zero.retain();
+    Ok((roots, zero))
 }
 
 /// Proof that a taskless process has no opaque native execution owner.

@@ -196,7 +196,7 @@ enum Membership {
 }
 
 impl Membership {
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Parked => {}
@@ -235,7 +235,7 @@ impl Lane {
         tail: SlotId::NONE,
     };
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         let Self { head, tail } = self;
         let _: &SlotId = head;
@@ -408,13 +408,13 @@ pub(crate) struct TasklessResidentStoreRootAuthority<'scope> {
 }
 
 /// Exact taskless capability for retiring the current Action while ingress is locked.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct CurrentPendingResidentAction<'scope> {
     index: &'scope mut PendingResidentIndex,
     address: ResidentAddress,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 impl CurrentPendingResidentAction<'_> {
     pub(crate) fn complete(self) {
         assert!(
@@ -452,8 +452,21 @@ impl TasklessResidentStoreRootAuthority<'_> {
     pub(crate) fn retain(&self) {}
 }
 
+/// Exact Store-side zero-root proof for a native-only selected resident.
+/// The withdrawn body owns its sole ProcessHeap; native attachment payloads
+/// retain destination-independent owners outside that heap.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+pub(crate) struct NativeSelectedResidentStoreRootAuthority<'scope> {
+    _scope: PhantomData<&'scope mut ()>,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl NativeSelectedResidentStoreRootAuthority<'_> {
+    pub(crate) fn retain(&self) {}
+}
+
 impl ResidentExecution {
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::PendingSpawn(plan) => {
@@ -480,7 +493,7 @@ impl ResidentExecution {
 }
 
 impl PendingPlan {
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         match self {
             #[cfg(feature = "beam")]
@@ -522,7 +535,7 @@ impl PendingPlan {
 }
 
 impl ActiveExecution {
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         match self {
             Self::Taskless => {}
@@ -936,7 +949,7 @@ impl ResidentBody {
         prior
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         let Self {
             #[cfg(test)]
@@ -1096,7 +1109,7 @@ impl ResidentSlot {
         }
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         let Self {
             key,
@@ -1249,7 +1262,7 @@ struct PendingResidentIndex {
 }
 
 impl PendingResidentIndex {
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn assert_gc_field_contract(&self) {
         let Self { order, members } = self;
         let _: &Vec<ResidentAddress> = order;
@@ -5334,14 +5347,16 @@ impl<'store> RunLease<'store> {
         matches!(self.origin, LeaseOrigin::Queued(_))
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn validate_gc_root_authority(&self) -> Result<(), ResidentRootAuthorityBlock> {
         self.prevalidate();
         match &self.body().execution {
-            #[cfg(feature = "beam")]
-            ResidentExecution::Active(ActiveExecution::Beam(_))
-            | ResidentExecution::Active(ActiveExecution::Taskless)
+            ResidentExecution::Active(ActiveExecution::Taskless)
             | ResidentExecution::Active(ActiveExecution::RustHost(_)) => {}
+            #[cfg(feature = "beam")]
+            ResidentExecution::Active(ActiveExecution::Beam(_)) => {}
+            #[cfg(not(feature = "beam"))]
+            ResidentExecution::Active(ActiveExecution::Fiber(_)) => {}
             execution => {
                 return Err(ResidentRootAuthorityBlock::Execution(execution.kind()));
             }
@@ -5582,6 +5597,49 @@ impl<'store> RunLease<'store> {
                 origin,
                 _thread_bound: PhantomData,
             },
+        }))
+    }
+
+    /// Consume one native selected GC scope beside its pending Action token.
+    /// The exact withdrawn body retains the ProcessHeap while the caller
+    /// admits every process word and holds the Store proof through publication.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn with_native_selected_action_gc_scope<R>(
+        &mut self,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            NativeSelectedResidentStoreRootAuthority<'scope>,
+            Option<CurrentPendingResidentAction<'scope>>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority()?;
+        let address = self.address;
+        let store = self
+            .store
+            .as_deref_mut()
+            .expect("an armed native lease retains its Store");
+        let action = store
+            .pending_action
+            .members
+            .contains(&address.slot)
+            .then(|| CurrentPendingResidentAction {
+                index: &mut store.pending_action,
+                address,
+            });
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed native lease owns its body");
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                NativeSelectedResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+                action,
+            )
         }))
     }
 

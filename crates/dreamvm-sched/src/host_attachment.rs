@@ -523,12 +523,12 @@ struct HostAttachmentEntry {
 /// public [`dreamvm_term::OwnedTerm`] owners, never resident execution words,
 /// so the complete process inventory needs only retain this exact keyed entry
 /// while it enumerates the resident heap and mailbox roots.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) struct RustHostAttachmentRootAuthority<'scope> {
     entry: &'scope HostAttachmentEntry,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 impl RustHostAttachmentRootAuthority<'_> {
     pub(crate) fn key(&self) -> HostAttachmentKey {
         self.entry.key
@@ -541,6 +541,7 @@ impl RustHostAttachmentRootAuthority<'_> {
             phase,
             pending_receive_trace,
             pending_exit: _,
+            #[cfg(feature = "beam")]
             pending_send,
             pending_hosted_exit,
         } = self.entry;
@@ -549,6 +550,7 @@ impl RustHostAttachmentRootAuthority<'_> {
             "a RustHost root scope retains one live active attachment"
         );
         let _: &Option<PendingSelectedNativeReceiveSettlement> = pending_receive_trace;
+        #[cfg(feature = "beam")]
         let _: &Option<PendingSelectedRustHostSend> = pending_send;
         let _: &Option<PendingSelectedHostedExit> = pending_hosted_exit;
     }
@@ -926,7 +928,7 @@ impl HostAttachmentStore {
         }
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn contains(&self, pid: &Pid) -> bool {
         let Some(resident) = ResidentKey::from_pid(&self.identity_domain, pid) else {
             return false;
@@ -937,7 +939,7 @@ impl HostAttachmentStore {
     }
 
     /// Retain one exact active host entry for a purpose-specific root scope.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn exact_active_root_authority(
         &self,
         pid: &Pid,
