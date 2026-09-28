@@ -88,32 +88,14 @@ Enabling them does **not** make DREAM OTP-parity-complete — SLH-DSA, wx, and t
 other deferred rows in [OTP parity gaps](otp-parity-gaps.md) stay open. See
 [ADR 0047](../decisions/0047-cli-c-backend-forwarding.md).
 
-### TLS features outside the rustls connection model
+### SSL compatibility awaits selected-runtime verification
 
-DREAM's `ssl` backend supports the Phoenix HTTPS path, TLS 1.2 and 1.3,
-certificate verification, client and server certificates, SNI, ALPN, active
-delivery, automatic session reuse, and server-side paused ClientHello
-handshakes. The paused extension map includes the SNI and ALPN fields exposed
-by rustls; DREAM cannot pause the client connector at its own ClientHello. It
-does not support DTLS, TLS 1.2 renegotiation, manual ticket export/replay, or
-0-RTT early data. Post-handshake key updates and exporters are available, with
-two backend edges: rustls makes `ssl:update_keys(Socket, write)` request a peer
-update too, and DREAM declines legacy non-canonical `ssl:prf/5` inputs.
-
-`ssl:connection_information/1,2` does not report `session_id`. OTP answers a
-32-byte value there: its default `middlebox_comp_mode` keeps the legacy
-session id even on TLS 1.3. DREAM would report the same value if it could, but
-rustls exposes no public accessor for the negotiated id, so it is unreachable
-rather than withheld. Given the choice between omitting the key and inventing
-one, DREAM omits it: an empty binary would read as a real answer. This closes
-when rustls exposes the value upstream.
-
-`ssl:update_keys/2` on a TLS 1.2 socket is a deliberate deviation rather than a
-gap: OTP 29 crashes the calling process, while DREAM returns
-`{error, not_supported}` and leaves the connection usable.
-
-See the [`dreamvm-bif-ssl` scope](../crates/dreamvm-bif-ssl.md) for the exact
-boundary.
+The selected runtime loads OTP's `ssl.beam` and runs its connection processes
+over DREAM's inet, socket, and crypto primitives. TLS listeners, handshakes,
+callbacks, and close behavior need fresh
+end-to-end differential results before DREAM can claim parity for them. See
+the [`ssl` matrix row](beam-compat-matrix.md#security-and-crypto) and run the
+focused SSL differentials when evaluating a TLS application.
 
 ### Non-Unix spawned-port options
 

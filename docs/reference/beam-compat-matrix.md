@@ -106,7 +106,7 @@ Status key:
 | Module | Status | Notes |
 | ------ | ------ | ----- |
 | `crypto` | partial/faithful | The broad safe-Rust surface covers hashes, MACs, PBKDF2, ciphers/AEAD, common key agreement/signatures, ML-KEM/ML-DSA, X448, random values, OTP wrapper error taxonomy, signed key integers, and advertised metadata. Ed448, brainpool/binary curves, DSS, SRP, and RSA-X9.31 work only under the default-off `c-openssl` feature; stock CLI builds do not enable it. SLH-DSA remains backend-deferred. |
-| `ssl` | partial (Phoenix path faithful) | Native rustls support covers TLS 1.2/1.3 listeners and clients, client and server certificates, SNI, ALPN, active delivery, socket options, automatic session reuse, server-side staged ClientHello handshakes, post-handshake key updates and exporters, and the Bandit/Phoenix and inets/httpd HTTPS paths. Confirmed gaps: DTLS, client-side ClientHello pauses, TLS 1.2 renegotiation, manual ticket export/replay, 0-RTT, the `session_id` entry of `connection_information/1,2`, and the rustls-specific control edges maintained in the crate scope. `update_keys/2` on TLS 1.2 is a deliberate deviation: a typed error where OTP crashes the caller. |
+| `ssl` | auto-loaded (verify) | The selected runtime executes OTP's `ssl.beam` over native inet, socket, and crypto primitives. Existing TLS evidence does not establish selected-runtime parity. Re-run the listener, handshake, callback, close, and Phoenix HTTPS differentials against pinned OTP before assigning a faithful status. |
 
 | `public_key` | partial | Real OTP `public_key` bytecode runs over native crypto and PKI support. PEM/DER, RSA and EC signing/verification, PKIX, key generation, CSR, JWT/JOSE, SSH host-key, and certificate paths have differential coverage. Exotic algorithms remain bounded by the crypto matrix. |
 
@@ -184,7 +184,7 @@ What a Phoenix-shaped program needs, and its current status.
 | ----------- | ------ | -------- |
 | ETS for PubSub routing tables | faithful | Acceptance: pg broadcast via ETS shim is the tested path |
 | `pg` host-side scope + cross-node sync | faithful | Acceptance: 3-node pg mesh converges |
-| `ssl` TLS listener (Bandit) | faithful | Acceptance: HTTPS endpoint binds and accepts connections |
+| `ssl` TLS listener (Bandit) | verify | The HTTPS acceptance path needs a fresh run with OTP `ssl.beam` over the selected transport substrate. |
 | `crypto` HMAC + strong_rand (Phoenix session tokens) | faithful | Phoenix.Token uses `crypto:mac` which is implemented |
 | `gen_tcp` for Bandit plain-HTTP listener | faithful | Acceptance: plain HTTP endpoint |
 | `application:ensure_all_started` (Phoenix boot tree) | faithful | Acceptance: full Phoenix + Bandit + Phoenix.PubSub + Phoenix.Presence boot |

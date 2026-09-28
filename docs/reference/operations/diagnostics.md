@@ -66,7 +66,7 @@ Listener and node-up traces help distinguish handshake failures from later
 routing failures:
 
 ```console
-$ DREAM_LOG='dreamvm_bif_inet::listener_close=trace,dreamvm_bif_ssl::listener_close=trace,dreamvm_node::nodeup=trace' \
+$ DREAM_LOG='dreamvm_bif_inet::listener_close=trace,dreamvm_node::nodeup=trace' \
     dreamvm daemon --config dream.toml
 ```
 
@@ -172,7 +172,6 @@ high-volume diagnostic targets currently exposed by the runtime:
 | `dreamvm_distribution::pg_payload` | Summaries of `pg` protocol payloads |
 | `dreamvm_node::nodeup` | Node-up delivery |
 | `dreamvm_bif_inet::listener_close` | TCP listener shutdown |
-| `dreamvm_bif_ssl::listener_close` | TLS listener shutdown |
 | `dreamvm_ets::pg_shim` | ETS operations used by the `pg` compatibility path |
 
 `DREAMVM_TRACE_DISPATCH` and `DREAMVM_TRACE_EXIT_TO` remain as legacy

@@ -2,7 +2,7 @@
 
 DREAM can apply an Erlang module/function pair or closure from native runtime
 code and resume with its result. This is an internal runtime mechanism for
-features such as custom EPMD modules, Erlang tracer modules, and TLS callbacks.
+features such as custom EPMD modules and Erlang tracer modules.
 It is not the application-facing Rust process API.
 
 The callback always runs as an ordinary scheduled BEAM process. Native work
@@ -124,13 +124,6 @@ later association fails, an earlier weak association may remain published, as
 with selected distribution. The exact source is still retired under
 containment, and no unique owner is leaked.
 
-TLS certificate verification is the deliberate exception at the native call
-site, not at the scheduler. Rustls exposes synchronous verifier traits, so a
-multi-thread Tokio worker uses `block_in_place` while the separate scheduler
-thread runs the BEAM callback. DREAM rejects dynamic `verify_fun` when that
-safe topology is unavailable; it does not silently skip the callback. Dynamic
-SNI uses rustls's async `LazyConfigAcceptor` path and awaits normally.
-
 Each scheduler owns its pending map and token counter. Every handle cloned from
 that scheduler shares both. The scheduler installs a handle in a slot-scoped
 thread-local while it runs BEAM code so BIF crates can capture the correct VM's
@@ -139,9 +132,8 @@ afterward, which is required when one OS thread can run slots for different
 VMs.
 
 The handle type lives in `dreamvm-node-substrate`. `dreamvm-sched` re-exports
-it and owns construction. This placement lets lower runtime consumers such as
-`dreamvm-bif-ssl` use the handle without introducing a dependency cycle back
-to the scheduler.
+it and owns construction. This placement lets lower runtime consumers use the
+handle without introducing a dependency cycle back to the scheduler.
 
 ## Current consumers
 
@@ -160,27 +152,10 @@ apply trampoline directly: `enabled/3` decides whether to call `trace/5`, drop
 the event, or remove the tracer. The return from `trace/5` is ignored, matching
 OTP.
 
-### TLS SNI callbacks
-
-For server-side `{sni_fun, Fun}`, the listener retains the ETF-encoded closure.
-During accept, `LazyConfigAcceptor` reads the ClientHello name, `apply_fun`
-runs the closure on the VM, and the result selects the per-connection server
-configuration. `undefined` retains the listener default and `unrecognized`
-rejects the connection. Without a scheduler callback handle, DREAM returns an
-option error instead of serving the wrong certificate.
-
-### TLS certificate verification
-
-The client and server verifier wrappers apply `{verify_fun, {Fun, State}}` for
-each certificate event and thread the returned state. The three- and four-arity
-forms receive the decoded OTP certificate; the four-arity form also receives
-the raw DER. DREAM also implements the older arity-one boolean callback form.
-The normal rustls chain, hostname, and signature checks still run underneath
-the user callback.
-
-Rustls limits the events DREAM can expose. The remaining differences, including
-extension events and peer attribution for some failures, are maintained in
-the [`dreamvm-bif-ssl` scope document](../../crates/dreamvm-bif-ssl.md).
+The selected runtime executes OTP's `ssl.beam` over its inet, socket, and
+crypto primitives. TLS callback execution belongs to OTP's SSL processes; it
+does not consume this native callback handle. SSL behavior needs its own live
+BEAM differential evidence after the authority switch.
 
 ## Verification
 
@@ -195,9 +170,6 @@ and real scheduler execution:
   cut.
 - `custom_epmd_module_dispatch` covers `register_node/3` and `port_please/2`.
 - `erl_tracer_module` covers the tracer callback sequence.
-- `sni_fun_dynamic` proves certificate selection through a real TLS handshake.
-- `verify_fun_dynamic` covers certificate shapes, state threading, acceptance,
-  and rejection.
 
 Run the relevant focused tests while changing a consumer, then run
 `just gate`. Changes to result routing or scheduler ownership require the full

@@ -12,14 +12,11 @@ compatibility matrix and the relevant crate's current-capability documentation.
 
 OTP pin: **29.0.5**.
 
-> **Three crash-avoidance deviations**, all where OTP crashes rather than answering.
+> **Two crash-avoidance deviations**, both where OTP crashes rather than answering.
 > `socket:ioctl(S, sifflags, _, Flags)` with a flag map OTP cannot encode
 > segfaults OTP 29.0.5; DREAM returns the `{error, {invalid, {ioctl_flag, _}}}`
-> that OTP's own encoder built and stays up. `ssl:update_keys/2` on a TLS 1.2 socket: OTP
-> 29.0.5 crashes the caller (no version guard; a gen_statem exit) even though
-> the BIF is documented TLS-1.3-only. DREAM returns a clean
-> `{error, not_supported}` and keeps the connection usable. A hand-assembled
-> `bs_init_writable` with a valid OTP-small hint above DREAM's binary limit
+> that OTP's own encoder built and stays up. A hand-assembled `bs_init_writable`
+> with a valid OTP-small hint above DREAM's binary limit
 > enters OTP's fatal binary allocator; DREAM raises catchable
 > `error:system_limit` before allocating. These choices favour
 > resilience over bug-for-bug replication of an upstream crash. The strongest
@@ -214,7 +211,6 @@ observability answer).
 
 | Item | Where | Reason (verified) |
 |---|---|---|
-| TLS 1.2 renegotiation; session-ticket export/replay (`{use_ticket,_}`); `{reuse_session, Ref}`; 0-RTT | `dreamvm-bif-ssl` | rustls 0.23 deliberately omits 1.2 reneg and keeps the ticket/PSK (`Tls13ClientSessionValue`) `pub(crate)`, so the resumption secret is structurally unreachable without forking rustls. Auto resume + `{reuse_sessions,_}` do work. Track an upstream/backend path rather than forking private rustls state. |
 | SLH-DSA | `dreamvm-bif-crypto` | A crate exists, but no mature, audited stable safe-Rust backend currently meets DREAM's security-primitive bar. Re-evaluate on backend maturity, not merely publication. |
 | Argon2 direct-MFA raw versions other than 16/19 | `dreamvm-bif-password` | The reference C NIF accepts any `u32` version; RustCrypto Argon2 models versions 16 and 19. DREAM is exact for those and the package wrapper normalizes to 19. |
 | Post-fullsweep heap sizing headroom | `dreamvm-gc` | DREAM grows the post-fullsweep heap to fit twice the survivor count where OTP passes the survivor count undoubled, reserving roughly double OTP's headroom. Deliberate but currently unmeasured: a tight one-table-step grow made a monotonically-growing live structure thrash major collections. An allocation strategy rather than observable-contract surface, matching the `min_heap_size` row below; [BEAM compatibility](../stewardship/beam-compatibility.md) grants DREAM its own allocation strategies. Whether the constant is *right* is a process-density question owned by the runtime architecture program's density gate, not a parity question, and it must be re-derived under the selected compacting word heap regardless. |
@@ -276,15 +272,6 @@ actually returns.
   against, so
   `dream_socket_modern_ops_diff::dream_rejects_unencodable_sifflags_where_otp_crashes`
   pins DREAM's own answer; recorded in `upstream-issues.md`.
-
-- `ssl:update_keys/2` on a TLS1.2 socket. OTP 29.0.5 crashes the caller (no
-  version guard; gen_statem exit) despite `update_keys/2` being documented
-  "TLS-1.3 Only". DREAM returns a clean `{error, not_supported}` and keeps the
-  connection usable, favouring resilience over bug-for-bug replication of an
-  upstream crash. Differential
-  `ssl_update_keys_diff::update_keys_tls12_dream_declines_gracefully_where_otp_crashes`
-  pins it; recorded in `upstream-issues.md`. Reversible pre-1.0 if the
-  maintainer prefers strict bug-for-bug.
 
 - A valid OTP-small `bs_init_writable` hint above DREAM's binary limit. OTP
   29.0.5 passes the value directly to `erts_bin_nrml_alloc`, whose rejection
