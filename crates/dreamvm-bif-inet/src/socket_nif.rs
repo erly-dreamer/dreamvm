@@ -77,6 +77,7 @@ use dreamvm_bif_traits::{
     NativeBuilt, NativeCall, NativeCallInstallRejection, RegionSetBoundedMapProjection,
     TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::OwnedMessagePayload;
@@ -89,7 +90,9 @@ use dreamvm_resources::{
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, SocketRegistryAction, SocketSelectEvent,
     StagedToken,
 };
-use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
+use dreamvm_term::Pid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
@@ -112,23 +115,28 @@ use crate::trap::trap_io;
 // Term helpers
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn atom(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ASCII atom"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok() -> Term {
     atom("ok")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![atom("ok"), inner])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn err_atom(reason: &str) -> Term {
     Term::tuple(vec![atom("error"), atom(reason)])
 }
 
 /// `{error, {invalid, What}}` -- the shape `prim_socket` uses for bad arguments.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn err_invalid(what: Term) -> Term {
     Term::tuple(vec![
         atom("error"),
@@ -339,6 +347,7 @@ enum SocketTrapReply {
     Ref(dreamvm_term::Ref),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_trap_reply_to_term(reply: SocketTrapReply) -> Term {
     match reply {
         SocketTrapReply::Ok => ok(),
@@ -346,6 +355,7 @@ fn socket_trap_reply_to_term(reply: SocketTrapReply) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl crate::trap::IntoTrapResult for SocketTrapReply {
     fn into_trap_term(self) -> Term {
         socket_trap_reply_to_term(self)
@@ -367,6 +377,7 @@ fn build_socket_trap_reply(
     builder.select_result(result)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_reference(result: &Term) -> Option<dreamvm_term::Ref> {
     let ReprView::Tuple(elements) = result.view() else {
         return None;
@@ -383,6 +394,7 @@ fn ok_reference(result: &Term) -> Option<dreamvm_term::Ref> {
     Some((*reference).clone())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn io_err(e: &io::Error) -> Term {
     err_atom(io_reason(e))
 }
@@ -437,6 +449,7 @@ enum MsgFlagsDecode {
 /// atoms return `{error,{invalid,{msg_flag,Flag}}}`, nonnegative integers are
 /// ORed in, and malformed list tails raise `{invalid,{msg_flags,Tail}}`.
 /// An integer input is an opaque continuation produced by a prior send call.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_msg_flags(input: &Term) -> MsgFlagsDecode {
     use num_traits::ToPrimitive;
 
@@ -561,16 +574,19 @@ fn decode_msg_flags(input: &Term) -> MsgFlagsDecode {
 
 /// Wrap a bare socket reference into the `socket:socket()` tuple
 /// `{'$socket', SockRef}` (OTP `esock_mk_socket`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_handle(sref: &Term) -> Term {
     Term::tuple(vec![atom("$socket"), sref.clone()])
 }
 
 /// Build the async socket message `{'$socket', {'$socket', SockRef}, Tag, Info}`
 /// (OTP `esock_mk_socket_msg`). `tag` is `select` or `abort`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_async_msg(sref: &Term, tag: &str, info: Term) -> Term {
     Term::tuple(vec![atom("$socket"), socket_handle(sref), atom(tag), info])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_ref_identity(sref: &Term) -> Option<dreamvm_term::Ref> {
     match sref.view() {
         ReprView::Ref(reference) => Some(reference.clone()),
@@ -623,6 +639,7 @@ fn notify_socket_registry(inbox: &NativeMessageInbox, tag: &str, sref: &dreamvm_
 /// blocking (`deadline`) paths, so a reference selects async mode. The poll-only
 /// `zero` atom (Timeout == 0) and any other shape are non-select (return
 /// `timeout` on would-block, never a select message).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn select_handle(arg: &Term) -> Option<Term> {
     match arg.view() {
         ReprView::Ref(_) => Some(arg.clone()),
@@ -645,6 +662,7 @@ type RefKey = [u32; 3];
 /// Uses the same global counter as `erlang:make_ref/0`
 /// (`dreamvm_term::next_ref_counter`), so a socket handle can never collide
 /// with a live `make_ref/0` / monitor / timer reference.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mint_ref_in(registry: &PrimSocketRegistry) -> (Term, RefKey) {
     let counter = dreamvm_term::next_ref_counter();
     let words = dreamvm_term::ref_counter_words(counter);
@@ -656,6 +674,7 @@ fn mint_ref_in(registry: &PrimSocketRegistry) -> (Term, RefKey) {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mint_ref() -> (Term, RefKey) {
     let registry = current_prim_socket_registry()
         .expect("socket tests must install an explicit PrimSocketRegistry");
@@ -663,6 +682,7 @@ fn mint_ref() -> (Term, RefKey) {
 }
 
 /// Recover the table key from a socket reference term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ref_key_in(registry: &PrimSocketRegistry, t: &Term) -> Option<RefKey> {
     match t.view() {
         ReprView::Ref(r) => {
@@ -678,6 +698,7 @@ fn ref_key_in(registry: &PrimSocketRegistry, t: &Term) -> Option<RefKey> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ref_key(t: &Term) -> Option<RefKey> {
     let registry = current_prim_socket_registry()?;
     ref_key_in(&registry, t)
@@ -1554,6 +1575,7 @@ fn current_prim_socket_registry() -> Option<Arc<PrimSocketRegistry>> {
     CURRENT_PRIM_SOCKET_REGISTRY.with(|current| current.borrow().clone())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn get_slot(t: &Term) -> Option<Arc<Slot>> {
     let registry = current_prim_socket_registry()?;
     let key = ref_key_in(&registry, t)?;
@@ -1630,6 +1652,7 @@ fn install_select_abort(registration: &SelectRegistration, abort: AbortHandle) {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn new_select_registration(handle: &Term, owner: Pid, active: bool) -> Arc<SelectRegistration> {
     let handle = match handle.view() {
         ReprView::Ref(reference) => reference.clone(),
@@ -1760,6 +1783,7 @@ fn promote_operation(
 /// Reserve the operation class before touching the descriptor. A retry by the
 /// current process replaces its consumed select handle; another process joins
 /// the bounded FIFO and returns select without performing I/O.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn admit_operation(
     queue: &Mutex<OperationQueue>,
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
@@ -1981,6 +2005,7 @@ fn stop_all_select(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn insert_select_registration(
     pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
     handle: &Term,
@@ -1998,6 +2023,7 @@ fn insert_select_registration(
     Some(registration)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_queued_accept_ready(
     socket_ref: &Term,
     _handle: &Term,
@@ -2046,6 +2072,7 @@ fn arm_queued_accept_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_connect_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2101,6 +2128,7 @@ fn arm_connect_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_queued_recv_ready(
     socket_ref: &Term,
     registration: Arc<SelectRegistration>,
@@ -2125,6 +2153,7 @@ fn arm_queued_recv_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_queued_send_ready(
     socket_ref: &Term,
     registration: Arc<SelectRegistration>,
@@ -2181,6 +2210,7 @@ fn arm_queued_send_ready(
 /// Unqueued writability registration retained for sendfile continuations,
 /// which have their own single-owner state and are intentionally outside the
 /// ordinary writer FIFO.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_send_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2201,6 +2231,7 @@ fn arm_send_ready(
 /// may not have been promoted yet: nothing before the first use requires it.
 /// Promotion is done under the state mutex so two concurrent first users cannot
 /// each build a registration.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn datagram_descriptor(slot: &Arc<Slot>) -> Result<Arc<ModernDatagram>, Term> {
     let mut state = slot.state.lock().expect("slot lock");
     match &mut *state {
@@ -2233,6 +2264,7 @@ fn datagram_descriptor(slot: &Arc<Slot>) -> Result<Arc<ModernDatagram>, Term> {
 /// `pending_recv` so `socket:cancel/2` and close route a `{recv, Ref}` the same
 /// way they do for a stream, but the readiness edge is the descriptor's, not a
 /// buffered read half's.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_datagram_recv_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2259,6 +2291,7 @@ fn arm_datagram_recv_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_sendto_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2285,6 +2318,7 @@ fn arm_sendto_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_recvfrom_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2316,6 +2350,7 @@ fn arm_recvfrom_ready(
 /// [`arm_recvfrom_ready`]. Datagram readability is the same edge for
 /// `recvfrom` and `recvmsg`; only the registration map differs so that
 /// `cancel/3` and close route to the correct waiter.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_recvmsg_ready(
     slot: &Arc<Slot>,
     socket_ref: &Term,
@@ -2347,6 +2382,7 @@ fn arm_recvmsg_ready(
 // Map / sockaddr parsing
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_name(t: &Term) -> Option<&str> {
     match t.view() {
         ReprView::Atom(a) => Some(a.atom().as_str()),
@@ -2356,6 +2392,7 @@ fn atom_name(t: &Term) -> Option<&str> {
 
 /// Look up an atom-keyed entry in a term map (handles both the small sorted-Vec
 /// and the HAMT representation).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn map_get(m: &Term, key: &str) -> Option<Term> {
     match m.view() {
         ReprView::Map(sm) => sm.iter().find_map(|(k, v)| {
@@ -2376,6 +2413,7 @@ fn map_get(m: &Term, key: &str) -> Option<Term> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_u16(t: &Term) -> Option<u16> {
     match t.view() {
         ReprView::Int(n) if (0..=65535).contains(&n) => Some(n as u16),
@@ -2383,6 +2421,7 @@ fn term_u16(t: &Term) -> Option<u16> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn octet(t: &Term) -> Option<u8> {
     match t.view() {
         ReprView::Int(n) if (0..=255).contains(&n) => Some(n as u8),
@@ -2390,6 +2429,7 @@ fn octet(t: &Term) -> Option<u8> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn seg16(t: &Term) -> Option<u16> {
     match t.view() {
         ReprView::Int(n) if (0..=65535).contains(&n) => Some(n as u16),
@@ -2401,6 +2441,7 @@ fn seg16(t: &Term) -> Option<u16> {
 ///
 /// Accepts a 4-tuple, the atoms `any` / `loopback` / `broadcast`, and a missing
 /// field (defaulting to `any` = 0.0.0.0, per `prim_socket`'s IN defaults).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_v4(addr: Option<&Term>) -> Option<Ipv4Addr> {
     match addr {
         None => Some(Ipv4Addr::UNSPECIFIED),
@@ -2422,6 +2463,7 @@ fn parse_v4(addr: Option<&Term>) -> Option<Ipv4Addr> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_v6(addr: Option<&Term>) -> Option<Ipv6Addr> {
     match addr {
         None => Some(Ipv6Addr::UNSPECIFIED),
@@ -2473,14 +2515,17 @@ enum SockaddrParseError {
     Raise(Exception),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_sockaddr(address: Term) -> Term {
     err_invalid(Term::tuple(vec![atom("sockaddr"), address]))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_local_path(address: Term) -> Term {
     err_invalid(Term::tuple(vec![atom("sockaddr"), atom("path"), address]))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn map_pairs(m: &Term) -> Option<Vec<(Term, Term)>> {
     match m.view() {
         ReprView::Map(map) => Some(
@@ -2497,6 +2542,7 @@ fn map_pairs(m: &Term) -> Option<Vec<(Term, Term)>> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn map_with_path(m: &Term, path: Vec<u8>) -> Term {
     let mut pairs = map_pairs(m).expect("sockaddr is a map");
     let value = Term::binary(path);
@@ -2517,6 +2563,7 @@ fn map_with_path(m: &Term, path: Vec<u8>) -> Term {
 /// *integer* family takes the native defaults, which is why
 /// `#{family => 2, addr => <<>>, port => 1}` reports a key error rather than
 /// reaching the host.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_default_keys(m: &Term) -> Option<&'static [&'static str]> {
     let family = map_get(m, "family")?;
     match atom_name(&family) {
@@ -2537,6 +2584,7 @@ fn sockaddr_default_keys(m: &Term) -> Option<&'static [&'static str]> {
 /// The rejected keys come back in the order OTP reports them: `maps:fold`
 /// prepends, and flat-map iteration is ascending term order, so the visible
 /// list is its reverse.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_key_error(m: &Term) -> Option<Term> {
     let allowed = sockaddr_default_keys(m)?;
     let mut extra: Vec<Term> = map_pairs(m)?
@@ -2556,6 +2604,7 @@ fn sockaddr_key_error(m: &Term) -> Option<Term> {
     ]))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list_len_at_most(path: &Term, limit: usize) -> bool {
     let mut length = 0usize;
     let mut current = path;
@@ -2605,6 +2654,7 @@ fn native_name_encoding() -> dreamvm_resources::vm_settings::NativeNameEncoding 
 /// The explicit stack is intentional: local socket paths can contain deeply
 /// nested character-data lists, and validation must not consume the Rust call
 /// stack even though the public wrapper accepts that shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_local_list_path(path: &Term) -> Result<Vec<u8>, LocalPathEncodingError> {
     use dreamvm_resources::vm_settings::NativeNameEncoding;
 
@@ -2655,6 +2705,7 @@ fn encode_local_list_path(path: &Term) -> Result<Vec<u8>, LocalPathEncodingError
     Ok(output)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_local_endpoint(m: &Term, path: &Term) -> Result<SocketEndpoint, SockaddrParseError> {
     let (bytes, encoded_map) = match path.view() {
         ReprView::Binary(bytes) if bytes.len() <= 255 => (bytes.to_vec(), m.clone()),
@@ -2699,6 +2750,7 @@ fn parse_local_endpoint(m: &Term, path: &Term) -> Result<SocketEndpoint, Sockadd
 /// key is refused, and a map whose family defines a key set may carry only
 /// those keys. The key check comes *before* the address is read, which is why
 /// a map that is wrong in both ways reports the key error.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_socket_endpoint(m: &Term) -> Result<SocketEndpoint, SockaddrParseError> {
     // `enc_sockaddr/1`'s last clause is `erlang:error({invalid, {sockaddr,
     // _}})`, an error rather than the throw `prim_socket.erl` catches, so a
@@ -2756,6 +2808,7 @@ fn parse_socket_endpoint(m: &Term) -> Result<SocketEndpoint, SockaddrParseError>
 /// Parse an inet-only `socket:sockaddr()` map. Test-only: the production paths
 /// go through `parse_socket_endpoint`, which also carries the local family.
 #[cfg(test)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_sockaddr(m: &Term) -> Option<SocketAddr> {
     match parse_socket_endpoint(m).ok()? {
         SocketEndpoint::Inet(address) => Some(address),
@@ -2834,6 +2887,7 @@ fn sendmsg_to(
 }
 
 /// Build a public `socket:sockaddr()` map from a cached host endpoint.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
     match endpoint {
         SocketEndpoint::Inet(SocketAddr::V4(a)) => {
@@ -2868,6 +2922,7 @@ pub(crate) fn endpoint_term(endpoint: &SocketEndpoint) -> Term {
 }
 
 #[cfg(test)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_term(address: &SocketAddr) -> Term {
     endpoint_term(&SocketEndpoint::Inet(*address))
 }
@@ -2875,6 +2930,7 @@ fn sockaddr_term(address: &SocketAddr) -> Term {
 /// Flatten iodata (a binary or an iolist of binaries / byte integers) into a
 /// byte vector. `socket:send` data is `binary()` per spec; the iolist arm is
 /// defensive.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn iodata_bytes(t: &Term) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     fn walk(t: &Term, out: &mut Vec<u8>) -> Option<()> {
@@ -3169,6 +3225,7 @@ fn protocol_table() -> &'static HashMap<String, i32> {
 
 /// Encode the public `prim_socket` protocol argument as OTP does before its
 /// `nif_open/4` call.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn protocol_number(protocol: &Term) -> Result<i32, Term> {
     match protocol.view() {
         ReprView::Atom(a) if a.atom().as_str() == "default" => Ok(0),
@@ -3201,6 +3258,7 @@ fn protocol_number(protocol: &Term) -> Result<i32, Term> {
 /// domain/type/protocol compatibility and its POSIX error result.
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `open/4` -> `nif_open/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_open_4(
     domain: Term,
     typ: Term,
@@ -3366,6 +3424,7 @@ fn adopted_socket_state(
 /// that closing it leaves the original open.
 ///
 /// OTP: `prim_socket.erl` `open/2` -> `nif_open/2` -> `essio_open_with_fd`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
     let returned = |term| Ok((term, false));
     let registry =
@@ -3500,6 +3559,7 @@ fn ps_open_2(fd: Term, opts: Term) -> Result<(Term, bool), Exception> {
     Ok((ok_tuple(ref_term), use_registry))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 2, cost = 30)]
 pub fn bif_ps_open_2(fd: Term, opts: Term) -> Result<NativeOutcome, Exception> {
     let (result, registered) = ps_open_2(fd, opts)?;
@@ -3517,6 +3577,7 @@ pub fn bif_ps_open_2(fd: Term, opts: Term) -> Result<NativeOutcome, Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "open", arity = 4, cost = 30)]
 pub fn bif_ps_open_4(
     domain: Term,
@@ -3552,6 +3613,7 @@ pub fn bif_ps_open_4(
 /// so later `sendto`/`recvfrom` readiness waits can use the reactor.
 ///
 /// OTP: `prim_socket.erl` `bind/2` -> `nif_bind/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "bind", arity = 2, cost = 15)]
 pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -3625,6 +3687,7 @@ pub fn bif_ps_bind_2(sref: Term, addr: Term) -> Result<Term, Exception> {
 /// `prim_socket:listen(SockRef, Backlog) -> ok | {error, _}`
 ///
 /// OTP: `prim_socket.erl` `listen/2` -> `nif_listen/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "listen", arity = 2, cost = 15)]
 pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -3747,6 +3810,7 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `prim_socket.erl` `accept/2` -> `nif_accept/2`; `socket.erl`
 /// `accept_nowait`/`accept_deadline`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "accept", arity = 2, cost = 50)]
 pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&lref) {
@@ -3867,6 +3931,7 @@ impl SockIdentity {
 /// The identity is the listen socket's, not one derived from the accepted
 /// stream: an accepted SCTP association reports `sctp`, not the `tcp` that a
 /// stream listener would otherwise imply.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn register_accepted(
     registry: &PrimSocketRegistry,
     registry_inbox: &Arc<NativeMessageInbox>,
@@ -3943,6 +4008,7 @@ fn try_accept_now(listener: &ModernListener) -> AcceptNow {
 ///
 /// OTP: `prim_socket.erl` `connect/3` -> `nif_connect/3`; `socket.erl`
 /// `connect_nowait`/`connect_deadline`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "connect", arity = 3, cost = 30)]
 pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&sref) {
@@ -4053,6 +4119,7 @@ pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutc
 /// socket error and only then transitions the descriptor to a connected stream.
 ///
 /// OTP: `prim_socket.erl` `connect/1` -> `nif_connect/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "connect", arity = 1, cost = 10)]
 pub fn bif_ps_connect_1(sref: Term) -> Result<Term, Exception> {
     let Some(slot) = get_slot(&sref) else {
@@ -4094,6 +4161,7 @@ pub fn bif_ps_connect_1(sref: Term) -> Result<Term, Exception> {
 /// Erlang wrapper, so canceling readiness cannot write abandoned data.
 ///
 /// OTP: `prim_socket.erl` `send/4` -> `nif_send/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "send", arity = 4, cost = 15)]
 pub fn bif_ps_send_4(
     sref: Term,
@@ -4237,6 +4305,7 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
 /// `send(2)` with no destination: a datagram either goes whole or not at all,
 /// so there is no partial-write continuation, and a full socket buffer arms the
 /// same writability watcher `sendto` uses.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_send_datagram(
     slot: &Arc<Slot>,
     sref: &Term,
@@ -4317,6 +4386,7 @@ fn ps_send_datagram(
 /// direct syscall (rather than a tokio receive) is the same choice `recvfrom`
 /// documents: tokio's cached readiness can report `WouldBlock` while a datagram
 /// is already queued.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_recv_datagram(
     slot: &Arc<Slot>,
     sref: &Term,
@@ -4394,6 +4464,7 @@ fn ps_recv_datagram(
 ///
 /// OTP: `prim_socket.erl` `recv/4` -> `nif_recv/4`; `socket.erl` `recv_nowait`
 /// / `recv_deadline` / `recv_zero`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recv", arity = 4, cost = 20)]
 pub fn bif_ps_recv_4(
     sref: Term,
@@ -4515,6 +4586,7 @@ enum ReadNow {
 /// `{error, Reason}` when nothing arrived, and the partial-data shape
 /// `{error, {Reason, Data}}` when some bytes were received before the terminal
 /// condition on a `Length > 0` receive (`socket.erl` `recv_error/2`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_terminal(reason: &str, partial: Vec<u8>) -> Term {
     if partial.is_empty() {
         err_atom(reason)
@@ -4529,6 +4601,7 @@ fn recv_terminal(reason: &str, partial: Vec<u8>) -> Term {
 /// Build a `select` / `timeout` return, degrading to the 2-tuple `{Tag, Bin}`
 /// form when a `Length > 0` read produced partial data (OTP's `{select, Bin}` /
 /// `{timeout, Bin}` shapes).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
     if partial.is_empty() {
         atom(tag)
@@ -4630,6 +4703,7 @@ fn try_read_now(
 /// by `prim_socket:sendto/4` after the select notification.
 ///
 /// OTP: `prim_socket.erl` `sendto/4,5` -> `nif_sendto/5`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendto", arity = 5, cost = 15)]
 pub fn bif_ps_sendto_5(
     sref: Term,
@@ -4653,6 +4727,7 @@ pub fn bif_ps_sendto_5(
 /// Continue a `sendto` after its select message. The three-element continuation
 /// mirrors `prim_socket.erl`'s `{OriginalTo, EncodedTo, EncodedFlags}` shape;
 /// DREAM retains the original address because it hosts the encoder itself.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendto", arity = 4, cost = 15)]
 pub fn bif_ps_sendto_4(
     sref: Term,
@@ -4667,6 +4742,7 @@ pub fn bif_ps_sendto_4(
     ps_sendto(&sref, &bin, &to, &sendref, continuation)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_sendto(
     sref: &Term,
     bin: &Term,
@@ -4823,6 +4899,7 @@ enum CtrlError {
 
 /// Collect a proper Erlang list into a vector of element terms; `None` for an
 /// improper list.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn list_elements(t: &Term) -> Option<Vec<Term>> {
     let mut out = Vec::new();
     let mut cur = t.clone();
@@ -4841,6 +4918,7 @@ fn list_elements(t: &Term) -> Option<Vec<Term>> {
 /// Decode a control message's integer payload from its `value` (an integer)
 /// or `data` (native-endian bytes) field, mirroring OTP's acceptance of both
 /// forms for an integer cmsg.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_cmsg_int(entry: &Term) -> Option<libc::c_int> {
     if let Some(value) = map_get(entry, "value") {
         return socket_option_int(&value);
@@ -4865,6 +4943,7 @@ fn make_in6_pktinfo(addr: Ipv6Addr, ifindex: u32) -> libc::in6_pktinfo {
 
 /// Decode an IPv6 `pktinfo` control message from its `value`
 /// (`#{addr, ifindex}`) or `data` (a 20-byte `in6_pktinfo`) field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_cmsg_pktinfo(entry: &Term) -> Option<libc::in6_pktinfo> {
     if let Some(value) = map_get(entry, "value")
         && matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_))
@@ -4894,6 +4973,7 @@ fn send_cmsg_pktinfo(entry: &Term) -> Option<libc::in6_pktinfo> {
 
 /// Decode an IPv4 `pktinfo` control message from its `value`
 /// (`#{addr, ifindex, spec_dst}`) or `data` (a 12-byte `in_pktinfo`) field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_cmsg_ipv4_pktinfo(entry: &Term) -> Option<libc::in_pktinfo> {
     let make = |ifindex: i32, spec_dst: Ipv4Addr, addr: Ipv4Addr| libc::in_pktinfo {
         ipi_ifindex: ifindex,
@@ -4940,6 +5020,7 @@ fn send_cmsg_ipv4_pktinfo(entry: &Term) -> Option<libc::in_pktinfo> {
 /// of OTP's send-side cmsg decoding: an unknown atom protocol level is a
 /// `{protocol, Level}` error; a known level whose type/value DREAM cannot
 /// encode is a `ctrl` error. IP-level ancillary is a separate lane.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_send_ctrl(ctrl: &Term) -> Result<Vec<SendCmsg>, CtrlError> {
     let entries = list_elements(ctrl).ok_or(CtrlError::Ctrl)?;
     let mut out = Vec::with_capacity(entries.len());
@@ -5011,6 +5092,7 @@ fn send_cmsg(value: &SendCmsg) -> nix::sys::socket::ControlMessage<'_> {
 
 /// `{error, {invalid, {msg, Cause, #{Cause => Value}}}}` -- OTP's
 /// `sendmsg_invalid` shape for an `addr` or `ctrl` message field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
     err_invalid(Term::tuple(vec![
         atom("msg"),
@@ -5026,6 +5108,7 @@ fn sendmsg_field_invalid(cause: &str, value: Term) -> Term {
 /// resends, and readiness is the shared stream write queue rather than the
 /// descriptor's own writability, so a queued `send` and a queued `sendmsg`
 /// cannot interleave on the same descriptor.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_sendmsg_stream(
     slot: &Arc<Slot>,
     sref: &Term,
@@ -5119,6 +5202,7 @@ fn ps_sendmsg_stream(
 /// One nonblocking datagram `sendmsg(2)` carrying the flattened payload, its
 /// destination, and its encoded control messages. `sendmsg` is packet-
 /// oriented, so a complete send returns `ok`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_sendmsg(
     sref: &Term,
     msg: &Term,
@@ -5284,6 +5368,7 @@ fn ps_sendmsg(
 /// than the raw NIF form that `prim_socket.erl` would post-process.
 ///
 /// OTP: `prim_socket.erl` `sendmsg/5` -> `enc_msg` + `nif_sendmsg/5`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmsg", arity = 5, cost = 15)]
 pub fn bif_ps_sendmsg_5(
     sref: Term,
@@ -5314,6 +5399,7 @@ pub fn bif_ps_sendmsg_5(
 /// the original `Msg` because it hosts the encoder itself.
 ///
 /// OTP: `prim_socket.erl` `sendmsg/4` -> `nif_sendmsg/5`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmsg", arity = 4, cost = 15)]
 pub fn bif_ps_sendmsg_4(
     sref: Term,
@@ -5352,6 +5438,7 @@ struct SendIov {
 /// exception is the compatible behaviour: returning `{invalid, iov}` as a
 /// value instead would hand callers a term that appears in no spec, which
 /// they would silently mishandle.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_iov() -> Exception {
     Exception::error(Term::tuple(vec![
         atom("case_clause"),
@@ -5366,6 +5453,7 @@ fn invalid_iov() -> Exception {
 /// keeps no element boundaries -- and on a message-oriented socket both produce
 /// exactly one datagram from the concatenation. Flattening also sidesteps
 /// `IOV_MAX`, which OTP has to paper over by re-sending the tail.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn send_iov(iov: &Term) -> Option<SendIov> {
     let elements = list_elements(iov)?;
     let mut data = Vec::new();
@@ -5381,6 +5469,7 @@ fn send_iov(iov: &Term) -> Option<SendIov> {
 }
 
 /// Rebuild the unsent tail of an I/O vector, mirroring `prim_socket:rest_iov/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rest_iov(written: usize, iov: &SendIov) -> Term {
     let mut remaining = written;
     let mut offset = 0usize;
@@ -5410,6 +5499,7 @@ fn rest_iov(written: usize, iov: &SendIov) -> Term {
 /// not use one.
 ///
 /// OTP: `prim_socket.erl` `sendv/3` -> `nif_sendv/3` + `sendv_result/5`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendv", arity = 3, cost = 15)]
 pub fn bif_ps_sendv_3(sref: Term, iov: Term, sendref: Term) -> Result<NativeOutcome, Exception> {
     let returned = |term| Ok(NativeOutcome::Return(term));
@@ -5503,6 +5593,7 @@ pub fn bif_ps_sendv_3(sref: Term, iov: Term, sendref: Term) -> Result<NativeOutc
 /// `{invalid, addr}` and no caller has a clause for it. Matching an exception
 /// OTP raises on malformed input is the compatible behaviour: the shadowed
 /// Erlang code is what raises it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_sendmmsg_addr(addr: &Term) -> Result<SendAddr, Exception> {
     if !matches!(addr.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return Err(Exception::error(Term::tuple(vec![
@@ -5545,6 +5636,7 @@ fn encode_sendmmsg_addr(addr: &Term) -> Result<SendAddr, Exception> {
 /// reports `select` or that message's error.
 ///
 /// OTP: `prim_socket.erl` `sendmmsg/4` -> `enc_msg` + `nif_sendmmsg/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendmmsg", arity = 4, cost = 25)]
 pub fn bif_ps_sendmmsg_4(
     sref: Term,
@@ -5700,6 +5792,7 @@ pub fn bif_ps_sendmmsg_4(
 /// public blocking, timeout, and nowait contracts.
 ///
 /// OTP: `prim_socket.erl` `recvfrom/4` -> `nif_recvfrom/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvfrom", arity = 4, cost = 20)]
 pub fn bif_ps_recvfrom_4(
     sref: Term,
@@ -5803,6 +5896,7 @@ fn nix_io_error(error: nix::errno::Errno) -> io::Error {
 
 /// Map a numeric protocol level to OTP's `esock_encode_level` atom, falling
 /// back to the integer for levels DREAM does not name.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_cmsg_level(level: i32) -> Term {
     match level {
         libc::IPPROTO_IP => atom("ip"),
@@ -5975,6 +6069,7 @@ fn cmsg_entry(control: nix::sys::socket::ControlMessageOwned) -> Option<CtrlEntr
 }
 
 /// An IPv4 address as OTP's `{A, B, C, D}` tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ipv4_octets_term(address: Ipv4Addr) -> Term {
     Term::tuple(
         address
@@ -6012,6 +6107,7 @@ const CMSG_TYPE_OFFSET: usize = size_of::<usize>() + size_of::<libc::c_int>();
 /// `level => 0` rather than `level => ip`. `recvmsg/1,2,3,4,5` reports the
 /// atom for the same message, because `prim_socket:decode_control_messages/1`
 /// runs `dec_cmsgs/2` over that result and this one is returned unmapped.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn getopt_cmsg_level_term(level: libc::c_int) -> Term {
     if level == libc::SOL_SOCKET {
         atom("socket")
@@ -6021,6 +6117,7 @@ fn getopt_cmsg_level_term(level: libc::c_int) -> Term {
 }
 
 /// Decode `struct in_pktinfo` into OTP's `esock_cmsg_encode_in_pktinfo` map.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn in_pktinfo_term(data: &[u8]) -> Option<Term> {
     let ifindex = data.get(..4)?;
     let spec_dst = data.get(4..8)?;
@@ -6043,6 +6140,7 @@ fn in_pktinfo_term(data: &[u8]) -> Option<Term> {
 ///
 /// Only `AF_INET` is decoded: `IP_ORIGDSTADDR` is the one IP-level control
 /// message carrying an address, and it always carries an IPv4 one.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_in_cmsg_term(data: &[u8]) -> Option<Term> {
     let family = u16::from_ne_bytes(data.get(..2)?.try_into().ok()?);
     if libc::c_int::from(family) != libc::AF_INET {
@@ -6071,6 +6169,7 @@ fn sockaddr_in_cmsg_term(data: &[u8]) -> Option<Term> {
 /// `getsockopt(IP_PKTOPTIONS)` -- measured on the pinned OTP against a socket
 /// with `{ip, recverr}` set and a real ICMP port-unreachable pending, which
 /// still reported only `pktinfo`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pktoptions_cmsg(level: libc::c_int, typ: libc::c_int, data: &[u8]) -> (Term, Option<Term>) {
     if level == libc::IPPROTO_IP {
         let tos = || {
@@ -6113,6 +6212,7 @@ fn pktoptions_cmsg(level: libc::c_int, typ: libc::c_int, data: &[u8]) -> (Term, 
 /// leaves the buffer -- OTP's third guard compares an offset against an
 /// absolute address and so never fires, which is harmless for kernel-written
 /// bytes and cannot be reproduced safely.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pktoptions_ctrl(buffer: &[u8]) -> Vec<Term> {
     let mut entries = Vec::new();
     let mut position = 0usize;
@@ -6158,6 +6258,7 @@ fn pktoptions_ctrl(buffer: &[u8]) -> Vec<Term> {
 
 /// Encode returned `recvmsg` message flags into OTP's `[msg_flag() |
 /// integer()]` list. An empty flag set is `[]`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn encode_msg_flags(flags: nix::sys::socket::MsgFlags) -> Term {
     let mut remaining = flags.bits();
     if remaining == 0 {
@@ -6212,6 +6313,7 @@ fn recv_unix_source(address: &nix::sys::socket::UnixAddr) -> Option<SocketEndpoi
 /// A completed `recvmsg(2)`: the optional source address (absent on a
 /// connected socket), the decoded control messages, the datagram payload, and
 /// the encoded message-flags list.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 type RecvMsgParts = (Option<SocketEndpoint>, Vec<CtrlEntry>, Vec<u8>, Term);
 
 /// One non-blocking `recvmsg(2)` collecting the datagram, its source address,
@@ -6309,6 +6411,7 @@ fn udp_recvmsg_generic<S: nix::sys::socket::SockaddrLike>(
 /// (absent on a connected socket). Shared by `recvmsg/5` and `recvmmsg/6` so a
 /// single received datagram encodes identically whether it arrives alone or as
 /// one element of a `recvmmsg` result list.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_msg_map((peer, entries, data, flags): RecvMsgParts) -> Term {
     let ctrl = term_list(entries.into_iter().map(CtrlEntry::into_map));
     let mut pairs = vec![
@@ -6330,6 +6433,7 @@ fn recv_msg_map((peer, entries, data, flags): RecvMsgParts) -> Term {
 /// shared stream read queue, so a queued `recv` and a queued `recvmsg` observe
 /// the same one-current-plus-waiters discipline.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ps_recvmsg_stream(
     slot: &Arc<Slot>,
     sref: &Term,
@@ -6422,6 +6526,7 @@ fn ps_recvmsg_stream(
 ///
 /// OTP: `prim_socket.erl` `recvmsg/5` -> `nif_recvmsg/5` +
 /// `decode_control_messages/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvmsg", arity = 5, cost = 20)]
 pub fn bif_ps_recvmsg_5(
     sref: Term,
@@ -6548,6 +6653,7 @@ pub fn bif_ps_recvmsg_5(
 ///
 /// OTP: `prim_socket.erl` `recvmmsg/6` -> `nif_recvmmsg/6` +
 /// `decode_control_messages/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recvmmsg", arity = 6, cost = 25)]
 pub fn bif_ps_recvmmsg_6(
     sref: Term,
@@ -6718,6 +6824,7 @@ fn retire_socket_slot(registry: &PrimSocketRegistry, key: Option<RefKey>) -> boo
     notified
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "close", arity = 1, cost = 5)]
 pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
     let registry =
@@ -6742,6 +6849,7 @@ pub fn bif_ps_close_1(sref: Term) -> Result<NativeOutcome, Exception> {
 /// `prim_socket:finalize_close(SockRef) -> ok`
 ///
 /// OTP: `prim_socket.erl` `finalize_close/1` -> `nif_finalize_close/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "finalize_close", arity = 1, cost = 2)]
 pub fn bif_ps_finalize_close_1(_sref: Term) -> Result<Term, Exception> {
     Ok(ok())
@@ -6754,6 +6862,7 @@ pub fn bif_ps_finalize_close_1(_sref: Term) -> Result<Term, Exception> {
 /// process or contending with an in-flight send or receive.
 ///
 /// OTP: `prim_socket.erl` `shutdown/2` -> `nif_shutdown/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "shutdown", arity = 2, cost = 5)]
 pub fn bif_ps_shutdown_2(sref: Term, how: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -6809,6 +6918,7 @@ fn local_addr_of(slot: &Slot) -> Option<SocketEndpoint> {
 /// `prim_socket:sockname(SockRef) -> {ok, SockAddr} | {error, _}`
 ///
 /// OTP: `prim_socket.erl` `sockname/1` -> `nif_sockname/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_ps_sockname_1(sref: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -6824,6 +6934,7 @@ pub fn bif_ps_sockname_1(sref: Term) -> Result<Term, Exception> {
 /// `prim_socket:peername(SockRef) -> {ok, SockAddr} | {error, _}`
 ///
 /// OTP: `prim_socket.erl` `peername/1` -> `nif_peername/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "peername", arity = 1, cost = 3)]
 pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -6852,6 +6963,7 @@ pub fn bif_ps_peername_1(sref: Term) -> Result<Term, Exception> {
 // prim_socket capability queries
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn term_list(terms: impl IntoIterator<Item = Term>) -> Term {
     let mut terms: Vec<Term> = terms.into_iter().collect();
     terms
@@ -6910,6 +7022,7 @@ fn selected_capability_cons<'build>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_capability_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7073,6 +7186,7 @@ fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
 /// DREAM-owned copy of the tables.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_supports", arity = 1, cost = 3)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7166,6 +7280,7 @@ fn selected_socket_install_failure(failure: NativeCallInstallRejection) -> Excep
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_socket_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -7175,6 +7290,7 @@ fn selected_socket_raise<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_open_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7191,6 +7307,7 @@ fn selected_open_result<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_open_integer_range<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7243,6 +7360,7 @@ fn selected_open_use_registry(args: BifArgs<'_>, default: bool) -> Result<bool, 
     cost = 30,
     visibility = "private_nif"
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_open_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7395,6 +7513,7 @@ fn selected_socket_key(
     cost = 5,
     visibility = "private_nif"
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7427,6 +7546,7 @@ pub fn bif_ps_nif_close_1_selected<'call>(
     cost = 2,
     visibility = "private_nif"
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_finalize_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7485,6 +7605,7 @@ fn selected_socket_option_arg(
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7501,6 +7622,7 @@ pub fn bif_ps_supports_0_selected<'call>(
 /// `prim_socket:supports(Key) -> [{Capability, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7523,6 +7645,7 @@ pub fn bif_ps_supports_1_selected<'call>(
 /// `prim_socket:supports(options, Level) -> [{Option, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7553,6 +7676,7 @@ fn is_supported_feature(name: &str) -> bool {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_socket_bool_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7566,6 +7690,7 @@ fn selected_socket_bool_terminal<'call>(
 /// `prim_socket:is_supported(Key) -> boolean()`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_is_supported_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7589,6 +7714,7 @@ fn is_supported_option_name(level: &str, name: &str) -> bool {
 /// `prim_socket:is_supported(Key, Capability) -> boolean()`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 2, cost = 2)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_is_supported_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7745,6 +7871,7 @@ fn selected_ioctl_fd<T>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_ioctl_read_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7933,6 +8060,7 @@ enum SelectedIoctlWriteResult {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_ioctl_write_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7961,6 +8089,7 @@ fn selected_ioctl_write_terminal<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 2, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7988,6 +8117,7 @@ pub fn bif_ps_nif_ioctl_2_selected<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 3, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8036,6 +8166,7 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
 /// `sifflags`, an already encoded numeric-key flag map to this private NIF.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 4, cost = 10)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8148,6 +8279,7 @@ pub fn bif_ps_nif_ioctl_4_selected<'call>(
 ///
 /// Set the per-VM default for future modern sockets. Existing descriptors keep
 /// their current participation state, matching OTP's global command.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "use_registry", arity = 1, cost = 2)]
 pub fn bif_ps_use_registry_1(value: Term) -> Result<Term, Exception> {
     let enabled = match atom_name(&value) {
@@ -8227,6 +8359,7 @@ fn host_iov_max() -> i64 {
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_info_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8263,6 +8396,7 @@ pub fn bif_ps_info_0_selected<'call>(
     .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_list(names: &[&str]) -> Term {
     names
         .iter()
@@ -8270,6 +8404,7 @@ fn atom_list(names: &[&str]) -> Term {
         .fold(Term::nil(), |tail, name| Term::cons(atom(name), tail))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn protocol_info_term(protocol: i32) -> Term {
     match protocol {
         libc::IPPROTO_IP => atom("ip"),
@@ -8281,6 +8416,7 @@ fn protocol_info_term(protocol: i32) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn counters_info_term(counters: &SocketCounters) -> Term {
     let value = |n: u64| Term::from(n as i64);
     Term::map_from_pairs(vec![
@@ -8309,6 +8445,7 @@ fn counters_info_term(counters: &SocketCounters) -> Term {
 /// `owner => undefined`, read/write states ending in `[closing, closed]`, and
 /// the final counter snapshot. `bound` adds the `bound` read state, as it does
 /// on a live descriptor.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn closed_info_map(info: &ClosedInfo) -> Term {
     let rstates = if info.bound {
         atom_list(&["bound", "closing", "closed"])
@@ -8347,6 +8484,7 @@ fn closed_info_map(info: &ClosedInfo) -> Term {
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `info/1` and
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_socket_info`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 1, cost = 5)]
 pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
     let registry =
@@ -8457,6 +8595,7 @@ pub fn bif_ps_info_1(sref: Term) -> Result<Term, Exception> {
 
 /// `esock_decode_bool`: an `otp`-level boolean takes only `true` or `false`.
 /// An integer is `{invalid, value}`, not a truthiness test.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_bool(value: &Term) -> Option<bool> {
     match atom_name(value) {
         Some("true") => Some(true),
@@ -8468,6 +8607,7 @@ fn otp_bool(value: &Term) -> Option<bool> {
 /// `esock_decode_bufsz` (`socket_util.c`): the atom `default`, or a positive
 /// integer that fits an `unsigned long`. Zero and negatives fail `GET_ULONG`
 /// and are rejected, and so is every other term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_bufsz(value: &Term, default: usize) -> Option<usize> {
     match value.view() {
         ReprView::Int(n) if n > 0 => usize::try_from(n).ok(),
@@ -8482,6 +8622,7 @@ fn otp_bufsz(value: &Term, default: usize) -> Option<usize> {
 /// OTP: `esock_setopt_otp_rcvbuf`. `Reads` goes through `GET_UINT` and must be
 /// non-zero; the bare form leaves `rNum` at zero, which is what makes `getopt`
 /// answer with a bare size rather than a pair.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_rcvbuf(value: &Term) -> Option<(u32, usize)> {
     if let Some(size) = otp_bufsz(value, OTP_RECV_BUFFER_SIZE_DEFAULT) {
         return Some((0, size));
@@ -8520,6 +8661,7 @@ enum OtpSet {
 /// Every handler there checks the descriptor is open first, which the caller
 /// has already done; `controlling_process` and `meta` then require the caller
 /// to be the current controlling process.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_setopt(slot: &Arc<Slot>, name: &str, value: &Term) -> OtpSet {
     let caller = async_bif::owning_pid_attribution();
     match name {
@@ -8594,6 +8736,7 @@ fn otp_setopt(slot: &Arc<Slot>, name: &str, value: &Term) -> OtpSet {
 /// Read one `otp`-level option off the descriptor.
 ///
 /// OTP: `esock_getopt_otp`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_getopt(slot: &Arc<Slot>, name: &str) -> Term {
     let otp = slot.otp.lock().expect("socket otp options poisoned");
     let boolean = |flag: bool| ok_tuple(atom(if flag { "true" } else { "false" }));
@@ -8630,6 +8773,7 @@ fn otp_getopt(slot: &Arc<Slot>, name: &str) -> Term {
 /// falls through to `esock_raise_invalid`, which raises rather than returning
 /// an error. The numbers are `prim_socket.erl`'s `?ESOCK_OPT_OTP_DOMAIN` and
 /// `?ESOCK_OPT_OTP_FD`, because `enc_sockopt` has already replaced the name.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn otp_setopt_read_only(name: &str) -> Exception {
     let number = if name == "domain" { 1999i64 } else { 1008 };
     Exception::error(Term::tuple(vec![
@@ -9242,6 +9386,7 @@ fn supported_option_names(level: &str) -> Vec<&'static str> {
 /// `None` is OTP's `{invalid, value}`: the codecs reject anything their
 /// `esock_decode_bool` / `GET_INT` / `GET_UINT` / `GET_STR` counterpart
 /// rejects.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn plain_option_payload(shape: OptShape, value: &Term) -> Option<Vec<u8>> {
     match shape {
         OptShape::Bool => Some((otp_bool(value)? as libc::c_int).to_ne_bytes().to_vec()),
@@ -9277,6 +9422,7 @@ fn plain_option_payload(shape: OptShape, value: &Term) -> Option<Vec<u8>> {
 }
 
 /// Decode a plain option value read back from `getsockopt(2)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn plain_option_term(shape: OptShape, bytes: &[u8]) -> Term {
     match shape {
         OptShape::Bool => {
@@ -9331,6 +9477,7 @@ enum PlainSet {
 /// bytes rather than a typed struct. `msfilter`'s `null` decodes to an empty
 /// payload, matching OTP's `NULL`-and-zero-length call, which the kernel
 /// refuses with `EINVAL` for being shorter than `IP_MSFILTER_SIZE(0)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn set_structured_ip_option(slot: &Arc<Slot>, sys_opt: libc::c_int, payload: &[u8]) -> Term {
     let state = slot.state.lock().expect("slot");
     match with_host_socket(&state, |socket| {
@@ -9341,6 +9488,7 @@ fn set_structured_ip_option(slot: &Arc<Slot>, sys_opt: libc::c_int, payload: &[u
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn plain_setopt(slot: &Arc<Slot>, option: &PlainOpt, value: &Term) -> PlainSet {
     if option.access == OptAccess::ReadOnly {
         return PlainSet::NotSettable;
@@ -9365,6 +9513,7 @@ fn plain_setopt(slot: &Arc<Slot>, option: &PlainOpt, value: &Term) -> PlainSet {
 }
 
 /// `prim_socket:getopt/2` for an option the table describes.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn plain_getopt(slot: &Arc<Slot>, option: &PlainOpt) -> Term {
     let size = match option.shape {
         OptShape::Str { max, .. } => max,
@@ -9379,6 +9528,7 @@ fn plain_getopt(slot: &Arc<Slot>, option: &PlainOpt) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_int(value: &Term) -> Option<i32> {
     match value.view() {
         ReprView::Int(value) => i32::try_from(value).ok(),
@@ -9386,6 +9536,7 @@ fn socket_option_int(value: &Term) -> Option<i32> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_uint(value: &Term) -> Option<u32> {
     match value.view() {
         ReprView::Int(value) => u32::try_from(value).ok(),
@@ -9443,6 +9594,7 @@ const IP_MTU_DISCOVER_MODES: &[(&str, i32)] = &[
 /// OTP: `decode_ip_pmtudisc` and `decode_ipv6_pmtudisc` both take *either* a
 /// known atom *or* any `int`, so a mode the runtime has no name for can still
 /// be written by number, and the kernel decides whether it is valid.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_pmtudisc(modes: &[(&str, i32)], value: &Term) -> Option<i32> {
     match atom_name(value) {
         Some(name) => modes
@@ -9457,6 +9609,7 @@ fn socket_option_pmtudisc(modes: &[(&str, i32)], value: &Term) -> Option<i32> {
 /// OTP: `encode_ip_pmtudisc` and `encode_ipv6_pmtudisc` name the modes they
 /// know and fall back to the raw integer, which is how a host-set
 /// `IP_PMTUDISC_INTERFACE` reads back as `4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_pmtudisc_term(modes: &'static [(&'static str, i32)], value: i32) -> Term {
     modes
         .iter()
@@ -9471,6 +9624,7 @@ fn socket_option_pmtudisc_term(modes: &'static [(&'static str, i32)], value: i32
 /// `broadcast` or a 4-tuple of `0..255`, which is exactly [`parse_v4`]'s
 /// accepted set. The address is the payload for `{ip, multicast_if}` and one
 /// member of every IPv4 membership request.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn in_addr_bytes(value: &Term) -> Option<[u8; 4]> {
     parse_v4(Some(value)).map(|address| address.octets())
 }
@@ -9481,6 +9635,7 @@ fn in_addr_bytes(value: &Term) -> Option<[u8; 4]> {
 /// `interface` keys, decodes both with `esock_decode_in_addr`, and hands the
 /// 8-byte struct to `setsockopt(2)`. A missing key, a non-map, or a member
 /// that does not decode is `{invalid, value}` before any syscall.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_mreq(value: &Term) -> Option<[u8; 8]> {
     if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return None;
@@ -9499,6 +9654,7 @@ fn socket_option_ip_mreq(value: &Term) -> Option<[u8; 8]> {
 /// `sourceaddr`, decodes all three with `esock_decode_in_addr`, and hands the
 /// 12-byte struct to `setsockopt(2)`. It serves the four source-filter
 /// options, which differ only in the option number.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_mreq_source(value: &Term) -> Option<[u8; 12]> {
     if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return None;
@@ -9523,6 +9679,7 @@ fn socket_option_ip_mreq_source(value: &Term) -> Option<[u8; 12]> {
 /// of the source count, which is 16 bytes plus four per source.
 ///
 /// `fmode` and `numsrc` are host-order `u32`; the addresses are network-order.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_msfilter(value: &Term) -> Option<Vec<u8>> {
     if atom_name(value) == Some("null") {
         return Some(Vec::new());
@@ -9559,6 +9716,7 @@ fn socket_option_ip_msfilter(value: &Term) -> Option<Vec<u8>> {
 /// `interface` map keys, decoding the first as an `in6_addr` and the second
 /// as an unsigned interface index (`prim_socket_nif.c`). A missing key, a
 /// non-map value, or a malformed member is `{invalid, value}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ipv6_mreq(value: &Term) -> Option<(Ipv6Addr, u32)> {
     if !matches!(value.view(), ReprView::Map(_) | ReprView::HamtMap(_)) {
         return None;
@@ -9626,6 +9784,7 @@ fn ip_tos_name(codes: &'static [(&'static str, i32)], value: i32) -> Option<&'st
         .find_map(|(name, candidate)| (*candidate == value).then_some(*name))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_tos_with_atom_shorthand(
     value: &Term,
     accept_atom_shorthand: bool,
@@ -9664,18 +9823,21 @@ fn socket_option_ip_tos_with_atom_shorthand(
     Some(((precedence << 5) & 0xe0) | ((tos << 1) & 0x1e))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_tos(value: &Term) -> Option<i32> {
     // Pinned OTP excludes only the top-level legacy/DSCP atom branch on
     // Windows. Native integers and the structured legacy map remain valid.
     socket_option_ip_tos_with_atom_shorthand(value, cfg!(not(windows)))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ip_tos_dscp_term(value: i32) -> Term {
     ip_tos_name(IP_TOS_DSCP_CODES, value)
         .map(atom)
         .unwrap_or_else(|| Term::from(value as i64))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ip_tos_term(value: i32) -> Term {
     let legacy_value = (value & 0x1e) >> 1;
     let legacy = ip_tos_name(IP_TOS_LEGACY_CODES, legacy_value)
@@ -9696,6 +9858,7 @@ fn socket_option_ip_tos_term(value: i32) -> Term {
     ])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_ipv6_hops(value: &Term) -> Option<u32> {
     if atom_name(value) == Some("default") {
         // `IPV6_UNICAST_HOPS` uses the signed C value -1 for the route
@@ -9708,6 +9871,7 @@ fn socket_option_ipv6_hops(value: &Term) -> Option<u32> {
         .map(|hops| hops as u32)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_linger(value: &Term) -> Option<Option<Duration>> {
     if atom_name(value) == Some("abort") {
         return Some(Some(Duration::ZERO));
@@ -9727,6 +9891,7 @@ fn socket_option_linger(value: &Term) -> Option<Option<Duration>> {
     Some(onoff.then(|| Duration::from_secs(seconds as u64)))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn socket_option_linger_term(value: Option<Duration>) -> Term {
     Term::map_from_pairs(vec![
         (
@@ -9748,6 +9913,7 @@ fn socket_option_linger_term(value: Option<Duration>) -> Term {
 /// therefore means the option took effect.
 ///
 /// OTP: `prim_socket.erl` `setopt/3` (via `enc_sockopt` + `nif_setopt/5`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "setopt", arity = 3, cost = 5)]
 pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOutcome, Exception> {
     let returned = |term| Ok(NativeOutcome::Return(term));
@@ -10012,6 +10178,7 @@ pub fn bif_ps_setopt_3(sref: Term, option: Term, value: Term) -> Result<NativeOu
 /// reads the flag unconditionally and so keeps answering. DREAM drops a closed
 /// slot from the live map, so that one option is served from the retained
 /// close-time snapshot.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn closed_getopt(sref: &Term, option: &Term) -> Term {
     let ReprView::Tuple(elements) = option.view() else {
         return err_atom("closed");
@@ -10038,6 +10205,7 @@ fn closed_getopt(sref: &Term, option: &Term) -> Term {
 /// `{error, {invalid, {socket_option, Option}}}`.
 ///
 /// OTP: `prim_socket.erl` `getopt/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "getopt", arity = 2, cost = 5)]
 pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
     let slot = match get_slot(&sref) {
@@ -10246,6 +10414,7 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 /// select registrations move onto the same tracked substrate.
 ///
 /// OTP: `prim_socket.erl` `cancel/3` -> `nif_cancel/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "cancel", arity = 3, cost = 3)]
 pub fn bif_ps_cancel_3(sref: Term, op: Term, op_ref: Term) -> Result<Term, Exception> {
     let Some(slot) = get_slot(&sref) else {
@@ -10345,6 +10514,7 @@ pub struct SendfileFileHandle {
 /// Called by `dreamvm-bif-file`'s `prim_file:internal_get_nif_resource/1`. The
 /// handle owns the dup'd fd for its lifetime; `sendfile/5` clones the inner
 /// `Arc` for the transfer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn make_sendfile_file_handle(fd: OwnedFd) -> Term {
     let res = Resource::new_unregistered(SendfileFileHandle { fd: Arc::new(fd) });
     Term::resource(res.as_resource_ref())
@@ -10352,6 +10522,7 @@ pub fn make_sendfile_file_handle(fd: OwnedFd) -> Term {
 
 /// Recover the dup'd file fd from a `SendfileFileHandle` term, or `None` if the
 /// term is not such a handle.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sendfile_file_fd(term: &Term) -> Option<Arc<OwnedFd>> {
     let rref = match term.view() {
         ReprView::Resource(r) => r.clone(),
@@ -10380,6 +10551,7 @@ enum SendfileAttempt {
 ///
 /// OTP: `erts/preloaded/src/prim_socket.erl` `sendfile/5` -> `nif_sendfile/5`;
 /// driven by `lib/kernel/src/socket.erl` `sendfile/5`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendfile", arity = 5, cost = 30)]
 pub fn bif_ps_sendfile_5(
     sref: Term,
@@ -10425,6 +10597,7 @@ pub fn bif_ps_sendfile_5(
 
 /// `prim_socket:sendfile(SockRef, Offset, Count, SendRef)` continues the
 /// current process's retained sendfile operation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "sendfile", arity = 4, cost = 30)]
 pub fn bif_ps_sendfile_4(
     sref: Term,
@@ -10460,6 +10633,7 @@ pub fn bif_ps_sendfile_4(
     sendfile_attempt(&slot, &sref, &handle, owner, file_fd, offset, count)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_sendfile_range(offset: &Term, count: &Term) -> Result<(u64, u64), Exception> {
     use num_traits::ToPrimitive;
 
@@ -10502,6 +10676,7 @@ fn clear_active_sendfile(slot: &Slot, owner: Option<&Pid>) {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sendfile_attempt(
     slot: &Arc<Slot>,
     sref: &Term,
