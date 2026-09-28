@@ -70,6 +70,9 @@ error. Native-only `Vm::start` constructs `ProcessKernel` directly and does
 not expose BEAM operations that fail later at runtime. The dependency contract
 and shared ownership boundary are documented in the
 [native process capability boundary](../design/native/native-process-capability-boundary.md).
+Selected compiler and eval helpers, including typed import adapters, compile
+only with `beam`. Selected reply, call, send, spawn, and process-home helpers
+remain available to a native-only VM.
 
 The optional `dreamvm` dependency has implicit defaults disabled. The ordinary
 host-runtime build selects the C1 term authority and forwards that choice

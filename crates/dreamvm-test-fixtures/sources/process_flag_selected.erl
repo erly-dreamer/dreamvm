@@ -3,7 +3,7 @@
 -module(process_flag_selected).
 -export([run/0, invalid/0, invalid_nonmutation/0,
          tail/0, tail_target/0,
-         trap_exit_consumer/0,
+         trap_exit_consumer/0, trap_exit_reason_consumer/0,
          priority_consumer/0, priority_peer/0,
          monitor_nodes_consumer/0,
          save_calls_consumer/0, save_calls_mark/1,
@@ -205,6 +205,12 @@ trap_exit_consumer() ->
     false = process_flag(trap_exit, true),
     receive
         {'EXIT', _From, boom} -> trapped
+    end.
+
+trap_exit_reason_consumer() ->
+    false = process_flag(trap_exit, true),
+    receive
+        {'EXIT', _From, Reason} -> Reason
     end.
 
 priority_consumer() ->

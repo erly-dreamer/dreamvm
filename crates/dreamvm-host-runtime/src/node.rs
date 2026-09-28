@@ -2128,7 +2128,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval<T, A>(
         &self,
         module: &str,
@@ -2186,7 +2186,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_mfa`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval_mfa<T, A>(
         &self,
         target: &Mfa,
@@ -2248,7 +2248,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval_terms(
         &self,
         module: &str,
@@ -2306,7 +2306,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_mfa`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn eval_terms_mfa(
         &self,
         target: &Mfa,
@@ -2345,7 +2345,7 @@ impl Node {
             .await
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     async fn eval_outcome(
         &self,
         module: &str,
@@ -2407,7 +2407,7 @@ impl Node {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     async fn eval_outcome_atoms(
         &self,
         module: Atom,
@@ -2483,7 +2483,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_blocking<T, A>(
         &self,
         module: &str,
@@ -2531,7 +2531,7 @@ impl Node {
     }
 
     /// Selected owned-source counterpart to [`Self::eval_mfa_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_mfa_blocking<T, A>(
         &self,
         target: &Mfa,
@@ -2592,7 +2592,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_terms_blocking(
         &self,
         module: &str,
@@ -2619,7 +2619,7 @@ impl Node {
     /// # Errors
     ///
     /// Returns the same [`EvalError`] variants as [`Self::eval_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_selected_sources_blocking(
         &self,
         module: &str,
@@ -2670,7 +2670,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::eval_terms_mfa_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn eval_terms_mfa_blocking(
         &self,
         target: &Mfa,
@@ -2721,7 +2721,7 @@ impl Node {
         self.eval_blocking_detached_atoms(module, function, args, deadline)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn eval_blocking_owned_terms(
         &self,
         module: &str,
@@ -2773,7 +2773,7 @@ impl Node {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn eval_blocking_owned_atoms(
         &self,
         module: Atom,
@@ -2848,7 +2848,7 @@ impl Node {
         }
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     async fn compile_eval(
         &self,
         stage: CompileStage,
@@ -2963,7 +2963,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub async fn compile_and_load(
         &self,
         src: &str,
@@ -3089,7 +3089,7 @@ impl Node {
     }
 
     /// Selected exact-owner counterpart to [`Self::compile_and_load_blocking`].
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub fn compile_and_load_blocking(
         &self,
         src: &str,
@@ -6149,7 +6149,7 @@ fn validate_loaded_module(reply: &Term, expected: &Atom) -> Result<(), CompileEr
     Err(compile_protocol_error("erlang:load_module/2", reply))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Debug)]
 enum SelectedCompileRoot {
     Tagged { tag: Atom, arity: usize },
@@ -6159,13 +6159,13 @@ enum SelectedCompileRoot {
     Other,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct SelectedCompileRootState {
     root: SelectedNodeId,
     terminal: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl Decode for SelectedCompileRoot {
     type State = SelectedCompileRootState;
 
@@ -6213,7 +6213,7 @@ impl Decode for SelectedCompileRoot {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_decode_with_source<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), OwnedTerm> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -6240,19 +6240,19 @@ fn selected_decode_with_source<T: Decode>(source: OwnedTerm) -> Result<(OwnedTer
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 #[derive(Clone, Copy)]
 enum CompileReplyKind {
     Scan,
     Parse,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_compile_protocol_error(stage: &'static str, reply: OwnedTerm) -> CompileError {
     CompileError::Protocol { stage, reply }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_tuple_roles(
     source: OwnedTerm,
     fields: &[usize],
@@ -6279,7 +6279,7 @@ fn selected_tuple_roles(
         .map_err(|failure| selected_compile_protocol_error(stage, failure.source))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_compile_tagged_value(
     source: OwnedTerm,
     expected: &str,
@@ -6308,7 +6308,7 @@ fn selected_compile_tagged_value(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_split_cons(source: OwnedTerm) -> Result<Option<(OwnedTerm, OwnedTerm)>, CompileError> {
     let stage = "erl_scan:string/1";
     let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
@@ -6341,7 +6341,7 @@ fn selected_split_cons(source: OwnedTerm) -> Result<Option<(OwnedTerm, OwnedTerm
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_token_is_dot(source: OwnedTerm) -> (OwnedTerm, bool) {
     match selected_decode_with_source::<SelectedCompileRoot>(source) {
         Ok((source, SelectedCompileRoot::Tagged { tag, .. })) => {
@@ -6352,7 +6352,7 @@ fn selected_token_is_dot(source: OwnedTerm) -> (OwnedTerm, bool) {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_compile_form_tokens(tokens: OwnedTerm) -> Result<Vec<Vec<OwnedTerm>>, CompileError> {
     let mut forms = Vec::new();
     let mut current = Vec::new();
@@ -6390,7 +6390,7 @@ fn selected_compile_form_tokens(tokens: OwnedTerm) -> Result<Vec<Vec<OwnedTerm>>
     Ok(forms)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_compile_result(
     source: OwnedTerm,
 ) -> Result<(OwnedTerm, OwnedTerm, Atom), CompileError> {
@@ -6426,7 +6426,7 @@ fn selected_compile_result(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_validate_loaded_module(source: OwnedTerm, expected: &Atom) -> Result<(), CompileError> {
     let stage = "erlang:load_module/2";
     let (source, root) = selected_decode_with_source::<SelectedCompileRoot>(source)
@@ -6476,7 +6476,7 @@ impl BlockingImportHost for Node {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl BlockingImportHost for Node {
     fn invoke_import(
         &self,
@@ -6518,7 +6518,7 @@ impl AsyncImportHost for Node {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl AsyncImportHost for Node {
     fn invoke_import_async(
         &self,
