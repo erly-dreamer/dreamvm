@@ -46,7 +46,7 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -132,7 +132,7 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 #[derive(Debug)]
 enum Outcome {
     /// Process exited normally with a value.
-    Exited(Term),
+    Exited(EtfTerm),
     /// Process raised an exception.
     Raised(String),
     /// Run queue drained with no exit.
@@ -193,6 +193,12 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
     for _ in 0..max_slots {
         match sched.run_one() {
             RunResult::Exited(pid, _, value) if pid == entry => {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let value = dreamvm_etf::owned_to_etf(value)
+                    .expect("selected stdlib smoke result projects to ETF");
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let value =
+                    dreamvm_etf::dream_to_etf(&value).expect("stdlib smoke result projects to ETF");
                 return Outcome::Exited(value);
             }
             RunResult::Exception(pid, err) if pid == entry => {
@@ -214,8 +220,8 @@ fn drive_smoke(dir: &Path, name: &str, extra_paths: &[PathBuf], max_slots: usize
 /// Assert the outcome is `ok` (the atom).
 fn assert_ok(outcome: Outcome, label: &str) {
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+        Outcome::Exited(v) => match &v {
+            EtfTerm::Atom(a) if a.as_str() == "ok" => {}
             other => panic!("{label}: expected atom `ok`, got {other:?}"),
         },
         Outcome::Raised(e) => panic!("{label}: process raised: {e}"),
@@ -763,8 +769,8 @@ fn xmerl_oracle_etf(escript: &Path, dir: &Path) -> Vec<u8> {
 /// Extract the raw bytes of a binary `Term` returned by the entry process.
 fn expect_binary(outcome: Outcome, label: &str) -> Vec<u8> {
     match outcome {
-        Outcome::Exited(v) => match v.view() {
-            ReprView::Binary(b) => b.to_vec(),
+        Outcome::Exited(v) => match &v {
+            EtfTerm::Binary(b) => b.clone(),
             other => panic!("{label}: expected a binary, got {other:?}"),
         },
         Outcome::Raised(e) => panic!("{label}: process raised: {e}"),
