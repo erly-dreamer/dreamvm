@@ -39,16 +39,21 @@
 //! identical; only duplicate multiplicity differs. `prim_net` uses direct
 //! `getaddrinfo` FFI where its richer per-socktype result requires it.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef,
+    TermRefListItem, TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection, TermBuilder};
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection, TermBuilder,
+};
 use dreamvm_term::{ReprView, Term};
 
 use crate::atoms::{
@@ -371,7 +376,7 @@ fn wrap(term: Term) -> Result<NativeOutcome, Exception> {
 
 /// `inet:gethostbyaddr(Address) -> {ok, hostent()} | {error, posix()}`
 ///
-/// OTP: `inet:gethostbyaddr/1` delegates to `gethostbyaddr_tm/3` ->
+/// OTP: `inet:gethostbyaddr/1` delegates to `gethostbyaddr_tm/2` ->
 /// `inet_gethost_native:gethostbyaddr/1`. See the module doc for the reverse
 /// resolution scope.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
@@ -388,15 +393,196 @@ pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<NativeOutcom
     gethostbyaddr_impl(address)
 }
 
-/// `inet:gethostbyaddr_tm(Address, Timer) -> {ok, hostent()} | {error, posix()}`
-///
-/// The timer-bearing internal entry point, exported from `inet`. Same
-/// reverse-resolution body as `gethostbyaddr/1,2`; without this intercept it
-/// crashes `inet_gethost_native` for every argument. The `Timer` is dropped
-/// (DREAM's reverse path is local). See the module doc.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedReverseAddressFailure {
+    SystemLimit,
+    Corrupt,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_reverse_projection<T>(
+    result: Result<T, RegionSetTermProjectionRejection>,
+) -> Result<T, SelectedReverseAddressFailure> {
+    result.map_err(|failure| match failure {
+        RegionSetTermProjectionRejection::Allocation => SelectedReverseAddressFailure::SystemLimit,
+        _ => SelectedReverseAddressFailure::Corrupt,
+    })
+}
+
+/// Project one reverse-address argument while the call still owns its roots.
+/// The worker receives only the copied IP identity, never a resident word.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_reverse_address(
+    address: TermRef<'_>,
+) -> Result<Option<IpAddr>, SelectedReverseAddressFailure> {
+    if let Some(arity) = selected_reverse_projection(address.tuple_arity())? {
+        let mut fields = [0u16; 8];
+        match arity {
+            4 | 8 => {
+                for (index, field) in fields[..arity].iter_mut().enumerate() {
+                    let Some(Some(number)) = selected_reverse_projection(
+                        address.with_tuple_element(index, |value| value.as_small()),
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    let max = if arity == 4 { 255 } else { 65535 };
+                    if !(0..=max).contains(&number) {
+                        return Ok(None);
+                    }
+                    *field = number as u16;
+                }
+                return Ok(Some(if arity == 4 {
+                    IpAddr::V4(Ipv4Addr::new(
+                        fields[0] as u8,
+                        fields[1] as u8,
+                        fields[2] as u8,
+                        fields[3] as u8,
+                    ))
+                } else {
+                    IpAddr::V6(Ipv6Addr::from(fields))
+                }));
+            }
+            _ => return Ok(None),
+        }
+    }
+    if let Some(atom) = selected_reverse_projection(address.as_atom())? {
+        return Ok(atom.as_str().parse().ok());
+    }
+    if let Some(bytes) = selected_reverse_projection(address.as_binary_bytes())? {
+        return Ok(std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.parse().ok()));
+    }
+    if !matches!(
+        selected_reverse_projection(address.class())?,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    let mut invalid = false;
+    let mut allocation_failed = false;
+    let end = selected_reverse_projection(address.visit_list(usize::MAX, |item| {
+        let TermRefListItem::Element(value) = item else {
+            invalid = true;
+            return false;
+        };
+        match value.as_small() {
+            Some(byte @ 0..=255) if bytes.try_reserve(1).is_ok() => {
+                bytes.push(byte as u8);
+                true
+            }
+            Some(0..=255) => {
+                allocation_failed = true;
+                false
+            }
+            _ => {
+                invalid = true;
+                false
+            }
+        }
+    }))?;
+    if allocation_failed {
+        return Err(SelectedReverseAddressFailure::SystemLimit);
+    }
+    if invalid || !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.parse().ok()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedReverseResume {
+    name: Option<String>,
+    address: IpAddr,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedReverseResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_reverse_result(self.name, self.address, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_reverse_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    name: Option<String>,
+    address: IpAddr,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        build_reverse_result(name, address, builder)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+/// The exported timer-bearing reverse entry point. OTP's arity-3 form is a
+/// private lookup-list helper. The local path keeps the timer opaque.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
-pub fn bif_gethostbyaddr_tm_2(address: Term, _timer: Term) -> Result<NativeOutcome, Exception> {
-    gethostbyaddr_impl(address)
+pub fn bif_gethostbyaddr_tm_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let address = match args.with_term_ref(0, selected_reverse_address) {
+        Ok(Ok(Some(address))) => address,
+        Ok(Ok(None)) => {
+            return call
+                .return_built(args, &[], |builder| {
+                    crate::selected_build::error_result(builder, atom_einval())
+                })
+                .unwrap_or_else(|failure| {
+                    selected_hostname_raise(call, selected_hostname_install_exception(failure))
+                });
+        }
+        Ok(Err(SelectedReverseAddressFailure::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedReverseAddressFailure::Corrupt)) | Err(_) => {
+            return selected_hostname_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+
+    // The timer is opaque to the local hosts-file/loopback path. Reading the
+    // hosts file may block, so an attributed process leaves its scheduler slot.
+    if dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
+        match trap_blocking_build(
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    None
+                } else {
+                    local_reverse_name(address)
+                }
+            },
+            move |name| Box::new(SelectedReverseResume { name, address }),
+            move || {
+                Box::new(SelectedReverseResume {
+                    name: None,
+                    address,
+                })
+            },
+        ) {
+            Ok(future) => dreamvm_bif_traits::NativeOutcome::TrapFuture(future),
+            Err(_) => selected_hostname_raise(call, ExceptionSpec::SystemLimit),
+        }
+    } else if dreamvm_resources::async_bif::current_vm_state().is_none() {
+        selected_reverse_terminal(call, args, local_reverse_name(address), address)
+    } else {
+        selected_hostname_raise(call, ExceptionSpec::RustPanic)
+    }
 }
 
 fn gethostbyaddr_impl(address: Term) -> Result<NativeOutcome, Exception> {
@@ -1226,27 +1412,6 @@ mod tests {
         };
         assert_eq!(tuple_ints(head), vec![127, 0, 0, 1]);
         assert!(matches!(tail.view(), ReprView::Nil));
-    }
-
-    #[test]
-    fn gethostbyaddr_tm_resolves_loopback() {
-        // OTP: inet:gethostbyaddr_tm({127,0,0,1}, infinity) =>
-        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
-        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
-        let inner = ok_inner(&term_of(bif_gethostbyaddr_tm_2_inner(
-            v4(127, 0, 0, 1),
-            inf,
-        )));
-        let ReprView::Tuple(rec) = inner.view() else {
-            panic!("expected hostent");
-        };
-        assert_eq!(rec.len(), 6);
-        assert!(matches!(rec[0].view(), ReprView::Atom(a) if a.atom().as_str() == "hostent"));
-        assert_eq!(
-            crate::tcp::collect_list_bytes_pub(&rec[1]).unwrap(),
-            b"localhost"
-        );
-        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
     }
 
     // -- inet_config's host / domain derivation --------------------------------

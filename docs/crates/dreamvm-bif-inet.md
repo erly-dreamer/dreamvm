@@ -552,7 +552,10 @@ their returned bytes are encoded directly as Erlang charlists.
 Classic reverse lookup rereads `/etc/hosts` for every call so host-file edits
 remain visible without a stale cache. That read and the loopback hostname
 fallback run off the scheduler; the resumed process constructs the `hostent`
-term.
+term. The exported `inet:gethostbyaddr_tm/2` projects the address while the
+caller owns its roots, then carries only the IP address through the blocking
+worker and builds the result in the resumed process. Its timer stays opaque for
+this local lookup, matching the other classic reverse entry points.
 
 `resolver_identity` reports the hostname and resolver domain that
 `inet_db:gethostname/0` and `inet_db:res_option(domain)` will answer once the
