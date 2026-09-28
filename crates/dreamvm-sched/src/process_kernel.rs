@@ -303,6 +303,11 @@ enum PendingSelectedHostPublicationPurpose {
     Send {
         dest: SendDest,
     },
+    #[cfg(not(feature = "beam"))]
+    NativeSend {
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+    },
     #[cfg(feature = "beam")]
     Exit {
         to: DreamPid,
@@ -34325,9 +34330,9 @@ impl ProcessKernel {
                 }
             };
             #[cfg(not(feature = "beam"))]
-            let PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } = purpose;
-            #[cfg(not(feature = "beam"))]
-            if let Some(ack) = ack {
+            if let PendingSelectedHostPublicationPurpose::NativeTimer { ack: Some(ack), .. } =
+                purpose
+            {
                 ack.complete(Err(ProcessEffectError::VmStopped));
             }
             let exact_reason = match state {
@@ -44852,6 +44857,63 @@ impl ProcessKernel {
         });
     }
 
+    /// Retain a native-only selected send at the same FIFO cutoff as timers.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_off_vm_send(
+        &mut self,
+        from: DreamPid,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        self.accept_selected_native_host_send(from, None, dest, source);
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn accept_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        let valid_subject = from.local_parts(self.state().identity_domain()).is_some()
+            && generation.is_none_or(|generation| {
+                self.state()
+                    .pid_directory_handle()
+                    .directory_generation(&from)
+                    == Some(generation)
+                    && self.contains_resident(&from)
+                    && self.host_attachments.active_identity(&from).map(|(active, _)| active)
+                        == Some(generation)
+            });
+        if !valid_subject || self.selected_host_op_cutoff_active() {
+            if let Some(incident) = source.retire_with_incident() {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return;
+        }
+        let dest = match dest {
+            SendDest::LocalName(name) => {
+                let Some(RegName::Pid(target)) = self
+                    .state()
+                    .whereis_name(&AtomIndex::pack(name, 0, 0))
+                else {
+                    if let Some(incident) = source.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    return;
+                };
+                SendDest::LocalPid(target)
+            }
+            other => other,
+        };
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend { generation, dest },
+            state: PendingSelectedOffVmSendState::Semantic(source),
+        });
+    }
+
     /// Retain one generation-bound native timer source at the HostOp FIFO
     /// cutoff. The deadline and local destination are frozen before semantic
     /// preparation so retries cannot observe a later clock or name shape.
@@ -45022,22 +45084,56 @@ impl ProcessKernel {
         let Some(mut pending) = self.pending_selected_off_vm_send.take() else {
             return false;
         };
+        #[cfg(not(feature = "beam"))]
+        if matches!(
+            &pending.purpose,
+            PendingSelectedHostPublicationPurpose::NativeSend {
+                generation: Some(generation),
+                ..
+            } if self.state().pid_directory_handle().directory_generation(&pending.from)
+                != Some(*generation)
+                || !self.contains_resident(&pending.from)
+                || self.host_attachments.active_identity(&pending.from)
+                    .map(|(active, _)| active) != Some(*generation)
+        ) {
+            let incident = match pending.state {
+                PendingSelectedOffVmSendState::Semantic(source) => source.retire_with_incident(),
+                PendingSelectedOffVmSendState::Build { owned, plan, .. } => {
+                    retire_selected_send_values((owned, plan))
+                }
+                PendingSelectedOffVmSendState::Owned(message) => {
+                    retire_selected_send_values(message)
+                }
+            };
+            if let Some(incident) = incident {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
         pending.state = match pending.state {
             PendingSelectedOffVmSendState::Semantic(mut source) => match source.prepare() {
                 dreamvm_node_substrate::SelectedHostSendPreparation::Ready {
                     owned,
                     plan,
                     retirement_incident,
-                } => PendingSelectedOffVmSendState::Build {
-                    owned,
-                    plan,
-                    retirement_incident,
-                },
+                } => {
+                    if let Some(incident) = source.retire_with_incident() {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    PendingSelectedOffVmSendState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    }
+                }
                 dreamvm_node_substrate::SelectedHostSendPreparation::Retry => {
                     PendingSelectedOffVmSendState::Semantic(source)
                 }
                 dreamvm_node_substrate::SelectedHostSendPreparation::Fatal { incident } => {
                     if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if let Some(incident) = source.retire_with_incident() {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                     self.complete_selected_host_publication_failure(
@@ -45096,6 +45192,10 @@ impl ProcessKernel {
                     #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Send { dest } => {
                         self.settle_selected_off_vm_send(pending.from, dest, message)
+                    }
+                    #[cfg(not(feature = "beam"))]
+                    PendingSelectedHostPublicationPurpose::NativeSend { generation, dest } => {
+                        self.settle_selected_native_host_send(pending.from, generation, dest, message)
                     }
                     #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::Exit {
@@ -45175,6 +45275,8 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::Send { .. }
             | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => {}
+            #[cfg(not(feature = "beam"))]
+            PendingSelectedHostPublicationPurpose::NativeSend { .. } => {}
             PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
                 if let Some(ack) = ack {
                     ack.complete(Err(failure));
@@ -45548,6 +45650,155 @@ impl ProcessKernel {
                 message,
             ),
         }
+    }
+
+    /// Publish one native-only host value through the selected resident owner.
+    /// The immutable owned value remains at the FIFO cutoff until every
+    /// destination allocation gate has passed; a retry never re-encodes it.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn settle_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        message: OwnedTerm,
+    ) -> bool {
+        if generation.is_some_and(|generation| {
+            self.state()
+                .pid_directory_handle()
+                .directory_generation(&from)
+                != Some(generation)
+                || !self.contains_resident(&from)
+                || self.host_attachments.active_identity(&from).map(|(active, _)| active)
+                    != Some(generation)
+        }) {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        }
+        let target = match dest.clone() {
+            SendDest::LocalPid(target) => Some((target, None)),
+            SendDest::LocalAliasRef { alias_ref } | SendDest::AliasRef { alias_ref }
+                if alias_ref.local_parts(self.state().identity_domain()).is_some() =>
+            {
+                if let Some(target) = self.state().resolve_alias(&alias_ref) {
+                    Some((target, Some(alias_ref)))
+                } else {
+                    let reservation = match self.state().reserve_selected_channel_alias(&alias_ref) {
+                        Ok(Some(reservation)) => reservation,
+                        Ok(None) => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            return true;
+                        }
+                        Err(()) => {
+                            self.retry_selected_native_host_send(from, generation, dest, message);
+                            return true;
+                        }
+                    };
+                    match reservation.commit() {
+                        Some(sender) => {
+                            if let Err(incident) = std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| sender.send_owned(message)),
+                            ) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                        None => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+            SendDest::LocalName(name) => self
+                .state()
+                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                .and_then(|target| match target {
+                    RegName::Pid(pid) => Some((pid, None)),
+                    RegName::Port(_) => None,
+                }),
+            _ => None,
+        };
+        let Some((target, alias)) = target else {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return true;
+        };
+        let route = match self.state().prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                if let Some(incident) = retire_selected_send_values(message) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return true;
+            }
+            Err(()) => {
+                self.retry_selected_native_host_send(from, generation, dest, message);
+                return true;
+            }
+        };
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(1).is_err() {
+            self.retry_selected_native_host_send(from, generation, dest, message);
+            return true;
+        }
+        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let delivery = if let Some(alias) = alias {
+            let recipe = payload.into_alias_signal_with_storage(alias, false, roles);
+            match route.prepare_signal_recipe_recover(recipe) {
+                Ok(delivery) => delivery,
+                Err((route, recipe)) => {
+                    if let Some(incident) = retire_selected_send_values((route, recipe)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    self.retry_selected_native_host_send(from, generation, dest, message);
+                    return true;
+                }
+            }
+        } else {
+            let staged = payload.into_local_message_with_storage(false, roles);
+            match route.prepare_user_message_recover(staged) {
+                Ok(delivery) => delivery,
+                Err((route, staged)) => {
+                    if let Some(incident) = retire_selected_send_values((route, staged)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    self.retry_selected_native_host_send(from, generation, dest, message);
+                    return true;
+                }
+            }
+        };
+        let publication = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        });
+        if let Err(incident) = publication {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        if let Some(incident) = retire_selected_send_values(message) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        true
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn retry_selected_native_host_send(
+        &mut self,
+        from: DreamPid,
+        generation: Option<DirectoryGeneration>,
+        dest: SendDest,
+        message: OwnedTerm,
+    ) {
+        self.pending_selected_off_vm_send = Some(PendingSelectedOffVmSend {
+            from,
+            purpose: PendingSelectedHostPublicationPurpose::NativeSend { generation, dest },
+            state: PendingSelectedOffVmSendState::Owned(message),
+        });
     }
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -47629,6 +47880,29 @@ impl ProcessKernel {
         }
     }
 
+    /// Accept a scoped native-only reply through the selected send owner.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_rust_host_reply_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        target: dreamvm_messaging::runtime::ReplyTarget,
+        source: dreamvm_messaging::SelectedNodeReplySource,
+    ) {
+        let dest = match target {
+            dreamvm_messaging::runtime::ReplyTarget::Pid(pid) => SendDest::LocalPid(pid),
+            dreamvm_messaging::runtime::ReplyTarget::Alias(alias_ref) => {
+                SendDest::LocalAliasRef { alias_ref }
+            }
+        };
+        self.accept_selected_native_host_send(
+            subject,
+            Some(generation),
+            dest,
+            SelectedHostSendSource::from_reply_source(source),
+        );
+    }
+
     /// Install one generation-bound semantic host send at the HostOp FIFO
     /// head. Registered-name resolution freezes the exact observed pid before
     /// any source plan is prepared; a missing name has ordinary silent-send
@@ -47688,6 +47962,18 @@ impl ProcessKernel {
         {
             crate::host_attachment::retire_panic_contained(incident);
         }
+    }
+
+    /// Freeze one generation-bound native-only host send before preparation.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn accept_selected_rust_host_send_source(
+        &mut self,
+        subject: DreamPid,
+        generation: DirectoryGeneration,
+        dest: SendDest,
+        source: SelectedHostSendSource,
+    ) {
+        self.accept_selected_native_host_send(subject, Some(generation), dest, source);
     }
 
     /// Install one exact-generation callback-owned hosted-exit source at the
@@ -48011,15 +48297,9 @@ impl ProcessKernel {
             HostOp::Send { from, dest, msg } => self.send(from, dest, msg.into_term()),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::OffVmSend { from, dest, msg } => self.off_vm_send(from, dest, msg.into_term()),
-            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::OffVmSendSource { from, dest, source } => {
                 self.accept_selected_off_vm_send(from, dest, source)
-            }
-            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-            HostOp::OffVmSendSource { source, .. } => {
-                if let Some(incident) = source.retire_with_incident() {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::LargestProcessMemory { requester, tag } => {
@@ -48916,6 +49196,75 @@ impl ProcessKernel {
         self.spawn_child_rx.try_recv().ok()
     }
 
+    /// Consume one exact owner-claimed startup close on the native scheduler.
+    /// The selected terminal retains the ticket until the resident seat is
+    /// closed; an encoded source enters the same FIFO reason holder as BEAM.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_native_selected_owner_child_close(
+        &mut self,
+        pid: &DreamPid,
+        generation: DirectoryGeneration,
+        close: crate::spawn_child::OwnerChildClose,
+    ) {
+        let (reason, ticket) = close.into_parts();
+        let reason = match reason {
+            crate::spawn_child::ChildCloseReason::Source(source) => {
+                self.accept_selected_native_exit_source(
+                    pid.clone(), generation, source, Some((None, ticket)),
+                );
+                return;
+            }
+            reason => reason,
+        };
+        let terminal = self
+            .select_claimed_startup_close_request(pid, generation, reason, &ticket)
+            .expect("an exact claimed child close retains terminal authority");
+        match terminal {
+            ResidentTerminalStart::Ready(selected) => self.finish_selected_resident_terminal(selected),
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+        }
+    }
+
+    /// Select one unclaimed close before its ticket can complete. A source
+    /// keeps that ticket with the retained off-VM reason transaction.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_native_selected_child_close_request(
+        &mut self,
+        pid: DreamPid,
+        generation: DirectoryGeneration,
+        kind: crate::spawn_child::ChildExecutionKind,
+        reason: crate::spawn_child::ChildCloseReason,
+        ticket: Arc<crate::spawn_child::StartupCloseTicket>,
+    ) {
+        let terminal = match reason {
+            crate::spawn_child::ChildCloseReason::Kill => self.select_owned_startup_close_request(
+                &pid, generation, kind,
+                dreamvm_process::SelectedStartupCloseReason::from_owned(
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("killed"))),
+                &ticket,
+            ),
+            crate::spawn_child::ChildCloseReason::Owned(reason) =>
+                self.select_owned_startup_close_request(&pid, generation, kind, reason, &ticket),
+            crate::spawn_child::ChildCloseReason::Source(source) => {
+                self.accept_selected_native_exit_source(
+                    pid, generation, source, Some((Some(kind), ticket)),
+                );
+                return;
+            }
+        }
+        .expect("an exact child close retains terminal authority");
+        match terminal {
+            ResidentTerminalStart::Ready(selected) => self.finish_selected_resident_terminal(selected),
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared)
+            }
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+        }
+    }
+
     #[cfg(not(feature = "beam"))]
     fn drain_spawn_requests(&mut self) -> bool {
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -49006,6 +49355,10 @@ impl ProcessKernel {
                         && let Ok(receipt) = *result
                     {
                         let (pid, generation, close) = receipt.disarm_for_immediate_close();
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        self.finish_native_selected_owner_child_close(&pid, generation, close);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
                         if self
                             .state()
                             .pid_directory_handle()
@@ -49015,6 +49368,7 @@ impl ProcessKernel {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
                         }
                         close.complete();
+                        }
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::Close {
@@ -49024,6 +49378,14 @@ impl ProcessKernel {
                     reason,
                     ticket,
                 } => {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    {
+                        self.finish_native_selected_child_close_request(
+                            pid, generation, kind, reason, ticket,
+                        );
+                        continue;
+                    }
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     if let Some(selected) = self
                         .select_startup_close_request(
                             &pid,
@@ -49086,15 +49448,20 @@ impl ProcessKernel {
                         close
                     };
                     if let Some(close) = owner_close.take() {
-                        if self
-                            .state()
-                            .pid_directory_handle()
-                            .directory_generation(&pid)
-                            == Some(generation)
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        self.finish_native_selected_owner_child_close(&pid, generation, close);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
                         {
+                            if self
+                                .state()
+                                .pid_directory_handle()
+                                .directory_generation(&pid)
+                                == Some(generation)
+                            {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
+                            }
+                            close.complete();
                         }
-                        close.complete();
                     }
                 }
                 crate::spawn_child::SpawnChildRequestKind::ReleaseDrive {
@@ -49148,10 +49515,15 @@ impl ProcessKernel {
                         if let Some(close) = runtime_slot
                             .claim_close_for_owner(crate::spawn_child::ChildCloseReason::Kill)
                         {
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            self.finish_native_selected_owner_child_close(&pid, generation, close);
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             if current {
                                 self.terminate_process(&pid, close.reason().into_exit_reason());
                             }
                             close.complete();
+                            }
                         }
                         continue;
                     }
@@ -49163,6 +49535,10 @@ impl ProcessKernel {
                         runtime_slot,
                     );
                     if let Some(close) = terminal.take_failure_close() {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        self.finish_native_selected_owner_child_close(&pid, generation, close);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
                         if self
                             .state()
                             .pid_directory_handle()
@@ -49172,8 +49548,13 @@ impl ProcessKernel {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
                         }
                         close.complete();
+                        }
                     }
                     if let Some(close) = terminal.acknowledge(reply) {
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        self.finish_native_selected_owner_child_close(&pid, generation, close);
+                        #[cfg(not(feature = "term-heap-kernel-migration"))]
+                        {
                         if self
                             .state()
                             .pid_directory_handle()
@@ -49183,6 +49564,7 @@ impl ProcessKernel {
                             self.terminate_process(&pid, close.reason().into_exit_reason());
                         }
                         close.complete();
+                        }
                     }
                 }
             }

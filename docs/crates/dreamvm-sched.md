@@ -1364,6 +1364,14 @@ Its selected native timer source enters the same scheduler-owned HostOp FIFO
 transaction as a BEAM host source. The kernel retains the pending timer and
 acknowledgement until destination publication or exact owner-exit cleanup;
 the worker never publishes a process timer from outside its resident home.
+Native-only Rust host sends and replies use that FIFO owner as well. An exact
+host generation guards resident sources; a semantic source becomes an owned
+value once, and local PID and alias delivery enters the selected ProcessState
+route and resident signal terminal. A refused route retains the owned value
+for retry. Process aliases stay as alias signals until receiver validation,
+while a channel alias consumes its one-shot completion route. The native-only
+runtime has no distribution service, so remote destinations have no delivery
+route in this build shape.
 The selected hosted-exit source likewise stays in the existing pending exit
 holder. Native-only scheduling builds its reason through the off-VM owned
 plan and settles the same resident replacement or rejection acknowledgement.
@@ -2053,6 +2061,12 @@ a time until the queue is empty or a source installs the cutoff. It stops
 dequeuing while that cutoff is active, leaving every later request in channel
 order until the source is built or retired. The default child-request batch is
 unchanged.
+The native-only selected child drain consumes `OwnerChildClose::into_parts()`
+once and sends its exact reason and ticket through the same claimed or
+unclaimed resident terminal. Kill selects `killed` for the startup waiter;
+an owned reason remains an `OwnedTerm` through cleanup. A semantic source
+retains the ticket in the selected off-VM reason holder before later child
+requests can dequeue.
 
 Selected fiber body completion stays inside the trap terminal. If an error
 wins before readiness, the startup close claim consumes its exact
