@@ -1,69 +1,20 @@
 #![warn(missing_docs)]
 
-//! BEAM exceptions and the control values shared across native dispatch.
+//! BEAM exception ownership and selected native continuation protocols.
 //!
-//! [`Exception`] carries an `error`, `exit`, or `throw` reason through the
-//! interpreter. Default execution uses `OffHeapException` when an exception
-//! crosses a process-heap boundary; selected execution uses `OwnedException`.
-//! The crate also defines the internal [`NativeOutcome`] dispatch protocol and
-//! the continuation data shared by the BIF, process, interpreter, and
-//! scheduler crates.
+//! [`ResidentException`] retains process-local roots under the complete root
+//! inventory. [`OwnedException`] transfers one detached role cohort for later
+//! atomic installation. Yielding and asynchronous recipes retain typed host
+//! state and publish through single-use destination contexts.
 //!
-//! # Example
-//!
-//! ```
-//! use dreamvm_error::{Class, Exception};
-//!
-//! let exception = Exception::badarg();
-//! assert_eq!(exception.class, Class::Error);
-//! assert_eq!(exception.flags.reason_code_index(), 3);
-//! ```
-//!
-//! # Background
-//!
-//! A BEAM process raises one of three exception classes: `error` for
-//! programming faults, `exit` for explicit termination, and `throw` for
-//! non-local control flow. Each carries a reason term and, for `error`, a
-//! stack trace. OTP packs the class, flags, and a prebuilt reason-code index
-//! into a single `freason` integer on the process struct. The named
-//! constructors here reproduce both the reason shape and that index, so a
-//! caught exception is indistinguishable from one OTP raised itself.
-//!
-//! # Main types
-//!
-//! - [`Exception`] is the process-local raised value: class, `freason` flags,
-//!   reason term, and stack trace.
-//! - `OffHeapException` owns a detached copy for default cross-thread transfer;
-//!   `OwnedException` is the selected move-only transfer form.
-//! - [`Class`], [`ExceptionFlags`], [`StackTrace`], [`StackFrame`], and
-//!   [`Location`] expose the exception's components.
-//! - [`NativeOutcome`] is the internal BIF dispatch protocol (return, raise,
-//!   trap, yield, mailbox await, higher-order resume); application code does
-//!   not match it directly.
-//! - [`CatchFrame`] records the label and watermarks a `try`/`catch` needs.
-//!
-//! # Related crates
-//!
-//! Reason and stack-trace terms use `dreamvm_term::Term`; the identity types
-//! they carry (`Atom`, `Pid`, `Ref`) come from `erly-symbols`. The interpreter
-//! unwinds through `CatchFrame`s and materialises stack traces, and the
-//! scheduler drives `NativeOutcome` traps and continuations. Those crates are
-//! runtime-bound; this one is pure data.
-//!
-//! # Runtime stance
-//!
-//! This crate is synchronous and performs no I/O. It owns the data shapes and
-//! constructors; unwinding, scheduling, and mailbox execution live in the
-//! runtime crates. The `unsafe-arena` feature enables the helpers that detach
-//! an escaping exception's terms from a process arena before that arena is
-//! reclaimed.
+//! OTP reason codes and stacktrace metadata remain in [`ExceptionFlags`],
+//! [`StackTrace`], and [`ResidentExceptionInstallMetadata`].
 
 mod app_env;
 mod catch_frame;
 mod class;
 mod exception;
 mod flags;
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub mod resume;
 mod stack_trace;
@@ -71,10 +22,6 @@ mod stack_trace;
 pub use app_env::AppEnvLookupError;
 pub use catch_frame::CatchFrame;
 pub use class::Class;
-pub use exception::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use exception::OffHeapException;
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use exception::{
     OwnedException, OwnedExceptionConstructionRejection, OwnedExceptionResidentInstallParts,
@@ -91,7 +38,6 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 /// scheduler joins it with the retained private-NIF identity and original
 /// argument roots when it installs the reason and synthetic top frame.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CryptoHashNifErrorKind {
     /// `hash_init_nif/1` received an unknown digest type.
@@ -108,7 +54,6 @@ pub enum CryptoHashNifErrorKind {
     XofLowLevel,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CryptoHashNifErrorKind {
     /// Private NIF function that owns this failure.
     #[must_use]
@@ -187,13 +132,11 @@ impl CryptoHashNifErrorKind {
 /// that runs only after the scheduler rejoins the exact destination process.
 /// Owned return and exception values remain inside that recipe until the
 /// scheduler installs them through the exact resident transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub type TrapFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = TrapCompletion> + Send + 'static>>;
 
 /// Process-independent completion of one parked native call.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a trap completion must be installed, resumed, or retired"]
 pub enum TrapCompletion {
@@ -202,7 +145,6 @@ pub enum TrapCompletion {
 }
 
 /// Single-use destination-scoped continuation for one native completion.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait ResumeRecipe: Send + 'static {
     /// Consume the recipe under the scheduler's exact current-process context.
@@ -217,7 +159,6 @@ pub trait ResumeRecipe: Send + 'static {
 /// The path is scalar, fixed-capacity metadata. It can cross a scheduler
 /// boundary without carrying a resident word, term view, owner, or heap
 /// capability. The empty path names the complete matched message root.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MailboxMessagePath {
@@ -225,7 +166,6 @@ pub struct MailboxMessagePath {
     len: u8,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MailboxMessagePath {
     /// Name the complete matched message.
     #[must_use]
@@ -266,7 +206,6 @@ impl MailboxMessagePath {
 /// A function pointer, rather than a closure, keeps the retained terminal
 /// rootless. The scheduler supplies either zero roots or the exact
 /// root-relative message role named by [`MailboxResumeTerminal`].
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub type MailboxResumeBuild =
     for<'build> fn(
@@ -279,7 +218,6 @@ pub type MailboxResumeBuild =
 /// A destination retry retains this scalar recipe and repeats only the
 /// destination transaction. It never re-enters the native recipe, rescans the
 /// inbox, or reprojects the matched message.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
 pub enum MailboxResumeTerminal {
@@ -304,7 +242,6 @@ pub enum MailboxResumeTerminal {
 /// The recipe is retained only as an opaque retirement resource. No retry may
 /// invoke it again. The request contains no `Term`, `ExecutionWord`, resident
 /// root identifier, or VM capability.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a mailbox resume request must publish, retry, or retire"]
 pub struct MailboxResumeRequest {
@@ -312,7 +249,6 @@ pub struct MailboxResumeRequest {
     terminal: MailboxResumeTerminal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MailboxResumeRequest {
     fn new(
         retirement: Box<dyn MailboxResumeRecipe + Send>,
@@ -338,7 +274,6 @@ impl MailboxResumeRequest {
 }
 
 /// Prepublication rejection from one selected mailbox return attempt.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a mailbox return rejection must retry or settle"]
 pub enum MailboxResumeRejection {
@@ -353,7 +288,6 @@ pub enum MailboxResumeRejection {
 /// Implementations bind these verbs to the sole resident matched-message root
 /// and the exact parked call destination. Structural observations never lend
 /// a term view outside the call.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait MailboxResumeDestination {
     /// Observe tuple arity at one root-relative path.
@@ -373,14 +307,12 @@ pub trait MailboxResumeDestination {
 }
 
 /// Single-use outcome from one consumed selected mailbox recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a mailbox resume disposition must be observed"]
 pub struct MailboxResumeDisposition {
     retry: Option<MailboxResumeRequest>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MailboxResumeDisposition {
     fn committed() -> Self {
         Self { retry: None }
@@ -412,7 +344,6 @@ impl MailboxResumeDisposition {
 }
 
 /// Nonescaping structural view and terminal selector for one matched message.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct MailboxMessageResumeContext<'resume> {
     destination: &'resume mut dyn MailboxResumeDestination,
@@ -420,7 +351,6 @@ pub struct MailboxMessageResumeContext<'resume> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'resume> MailboxMessageResumeContext<'resume> {
     /// Bind one exact matched-message destination.
     #[must_use]
@@ -512,7 +442,6 @@ impl<'resume> MailboxMessageResumeContext<'resume> {
 }
 
 /// Single-use terminal selector for timeout or interruption.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct MailboxResumeContext<'resume> {
     destination: &'resume mut dyn MailboxResumeDestination,
@@ -520,7 +449,6 @@ pub struct MailboxResumeContext<'resume> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'resume> MailboxResumeContext<'resume> {
     /// Bind one exact parked mailbox destination.
     #[must_use]
@@ -574,7 +502,6 @@ impl<'resume> MailboxResumeContext<'resume> {
 }
 
 /// Move-only selected mailbox continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait MailboxResumeRecipe: Send + 'static {
     /// Consume one matched message through nonescaping structural verbs.
@@ -597,7 +524,6 @@ pub trait MailboxResumeRecipe: Send + 'static {
 }
 
 /// Rootless start of one selected native mailbox await.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a mailbox await start must install or retire"]
 pub struct MailboxAwaitStart {
@@ -606,7 +532,6 @@ pub struct MailboxAwaitStart {
     recipe: Box<dyn MailboxResumeRecipe + Send>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl MailboxAwaitStart {
     /// Form one rootless mailbox await before any alias or monitor is minted.
     #[must_use]
@@ -641,7 +566,6 @@ impl MailboxAwaitStart {
 /// bytes only. The scheduler samples the caller's current group leader and
 /// system time while preparing the post-completion logger transaction; no
 /// process term or heap authority crosses the trap boundary.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a filename warning must settle with its list_dir return"]
 pub struct FilenameWarning {
@@ -649,7 +573,6 @@ pub struct FilenameWarning {
     raw_name: Box<[u8]>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl FilenameWarning {
     /// Form one process-independent warning description.
     #[must_use]
@@ -675,7 +598,6 @@ impl FilenameWarning {
 /// A prepared term plan is scheduler-thread-bound and cannot be retained by a
 /// `Send` trap recipe. This host-only source seals a fresh one for each
 /// destination attempt without repeating the filesystem operation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait PrimFileListDirReturnPlan: Send + 'static {
     /// Seal one rootless return plan from immutable host data.
@@ -688,7 +610,6 @@ pub trait PrimFileListDirReturnPlan: Send + 'static {
 ///
 /// This request is the retry owner. It contains no `Term`, `ExecutionWord`,
 /// resident route, ingress token, or VM capability.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a list_dir resume request must publish, retry, or retire"]
 pub struct PrimFileListDirResumeRequest {
@@ -696,7 +617,6 @@ pub struct PrimFileListDirResumeRequest {
     return_source: Box<dyn PrimFileListDirReturnPlan + Send>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimFileListDirResumeRequest {
     #[must_use]
     fn new(
@@ -736,7 +656,6 @@ impl PrimFileListDirResumeRequest {
 }
 
 /// Prepublication outcome from the purpose-specific list-directory terminal.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a list_dir destination rejection must retry or settle"]
 pub enum PrimFileListDirResumeRejection {
@@ -746,7 +665,6 @@ pub enum PrimFileListDirResumeRejection {
     Failed(ResumeFailure),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PrimFileListDirResumeRejection {
     /// Retain the exact request for another scheduler-owned attempt.
     #[must_use]
@@ -768,7 +686,6 @@ impl PrimFileListDirResumeRejection {
 /// fiber traps publish X0; a direct ProcessBIF first validates its saved X0
 /// continuation through the same destination implementation. Rejection leaves
 /// every resident root and heap-policy word unchanged.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait ResumeDestination {
     /// Atomically install one move-only same-VM detached result.
@@ -858,7 +775,6 @@ pub trait ResumeDestination {
 /// unpublished output slot selected by the parked trap holder. The context is
 /// single-use and thread-bound. It exposes no process, heap, root, atom-table,
 /// or execution-word handle.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResumeContext<'resume> {
     destination: &'resume mut dyn ResumeDestination,
@@ -872,7 +788,6 @@ pub struct ResumeContext<'resume> {
 /// recipe code. Once a destination reports a committed return, dropping that
 /// disposition or subsequently returning an error cannot hide publication
 /// from the scheduler.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeContextTerminal {
@@ -886,7 +801,6 @@ pub enum ResumeContextTerminal {
     Raised,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'resume> ResumeContext<'resume> {
     /// Bind one exact scheduler destination for a single resume attempt.
     #[must_use]
@@ -1145,21 +1059,18 @@ impl<'resume> ResumeContext<'resume> {
 }
 
 /// Opaque successful terminal from one consumed resume recipe.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "the scheduler must settle the resumed resident terminal"]
 pub struct ResumeDisposition {
     kind: ResumeDispositionKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ResumeDispositionKind {
     Returned,
     Raised,
     Retry(Box<dyn ResumeRecipe + Send>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeDisposition {
     const fn committed_return() -> Self {
         Self {
@@ -1207,12 +1118,10 @@ impl ResumeDisposition {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PrimFileListDirRetryRecipe {
     request: PrimFileListDirResumeRequest,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for PrimFileListDirRetryRecipe {
     fn resume(
         self: Box<Self>,
@@ -1223,7 +1132,6 @@ impl ResumeRecipe for PrimFileListDirRetryRecipe {
 }
 
 /// Scalar failure category from one consumed resume transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResumeFailureKind {
@@ -1245,7 +1153,6 @@ pub enum ResumeFailureKind {
 ///
 /// The value owns no recipe, term, root, or rollback state. All unpublished
 /// owners have already reached their one terminal before it is returned.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResumeFailure {
@@ -1253,7 +1160,6 @@ pub struct ResumeFailure {
     retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeFailure {
     /// Construct one settled scalar failure after unpublished owners retire.
     #[must_use]
@@ -1277,7 +1183,7 @@ impl ResumeFailure {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod resume_context_tests {
     use super::*;
     use erly_symbols::Atom;
@@ -1717,813 +1623,6 @@ mod resume_context_tests {
     }
 }
 
-/// Traversal order for an ETS fold continuation.
-///
-/// Pre-snapshot is taken before the fold begins, so `Left` means indices
-/// advance 0..n and `Right` means they advance n..0. The kind is kept in
-/// the continuation primarily for diagnostic trace; the objects Vec is
-/// already ordered correctly before the continuation is constructed.
-///
-/// Defined here (alongside `NativeOutcome` and `ApplyFunContinuation`) so that
-/// `dreamvm-process` can carry a `PendingApplyFun` without depending on the
-/// ETS crate.
-#[derive(Debug, Clone, PartialEq)]
-pub enum EtsFoldKind {
-    /// Fold left: iterate objects in ascending index order.
-    Left,
-    /// Fold right: iterate objects in descending index order.
-    Right,
-}
-
-/// The two-call dedup state for `lists:umerge/3` and `lists:usort/2`.
-///
-/// OTP defines two elements as equal under an ordering fun iff
-/// `Fun(Last, Elem)` AND `Fun(Elem, Last)` are both `true`. Each call is a
-/// distinct dispatch step that may yield *between* the two, so the first
-/// result (`le`) is carried across the yield in `sub`. Plain data; the driver
-/// lives in `dreamvm-bif-lists`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct DedupState {
-    /// Index into the merged/sorted source Vec being scanned for duplicates.
-    pub dedup_idx: usize,
-    /// Survivors accumulated so far (first of each equivalence class).
-    pub result: Vec<dreamvm_term::Term>,
-    /// Which of the two equivalence comparator calls is in flight.
-    pub sub: DedupSub,
-}
-
-/// Which comparator call of the two-call equivalence check is outstanding.
-#[derive(Debug, Clone, PartialEq)]
-pub enum DedupSub {
-    /// Awaiting `Fun(last, elem)` -- the first of the equivalence pair.
-    AwaitLe,
-    /// Awaiting `Fun(elem, last)` -- carries the result of `Fun(last, elem)`.
-    AwaitGe {
-        /// Result of the first comparator call (`Fun(last, elem)`).
-        le: bool,
-    },
-}
-
-/// Phase of a `lists:merge/3` / `lists:umerge/3` two-pointer merge.
-#[derive(Debug, Clone, PartialEq)]
-pub enum MergePhase {
-    /// Plain merge: when both cursors are consumed, emit `out` and finish.
-    Merge,
-    /// `umerge/3` dedup pass over the merged Vec (`out`).
-    Dedup(DedupState),
-}
-
-/// Bottom-up merge-sort control state for `lists:sort/2`, `lists:usort/2`,
-/// and `maps:iterator/2` (fun-order).
-///
-/// Plain data so it can live in `dreamvm-error` alongside the continuation
-/// enum; the `start`/`step` driver methods are inherent impls in
-/// `dreamvm-bif-lists` (which already depends on `dreamvm-error`). The driver
-/// mirrors the synchronous `merge_sort_by_fun` bottom-up sort exactly, so the
-/// resumable path produces a byte-identical ordering.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MergeSortState {
-    /// Source Vec for the current pass.
-    pub src: Vec<dreamvm_term::Term>,
-    /// Scratch buffer the current pass merges into.
-    pub buf: Vec<dreamvm_term::Term>,
-    /// Total element count (constant across passes).
-    pub n: usize,
-    /// Current run width (1, 2, 4, ...); the sort is done when `width >= n`.
-    pub width: usize,
-    /// Current run-pair offset within this pass.
-    pub i: usize,
-    /// Inner `merge_slices` left-run start (absolute index into `src`).
-    pub left: usize,
-    /// Inner `merge_slices` boundary between the two runs.
-    pub mid: usize,
-    /// Inner `merge_slices` right-run end (exclusive).
-    pub right: usize,
-    /// Inner cursor into the left run.
-    pub ai: usize,
-    /// Inner cursor into the right run.
-    pub bi: usize,
-    /// Inner write cursor into `buf`.
-    pub di: usize,
-}
-
-/// Post-sort handling for `ListsSort`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SortPost {
-    /// `lists:sort/2`: return the sorted list.
-    Plain,
-    /// `lists:usort/2`: dedup pass after the sort (reuses `DedupState`).
-    /// `None` until the sort completes and the dedup pass is initialised.
-    Usort(Option<DedupState>),
-    /// `maps:iterator/2` fun-order: wrap as `[SortedKeys | Map]`.
-    MapsIterator {
-        /// The original map, threaded so the resume hook can build the
-        /// `[SortedKeys | Map]` improper list.
-        map: dreamvm_term::Term,
-    },
-}
-
-/// Cipher-suite field selected by one SSL user-filter callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SslFilterComponent {
-    /// `key_exchange` suite field.
-    KeyExchange,
-    /// `cipher` suite field.
-    Cipher,
-    /// `mac` suite field.
-    Mac,
-    /// `prf` suite field.
-    Prf,
-}
-
-/// Typed continuation for a higher-order BIF that has called `apply_fun` and
-/// needs to resume after the closure parks (receive / yield / async trap).
-///
-/// Lives in `dreamvm-error` (alongside `NativeOutcome`) so both
-/// `dreamvm-process` (which carries the continuation on `PendingApplyFun`) and
-/// `dreamvm-interp` (which installs and consumes it at the dispatch sites) can
-/// name the type without a same-layer cycle. `dreamvm-bif-traits` already
-/// depends on `dreamvm-error`, so placing the enum here avoids that cycle.
-///
-/// Each variant names the state needed to resume one family of higher-order
-/// BIFs after its callback yields.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ApplyFunContinuation {
-    /// `maps:update_with/3` -- single fun call on the matched entry.
-    ///
-    /// Installed when the closure parks mid-call. On resume, the closure
-    /// result becomes the new value at `idx` inside `pairs`, and the
-    /// updated map is returned.
-    MapsUpdateWith3 {
-        /// The map's key-value pairs as a flat Vec (snapshot at BIF entry).
-        pairs: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
-        /// The matched key (already found; used for the resume splice).
-        key: dreamvm_term::Term,
-        /// Index into `pairs` for the matched entry.
-        idx: usize,
-    },
-    /// `maps:update_with/4` -- single fun call on the matched entry (with
-    /// default). Same resume shape as `MapsUpdateWith3`.
-    MapsUpdateWith4 {
-        /// The map's key-value pairs as a flat Vec (snapshot at BIF entry).
-        pairs: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
-        /// The matched key.
-        key: dreamvm_term::Term,
-        /// Index into `pairs` for the matched entry.
-        idx: usize,
-    },
-    /// `ets:foldl/3` or `ets:foldr/3` -- loop over a pre-snapshotted object
-    /// Vec. The registry borrow is released before fold entry, so the
-    /// continuation owns the snapshot.
-    EtsFold {
-        /// Pre-snapshotted objects in traversal order (already oriented for
-        /// `kind`; `next_idx` advances 0..objects.len()).
-        objects: Vec<dreamvm_term::Term>,
-        /// Index of the next object to pass to the closure.
-        next_idx: usize,
-        /// Current accumulator (updated after each successful closure call).
-        acc: dreamvm_term::Term,
-        /// The user-supplied fold fun term.
-        fun_term: dreamvm_term::Term,
-        /// Traversal direction (informational; objects are pre-ordered).
-        kind: EtsFoldKind,
-    },
-    /// `lists:filtermap/2` -- single-list linear filter+map. `Fun(Elem)` is
-    /// called once per element; the result (`false` / `true` / `{true, V}`)
-    /// is scrutinised in the resume hook.
-    ListsFiltermap {
-        /// Source elements (snapshot at BIF entry).
-        input: Vec<dreamvm_term::Term>,
-        /// Next index to dispatch. The in-flight call is for `pending_elem`.
-        next_idx: usize,
-        /// Accumulated output.
-        out: Vec<dreamvm_term::Term>,
-        /// The `Elem` whose `Fun(Elem)` is in flight (needed for `true` /
-        /// `{true, V}` arms on resume).
-        pending_elem: dreamvm_term::Term,
-        /// The user-supplied fun term.
-        fun_term: dreamvm_term::Term,
-    },
-    /// `lists:zipwith/3` -- two-list element-wise map. `Fun(X, Y)` per index.
-    ListsZipwith {
-        /// First input list (snapshot at BIF entry).
-        xs: Vec<dreamvm_term::Term>,
-        /// Second input list (same length as `xs`, checked at entry).
-        ys: Vec<dreamvm_term::Term>,
-        /// Next index to dispatch.
-        next_idx: usize,
-        /// Accumulated output.
-        out: Vec<dreamvm_term::Term>,
-        /// The user-supplied fun term.
-        fun_term: dreamvm_term::Term,
-    },
-    /// `lists:zipwith3/4` -- three-list element-wise map. `Fun(X, Y, Z)`.
-    ListsZipwith3 {
-        /// First input list.
-        xs: Vec<dreamvm_term::Term>,
-        /// Second input list.
-        ys: Vec<dreamvm_term::Term>,
-        /// Third input list.
-        zs: Vec<dreamvm_term::Term>,
-        /// Next index to dispatch.
-        next_idx: usize,
-        /// Accumulated output.
-        out: Vec<dreamvm_term::Term>,
-        /// The user-supplied fun term.
-        fun_term: dreamvm_term::Term,
-    },
-    /// `lists:merge/3` and `lists:umerge/3` -- two-pointer comparator merge.
-    /// The comparator result is consumed on resume to decide the advance.
-    ListsMerge {
-        /// First pre-sorted list.
-        a: Vec<dreamvm_term::Term>,
-        /// Second pre-sorted list.
-        b: Vec<dreamvm_term::Term>,
-        /// Cursor into `a`.
-        ai: usize,
-        /// Cursor into `b`.
-        bi: usize,
-        /// Merged output so far (also the dedup source in the umerge phase).
-        out: Vec<dreamvm_term::Term>,
-        /// The ordering fun.
-        fun_term: dreamvm_term::Term,
-        /// `true` for `umerge/3` (dedup pass follows the merge); `false` for
-        /// plain `merge/3`. Needed in the merge phase because the
-        /// merge-vs-dedup transition happens on cursor exhaustion.
-        dedup: bool,
-        /// `Merge` for the two-pointer pass; `Dedup` for the umerge/3 dedup.
-        phase: MergePhase,
-    },
-    /// `lists:sort/2`, `lists:usort/2`, `maps:iterator/2` (fun-order) --
-    /// comparator merge-sort. The bottom-up control state is a single owned
-    /// struct so the continuation enum stays readable.
-    ListsSort {
-        /// Bottom-up merge-sort control state + inner merge cursors.
-        state: MergeSortState,
-        /// The ordering fun.
-        fun_term: dreamvm_term::Term,
-        /// What to do once the sort completes.
-        post: SortPost,
-    },
-    /// `maps:merge_with/3` -- combiner over colliding keys.
-    MapsMergeWith {
-        /// Result pairs (sorted), seeded with map1 + all non-colliding map2
-        /// keys; `result[idx]` is spliced on each resume.
-        result: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
-        /// Pending collisions: `(idx_in_result, key, v1, v2)` in iteration
-        /// order. The combiner is called `Fun(key, v1, v2)`.
-        collisions: Vec<(
-            usize,
-            dreamvm_term::Term,
-            dreamvm_term::Term,
-            dreamvm_term::Term,
-        )>,
-        /// Next collision index to combine. The in-flight call is for
-        /// `collisions[next_idx - 1]`.
-        next_idx: usize,
-        /// The combiner fun.
-        fun_term: dreamvm_term::Term,
-    },
-    /// `maps:intersect_with/3` -- combiner over shared keys.
-    MapsIntersectWith {
-        /// Shared keys with both values: `(key, v1, v2)`, in sorted key order.
-        shared: Vec<(dreamvm_term::Term, dreamvm_term::Term, dreamvm_term::Term)>,
-        /// Next shared-key index to combine. The in-flight call is for
-        /// `shared[next_idx - 1]`.
-        next_idx: usize,
-        /// Accumulated `(key, combined)` pairs (sorted key order).
-        result: Vec<(dreamvm_term::Term, dreamvm_term::Term)>,
-        /// The combiner fun.
-        fun_term: dreamvm_term::Term,
-    },
-    /// `ssl:filter_cipher_suites/2` user-filter pipeline.
-    SslFilterCipherSuites {
-        /// Input suites in source order.
-        suites: Vec<dreamvm_term::Term>,
-        /// Suite whose filter callback is in flight.
-        suite_idx: usize,
-        /// Suites retained so far.
-        kept: Vec<dreamvm_term::Term>,
-        /// Ordered component filters, each with its callable fun term.
-        filters: Vec<(SslFilterComponent, dreamvm_term::Term)>,
-        /// Filter index following the in-flight callback.
-        next_filter: usize,
-    },
-}
-
-impl DedupState {
-    /// Mutable references to every `Term` slot held in this dedup state, so a
-    /// copying GC can trace and rewrite them. A parked `umerge`/`usort`
-    /// continuation's survivor terms are live roots, corresponding to the
-    /// saved NIF/BIF arguments in OTP's `setup_rootset`.
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
-        self.result.iter_mut()
-    }
-}
-
-impl MergeSortState {
-    /// Mutable references to every `Term` slot held in the merge-sort control
-    /// state (the `src` and `buf` working vectors).
-    pub fn term_roots_mut(&mut self) -> impl Iterator<Item = &mut dreamvm_term::Term> {
-        self.src.iter_mut().chain(self.buf.iter_mut())
-    }
-}
-
-impl SortPost {
-    fn visit_term_roots_mut<'a>(&'a mut self, visit: &mut impl FnMut(&'a mut dreamvm_term::Term)) {
-        match self {
-            SortPost::Plain | SortPost::Usort(None) => {}
-            SortPost::Usort(Some(dedup)) => {
-                for term in dedup.term_roots_mut() {
-                    visit(term);
-                }
-            }
-            SortPost::MapsIterator { map } => visit(map),
-        }
-    }
-}
-
-impl ApplyFunContinuation {
-    /// Exact immutable count of slots visited by
-    /// [`Self::visit_term_roots_mut`].
-    ///
-    /// Count and enumeration are one contract over the same exhaustive enum.
-    /// The scheduler snapshots this value for capacity planning and rejects a
-    /// collection if the later single mutable enumeration disagrees.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the combined retained collections cannot be represented by a
-    /// `usize`. Such a continuation cannot fit in the supported address space.
-    pub fn term_root_count(&self) -> usize {
-        fn sum(parts: impl IntoIterator<Item = usize>) -> usize {
-            parts
-                .into_iter()
-                .try_fold(0usize, usize::checked_add)
-                .expect("apply-fun term root count overflowed")
-        }
-
-        match self {
-            Self::MapsUpdateWith3 { pairs, .. } | Self::MapsUpdateWith4 { pairs, .. } => sum([
-                pairs.len().checked_mul(2).expect("root count overflowed"),
-                1,
-            ]),
-            Self::EtsFold { objects, .. } => sum([objects.len(), 2]),
-            Self::ListsFiltermap { input, out, .. } => sum([input.len(), out.len(), 2]),
-            Self::ListsZipwith { xs, ys, out, .. } => sum([xs.len(), ys.len(), out.len(), 1]),
-            Self::ListsZipwith3 {
-                xs, ys, zs, out, ..
-            } => sum([xs.len(), ys.len(), zs.len(), out.len(), 1]),
-            Self::ListsMerge {
-                a, b, out, phase, ..
-            } => {
-                let dedup = match phase {
-                    MergePhase::Merge => 0,
-                    MergePhase::Dedup(state) => state.result.len(),
-                };
-                sum([a.len(), b.len(), out.len(), 1, dedup])
-            }
-            Self::ListsSort { state, post, .. } => {
-                let post = match post {
-                    SortPost::Plain | SortPost::Usort(None) => 0,
-                    SortPost::Usort(Some(state)) => state.result.len(),
-                    SortPost::MapsIterator { .. } => 1,
-                };
-                sum([state.src.len(), state.buf.len(), 1, post])
-            }
-            Self::MapsMergeWith {
-                result, collisions, ..
-            } => sum([
-                result.len().checked_mul(2).expect("root count overflowed"),
-                collisions
-                    .len()
-                    .checked_mul(3)
-                    .expect("root count overflowed"),
-                1,
-            ]),
-            Self::MapsIntersectWith { shared, result, .. } => sum([
-                shared.len().checked_mul(3).expect("root count overflowed"),
-                result.len().checked_mul(2).expect("root count overflowed"),
-                1,
-            ]),
-            Self::SslFilterCipherSuites {
-                suites,
-                kept,
-                filters,
-                ..
-            } => sum([suites.len(), kept.len(), filters.len()]),
-        }
-    }
-
-    /// Visit every mutable `Term` slot a parked higher-order-BIF continuation
-    /// holds live across a scheduler slot (its input snapshots, accumulator,
-    /// fun term, and the work-in-progress output).
-    ///
-    /// Under the copying collector these are GC roots: the continuation
-    /// outlives the slot that parked it, so any cons spine it references would
-    /// be reclaimed by a collection between park and resume unless the trace
-    /// reaches it here. This is OTP's "any NIF/BIF saved arguments" rootset
-    /// entry (`erl_gc.c` `setup_rootset` -- NIF trap state is rooted via
-    /// `erts_setup_nif_export_rootset`). The visitor keeps heterogeneous enum
-    /// shapes allocation-free during collector root-set construction.
-    pub fn visit_term_roots_mut<'a>(
-        &'a mut self,
-        mut visit: impl FnMut(&'a mut dreamvm_term::Term),
-    ) {
-        match self {
-            ApplyFunContinuation::MapsUpdateWith3 { pairs, key, .. }
-            | ApplyFunContinuation::MapsUpdateWith4 { pairs, key, .. } => {
-                for (pair_key, value) in pairs {
-                    visit(pair_key);
-                    visit(value);
-                }
-                visit(key);
-            }
-            ApplyFunContinuation::EtsFold {
-                objects,
-                acc,
-                fun_term,
-                ..
-            } => {
-                for object in objects {
-                    visit(object);
-                }
-                visit(acc);
-                visit(fun_term);
-            }
-            ApplyFunContinuation::ListsFiltermap {
-                input,
-                out,
-                pending_elem,
-                fun_term,
-                ..
-            } => {
-                for term in input {
-                    visit(term);
-                }
-                for term in out {
-                    visit(term);
-                }
-                visit(pending_elem);
-                visit(fun_term);
-            }
-            ApplyFunContinuation::ListsZipwith {
-                xs,
-                ys,
-                out,
-                fun_term,
-                ..
-            } => {
-                for term in xs {
-                    visit(term);
-                }
-                for term in ys {
-                    visit(term);
-                }
-                for term in out {
-                    visit(term);
-                }
-                visit(fun_term);
-            }
-            ApplyFunContinuation::ListsZipwith3 {
-                xs,
-                ys,
-                zs,
-                out,
-                fun_term,
-                ..
-            } => {
-                for term in xs {
-                    visit(term);
-                }
-                for term in ys {
-                    visit(term);
-                }
-                for term in zs {
-                    visit(term);
-                }
-                for term in out {
-                    visit(term);
-                }
-                visit(fun_term);
-            }
-            ApplyFunContinuation::ListsMerge {
-                a,
-                b,
-                out,
-                fun_term,
-                phase,
-                ..
-            } => {
-                for term in a {
-                    visit(term);
-                }
-                for term in b {
-                    visit(term);
-                }
-                for term in out {
-                    visit(term);
-                }
-                visit(fun_term);
-                if let MergePhase::Dedup(dedup) = phase {
-                    for term in dedup.term_roots_mut() {
-                        visit(term);
-                    }
-                }
-            }
-            ApplyFunContinuation::ListsSort {
-                state,
-                fun_term,
-                post,
-            } => {
-                for term in state.term_roots_mut() {
-                    visit(term);
-                }
-                visit(fun_term);
-                post.visit_term_roots_mut(&mut visit);
-            }
-            ApplyFunContinuation::MapsMergeWith {
-                result,
-                collisions,
-                fun_term,
-                ..
-            } => {
-                for (key, value) in result {
-                    visit(key);
-                    visit(value);
-                }
-                for (_, key, value1, value2) in collisions {
-                    visit(key);
-                    visit(value1);
-                    visit(value2);
-                }
-                visit(fun_term);
-            }
-            ApplyFunContinuation::MapsIntersectWith {
-                shared,
-                result,
-                fun_term,
-                ..
-            } => {
-                for (key, value1, value2) in shared {
-                    visit(key);
-                    visit(value1);
-                    visit(value2);
-                }
-                for (key, value) in result {
-                    visit(key);
-                    visit(value);
-                }
-                visit(fun_term);
-            }
-            ApplyFunContinuation::SslFilterCipherSuites {
-                suites,
-                kept,
-                filters,
-                ..
-            } => {
-                for suite in suites {
-                    visit(suite);
-                }
-                for suite in kept {
-                    visit(suite);
-                }
-                for (_, fun) in filters {
-                    visit(fun);
-                }
-            }
-        }
-    }
-
-    /// Deep-copy every `Term` this continuation holds into heap-independent,
-    /// off-heap storage.
-    ///
-    /// A parked higher-order BIF continuation outlives the slot that built it
-    /// and can survive several collections while the user closure runs. Its
-    /// snapshots are word copies that share the originating process's arena
-    /// cells. Rooting one copy is insufficient because the interpreter and
-    /// scheduler hold separate continuation copies whose cells may still point
-    /// into a reclaimed young slab. Detaching once at park time makes every
-    /// saved term independent of later process-heap movement. This follows the
-    /// same boundary rule as closure results, spawn arguments, timers, trap
-    /// results, and signals. Copying an already-off-heap term remains safe.
-    #[cfg(feature = "unsafe-arena")]
-    pub fn detach_off_heap(&mut self) {
-        let mut off = dreamvm_term::Arena::off_heap();
-        self.visit_term_roots_mut(|slot| {
-            *slot = slot.copy_into(&mut off);
-        });
-    }
-}
-
-/// How a higher-order BIF's staged callback enters the next scheduler slot.
-///
-/// Bytecode callbacks carry their module-local entry IP. A native callback is
-/// staged whenever its static registry entry resolves; the interpreter
-/// transitions it to `NativeInFlight` before invoking the ordinary MFA
-/// dispatcher so a parked or yielding body cannot be dispatched twice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum ApplyFunExecution {
-    /// Run a BEAM closure from its resolved instruction pointer.
-    Bytecode {
-        /// Module-local closure entry IP.
-        entry_ip: usize,
-    },
-    /// A selected BEAM closure whose call event must settle before entry.
-    ///
-    /// The callback arguments and captured environment already occupy the
-    /// process's ordinary X-register roots. This rootless coordinate delays
-    /// only the sentinel, instruction pointer, and body until the scheduler
-    /// has published the exact call event.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    BytecodeTracePending {
-        /// Module-local closure entry IP.
-        entry_ip: usize,
-    },
-    /// Dispatch a resolved static native external fun exactly once.
-    NativePending {
-        /// Resolved immutable BIF-table handle.
-        bif: dreamvm_term::BifRef,
-        /// Callback arity and live X-register argument count.
-        arity: u32,
-    },
-    /// Dispatch one external MFA selected by a native higher-order BIF.
-    ///
-    /// The native BIF has advanced its typed continuation, but the callback has
-    /// not entered the shared MFA dispatcher yet. The original fun and ordered
-    /// arguments remain rooted here so a wrapper-load or activation retry can
-    /// restore the exact call without replaying the BIF.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    ExternalMfaPending {
-        /// Target module extracted from the external fun.
-        module: dreamvm_term::AtomIndex,
-        /// Target function extracted from the external fun.
-        function: dreamvm_term::AtomIndex,
-        /// Original external-fun term supplied to the higher-order BIF.
-        fun_term: dreamvm_term::Term,
-        /// Exact callback arguments in call order.
-        args: Vec<dreamvm_term::Term>,
-    },
-    /// The native body has been invoked; only its completion may resume.
-    NativeInFlight,
-    /// Old-generation callable admission is waiting for a purge terminal.
-    /// The original call is retained here so slot entry can re-resolve it
-    /// before consuming the trap-result placeholder in X0.
-    AdmissionPending {
-        /// Original fun term supplied to the higher-order BIF.
-        fun_term: dreamvm_term::Term,
-        /// Exact callback arguments supplied by that BIF iteration.
-        args: Vec<dreamvm_term::Term>,
-    },
-    /// A stock-handler external fun is waiting for its defining module's
-    /// autoload terminal before callback entry.
-    ///
-    /// Unlike a direct call, the native higher-order BIF that selected this
-    /// callback has already advanced its own typed continuation. Retaining the
-    /// original fun and ordered arguments here lets the interpreter re-resolve
-    /// that one callback without replaying the BIF or using a sentinel value as
-    /// an instruction pointer.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    ExternalAutoloadPending {
-        /// Module joined through the scheduler's shared autoload coordinator.
-        target_module: dreamvm_term::AtomIndex,
-        /// Original external-fun term supplied to the higher-order BIF.
-        fun_term: dreamvm_term::Term,
-        /// Exact callback arguments in call order.
-        args: Vec<dreamvm_term::Term>,
-    },
-}
-
-impl ApplyFunExecution {
-    /// Visit every collectable term retained by a pending callback retry.
-    pub fn visit_term_roots_mut<'a>(
-        &'a mut self,
-        mut visit: impl FnMut(&'a mut dreamvm_term::Term),
-    ) {
-        match self {
-            Self::AdmissionPending { fun_term, args } => {
-                visit(fun_term);
-                for arg in args {
-                    visit(arg);
-                }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::ExternalMfaPending { fun_term, args, .. }
-            | Self::ExternalAutoloadPending { fun_term, args, .. } => {
-                visit(fun_term);
-                for arg in args {
-                    visit(arg);
-                }
-            }
-            Self::Bytecode { .. } | Self::NativePending { .. } | Self::NativeInFlight => {}
-            #[cfg(feature = "term-heap-kernel-migration")]
-            Self::BytecodeTracePending { .. } => {}
-        }
-    }
-
-    /// Detach pending callback terms before a slot-boundary arena collection.
-    #[cfg(feature = "unsafe-arena")]
-    pub fn detach_off_heap(&mut self) {
-        let mut off = dreamvm_term::Arena::off_heap();
-        self.visit_term_roots_mut(|slot| {
-            *slot = slot.copy_into(&mut off);
-        });
-    }
-}
-
-/// The interpreter's outcome protocol for native BIF dispatch.
-///
-/// This is the legacy dispatch-entry return type: the per-arity shim the
-/// `#[bif]` macro emits returns it directly, and `BifTable::dispatch` forwards
-/// it to the interpreter and JIT dispatch sites. The synchronous raise path is the
-/// [`Except`](Self::Except) variant, so dispatch matches one exhaustive
-/// protocol rather than an outer `Result` around an inner enum.
-///
-/// Application code does not match this protocol directly. `#[bif]` shims and
-/// runtime trap helpers construct it; [`ApplyFunCall`](Self::ApplyFunCall) and
-/// [`AwaitMailbox`](Self::AwaitMailbox) are interpreter mechanisms.
-///
-/// `Debug` is implemented manually because the `Trap` variant holds a boxed
-/// future that is not `Debug`. The type deliberately does not implement
-/// `Clone` because a trap future is live, single-owner state.
-///
-/// The type remains `pub` because dispatch crosses crate boundaries, but it is
-/// kept out of the application facade and stability inventory.
-#[doc(hidden)]
-pub enum NativeOutcome {
-    /// BIF produced a value normally.
-    Return(dreamvm_term::Term),
-    /// BIF raised. Folds the error path that used to be the outer
-    /// `Result::Err(Exception)` into the protocol, so a dispatch site matches
-    /// one exhaustive enum rather than an outer `Result` around an inner one.
-    /// The macro shim maps an inner-body `Err(exc)` to this variant.
-    Except(Exception),
-    /// BIF cannot complete synchronously; hand the future to the dispatcher.
-    ///
-    /// Resolves to `Result<Term, Exception>` so async errors can inject an
-    /// exception at resume. The dispatcher routes it through
-    /// `InterpError::Trapped { future }` -> `Process.pending_trap`; BIF bodies
-    /// emit it via `trap_io`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Trap(
-        std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<dreamvm_term::Term, Exception>>
-                    + Send
-                    + 'static,
-            >,
-        >,
-    ),
-    /// BIF cannot complete synchronously; hand the owned completion future to
-    /// the dispatcher.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    Trap(TrapFuture),
-    /// Internal CPU-work continuation. Unlike [`Self::Trap`], this does not
-    /// park on an executor or represent I/O: the process stays runnable and
-    /// the scheduler resumes one bounded slice on a later turn.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[doc(hidden)]
-    Yielding(Box<dyn YieldingBifContinuation>),
-    /// Internal selected CPU-work admission. The start recipe contains only
-    /// scalar or host-owned state and names its initial process values through
-    /// [`YieldingRootSeed`]. The interpreter mints resident root IDs before it
-    /// publishes the continuation wrapper.
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[doc(hidden)]
-    Yielding(YieldingBifStart),
-    /// Internal: a higher-order BIF set up
-    /// closure entry on the process and wants the dispatcher to run the closure
-    /// body through the normal preemptible dispatch loop, resuming the HO BIF
-    /// with the closure's result. The continuation carries the HO BIF's
-    /// iteration state. Emitted by the lists/maps/ETS higher-order BIFs, not by
-    /// application code.
-    #[doc(hidden)]
-    ApplyFunCall {
-        /// The HO BIF's saved iteration state. Installed on
-        /// the interpreter's `pending_apply_fun` stack by the dispatcher; consumed at
-        /// `APPLY_FUN_RETURN_SENTINEL` pop to re-invoke the HO BIF's resume
-        /// hook with the closure's result.
-        cont: ApplyFunContinuation,
-        /// Staged bytecode or native callback entry.
-        execution: ApplyFunExecution,
-    },
-    /// The native selective-receive seam: a native call that parks
-    /// awaiting a mailbox message whose term carries one of the watched refs at
-    /// a fixed position. The dispatcher installs the [`MailboxAwait`] spec as
-    /// `Process::mailbox_await` state, sets `trap_wants_mailbox`, and parks the
-    /// caller `TrapWaiting`; `Process::wake_eligible()` and
-    /// `trap_wants_mailbox` cover the arrival wakes, and slot-entry resolution
-    /// scans the inbox and writes the matched message (or `timeout`) into
-    /// `X[0]`. The await is state on the process, not a boxed future: a
-    /// `Send + 'static` trap future cannot borrow the process's `Inbox` (owned
-    /// by the table, polled under a `&mut proc` borrow), so the outer `Trap`
-    /// sketch cannot be literal for a mailbox scan.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    AwaitMailbox(MailboxAwait),
-}
-
 /// One completed slice of a process-owned yielding BIF.
 ///
 /// `reductions` describes work that has already happened in this slice. The
@@ -2534,18 +1633,10 @@ pub enum YieldingBifStep {
     /// More CPU work remains; keep the continuation on the process and put the
     /// process back on its run queue.
     Yielded { reductions: u32 },
-    /// The native call finished in this slice.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Complete {
-        result: Result<dreamvm_term::Term, Exception>,
-        reductions: u32,
-    },
     /// The native call atomically published its selected return or exception.
-    #[cfg(feature = "term-heap-kernel-migration")]
     Complete { reductions: u32 },
     /// The selected continuation completed every process-root projection and
     /// transferred plain host sources into one cancellable async trap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     Trap { future: TrapFuture, reductions: u32 },
 }
 
@@ -2555,7 +1646,6 @@ pub enum YieldingBifStep {
 /// It carries no execution word, address, heap identity, or projection
 /// capability. Slot and wrapper generations prevent stale IDs from naming a
 /// later occupant of the same slab slot.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct YieldingRootId {
@@ -2569,7 +1659,6 @@ pub struct YieldingRootId {
 /// The identity is valid only in the resident wrapper that admitted the
 /// snapshot. The owning process separately retains its exact map root,
 /// physical checkpoint, traversal direction, and output role.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct YieldingMapSnapshotId {
@@ -2579,7 +1668,6 @@ pub struct YieldingMapSnapshotId {
 }
 
 /// Source of one initial root in a newly admitted yielding continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingRootSeed {
@@ -2590,7 +1678,6 @@ pub enum YieldingRootSeed {
 }
 
 /// Admission recipe for one process-owned immutable map snapshot.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YieldingMapSnapshotSeed {
@@ -2599,7 +1686,6 @@ pub struct YieldingMapSnapshotSeed {
     role: YieldingMapSnapshotRole,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingMapSnapshotSeed {
     #[must_use]
     pub const fn new(
@@ -2637,7 +1723,6 @@ impl YieldingMapSnapshotSeed {
 /// an unpublished resident slab, then lends the resulting opaque IDs to the
 /// consuming `bind` call. A rejected bind publishes neither slab nor
 /// continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait YieldingBifSeed: 'static {
     /// Exact number of initial roots requested by this recipe.
@@ -2666,7 +1751,6 @@ pub trait YieldingBifSeed: 'static {
 }
 
 /// Move-only unpublished admission for one selected yielding BIF.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a yielding admission must be installed or retired"]
 pub struct YieldingBifStart {
@@ -2674,7 +1758,6 @@ pub struct YieldingBifStart {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifStart {
     /// Wrap one scalar/host-owned admission recipe.
     pub fn new(seed: impl YieldingBifSeed) -> Self {
@@ -2723,7 +1806,6 @@ impl YieldingBifStart {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingRootId {
     /// Mint one root identity from the private resident slab.
     ///
@@ -2760,7 +1842,6 @@ impl YieldingRootId {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingMapSnapshotId {
     /// Mint one snapshot identity from the private resident wrapper.
     #[doc(hidden)]
@@ -2790,7 +1871,6 @@ impl YieldingMapSnapshotId {
 }
 
 /// Structural result of classifying one retained root as a list cell.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingListCell {
@@ -2804,7 +1884,6 @@ pub enum YieldingListCell {
 }
 
 /// BEAM equality relation used by a yielding continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingEquality {
@@ -2815,7 +1894,6 @@ pub enum YieldingEquality {
 }
 
 /// BEAM semantic relation advanced by one bounded yielding continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingSemanticPurpose {
@@ -2830,7 +1908,6 @@ pub enum YieldingSemanticPurpose {
 }
 
 /// Completed result of one yielding semantic pair operation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingSemanticResult {
@@ -2839,7 +1916,6 @@ pub enum YieldingSemanticResult {
 }
 
 /// Progress from one bounded yielding semantic pair operation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingSemanticStep {
@@ -2853,7 +1929,6 @@ pub enum YieldingSemanticStep {
 }
 
 /// OTP portable-hash algorithm advanced by one selected continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingPortableHashAlgorithm {
@@ -2864,7 +1939,6 @@ pub enum YieldingPortableHashAlgorithm {
 }
 
 /// Progress from one bounded resident portable-hash slice.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingPortableHashStep {
@@ -2877,7 +1951,6 @@ pub enum YieldingPortableHashStep {
 }
 
 /// ETF atom/float tag generation selected by one yielding encode.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum YieldingEtfMinorVersion {
@@ -2891,7 +1964,6 @@ pub enum YieldingEtfMinorVersion {
 ///
 /// Source values and traversal children remain in the process-owned yielding
 /// root slab. This value deliberately carries no term or VM authority.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YieldingEtfEncodeOptions {
@@ -2902,7 +1974,6 @@ pub struct YieldingEtfEncodeOptions {
 }
 
 /// Scalar options retained by a selected yielding ETF decoder.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct YieldingEtfDecodeOptions {
@@ -2912,7 +1983,6 @@ pub struct YieldingEtfDecodeOptions {
     pub max_term_size: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Default for YieldingEtfDecodeOptions {
     fn default() -> Self {
         Self {
@@ -2925,7 +1995,6 @@ impl Default for YieldingEtfDecodeOptions {
 }
 
 /// One rootless ETF identity projection from a retained resident root.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum YieldingEtfIdentity {
     Reference(dreamvm_term::Ref),
@@ -2938,7 +2007,6 @@ pub enum YieldingEtfIdentity {
 }
 
 /// Admission policy for one selected ETF atom or export effect.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingEtfAdmission {
@@ -2948,7 +2016,6 @@ pub enum YieldingEtfAdmission {
 }
 
 /// Direction through one exact resident map snapshot.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingMapSnapshotDirection {
@@ -2957,7 +2024,6 @@ pub enum YieldingMapSnapshotDirection {
 }
 
 /// Exact list element requested from one resident map snapshot step.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingMapSnapshotRole {
@@ -2967,7 +2033,6 @@ pub enum YieldingMapSnapshotRole {
 }
 
 /// Scalar progress from one method-atomic resident map snapshot step.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingMapSnapshotStep {
@@ -2982,7 +2047,6 @@ pub enum YieldingMapSnapshotStep {
 }
 
 /// A bounded map snapshot publication with its exact association charge.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingMapSnapshotBatchStep {
@@ -2992,7 +2056,6 @@ pub enum YieldingMapSnapshotBatchStep {
 }
 
 /// Destination of one prepared yielding-BIF term build.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingBuildTarget {
@@ -3003,7 +2066,6 @@ pub enum YieldingBuildTarget {
 }
 
 /// Typed prepublication rejection from one yielding-resume operation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingResumeFailure {
@@ -3029,7 +2091,6 @@ pub enum YieldingResumeFailure {
 ///
 /// The destination may invoke this visitor exactly once when it reports an
 /// available window. The byte slice cannot escape the call.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait YieldingBinaryWindowVisitor {
     /// Observe one exact resident byte window.
@@ -3040,7 +2101,6 @@ pub trait YieldingBinaryWindowVisitor {
 ///
 /// The destination may invoke this visitor exactly once when both windows are
 /// available. Neither byte slice can escape the call.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait YieldingBinaryWindowPairVisitor {
     /// Observe two exact resident byte windows together.
@@ -3053,7 +2113,6 @@ pub trait YieldingBinaryWindowPairVisitor {
 /// complete scheduler RootInventory, atom authority, and unpublished result
 /// partition. Every mutating method is method-atomic. It either commits all
 /// changed roots and policy state or leaves them byte-for-byte unchanged.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait YieldingResumeDestination {
     /// Classify a retained list root. A cons result atomically advances the
@@ -3360,18 +2419,20 @@ pub trait YieldingResumeDestination {
         if limit == 0 || limit > 64 {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
-        Ok(match self.install_map_snapshot_step(snapshot, accumulator)? {
-            YieldingMapSnapshotStep::Pending { reductions } => {
-                YieldingMapSnapshotBatchStep::Pending { reductions }
-            }
-            YieldingMapSnapshotStep::End => YieldingMapSnapshotBatchStep::End,
-            YieldingMapSnapshotStep::Advanced { has_more } => {
-                YieldingMapSnapshotBatchStep::Advanced {
-                    associations: 1,
-                    has_more,
+        Ok(
+            match self.install_map_snapshot_step(snapshot, accumulator)? {
+                YieldingMapSnapshotStep::Pending { reductions } => {
+                    YieldingMapSnapshotBatchStep::Pending { reductions }
                 }
-            }
-        })
+                YieldingMapSnapshotStep::End => YieldingMapSnapshotBatchStep::End,
+                YieldingMapSnapshotStep::Advanced { has_more } => {
+                    YieldingMapSnapshotBatchStep::Advanced {
+                        associations: 1,
+                        has_more,
+                    }
+                }
+            },
+        )
     }
 
     /// Transfer one retained map root into a dynamically opened snapshot.
@@ -3456,7 +2517,6 @@ pub trait YieldingResumeDestination {
 }
 
 /// Scheduler-observed terminal of one yielding-resume context.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum YieldingResumeTerminal {
@@ -3475,7 +2535,6 @@ pub enum YieldingResumeTerminal {
 /// The context is single-use and thread-bound. It exposes only opaque root
 /// IDs and semantic operations. Neither a raw resident word nor a heap/root
 /// owner can cross the callback.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct YieldingResumeContext<'resume> {
     destination: &'resume mut dyn YieldingResumeDestination,
@@ -3483,7 +2542,6 @@ pub struct YieldingResumeContext<'resume> {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'resume> YieldingResumeContext<'resume> {
     /// Bind the scheduler's exact resident destination for one slice.
     #[must_use]
@@ -4292,53 +3350,15 @@ impl<'resume> YieldingResumeContext<'resume> {
 /// complete scheduler RootInventory.
 /// This protocol is deliberately separate from async traps: resuming it never
 /// waits for external readiness and must perform a bounded amount of CPU work.
-/// It is deliberately not `Send`, because retained terms may point into the
-/// process arena; the scheduler pins a task while a continuation is installed.
+/// It is deliberately not `Send`, so process-local continuation state stays
+/// with the scheduler that owns its resident roots.
 #[doc(hidden)]
 pub trait YieldingBifContinuation: 'static {
-    /// Run one bounded slice.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resume(&mut self) -> YieldingBifStep;
-
     /// Run one bounded selected slice under the exact resident destination.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure>;
-
-    /// Visit every retained term slot that remains live across slices.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
-
-    /// Exact number of mutable slots reported by the legacy root visitor.
-    ///
-    /// This method is immutable and must not change continuation state. The
-    /// scheduler uses it only for capacity planning, then checks it against the
-    /// subsequent single mutable enumeration before collection can proceed.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn term_root_count(&self) -> usize;
-}
-
-/// One bounded slice of a mailbox message whose payload is built directly in
-/// its receiving mailbox residency (the process heap or an off-heap fragment).
-///
-/// Unlike [`YieldingBifStep`], completion does not become a BIF return value.
-/// The process signal drain converts the placeholder at its original arrival
-/// position into these messages.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[doc(hidden)]
-pub enum DeferredMessageBuildStep {
-    /// More construction remains. The placeholder stays in the inbox and the
-    /// process yields before it can inspect later messages.
-    Yielded { reductions: u32 },
-    /// Construction finished. `messages` replaces the placeholder in order.
-    Complete {
-        messages: Vec<dreamvm_term::Term>,
-        reductions: u32,
-        /// Whether `messages` live in independent off-heap fragments.
-        off_heap: bool,
-    },
 }
 
 /// One allocation-complete selected deferred-message build.
@@ -4349,7 +3369,6 @@ pub enum DeferredMessageBuildStep {
 /// builder's current partial root; a terminal build produces one tuple whose
 /// children are the exact mailbox messages published at the retained signal
 /// position.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a deferred-message build must install or remain unchanged"]
 pub struct PreparedDeferredMessageBuild {
@@ -4360,7 +3379,6 @@ pub struct PreparedDeferredMessageBuild {
 }
 
 /// Publication shape selected by one prepared deferred-message build.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum DeferredMessageBuildDisposition {
@@ -4373,7 +3391,6 @@ pub enum DeferredMessageBuildDisposition {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedDeferredMessageBuild {
     /// Construct one purpose-specific selected build.
     #[doc(hidden)]
@@ -4420,13 +3437,8 @@ impl PreparedDeferredMessageBuild {
 /// lifecycle state pins the process to its scheduler until all builders finish.
 #[doc(hidden)]
 pub trait DeferredMessageBuilder: 'static {
-    /// Run one bounded construction slice.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn resume(&mut self) -> DeferredMessageBuildStep;
-
     /// Prepare one bounded selected construction slice without changing the
     /// retained source or any resident root.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare_selected(
         &self,
     ) -> Result<PreparedDeferredMessageBuild, dreamvm_term::RegionSetTermBuildRejection> {
@@ -4438,26 +3450,19 @@ pub trait DeferredMessageBuilder: 'static {
     /// The slot stays behind the process owner. The scheduler passes the
     /// opaque built result to the process purpose terminal rather than reading
     /// or returning this word.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_partial_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
         None
     }
 
     /// Advance scalar builder state after the prepared partial-root build has
     /// committed. No allocation or fallible work is permitted here.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn commit_selected_yield(&mut self) {}
-
-    /// Visit every retained process-heap term.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut dreamvm_term::Term> + '_>;
 
     /// Visit every selected process-owned word retained across slices.
     ///
     /// The complete RootInventory is the only production consumer. Detached
     /// staging owners are not resident roots and must remain in their named
     /// move-only holder instead of entering this iterator.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn execution_word_roots_mut(
         &mut self,
     ) -> Box<dyn Iterator<Item = &mut dreamvm_term::ExecutionWord> + '_>;
@@ -4470,1137 +3475,11 @@ pub trait DeferredMessageBuilder: 'static {
     fn term_root_count(&self) -> usize;
 }
 
-/// The native selective-receive request payload ([`NativeOutcome::AwaitMailbox`]).
-///
-/// A native body returns this to park until an inbox MESSAGE whose term carries
-/// one of `refs` at a fixed position arrives (or is already queued). Matching is
-/// reference equality at fixed tuple positions; no user predicate runs in the
-/// scheduler's inbox path. Most protocols watch one or two refs, so those cases
-/// stay inline. Larger sets are supported and spill to the heap.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-pub struct MailboxAwait {
-    /// The refs to watch at the fixed tuple positions. A `SmallVec` keeps up to
-    /// two refs allocation-free.
-    pub refs: smallvec::SmallVec<[dreamvm_term::Ref; 2]>,
-    /// Relative timeout in monotonic milliseconds, or `None` for `infinity`.
-    /// A deadline arms a `DeliveryKind::AwaitTimeout` wheel entry; on expiry the
-    /// await resolves with the atom `timeout` in `X[0]`.
-    pub deadline_ms: Option<u64>,
-    /// Routing state the runtime releases after any terminal outcome.
-    pub cleanup: MailboxAwaitCleanup,
-}
-
-/// Runtime-owned cleanup attached to a native mailbox protocol.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum MailboxAwaitCleanup {
-    /// The await owns no monitor or alias routing state.
-    None,
-    /// Remove a process monitor and, when present, its reply alias.
-    Monitor(Box<MailboxAwaitMonitorCleanup>),
-}
-
-/// Process-monitor routing state owned by an internal mailbox protocol.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-#[doc(hidden)]
-pub struct MailboxAwaitMonitorCleanup {
-    /// Optional reply alias registered for the caller.
-    pub alias: Option<dreamvm_term::Ref>,
-    /// Monitor reference to remove with flush semantics.
-    pub monitor: dreamvm_term::Ref,
-    /// Process monitored by `monitor`.
-    pub target: dreamvm_term::Pid,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl MailboxAwait {
-    /// Build a mailbox-await request watching `refs` with an optional relative
-    /// `deadline_ms` timeout. Convenience for native bodies and tests.
-    pub fn new(
-        refs: impl IntoIterator<Item = dreamvm_term::Ref>,
-        deadline_ms: Option<u64>,
-    ) -> Self {
-        Self {
-            refs: refs.into_iter().collect(),
-            deadline_ms,
-            cleanup: MailboxAwaitCleanup::None,
-        }
-    }
-
-    /// Arrange for the runtime to remove a protocol-owned process monitor when
-    /// this await completes, times out, or is interrupted.
-    ///
-    /// `alias` is the optional reply alias associated with the monitor. The
-    /// local plain-reference `$gen_call` form passes `None`.
-    pub fn with_monitor_cleanup(
-        mut self,
-        monitor: dreamvm_term::Ref,
-        target: dreamvm_term::Pid,
-        alias: Option<dreamvm_term::Ref>,
-    ) -> Self {
-        self.cleanup = MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
-            alias,
-            monitor,
-            target,
-        }));
-        self
-    }
-}
-
-impl From<dreamvm_term::Term> for NativeOutcome {
-    fn from(t: dreamvm_term::Term) -> Self {
-        NativeOutcome::Return(t)
-    }
-}
-
-impl std::fmt::Debug for NativeOutcome {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            NativeOutcome::Return(t) => f.debug_tuple("Return").field(t).finish(),
-            NativeOutcome::Except(e) => f.debug_tuple("Except").field(e).finish(),
-            NativeOutcome::Trap(_) => f.write_str("Trap(<future>)"),
-            NativeOutcome::Yielding(_) => f.write_str("Yielding(<continuation>)"),
-            NativeOutcome::ApplyFunCall { cont, execution } => f
-                .debug_struct("ApplyFunCall")
-                .field("cont", cont)
-                .field("execution", execution)
-                .finish(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            NativeOutcome::AwaitMailbox(spec) => f.debug_tuple("AwaitMailbox").field(spec).finish(),
-        }
-    }
-}
-
-/// `PartialEq` for test convenience: two `NativeOutcome::Return` values are
-/// equal iff their terms are equal. `Except` compares by exception equality.
-/// `Trap` is never equal to anything -- futures have no identity; equality
-/// would require polling. `ApplyFunCall` compares by continuation identity.
-/// `AwaitMailbox` never reports equal -- a parked request has no identity; it
-/// falls into the `_ => false` catch-all.
-impl PartialEq for NativeOutcome {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (NativeOutcome::Return(a), NativeOutcome::Return(b)) => a == b,
-            (NativeOutcome::Except(a), NativeOutcome::Except(b)) => a == b,
-            (
-                NativeOutcome::ApplyFunCall {
-                    cont: a,
-                    execution: ae,
-                },
-                NativeOutcome::ApplyFunCall {
-                    cont: b,
-                    execution: be,
-                },
-            ) => a == b && ae == be,
-            _ => false,
-        }
-    }
-}
-
-// `NativeOutcome` is deliberately NOT `Clone`. Trap futures and yielding
-// continuations are live, single-owner computations; the old `BifReturn`
-// carried a `Clone` impl whose `Trap` arm panicked at runtime. That landmine is
-// removed by construction -- the type simply does not implement `Clone`.
-
-impl NativeOutcome {
-    /// Collapse a *synchronous* outcome back to `Result<Term, Exception>` --
-    /// `Return` -> `Ok`, `Except` -> `Err`.
-    ///
-    /// Convenience for callers (chiefly tests and the differential oracle
-    /// harness) that dispatch a known-synchronous BIF and want the classic
-    /// value-or-raise shape.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(e)` when the outcome is `Except(e)` -- the BIF raised
-    /// instead of returning a value.
-    ///
-    /// # Panics
-    ///
-    /// Panics on yielding, parking, or higher-order outcomes. Those have no
-    /// synchronous value, so reaching one here is a test or harness bug (the
-    /// BIF under test is not synchronous).
-    pub fn into_sync_result(self) -> Result<dreamvm_term::Term, Exception> {
-        match self {
-            NativeOutcome::Return(t) => Ok(t),
-            NativeOutcome::Except(e) => Err(e),
-            NativeOutcome::Trap(_) => {
-                panic!("NativeOutcome::into_sync_result called on a Trap (async) outcome")
-            }
-            NativeOutcome::Yielding(_) => {
-                panic!("NativeOutcome::into_sync_result called on a Yielding (CPU) outcome")
-            }
-            NativeOutcome::ApplyFunCall { .. } => {
-                panic!("NativeOutcome::into_sync_result called on an ApplyFunCall (HO) outcome")
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            NativeOutcome::AwaitMailbox(_) => {
-                panic!(
-                    "NativeOutcome::into_sync_result called on an AwaitMailbox (parking) outcome"
-                )
-            }
-        }
-    }
-}
-
-/// Signature for a hand-written or macro-emitted BIF dispatch entry.
-///
-/// Every BIF crate's dispatch table holds entries of this type. Changing
-/// this signature updates one place.
-///
-/// Returns [`NativeOutcome`] directly: the outcome protocol folds the
-/// synchronous-raise path into `NativeOutcome::Except`, so there is no outer
-/// `Result`. The macro shim performs that fold at the boundary (an inner-body
-/// `Err(exc)` becomes `NativeOutcome::Except(exc)`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
-
-/// A size-proportional reduction-cost function for a BIF.
-///
-/// Generated by the `#[bif]` macro only when the `cost = "..."` attribute is
-/// a *dynamic* DSL expression (one that references `len(argN)`), e.g.
-/// `cost = "len(arg1) / 16"` for `erlang:length/1`. It receives the live
-/// argument slice and returns the unscaled reduction cost; the dispatch path
-/// scales it by the policy multiplier exactly as it does a static cost model.
-///
-/// Static costs use [`BifCostModel::Constant`]. Registry-backed dispatch paths
-/// evaluate either model before argument decoding and apply the active
-/// scheduler policy's multiplier.
-pub type BifCostFn = fn(args: &[dreamvm_term::Term]) -> u32;
-
-/// Maximum list cells a dynamic BIF cost callback examines synchronously.
-///
-/// The largest list divisor in the production cost descriptors is 40 cells
-/// per reduction. Scanning one ordinary 4,000-reduction slot therefore
-/// preserves enough information to exhaust the caller's current slot without
-/// allowing cost evaluation itself to become an unbounded scheduler task.
-#[doc(hidden)]
-pub const BIF_COST_LIST_CELL_LIMIT: u32 = 160_000;
-
-/// Return the bounded structural length used by dynamic BIF cost callbacks.
-///
-/// Binary, tuple, and map lengths are stored by their representations and
-/// remain exact. Lists have no cached length, so their cons spine is examined
-/// only up to [`BIF_COST_LIST_CELL_LIMIT`]. Other term shapes retain the
-/// dynamic cost DSL's non-zero fallback.
-#[doc(hidden)]
-pub fn bif_cost_term_len(term: &dreamvm_term::Term) -> u32 {
-    use dreamvm_term::ReprView;
-
-    match term.view() {
-        ReprView::Binary(bytes) => bytes.len().min(u32::MAX as usize) as u32,
-        ReprView::Tuple(elements) => elements.len().min(u32::MAX as usize) as u32,
-        ReprView::Map(map) => map.len().min(u32::MAX as usize) as u32,
-        ReprView::HamtMap(map) => map.len().min(u32::MAX as usize) as u32,
-        ReprView::Cons(_, _) => bounded_list_cell_count(term, BIF_COST_LIST_CELL_LIMIT),
-        _ => 1,
-    }
-}
-
-fn bounded_list_cell_count(term: &dreamvm_term::Term, limit: u32) -> u32 {
-    let mut count = 0;
-    let mut current = term;
-    while count < limit {
-        let dreamvm_term::ReprView::Cons(_, tail) = current.view() else {
-            break;
-        };
-        count += 1;
-        current = tail;
-    }
-    count
-}
-
-/// Executable reduction-cost model attached to a BIF registration.
-///
-/// These are the two cost shapes DREAM executes today. A constant covers
-/// literal, const-path, and macro-defaulted declarations. A native callback
-/// preserves the existing source-authored dynamic DSL exactly, including its
-/// expression for cold inspection. Runtime tables evaluate the model directly;
-/// provenance and charge ownership remain separate metadata axes.
-#[derive(Clone, Copy)]
-pub enum BifCostModel {
-    /// A flat reduction charge.
-    Constant(u32),
-    /// A source-authored argument-dependent cost callback.
-    NativeCallback {
-        /// Callback evaluated against the live BEAM arguments.
-        callback: BifCostFn,
-        /// Authored dynamic DSL expression, excluding the surrounding quotes.
-        expression: &'static str,
-    },
-}
-
-impl BifCostModel {
-    /// Evaluate this model against the live BEAM arguments.
-    #[inline]
-    pub fn evaluate(self, args: &[dreamvm_term::Term]) -> u32 {
-        match self {
-            Self::Constant(cost) => cost,
-            Self::NativeCallback { callback, .. } => callback(args),
-        }
-    }
-
-    /// Return the flat value when this is a constant model.
-    pub const fn constant(self) -> Option<u32> {
-        match self {
-            Self::Constant(cost) => Some(cost),
-            Self::NativeCallback { .. } => None,
-        }
-    }
-
-    /// Return the source expression when this is a native callback model.
-    pub const fn expression(self) -> Option<&'static str> {
-        match self {
-            Self::Constant(_) => None,
-            Self::NativeCallback { expression, .. } => Some(expression),
-        }
-    }
-}
-
-impl std::fmt::Debug for BifCostModel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Constant(cost) => f.debug_tuple("Constant").field(cost).finish(),
-            Self::NativeCallback { expression, .. } => f
-                .debug_struct("NativeCallback")
-                .field("expression", expression)
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
-#[cfg(test)]
-mod bif_cost_term_len_tests {
-    use super::{bif_cost_term_len, bounded_list_cell_count};
-    use dreamvm_term::Term;
-
-    fn list_with_improper_tail(cells: usize, tail: Term) -> Term {
-        (0..cells).rev().fold(tail, |tail, value| {
-            Term::cons(Term::from(value as u32), tail)
-        })
-    }
-
-    #[test]
-    fn list_cost_length_counts_proper_and_improper_cons_cells() {
-        let proper = list_with_improper_tail(3, Term::nil());
-        let improper = list_with_improper_tail(3, Term::from(99));
-
-        assert_eq!(bif_cost_term_len(&proper), 3);
-        assert_eq!(bif_cost_term_len(&improper), 3);
-    }
-
-    #[test]
-    fn list_cost_length_stops_at_the_scan_limit() {
-        let list = list_with_improper_tail(4, Term::nil());
-
-        assert_eq!(bounded_list_cell_count(&list, 2), 2);
-    }
-
-    #[test]
-    fn cost_length_keeps_constant_time_shapes_exact() {
-        assert_eq!(bif_cost_term_len(&Term::binary(vec![0; 7])), 7);
-        assert_eq!(bif_cost_term_len(&Term::tuple(vec![Term::nil(); 5])), 5);
-        assert_eq!(bif_cost_term_len(&Term::from(42)), 1);
-    }
-}
-
-/// Signature for a user-registered Rust "double" callable from BEAM through
-/// `dreamvm_test:rust(Name, Args)`. The double receives the call's argument
-/// terms and returns a term or raises an [`Exception`]. Raw terms in / out: the
-/// registration stays free of the SDK codec so the low-level `dreamvm_test:rust`
-/// dispatch (in `dreamvm-bif-erlang`) can iterate and call it; a codec-typed
-/// ergonomic wrapper is a separate layer above this.
-pub type RustDoubleFn = fn(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, Exception>;
-
-/// One user-registered Rust double: a name BEAM code addresses it by, plus the
-/// erased term-in/term-out callback. Collected via `inventory` exactly like
-/// the native registries, so a double registered in any linked crate is
-/// reachable from `dreamvm_test:rust/2`. That verb is capability-gated on `doubles`, so
-/// the doubles are callable only on a VM constructed with the capability --
-/// absent on a production VM.
-pub struct RustDoubleRegistration {
-    /// The name BEAM addresses this double by in `dreamvm_test:rust(Name, Args)`.
-    pub name: &'static str,
-    /// The erased term-in/term-out callback.
-    pub call: RustDoubleFn,
-}
-
-inventory::collect!(RustDoubleRegistration);
-
-/// Re-exported so [`register_rust_double!`] can submit through `$crate::inventory`
-/// from any consumer crate without a direct `inventory` dependency.
-pub use inventory;
-
-/// Register a Rust double under `name` for `dreamvm_test:rust(name, args)`.
-/// `call` is a `fn(&[Term]) -> Result<Term, Exception>`. Link-time registration
-/// (`inventory`), like `register_live_view!`; the double is callable only on a
-/// VM with the `doubles` test capability.
-///
-/// ```ignore
-/// fn adder(args: &[dreamvm_term::Term]) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
-///     // ... sum the argument terms ...
-/// }
-/// dreamvm_error::register_rust_double!("adder", adder);
-/// ```
-#[macro_export]
-macro_rules! register_rust_double {
-    ($name:expr, $call:expr) => {
-        $crate::inventory::submit! {
-            $crate::RustDoubleRegistration {
-                name: $name,
-                call: $call,
-            }
-        }
-    };
-}
-
-/// The identity and declaring crate of one `#[bif]` function.
-///
-/// `#[bif]` emits a public, doc-hidden `*_BIF` constant of this type and
-/// submits the same value to a link-time inventory. Most applications never
-/// use the type directly. Native crates pass the generated constants to
-/// `register_nif_interception!`, which can then verify that an unchanged NIF
-/// wrapper has exactly the native functions its declaration names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BifDeclaration {
-    /// The BEAM module name.
-    pub module: &'static str,
-    /// The BEAM function name.
-    pub function: &'static str,
-    /// The BEAM arity.
-    pub arity: u32,
-    /// The Cargo package that contains the `#[bif]` declaration.
-    pub native_impl: &'static str,
-}
-
-impl std::fmt::Display for BifDeclaration {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}/{}", self.module, self.function, self.arity)
-    }
-}
-
-inventory::collect!(BifDeclaration);
-
-/// Where a stateless BIF registration may be resolved by BEAM code.
-///
-/// Most BIFs are [`Public`](Self::Public): external calls, dynamic MFA lookup,
-/// and a loaded module's local NIF stub may all resolve them. A
-/// [`PrivateNif`](Self::PrivateNif) row exists only to replace the `nif_start`
-/// stub of the same loaded module. It remains absent from external MFA lookup,
-/// builtin enumeration, and public-surface tooling, matching OTP NIF helpers
-/// that are named in `-nifs` but not exported.
-#[cfg_attr(
-    feature = "term-heap-kernel-migration",
-    doc = r#"
-
-The selected feature does not expose the legacy stateless registration pole:
-
-```compile_fail
-use dreamvm_error::{BifFn, BifRegistration};
-
-fn legacy_registration_is_absent() {
-    let _manual = BifRegistration::manual;
-    let _inventory = dreamvm_error::inventory::iter::<BifRegistration>;
-    let _callback: Option<BifFn> = None;
-}
-```
-"#
-)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum BifVisibility {
-    /// Ordinary BIF, resolvable through public and local native dispatch.
-    Public,
-    /// Native body reachable only from its containing module's NIF stub.
-    PrivateNif,
-}
-
-/// A BIF registration submitted to the link-time inventory by `#[bif]`.
-///
-/// The runtime collects these records into its dispatch table at startup.
-/// Process-aware BIFs use their separate environment inventory.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone, Copy)]
-pub struct BifRegistration {
-    /// The Erlang module name, e.g. `"erlang"`.
-    pub module: &'static str,
-    /// The Erlang function name, e.g. `"+"`.
-    pub function: &'static str,
-    /// The Erlang arity.
-    pub arity: u32,
-    /// Executable reduction-cost model charged to the calling process.
-    pub cost_model: BifCostModel,
-    /// The BIF body function pointer (via per-arity shim generated by `#[bif]`).
-    pub func: BifFn,
-    /// Cold authoring metadata for reduction-cost tooling.
-    ///
-    /// Runtime accounting uses [`cost_model`](Self::cost_model) only. This
-    /// record preserves where that cost came from, which component owns the
-    /// charge, and the scheduling class so audit tools do not have to infer
-    /// them from BIF bodies.
-    pub cost_metadata: BifCostMetadata,
-    /// Optional capability tag. `None` (the default for every BIF) means the
-    /// registration is unconditional and enters every VM's table. `Some(tag)`
-    /// means the BIF enters a VM's table only when `tag` is in the VM's
-    /// construction-time capability set (`BifTable::with_capabilities`); on a
-    /// VM without it the BIF is structurally absent -- invisible to
-    /// `function_exported/3`, `call_ext` lowering, and dynamic dispatch. This
-    /// is how the `dreamvm_test` veneer stays absent on a production VM.
-    pub capability: Option<&'static str>,
-    /// Whether ordinary external MFA lookup may resolve this registration.
-    pub visibility: BifVisibility,
-    /// Cargo package that emitted this registration.
-    pub native_impl: &'static str,
-    /// Rust module path at the declaration site.
-    pub origin: &'static str,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl BifRegistration {
-    /// Construct a complete descriptor for a hand-written registration.
-    ///
-    /// Manual callers must state the constant cost, cost metadata, and both
-    /// provenance fields. This constructor deliberately creates a constant
-    /// model with no capability gate; macro-authored declarations use their
-    /// generated inventory descriptor instead.
-    #[allow(clippy::too_many_arguments)]
-    pub const fn manual(
-        module: &'static str,
-        function: &'static str,
-        arity: u32,
-        cost: u32,
-        func: BifFn,
-        cost_metadata: BifCostMetadata,
-        native_impl: &'static str,
-        origin: &'static str,
-    ) -> Self {
-        Self {
-            module,
-            function,
-            arity,
-            cost_model: BifCostModel::Constant(cost),
-            func,
-            cost_metadata,
-            capability: None,
-            visibility: BifVisibility::Public,
-            native_impl,
-            origin,
-        }
-    }
-
-    /// Restrict this registration to its loaded module's local NIF stub.
-    ///
-    /// The dense dispatch row remains present, but ordinary MFA lookup cannot
-    /// resolve it. This is a construction helper for the rare manual private
-    /// registration; `#[bif(visibility = "private_nif")]` is the canonical
-    /// declaration form.
-    pub const fn private_nif(mut self) -> Self {
-        self.visibility = BifVisibility::PrivateNif;
-        self
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-inventory::collect!(BifRegistration);
-
-/// Declaration-time provenance of a BIF's executable cost model, recorded by
-/// `#[bif]`.
-///
-/// The macro sets [`Explicit`](Self::Explicit) when the author wrote
-/// `cost = ...` at the site and [`Default`](Self::Default) when it fell back to
-/// the macro's constant. A cost-calibration overlay uses this to decide whether
-/// a measured value may replace the registered one: only `Default` entries are
-/// eligible; an `Explicit` cost is authoritative (it is where the OTP-parity
-/// trap bounds live) and is never overridden.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DeclaredBifCostProvenance {
-    /// The author pinned the cost with `cost = ...` at the `#[bif]` site.
-    Explicit,
-    /// The macro supplied its fallback constant; no `cost =` at the site.
-    Default,
-}
-
-/// Registration pole used by the construction-time BIF-cost overlay.
-///
-/// Process- and environment-aware BIFs share one runtime index but remain
-/// distinct declaration surfaces. Keeping the pole in the overlay key prevents
-/// an otherwise identical MFA from crossing that boundary accidentally.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BifCostPole {
-    /// Stateless BIF dispatch.
-    Stateless,
-    /// `#[bif(wants_process = true)]` dispatch.
-    Process,
-    /// `#[bif(wants_env = true)]` dispatch.
-    Env,
-}
-
-/// One reviewed, executable-embedded replacement for a macro-defaulted cost.
-///
-/// Matching is exact across the pole, MFA, declaring package, and Rust origin.
-/// The extra identity prevents a calibration for one implementation from
-/// silently applying after that MFA moves to a different native body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct EmbeddedBifCost {
-    /// Registration pole.
-    pub pole: BifCostPole,
-    /// BEAM module name.
-    pub module: &'static str,
-    /// BEAM function name.
-    pub function: &'static str,
-    /// BEAM arity.
-    pub arity: u32,
-    /// Cargo package that owns the native declaration.
-    pub native_impl: &'static str,
-    /// Rust module path at the declaration site.
-    pub origin: &'static str,
-    /// Reviewed constant replacement.
-    pub cost: u32,
-}
-
-/// Immutable construction-time cost overlay embedded in the executable.
-///
-/// DREAM does not read a calibration file or consult this slice while a BIF is
-/// running. Each runtime table resolves its registrations once while it is
-/// built and stores the resulting executable model in its dispatch slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EmbeddedBifCostOverlay {
-    entries: &'static [EmbeddedBifCost],
-}
-
-impl EmbeddedBifCostOverlay {
-    /// An overlay with no reviewed replacements.
-    pub const EMPTY: Self = Self { entries: &[] };
-
-    /// Build an overlay over executable-embedded rows.
-    pub const fn new(entries: &'static [EmbeddedBifCost]) -> Self {
-        Self { entries }
-    }
-
-    /// Return the embedded rows for cold inspection.
-    pub const fn entries(self) -> &'static [EmbeddedBifCost] {
-        self.entries
-    }
-
-    /// Reject duplicate exact keys before any table is built.
-    ///
-    /// An overlay is reviewed framework configuration, so ambiguity is an
-    /// invariant violation rather than a user-input error. Validation is
-    /// construction-only and deliberately absent from dispatch.
-    ///
-    /// # Panics
-    ///
-    /// Panics if two rows share the exact pole, MFA, native package, and Rust
-    /// origin.
-    pub fn validate(self) {
-        for (index, row) in self.entries.iter().enumerate() {
-            for duplicate in &self.entries[index + 1..] {
-                if row.pole == duplicate.pole
-                    && row.module == duplicate.module
-                    && row.function == duplicate.function
-                    && row.arity == duplicate.arity
-                    && row.native_impl == duplicate.native_impl
-                    && row.origin == duplicate.origin
-                {
-                    panic!(
-                        "duplicate embedded BIF cost for {:?} {}:{}/{} (`{}` at `{}`)",
-                        row.pole, row.module, row.function, row.arity, row.native_impl, row.origin,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Resolve one registration according to the overlay precedence contract.
-    ///
-    /// Explicit source costs always win. An overlay row can replace only a
-    /// normal, descriptor-owned, macro-defaulted DREAM `#[bif]`; all other
-    /// defaults retain their source model. Matching is exact on every identity
-    /// field and happens only while the runtime table is constructed.
-    #[allow(clippy::too_many_arguments)]
-    pub fn resolve(
-        self,
-        pole: BifCostPole,
-        module: &'static str,
-        function: &'static str,
-        arity: u32,
-        native_impl: &'static str,
-        origin: &'static str,
-        source_model: BifCostModel,
-        metadata: BifCostMetadata,
-    ) -> ResolvedBifCost {
-        if metadata.declared_provenance == DeclaredBifCostProvenance::Explicit {
-            return ResolvedBifCost {
-                model: source_model,
-                provenance: ResolvedBifCostProvenance::SourceExplicit,
-            };
-        }
-
-        let eligible = metadata.authoring_surface == NativeAuthoringSurface::DreamBif
-            && metadata.schedule == BifSchedule::Normal
-            && metadata.charge_owner == ReductionChargeOwner::DispatchDescriptor;
-        if eligible
-            && let Some(row) = self.entries.iter().find(|row| {
-                row.pole == pole
-                    && row.module == module
-                    && row.function == function
-                    && row.arity == arity
-                    && row.native_impl == native_impl
-                    && row.origin == origin
-            })
-        {
-            return ResolvedBifCost {
-                model: BifCostModel::Constant(row.cost),
-                provenance: ResolvedBifCostProvenance::EmbeddedOverlay,
-            };
-        }
-
-        ResolvedBifCost {
-            model: source_model,
-            provenance: ResolvedBifCostProvenance::SourceDefault,
-        }
-    }
-}
-
-impl Default for EmbeddedBifCostOverlay {
-    fn default() -> Self {
-        Self::EMPTY
-    }
-}
-
-/// Provenance of the executable cost stored in a completed runtime table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResolvedBifCostProvenance {
-    /// An explicit source declaration remained authoritative.
-    SourceExplicit,
-    /// An exact reviewed embedded row replaced an eligible source default.
-    EmbeddedOverlay,
-    /// The macro-provided source default remained in effect.
-    SourceDefault,
-}
-
-/// Executable cost and its resolution result after table construction.
-#[derive(Debug, Clone, Copy)]
-pub struct ResolvedBifCost {
-    /// Executable model stored in the completed table.
-    pub model: BifCostModel,
-    /// Why this model won.
-    pub provenance: ResolvedBifCostProvenance,
-}
-
-/// Component responsible for charging a BIF's non-baseline work.
-///
-/// This classification is descriptive metadata. Runtime accounting does not
-/// branch on it; it lets cost audits avoid double-counting work already charged
-/// by a BIF body, a resumable continuation, or a runtime intercept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ReductionChargeOwner {
-    /// The dispatch descriptor's cost model owns the whole charge.
-    DispatchDescriptor,
-    /// The descriptor owns the baseline and the body reports additional work.
-    DispatchDescriptorAndBody,
-    /// The descriptor owns the baseline and a continuation reports slices.
-    DispatchDescriptorAndContinuation,
-    /// A context-owning runtime intercept performs the live accounting.
-    RuntimeIntercept,
-}
-
-/// Scheduling class declared for a BIF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BifSchedule {
-    /// Runs on an ordinary scheduler thread.
-    Normal,
-    /// Runs through the dirty-CPU offload contract.
-    DirtyCpu,
-    /// Runs through the dirty-I/O offload contract.
-    DirtyIo,
-}
-
-/// Source authoring surface that produced a native registration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum NativeAuthoringSurface {
-    /// DREAM's canonical `#[bif]` surface.
-    DreamBif,
-    /// The Rustler compatibility `#[nif]` lowering surface.
-    ///
-    /// Generated Rustler shim code owns this classification. Hand-written
-    /// DREAM-native registrations must use [`Self::DreamBif`] through the
-    /// ordinary `#[bif]` macro rather than claim Rustler provenance.
-    Rustler,
-    /// A hand-written registration predating complete declaration metadata.
-    LegacyManual,
-}
-
-/// Shape of the cost expression written at the declaration site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DeclaredBifCostKind {
-    /// No cost was written; the macro supplied its fallback.
-    Default,
-    /// An integer literal was written.
-    Literal,
-    /// A Rust `u32` const path was written.
-    ConstPath,
-    /// A quoted argument-dependent cost DSL expression was written.
-    DynamicDsl,
-    /// A hand-written row has no complete authoring record.
-    LegacyIncomplete,
-}
-
-/// Cold reduction-cost metadata attached to every BIF registration.
-///
-/// There is deliberately no [`Default`] implementation: every construction
-/// site must state or intentionally select the provenance, charge owner, and
-/// scheduling class. The const constructors keep generated and static
-/// registries concise without making any combination implicit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BifCostMetadata {
-    /// Whether the registered descriptor cost was authored or macro-defaulted.
-    pub declared_provenance: DeclaredBifCostProvenance,
-    /// Component responsible for charging non-baseline work.
-    pub charge_owner: ReductionChargeOwner,
-    /// Scheduling class declared for the BIF.
-    pub schedule: BifSchedule,
-    /// Surface through which the declaration was authored.
-    pub authoring_surface: NativeAuthoringSurface,
-    /// Source shape of the declared cost.
-    pub declared_cost_kind: DeclaredBifCostKind,
-    /// Authored non-callback cost spelling.
-    ///
-    /// Dynamic callback expressions live once in
-    /// [`BifCostModel::NativeCallback`], rather than being duplicated here.
-    pub declared_cost: Option<&'static str>,
-}
-
-impl BifCostMetadata {
-    /// Construct metadata for a hand-written registration.
-    ///
-    /// The three historical fields are retained, while source spelling and
-    /// authoring-surface evidence are conservatively marked incomplete.
-    pub const fn new(
-        declared_provenance: DeclaredBifCostProvenance,
-        charge_owner: ReductionChargeOwner,
-        schedule: BifSchedule,
-    ) -> Self {
-        Self {
-            declared_provenance,
-            charge_owner,
-            schedule,
-            authoring_surface: NativeAuthoringSurface::LegacyManual,
-            declared_cost_kind: DeclaredBifCostKind::LegacyIncomplete,
-            declared_cost: None,
-        }
-    }
-
-    /// Construct the complete metadata emitted by a declaration macro.
-    pub const fn declared(
-        declared_provenance: DeclaredBifCostProvenance,
-        charge_owner: ReductionChargeOwner,
-        schedule: BifSchedule,
-        authoring_surface: NativeAuthoringSurface,
-        declared_cost_kind: DeclaredBifCostKind,
-        declared_cost: Option<&'static str>,
-    ) -> Self {
-        Self {
-            declared_provenance,
-            charge_owner,
-            schedule,
-            authoring_surface,
-            declared_cost_kind,
-            declared_cost,
-        }
-    }
-
-    /// Construct metadata for an explicitly authored descriptor cost.
-    pub const fn explicit(charge_owner: ReductionChargeOwner, schedule: BifSchedule) -> Self {
-        Self::new(DeclaredBifCostProvenance::Explicit, charge_owner, schedule)
-    }
-
-    /// Construct metadata for a macro-defaulted descriptor cost.
-    pub const fn defaulted(charge_owner: ReductionChargeOwner, schedule: BifSchedule) -> Self {
-        Self::new(DeclaredBifCostProvenance::Default, charge_owner, schedule)
-    }
-
-    /// Conservative metadata for hand-written registrations whose original
-    /// cost spelling is unavailable.
-    pub const fn legacy() -> Self {
-        Self::explicit(
-            ReductionChargeOwner::DispatchDescriptor,
-            BifSchedule::Normal,
-        )
-    }
-}
-
-/// Post-hoc, body-computed reduction charge for whole-term-walk BIFs.
-///
-/// Some BIFs charge reductions proportional to the *deep* size of a term --
-/// the total node count a single traversal visits (`phash2/1,2` ->
-/// `make_hash2`; `binary_to_term/1,2` -> the decode walk). The static
-/// native-callback path ([`BifCostFn`]) cannot size these: a top-level
-/// `len(argN)` measures only the outermost shape, and computing the deep size
-/// *before* dispatch would walk the whole term a second time -- doubling the
-/// work the BIF body already does.
-///
-/// Instead, the BIF body -- which already walks every node -- reports the work
-/// it did via [`extra_reductions::charge_extra_reductions`], and the
-/// execution-engine dispatch drains it with
-/// [`extra_reductions::take_extra_reductions`] after the body returns, charging
-/// it on top of the BIF's flat base cost. The count is the BIF's own traversal
-/// count (one increment per node visited), so there is no second walk.
-///
-/// This mirrors OTP's `BUMP_REDS(p, (initial_reds - reds) / PER_RED)` pattern,
-/// where `initial_reds - reds` is the work the BIF actually performed during
-/// its single pass (`erts/emulator/beam/external.c`, `utils.c` make_hash2).
-///
-/// Thread-local because a scheduler thread runs at most one BIF body at a time
-/// and the value is set + drained within that single synchronous dispatch
-/// (no yield can interleave between the body returning and the drain). It is
-/// reset by the drain, so a body that does not set it leaves the next BIF's
-/// drain at zero.
-pub mod extra_reductions {
-    use core::cell::Cell;
-
-    thread_local! {
-        static EXTRA_BIF_REDUCTIONS: Cell<u32> = const { Cell::new(0) };
-    }
-
-    /// Record additional reductions the current BIF body performed, to be
-    /// charged by the dispatch path after the body returns. Saturating-adds to
-    /// any value already pending (a body that calls this more than once
-    /// accumulates). Called from BIF bodies that walk a whole term.
-    #[inline]
-    pub fn charge_extra_reductions(reds: u32) {
-        EXTRA_BIF_REDUCTIONS.with(|c| c.set(c.get().saturating_add(reds)));
-    }
-
-    /// Drain and reset the pending post-hoc reduction charge. Called by the
-    /// accounted execution-engine dispatch immediately after a BIF body
-    /// returns. Returns 0 when the body recorded nothing (the overwhelming
-    /// common case).
-    #[inline]
-    pub fn take_extra_reductions() -> u32 {
-        EXTRA_BIF_REDUCTIONS.with(|c| c.replace(0))
-    }
-}
-
-/// Default maximum stack-trace depth.
-///
-/// Matches OTP's `DEFAULT_BACKTRACE_SIZE` (`erts/emulator/beam/error.h:207`).
-///
 /// OTP source: `erts/emulator/beam/error.h`, line 207:
 /// `#define DEFAULT_BACKTRACE_SIZE 8`
 pub const DEFAULT_BACKTRACE_SIZE: usize = 8;
 
 #[cfg(test)]
-mod extra_reduction_tests {
-    use super::{
-        BifCostMetadata, BifCostModel, BifCostPole, BifSchedule, DeclaredBifCostKind,
-        DeclaredBifCostProvenance, EmbeddedBifCost, EmbeddedBifCostOverlay, NativeAuthoringSurface,
-        ReductionChargeOwner, ResolvedBifCostProvenance,
-        extra_reductions::{charge_extra_reductions, take_extra_reductions},
-    };
-    use dreamvm_term::Term;
-
-    fn arity_cost(args: &[Term]) -> u32 {
-        args.len() as u32
-    }
-
-    #[test]
-    fn cost_models_preserve_constant_and_callback_shapes() {
-        let constant = BifCostModel::Constant(7);
-        assert_eq!(constant.evaluate(&[]), 7);
-        assert_eq!(constant.constant(), Some(7));
-        assert_eq!(constant.expression(), None);
-
-        let callback = BifCostModel::NativeCallback {
-            callback: arity_cost,
-            expression: "arity",
-        };
-        assert_eq!(callback.evaluate(&[Term::nil(), Term::nil()]), 2);
-        assert_eq!(callback.constant(), None);
-        assert_eq!(callback.expression(), Some("arity"));
-    }
-
-    const DEFAULT_METADATA: BifCostMetadata = BifCostMetadata::declared(
-        DeclaredBifCostProvenance::Default,
-        ReductionChargeOwner::DispatchDescriptor,
-        BifSchedule::Normal,
-        NativeAuthoringSurface::DreamBif,
-        DeclaredBifCostKind::Default,
-        None,
-    );
-
-    const ROW: EmbeddedBifCost = EmbeddedBifCost {
-        pole: BifCostPole::Stateless,
-        module: "demo",
-        function: "run",
-        arity: 1,
-        native_impl: "demo-native",
-        origin: "demo::run",
-        cost: 41,
-    };
-
-    fn resolve(
-        overlay: EmbeddedBifCostOverlay,
-        pole: BifCostPole,
-        metadata: BifCostMetadata,
-    ) -> super::ResolvedBifCost {
-        overlay.resolve(
-            pole,
-            ROW.module,
-            ROW.function,
-            ROW.arity,
-            ROW.native_impl,
-            ROW.origin,
-            BifCostModel::Constant(1),
-            metadata,
-        )
-    }
-
-    #[test]
-    fn exact_embedded_row_replaces_only_an_eligible_source_default() {
-        static ROWS: [EmbeddedBifCost; 1] = [ROW];
-        let resolved = resolve(
-            EmbeddedBifCostOverlay::new(&ROWS),
-            BifCostPole::Stateless,
-            DEFAULT_METADATA,
-        );
-        assert_eq!(resolved.model.constant(), Some(41));
-        assert_eq!(
-            resolved.provenance,
-            ResolvedBifCostProvenance::EmbeddedOverlay
-        );
-
-        let explicit = BifCostMetadata::declared(
-            DeclaredBifCostProvenance::Explicit,
-            ReductionChargeOwner::DispatchDescriptor,
-            BifSchedule::Normal,
-            NativeAuthoringSurface::DreamBif,
-            DeclaredBifCostKind::Literal,
-            Some("1"),
-        );
-        let resolved = resolve(
-            EmbeddedBifCostOverlay::new(&ROWS),
-            BifCostPole::Stateless,
-            explicit,
-        );
-        assert_eq!(resolved.model.constant(), Some(1));
-        assert_eq!(
-            resolved.provenance,
-            ResolvedBifCostProvenance::SourceExplicit
-        );
-    }
-
-    #[test]
-    fn overlay_matching_is_pole_and_full_native_identity_exact() {
-        static WRONG_IDENTITY: [EmbeddedBifCost; 6] = [
-            EmbeddedBifCost {
-                pole: BifCostPole::Process,
-                ..ROW
-            },
-            EmbeddedBifCost {
-                module: "other",
-                ..ROW
-            },
-            EmbeddedBifCost {
-                function: "other",
-                ..ROW
-            },
-            EmbeddedBifCost { arity: 2, ..ROW },
-            EmbeddedBifCost {
-                native_impl: "other-native",
-                ..ROW
-            },
-            EmbeddedBifCost {
-                origin: "demo::moved",
-                ..ROW
-            },
-        ];
-        let resolved = resolve(
-            EmbeddedBifCostOverlay::new(&WRONG_IDENTITY),
-            BifCostPole::Stateless,
-            DEFAULT_METADATA,
-        );
-        assert_eq!(resolved.model.constant(), Some(1));
-        assert_eq!(
-            resolved.provenance,
-            ResolvedBifCostProvenance::SourceDefault
-        );
-    }
-
-    #[test]
-    fn dirty_split_continuation_intercept_rustler_and_legacy_defaults_are_ineligible() {
-        static ROWS: [EmbeddedBifCost; 1] = [ROW];
-        let overlay = EmbeddedBifCostOverlay::new(&ROWS);
-        let variants = [
-            BifCostMetadata {
-                schedule: BifSchedule::DirtyCpu,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                schedule: BifSchedule::DirtyIo,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                charge_owner: ReductionChargeOwner::DispatchDescriptorAndBody,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                charge_owner: ReductionChargeOwner::DispatchDescriptorAndContinuation,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                charge_owner: ReductionChargeOwner::RuntimeIntercept,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                authoring_surface: NativeAuthoringSurface::Rustler,
-                ..DEFAULT_METADATA
-            },
-            BifCostMetadata {
-                authoring_surface: NativeAuthoringSurface::LegacyManual,
-                ..DEFAULT_METADATA
-            },
-        ];
-        for metadata in variants {
-            let resolved = resolve(overlay, BifCostPole::Stateless, metadata);
-            assert_eq!(resolved.model.constant(), Some(1));
-            assert_eq!(
-                resolved.provenance,
-                ResolvedBifCostProvenance::SourceDefault
-            );
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate embedded BIF cost")]
-    fn duplicate_exact_overlay_keys_fail_at_construction() {
-        static ROWS: [EmbeddedBifCost; 2] = [ROW, ROW];
-        EmbeddedBifCostOverlay::new(&ROWS).validate();
-    }
-
-    #[test]
-    fn charges_accumulate_and_drain_once() {
-        let _ = take_extra_reductions();
-        charge_extra_reductions(2);
-        charge_extra_reductions(3);
-
-        assert_eq!(take_extra_reductions(), 5);
-        assert_eq!(take_extra_reductions(), 0);
-    }
-
-    #[test]
-    fn accumulated_charge_saturates() {
-        let _ = take_extra_reductions();
-        charge_extra_reductions(u32::MAX);
-        charge_extra_reductions(1);
-
-        assert_eq!(take_extra_reductions(), u32::MAX);
-    }
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_yielding_resume_tests {
     use core::num::NonZeroU64;
 
@@ -6446,60 +4325,5 @@ mod selected_yielding_resume_tests {
         context.raise_crypto_hash_nif_error(kind).unwrap();
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Raised);
         assert_eq!(destination.crypto_errors, [kind, kind]);
-    }
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
-mod selected_stateless_registration_source_guard {
-    #[test]
-    fn legacy_stateless_types_constructor_and_inventory_are_cfg_excluded() {
-        let source = include_str!("lib.rs");
-        let production = source
-            .split_once(
-                "#[cfg(all(test, feature = \"term-heap-kernel-migration\"))]\nmod selected_stateless_registration_source_guard",
-            )
-            .expect("selected source guard follows production definitions")
-            .0;
-        let gate = "#[cfg(not(feature = \"term-heap-kernel-migration\"))]";
-
-        for (declaration, gated_declaration) in [
-            (
-                "pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;",
-                format!(
-                    "{gate}\npub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;"
-                ),
-            ),
-            (
-                "pub struct BifRegistration",
-                format!("{gate}\n#[derive(Clone, Copy)]\npub struct BifRegistration"),
-            ),
-            (
-                "impl BifRegistration",
-                format!("{gate}\nimpl BifRegistration"),
-            ),
-            (
-                "inventory::collect!(BifRegistration);",
-                format!("{gate}\ninventory::collect!(BifRegistration);"),
-            ),
-        ] {
-            assert!(
-                production.contains(&gated_declaration),
-                "{declaration} must be immediately cfg-excluded from the selected feature",
-            );
-            assert_eq!(
-                production.matches(declaration).count(),
-                1,
-                "legacy declaration must have no selected duplicate",
-            );
-        }
-
-        let implementation = production
-            .split_once("impl BifRegistration")
-            .expect("legacy registration implementation")
-            .1
-            .split_once("inventory::collect!(BifRegistration);")
-            .expect("legacy inventory collection")
-            .0;
-        assert!(implementation.contains("pub const fn manual("));
     }
 }

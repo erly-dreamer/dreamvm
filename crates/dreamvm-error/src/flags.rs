@@ -3,8 +3,8 @@
 //! BEAM's `freason` field on the `Process` struct packs exception class,
 //! exception flags, and a pre-built-exception index into a single integer.
 //! `ExceptionFlags` holds the flag and index portions as a `u16` newtype;
-//! the class bits are managed by [`Exception`](crate::Exception) via the
-//! [`Class`](crate::Class) field.
+//! the class bits are managed by [`Class`](crate::Class) in the resident
+//! exception owner.
 //!
 //! ## `freason` layout
 //!
@@ -39,9 +39,7 @@ impl ExceptionFlags {
     /// Construct the exact flag portion of OTP's generic `error:Reason`.
     ///
     /// Destination-scoped owned exceptions use this scalar constructor when
-    /// no process-local [`Term`](dreamvm_term::Term) exists from which to
-    /// detach an [`Exception`](crate::Exception).
-    #[cfg(feature = "term-heap-kernel-migration")]
+    /// installing a fresh reason under the complete root inventory.
     #[doc(hidden)]
     #[must_use]
     pub const fn generic_error() -> Self {
