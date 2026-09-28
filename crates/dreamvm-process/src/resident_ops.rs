@@ -28,7 +28,7 @@ use std::rc::Rc;
 
 use std::sync::Arc;
 
-use dreamvm_bif_traits::{ExportLookup, TraceCodeBarrier, TraceMatchSpecValidator};
+use dreamvm_bif_traits::{ExportLookup, TraceCodeBarrier};
 
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{AtomIndex, Pid, Port as DreamPort, Ref as DreamRef, VmIdentityDomain};
@@ -78,8 +78,6 @@ pub type AtomTable<C> = for<'context> fn(&'context C) -> &'context dreamvm_atom_
 #[doc(hidden)]
 pub type ExportLookupCallback<C> =
     for<'context> fn(&'context C) -> Option<&'context Arc<dyn ExportLookup>>;
-#[doc(hidden)]
-pub type TraceMatchSpecValidatorCallback<C> = fn(&C) -> Option<TraceMatchSpecValidator>;
 #[doc(hidden)]
 pub type TraceCodeBarrierCallback<C> = fn(&C) -> Option<TraceCodeBarrier>;
 #[doc(hidden)]
@@ -340,7 +338,6 @@ pub struct ResidentCallbacks<C> {
     atom_table: AtomTable<C>,
     atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
     export_lookup: ExportLookupCallback<C>,
-    trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
     trace_code_barrier: TraceCodeBarrierCallback<C>,
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -367,7 +364,6 @@ impl<C> ResidentCallbacks<C> {
         atom_table: AtomTable<C>,
         atom_table_handle: fn(&C) -> Arc<dreamvm_atom_table::AtomTable>,
         export_lookup: ExportLookupCallback<C>,
-        trace_match_spec_validator: TraceMatchSpecValidatorCallback<C>,
         trace_code_barrier: TraceCodeBarrierCallback<C>,
 
         semantics: ResidentSemanticCallbacks<C>,
@@ -381,7 +377,6 @@ impl<C> ResidentCallbacks<C> {
             atom_table,
             atom_table_handle,
             export_lookup,
-            trace_match_spec_validator,
             trace_code_barrier,
 
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -460,8 +455,6 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn atom_table_handle(&self) -> Arc<dreamvm_atom_table::AtomTable>;
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>>;
-
-    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator>;
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier>;
 
@@ -568,10 +561,6 @@ impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         (self.callbacks.export_lookup)(self.context)
-    }
-
-    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
-        (self.callbacks.trace_match_spec_validator)(self.context)
     }
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
@@ -719,10 +708,6 @@ impl ResidentBackend for ProcessTable {
 
     fn export_lookup(&self) -> Option<&Arc<dyn ExportLookup>> {
         ProcessTable::export_lookup(self)
-    }
-
-    fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
-        crate::ProcessState::trace_match_spec_validator(self)
     }
 
     fn trace_code_barrier(&self) -> Option<TraceCodeBarrier> {
@@ -6508,13 +6493,6 @@ impl<'a> ResidentOps<'a> {
         self.backend.export_lookup()
     }
 
-    /// Return the compiler capability used to validate trace match specs
-    /// before a trace registry can publish them.
-    #[must_use]
-    pub fn trace_match_spec_validator(&self) -> Option<TraceMatchSpecValidator> {
-        self.backend.trace_match_spec_validator()
-    }
-
     /// Return the post-publication trace code barrier, if installed.
     ///
     /// A successful `trace_pattern` publication invokes this so native code
@@ -8727,7 +8705,6 @@ mod tests {
             ProcessTable::atom_table,
             ProcessTable::arc_atom_table,
             ProcessTable::export_lookup,
-            ProcessTable::trace_match_spec_validator,
             ProcessTable::trace_code_barrier,
             ResidentSemanticCallbacks::for_process_table_test(),
         );

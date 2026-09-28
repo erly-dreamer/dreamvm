@@ -52,7 +52,7 @@ processes are resident: the shared `PidDirectory`, VM identity domain, atom
 table, spawn and pending-work defaults, OS-signal ingress, distribution-port
 suspends, every outbound `pending_dist_*` queue, distributed-spawn cleanup, the
 alias and registered-name registries, the timer wheel, the export lookup, the
-trace match-spec validator and code barrier, the native spawner, this
+trace code barrier, the native spawner, this
 scheduler's fixed `resident_home`, the cross-scheduler outbox, the routed
 inbox directory, and the receive-trace hook. Its fields are private and no
 method on it can visit, seat, close, or publish a resident. It can therefore be

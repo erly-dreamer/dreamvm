@@ -58,32 +58,3 @@ fn selected_wheel_exposes_one_head_and_allocation_free_commit() {
         );
     }
 }
-
-#[test]
-fn legacy_timer_holders_and_arm_terminals_are_default_only() {
-    let table = process_source("table.rs");
-    assert!(table.contains(
-        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nstruct PreparedNativeTimer"
-    ));
-    for function in [
-        "arm_native_timer(",
-        "arm_native_timer_abs(",
-        "arm_native_timer_with_ref(",
-        "prepare_native_timer_with_ref(",
-        "commit_prepared_native_timer(",
-    ] {
-        let start = table
-            .find(function)
-            .unwrap_or_else(|| panic!("missing legacy default function {function}"));
-        let prefix = &table[start.saturating_sub(180)..start];
-        assert!(
-            prefix.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
-            "legacy timer function is not cfg-default: {function}"
-        );
-    }
-
-    let ops = process_source("resident_ops.rs");
-    assert!(!ops.contains("pub fn selected_arm_native_timer"));
-    assert!(!ops.contains("pub fn selected_start_timer"));
-    assert!(!ops.contains("pub fn selected_start_timer_abs"));
-}

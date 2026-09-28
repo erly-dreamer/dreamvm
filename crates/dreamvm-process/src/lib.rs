@@ -347,7 +347,6 @@ pub use resident_ops::{
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
     ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
-    TraceMatchSpecValidatorCallback as ResidentTraceMatchSpecValidatorCallback,
     VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
     VisitProcessMut as ResidentVisitProcessMut,
