@@ -6258,6 +6258,7 @@ mod tests {
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("test got NativeOutcome::ApplyFunCall -- inet BIFs are not HO BIFs")
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(_) => {
                 panic!("test got NativeOutcome::AwaitMailbox -- inet BIFs do not await")
             }
@@ -9714,6 +9715,7 @@ mod tests {
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::ApplyFunCall")
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(_) => {
                 panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::AwaitMailbox")
             }
@@ -9757,6 +9759,7 @@ mod tests {
             NativeOutcome::ApplyFunCall { .. } => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::ApplyFunCall")
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(_) => {
                 panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::AwaitMailbox")
             }

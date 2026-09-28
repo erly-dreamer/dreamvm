@@ -4593,6 +4593,7 @@ mod tests {
             NativeOutcome::Trap(_) => panic!("test got NativeOutcome::Trap on off-slot path"),
             NativeOutcome::Yielding(_) => panic!("unexpected Yielding CPU continuation"),
             NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeOutcome::AwaitMailbox(_) => panic!("unexpected AwaitMailbox"),
         }
     }
