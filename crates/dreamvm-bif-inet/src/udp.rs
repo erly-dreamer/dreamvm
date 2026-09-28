@@ -1659,10 +1659,153 @@ fn datagram_peer_terms(from: &Endpoint) -> (Term, Term) {
 /// Open a UDP socket bound to `Port` (0 = OS-assigned).
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:open/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 1, cost = 15)]
 pub fn bif_udp_open_1(port_term: Term) -> Result<Term, Exception> {
     let port = parse_bind_port(&port_term)?;
     bif_udp_open_impl(port, Term::nil())
+}
+
+/// Prepared selected UDP open. The delivery registration remains passive until
+/// the destination has installed `{ok, Socket}`. Dropping the preparation
+/// retracts that private registration and releases the descriptor.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedSelectedUdpOpen {
+    resource: Option<Resource<UdpSocketState>>,
+    socket: dreamvm_term::ResourceRef,
+    delivery: Option<u64>,
+    owner: Option<Pid>,
+    handle: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedUdpOpen {
+    fn commit(mut self) {
+        let key = self.socket.as_ptr() as usize;
+        let resource = self
+            .resource
+            .take()
+            .expect("one selected UDP open publishes its resource once");
+        current_or_standalone_udp_registry().insert(key, resource.clone());
+        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.take()) {
+            let inner = resource
+                .with_value(|state| state.clone_inner())
+                .expect("fresh selected UDP resource is open");
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(
+                socket_delivery::arm(delivery, ActiveMode::True, owner, Some(rx)),
+                "a private selected UDP delivery remains registered through publication"
+            );
+            inner.arm_budget(ActiveMode::True);
+            spawn_udp_reader(inner, tx, socket_delivery::waker(), &self.handle);
+            resource
+                .with_value(|state| state.set_delivery_id(delivery))
+                .expect("fresh selected UDP resource is open");
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedSelectedUdpOpen {
+    fn drop(&mut self) {
+        if let Some(delivery) = self.delivery.take() {
+            socket_delivery::deregister(delivery);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedUdpOpenResult {
+    Ready(PreparedSelectedUdpOpen),
+    Error(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_udp_open(port: u16) -> SelectedUdpOpenResult {
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(_) => return SelectedUdpOpenResult::Raise(ExceptionSpec::NoRuntime),
+    };
+    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    let socket = match std::net::UdpSocket::bind(address) {
+        Ok(socket) => socket,
+        Err(error) => return SelectedUdpOpenResult::Error(io_error_atom(&error)),
+    };
+    if let Err(error) = socket.set_nonblocking(true) {
+        return SelectedUdpOpenResult::Error(io_error_atom(&error));
+    }
+    let socket = match tokio::net::UdpSocket::from_std(socket) {
+        Ok(socket) => socket,
+        Err(error) => return SelectedUdpOpenResult::Error(io_error_atom(&error)),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let state = UdpSocketState::with_mode(
+        DatagramSocket::Inet(socket),
+        owner.clone(),
+        false,
+        dreamvm_resources::io_accounting::current_or_standalone(),
+    );
+    let resource = Resource::new_unregistered(state);
+    let socket = resource.as_resource_ref();
+    let delivery = if let Some(owner) = owner.clone() {
+        match socket_delivery::register(owner, socket.clone(), SocketKind::Udp) {
+            Some(delivery) => Some(delivery),
+            None => return SelectedUdpOpenResult::Raise(ExceptionSpec::Badarg),
+        }
+    } else {
+        None
+    };
+    SelectedUdpOpenResult::Ready(PreparedSelectedUdpOpen {
+        resource: Some(resource),
+        socket,
+        delivery,
+        owner,
+        handle,
+    })
+}
+
+/// Selected `gen_udp:open/1` publishes one resource after an exact owned
+/// result build, then arms the default active reader for the calling process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 1, cost = 15)]
+pub fn bif_udp_open_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let port = match args.with_term_ref(0, |value| value.as_small()) {
+        Ok(Some(-1)) => 0,
+        Ok(Some(port @ 0..=65535)) => port as u16,
+        Ok(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    match prepare_selected_udp_open(port) {
+        SelectedUdpOpenResult::Error(reason) => call
+            .return_built(args, &[], move |builder| {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let reason = builder.atom(reason)?;
+                let result = builder.tuple(&[error, reason])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|_| selected_udp_close_raise(call, ExceptionSpec::SystemLimit)),
+        SelectedUdpOpenResult::Raise(exception) => selected_udp_close_raise(call, exception),
+        SelectedUdpOpenResult::Ready(prepared) => {
+            let socket = prepared.socket.clone();
+            let outcome = match call.return_built(args, &[], move |builder| {
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let socket = builder.resource(socket)?;
+                let result = builder.tuple(&[ok, socket])?;
+                builder.select(result)
+            }) {
+                Ok(outcome) => outcome,
+                Err(_) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                prepared.commit();
+            }
+            outcome
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

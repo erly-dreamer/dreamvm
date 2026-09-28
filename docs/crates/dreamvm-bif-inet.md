@@ -75,6 +75,10 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   own dead-producer result through the same completion contract.
 - Selected close terminals retain the exact socket resource allocation until
   the descriptor, delivery registration, and monitor record are retired.
+- Selected UDP open prepares a descriptor and private passive delivery before
+  building `{ok, Socket}` in the caller. A rejected build drops the descriptor
+  and retracts the delivery. Successful publication inserts the resource in
+  the VM registry and only then arms the default active reader.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,
