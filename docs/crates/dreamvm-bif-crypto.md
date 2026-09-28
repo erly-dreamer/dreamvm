@@ -90,7 +90,7 @@ The source is split by cryptographic contract:
   modular arithmetic;
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
 - `pki` and `ocsp` implement native `public_key` leaves for PEM, DER,
-  certificates, signatures, and revocation data;
+  certificates, and revocation data;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `info_fips` reports the absence of a FIPS provider and handles OTP's
@@ -311,9 +311,15 @@ extension values are observable API. Do not normalize them to a more
 Rust-friendly shape.
 
 The crate handles RSA and EC key records, PKCS#8 envelopes, subject-public-key
-information, certificates, certificate lists, encrypted PEM forms, signing and
-verification adapters, and the certificate operations required by TLS and SSH.
+information, certificates, certificate lists, encrypted PEM forms, and the
+certificate operations required by TLS and SSH.
 Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
+
+The pinned OTP `public_key.beam` owns `sign/3,4` and `verify/4,5`. Its clauses
+normalize key records, preserve DSA compatibility, accept external signing
+callbacks, and return `false` for a nonbinary signature. They call the
+`crypto.beam` signing and verification paths when native work is needed. This
+crate does not register raw callbacks for those `public_key` wrappers.
 
 The pinned OTP `public_key.beam` owns `cacerts_get/0`, `cacerts_load/0,1`,
 and `cacerts_clear/0`. Those functions delegate to `pubkey_os_cacerts.beam`;
@@ -355,12 +361,11 @@ the `low_entropy` translation when the native leaf returns `false`.
 
 ## Safety and runtime behavior
 
-Most bounded crypto work is synchronous CPU work. RSA key generation, PBKDF2
-requests above OTP's direct-call threshold, CA-store loading, and cached
-certificate reconstruction use the shared blocking-trap seam because OTP
-explicitly schedules them or their filesystem/deep-decoding work is unbounded
-at the BIF boundary. The crate does not own an async runtime. Operations OTP
-keeps direct, including ML-KEM and ML-DSA, retain ordinary-scheduler semantics;
+Most bounded crypto work is synchronous CPU work. RSA key generation and PBKDF2
+requests above OTP's direct-call threshold use the shared blocking-trap seam
+because OTP explicitly schedules them. The crate does not own an async runtime.
+Operations OTP keeps direct, including ML-KEM and ML-DSA, retain
+ordinary-scheduler semantics;
 their directness and baseline reduction charges are pinned by scheduler-class
 tests so a future change is deliberate rather than an inference from perceived
 algorithm cost.

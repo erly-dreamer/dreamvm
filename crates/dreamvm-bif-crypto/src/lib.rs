@@ -4,7 +4,7 @@
 //! Supply the native leaves behind OTP's `crypto` and `public_key` modules:
 //! hash functions and MACs, random generation, symmetric and AEAD ciphers, key
 //! derivation, public-key and post-quantum operations, PEM/DER conversion,
-//! certificate helpers, and OS CA-store loading. The pure Erlang halves of
+//! and certificate helpers. The pure Erlang halves of
 //! OTP's `crypto` and `public_key` modules remain part of the implementation;
 //! this crate fills the native role those modules normally delegate to OpenSSL
 //! NIFs.
@@ -26,10 +26,9 @@
 //!
 //! On OTP, `crypto` is a NIF application backed by OpenSSL. Erlang, Elixir,
 //! and Gleam code calls `crypto:hash(sha, Data)`, `crypto:strong_rand_bytes/1`,
-//! `public_key:pem_decode/1`, and so on, and the runtime forwards each call to
-//! a native C function. This crate fills that native role for a DREAM VM,
-//! keyed by the same module, function, and arity triples, so BEAM code that
-//! uses `crypto` or `public_key` runs unchanged.
+//! `public_key:pem_decode/1`, and so on. OTP BEAM wrappers call native NIF
+//! leaves for the work they cannot perform themselves. This crate supplies
+//! those leaves for a DREAM VM so BEAM code can keep the OTP wrapper behavior.
 //!
 //! The default build is pure safe Rust, backed by `ring` and the RustCrypto
 //! family. The optional `c-openssl` Cargo feature adds an OpenSSL backend for
@@ -65,9 +64,7 @@
 //! reduction costs. PBKDF2 follows OTP's own scheduling threshold, and RSA key
 //! generation always uses the shared bounded blocking-trap seam just as OTP
 //! always schedules it as dirty CPU work. Both build result terms only after
-//! resume. CA-store loading and deep certificate decoding use the same seam
-//! because filesystem access and ASN.1 decoding are unbounded at the BIF
-//! boundary. OTP keeps modular exponentiation, RSA encrypt/decrypt, ordinary
+//! resume. OTP keeps modular exponentiation, RSA encrypt/decrypt, ordinary
 //! signing, verification, and every ML-KEM/ML-DSA operation direct; DREAM does
 //! the same instead of adding worker handoff to calls OTP leaves on an ordinary
 //! scheduler. ML-DSA is not OTP's heavy signing case: that separate entry is

@@ -27,8 +27,7 @@ use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{
     bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_decode_1_shim, bif_pem_encode_1_shim,
     bif_pem_entry_decode_1_shim, bif_pem_entry_decode_2_shim, bif_pem_entry_encode_2_shim,
-    bif_pem_entry_encode_3_shim, bif_pk_sign_3_shim, bif_pk_sign_4_shim, bif_pk_verify_4_shim,
-    bif_pk_verify_5_shim,
+    bif_pem_entry_encode_3_shim,
 };
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
@@ -105,7 +104,7 @@ const CRYPTO_VERIFY_COST: u32 = 80;
 const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 
 // ---------------------------------------------------------------------------
-// public_key:* BIF costs (#pk-1 / #pk-2 / #pk-3)
+// public_key:* BIF costs
 // ---------------------------------------------------------------------------
 
 /// PEM decode: base64 scan + section-kind mapping; cost scales with input size.
@@ -115,17 +114,11 @@ const PK_PEM_DECODE_COST: u32 = 20;
 /// DER decode: ASN.1 parse of a single entry; moderate cost.
 const PK_DER_DECODE_COST: u32 = 50;
 
-/// public_key:verify/4: thin wrapper over crypto:verify/5; same cost class.
-const PK_VERIFY_COST: u32 = 80;
-
 /// DER encode: ASN.1 serialise of a single record; same class as decode.
 const PK_DER_ENCODE_COST: u32 = 50;
 
 /// PEM encode / pem_entry_encode: base64 + framing; same class as decode.
 const PK_PEM_ENCODE_COST: u32 = 80;
-
-/// public_key:sign/3,4: thin wrapper over crypto:sign/4,5; signing cost class.
-const PK_SIGN_COST: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -383,26 +376,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         func: bif_der_decode_2_shim,
     },
     // ---------------------------------------------------------------------------
-    // #pk-3: public_key:verify/4 + verify/5.
-    // OTP: public_key:verify/4 delegates to verify/5 with empty options.
-    // verify/5 forwards to crypto:verify/6 with the caller-supplied options
-    // (e.g. [{rsa_padding, rsa_pkcs1_pss_padding}]).
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "public_key",
-        function: "verify",
-        arity: 4,
-        cost: PK_VERIFY_COST,
-        func: bif_pk_verify_4_shim,
-    },
-    BifEntry {
-        module: "public_key",
-        function: "verify",
-        arity: 5,
-        cost: PK_VERIFY_COST,
-        func: bif_pk_verify_5_shim,
-    },
-    // ---------------------------------------------------------------------------
     // public_key:der_encode/2 -- the inverse of der_decode/2.
     // ---------------------------------------------------------------------------
     BifEntry {
@@ -435,23 +408,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: PK_PEM_ENCODE_COST,
         func: bif_pem_encode_1_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // public_key:sign/3,4 -- digest-and-delegate over crypto:sign/4,5.
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "public_key",
-        function: "sign",
-        arity: 3,
-        cost: PK_SIGN_COST,
-        func: bif_pk_sign_3_shim,
-    },
-    BifEntry {
-        module: "public_key",
-        function: "sign",
-        arity: 4,
-        cost: PK_SIGN_COST,
-        func: bif_pk_sign_4_shim,
     },
 ];
 
