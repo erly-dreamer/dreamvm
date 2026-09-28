@@ -441,8 +441,26 @@ incremental cache. Build and test scratch space lives under that target too;
 the development host's `/tmp` is RAM-backed and must not hold assembled
 runtimes or copied test binaries.
 
+These automatic rules apply to linked worktrees. The main checkout is an
+intentional exception: its `.git` is a directory, so both
+`scripts/init-worktree-cargo.sh` and `scripts/check-worktree-cargo-target.sh`
+exit successfully without changing or guarding anything. Its committed
+`.cargo/config.toml` is alias-only, so unqualified Cargo commands otherwise
+recreate an in-tree `target/`. Before building from the main checkout, check
+that no concurrent Cargo, rustc, or nextest process is using the warm on-disk
+cache, then set its target and scratch paths for the session:
+
+```bash
+pgrep -ax 'cargo|rustc|cargo-nextest|nextest'
+export CARGO_TARGET_DIR=/home/devuser/dream-main-disk
+export TMPDIR=/home/devuser/dream-main-disk/tmp
+```
+
+If the process check finds another user of that cache, coordinate or wait
+instead of sharing it concurrently.
+
 **Mechanism:** `scripts/init-worktree-cargo.sh` overwrites
-.cargo/config.toml` in the worktree with `[build] target-dir =
+`.cargo/config.toml` in the worktree with `[build] target-dir =
 "$HOME/dream-<worktree-name>-disk"` and `[env] TMPDIR =
 "$HOME/dream-<worktree-name>-disk/tmp"`. Both directories live on the on-disk
 home filesystem, NOT `/tmp`: `/tmp` is a RAM-backed tmpfs

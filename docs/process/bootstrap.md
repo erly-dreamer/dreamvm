@@ -76,7 +76,13 @@ execution.
   environment.
 - Verify that Cargo's target and temporary directories are on disk rather than
   the RAM-backed `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree
-  isolation. The `just` recipes set `TMPDIR` automatically.
+  isolation. The `just` recipes set `TMPDIR` automatically. In the main
+  checkout, the init and guard scripts intentionally no-op and the alias-only
+  Cargo config otherwise resolves to an in-tree target. Check for a concurrent
+  Cargo, rustc, or nextest user, then export
+  `CARGO_TARGET_DIR=/home/devuser/dream-main-disk` and
+  `TMPDIR=/home/devuser/dream-main-disk/tmp` before building. Coordinate or
+  wait if that warm cache is already in use.
 - Performance measurement needs Linux `perf` (the `scripts/perf-*.sh` harness
   counts `task-clock:u`/`cycles:u`/`instructions:u` on child processes, which
   works at the default `kernel.perf_event_paranoid=2`; `perf record -g`
