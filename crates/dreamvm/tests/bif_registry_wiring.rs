@@ -150,14 +150,9 @@ fn iter_23_erlang_round_bif_is_registered() {
 
 #[test]
 fn process_bifs_resolve_after_build_bif_table() {
-    // The canonical table carries resolver-only entries for every native BIF
-    // that needs process or environment context. Walk the inventories directly
-    // so this integration check stays in step with the registered surface.
+    // The canonical table resolves every selected lexical process BIF.
     let t = table();
-    for entry in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
-        assert_resolves(&t, entry.module, entry.function, entry.arity);
-    }
-    for entry in dreamvm_bif_erlang::ENV_BIF_REGISTRY.iter() {
+    for entry in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
         assert_resolves(&t, entry.module, entry.function, entry.arity);
     }
 }

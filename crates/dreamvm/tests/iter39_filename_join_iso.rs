@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::Term;
+use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
+use erly_etf::Term as EtfTerm;
 
 fn otp_root() -> Option<PathBuf> {
     support::otp_root(file!())
@@ -57,20 +57,21 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc failed for {name}");
 }
 
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Drive a scheduler until the entry process exits or the run queue drains.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Option<Term> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Option<EtfTerm> {
     let mut idle_parks = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return Some(value),
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return Some(dreamvm_etf::owned_to_etf(value).expect("portable filename result"));
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 eprintln!("[iter39] entry process exception: {exc:?}");
                 return None;
@@ -165,25 +166,24 @@ fn filename_join_isolated_does_not_crash() {
         .take(count)
         .collect()
     };
-    let mut list = Term::nil();
-    for p in paths.iter().rev() {
-        list = Term::cons(charlist(p), list);
-    }
-    let entry = sched.spawn_activated_module(
-        caller_module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![list],
-        },
-        SpawnOpts::default(),
-    );
+    let list = EtfTerm::List {
+        elements: paths.iter().map(|path| charlist(path)).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[list])
+        .expect("portable filename paths argument");
+    let entry = sched.spawn_activated_module(caller_module, entry_point, SpawnOpts::default());
 
     match drive_to_exit(&mut sched, &entry) {
         Some(value) => {
             // Expected: a list of three normalized charlists.
-            let rendered = format!("{value}");
+            let rendered = format!("{value:?}");
             eprintln!("[iter39] walk returned: {rendered}");
-            assert!(rendered.starts_with('['), "expected a list, got {rendered}");
+            assert!(
+                matches!(value, EtfTerm::List { .. } | EtfTerm::Nil),
+                "expected a list, got {rendered}"
+            );
         }
         None => panic!(
             "[iter39] filename:join([compiler-9.0.4/ebin]) crashed or wedged \

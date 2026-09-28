@@ -54,12 +54,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -164,12 +162,12 @@ fn erts_vsn(otp_root: &Path) -> String {
     String::from_utf8(out.stdout).expect("erts vsn utf8")
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -193,39 +191,31 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 }
 
 // ---------------------------------------------------------------------------
-// Term -> Rust decoders for the assertion
+// Portable ETF -> Rust decoders for the assertion
 // ---------------------------------------------------------------------------
 
-/// Decode a proper list into a Vec of element terms.
-fn list_elems(t: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(h, tail) => {
-                out.push(h.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
-        }
+/// Borrow the elements of a proper list.
+fn list_elems(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Nil => Some(&[]),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => Some(elements),
+        _ => None,
     }
 }
 
 /// Decode a charlist (or binary) term into a String.
-fn term_to_string(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-        ReprView::Nil => Some(String::new()),
-        ReprView::Cons(..) => {
+fn term_to_string(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        EtfTerm::Nil | EtfTerm::List { .. } => {
             let mut s = String::new();
             for el in list_elems(t)? {
-                match el.view() {
-                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                        s.push(char::from_u32(n as u32)?)
-                    }
+                let codepoint = match el {
+                    EtfTerm::SmallInteger(n) => u32::from(*n),
+                    EtfTerm::Integer(n) => u32::try_from(*n).ok()?,
                     _ => return None,
-                }
+                };
+                s.push(char::from_u32(codepoint)?);
             }
             Some(s)
         }
@@ -233,17 +223,17 @@ fn term_to_string(t: &Term) -> Option<String> {
     }
 }
 
-fn atom_name(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+fn atom_name(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_owned()),
         _ => None,
     }
 }
 
 /// Decode one `{Name, Vsn, Apps, Status}` release tuple into
 /// `(name, vsn, [app-vsn strings], status-atom)`.
-fn decode_release(t: &Term) -> Option<(String, String, Vec<String>, String)> {
-    let ReprView::Tuple(elems) = t.view() else {
+fn decode_release(t: &EtfTerm) -> Option<(String, String, Vec<String>, String)> {
+    let EtfTerm::Tuple(elems) = t else {
         return None;
     };
     if elems.len() != 4 {
@@ -373,7 +363,7 @@ fn release_handler_which_releases_and_error_returns_match_c_beam() {
         .unwrap_or_else(|e| panic!("release_handler query driver failed: {e}"));
 
     // {All, Perm, Unp, Old, Errs}
-    let ReprView::Tuple(top) = result.view() else {
+    let EtfTerm::Tuple(top) = &result else {
         panic!("expected 5-tuple, got {result:?}");
     };
     assert_eq!(
@@ -451,7 +441,7 @@ fn release_handler_which_releases_and_error_returns_match_c_beam() {
     );
 
     // --- error returns ---
-    let ReprView::Tuple(errs) = top[4].view() else {
+    let EtfTerm::Tuple(errs) = &top[4] else {
         panic!("expected error 6-tuple, got {:?}", top[4]);
     };
     assert_eq!(errs.len(), 6);
@@ -479,8 +469,8 @@ fn release_handler_which_releases_and_error_returns_match_c_beam() {
 
 /// Assert a term is `{error, {Tag, Payload}}` where Payload is a charlist/atom
 /// string equal to `payload`.
-fn assert_error_tuple2(t: &Term, tag: &str, payload: &str, label: &str) {
-    let ReprView::Tuple(outer) = t.view() else {
+fn assert_error_tuple2(t: &EtfTerm, tag: &str, payload: &str, label: &str) {
+    let EtfTerm::Tuple(outer) = t else {
         panic!("{label}: expected {{error, _}} tuple, got {t:?}");
     };
     assert_eq!(outer.len(), 2, "{label}: outer arity");
@@ -489,7 +479,7 @@ fn assert_error_tuple2(t: &Term, tag: &str, payload: &str, label: &str) {
         Some("error"),
         "{label}: outer tag"
     );
-    let ReprView::Tuple(inner) = outer[1].view() else {
+    let EtfTerm::Tuple(inner) = &outer[1] else {
         panic!("{label}: expected inner 2-tuple, got {:?}", outer[1]);
     };
     assert_eq!(inner.len(), 2, "{label}: inner arity");

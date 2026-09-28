@@ -62,12 +62,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -141,11 +139,14 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<dreamvm_term::OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -169,21 +170,19 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("driver did not reach a terminal state in 2000000 slots".into())
 }
 
-fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist_from_str(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Build an Erlang list term of charlist strings (the PathDirs arg).
-fn charlist_list(items: &[String]) -> Term {
-    let mut acc = Term::nil();
-    for s in items.iter().rev() {
-        acc = Term::cons(charlist_from_str(s), acc);
+fn charlist_list(items: &[String]) -> EtfTerm {
+    EtfTerm::List {
+        elements: items.iter().map(|item| charlist_from_str(item)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 fn app_vsn(otp_root: &Path, app: &str) -> String {
@@ -404,13 +403,12 @@ fn systools_make_relup_term_bytes_match_c_beam() {
     );
 
     // ---- Run make_relup on DREAM ------------------------------------------
-    let to_arg = OffHeapTerm::detach(&charlist_from_str(to_stem.to_str().expect("to stem utf8")));
-    let from_arg = OffHeapTerm::detach(&charlist_from_str(
-        from_stem.to_str().expect("from stem utf8"),
-    ));
-    let path_arg = OffHeapTerm::detach(&charlist_list(&path_dirs));
+    let to_arg = charlist_from_str(to_stem.to_str().expect("to stem utf8"));
+    let from_arg = charlist_from_str(from_stem.to_str().expect("from stem utf8"));
+    let path_arg = charlist_list(&path_dirs);
+    let args = [to_arg, from_arg, path_arg];
 
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<dreamvm_term::OwnedTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("systools-make-relup-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -435,41 +433,34 @@ fn systools_make_relup_term_bytes_match_c_beam() {
                     dreamvm_test_fixtures::fixture_bytes("systools_make_relup_driver"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![
-                            to_arg.as_term().clone(),
-                            from_arg.as_term().clone(),
-                            path_arg.as_term().clone(),
-                        ],
-                    },
-                    SpawnOpts::default(),
-                );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &args)
+                    .expect("portable systools entry arguments");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn systools-make-relup probe thread")
             .join()
             .expect("systools-make-relup probe thread panicked")
     });
 
-    let value = result
-        .unwrap_or_else(|e| {
-            let _ = std::fs::remove_dir_all(&work);
-            panic!(
-                "systools_make_relup_probe: the driver did not return cleanly.\n\
+    let value = result.unwrap_or_else(|e| {
+        let _ = std::fs::remove_dir_all(&work);
+        panic!(
+            "systools_make_relup_probe: the driver did not return cleanly.\n\
              systools:make_relup/4 either errored (a bad .rel/.appup, an \
              unresolvable .app on the code path, an appup-version mismatch) or \
              crashed in systools_rc instruction expansion.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-            )
-        })
-        .into_term();
+        )
+    });
+    let value = dreamvm_etf::owned_to_etf(value)
+        .expect("systools relup result has a portable ETF projection");
 
     // ---- Extract {ok, RelupBin, Relup, Warnings} --------------------------
-    let ReprView::Tuple(top) = value.view() else {
+    let EtfTerm::Tuple(top) = &value else {
         let _ = std::fs::remove_dir_all(&work);
         panic!("driver must return an {{ok, RelupBin, Relup, Warnings}} 4-tuple; got {value:?}");
     };
@@ -478,12 +469,12 @@ fn systools_make_relup_term_bytes_match_c_beam() {
         4,
         "driver result must be a 4-tuple; got {value:?}"
     );
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &top[0] {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("driver result tag must be `ok`; got {other:?}"),
     }
-    let dream_relup = match top[1].view() {
-        ReprView::Binary(b) => b.to_vec(),
+    let dream_relup = match &top[1] {
+        EtfTerm::Binary(b) => b.to_vec(),
         other => panic!("RelupBin must be a binary (term_to_binary result); got {other:?}"),
     };
 

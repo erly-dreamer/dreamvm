@@ -49,9 +49,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -191,22 +190,21 @@ step5() ->
 
 /// Build a charlist term (list of integer codepoints) from a Rust string.
 /// Used to pass the rebar3 path to the Erlang probe.
-fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist_from_str(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Drive the scheduler until `entry` exits. Returns the exit value on normal
 /// exit or the exception description on failure.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -302,14 +300,10 @@ fn rebar3_escript_startup_probe() {
 
     // Spawn the probe process: rebar3_probe:run(Rebar3Path).
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_atom,
-            args: vec![rebar3_charlist],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_atom, &[rebar3_charlist])
+        .expect("portable rebar3 path argument");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     // Drive until the probe exits.
     let result = drive_to_exit(&mut sched, &entry)
@@ -318,71 +312,18 @@ fn rebar3_escript_startup_probe() {
     // Report the outcome.
     eprintln!("rebar3_probe: result = {:?}", result);
 
-    // Decode the result term for a human-readable report.
-    let outcome_str = term_to_string(&result).unwrap_or_else(|| format!("{result:?}"));
+    // Render the portable result for a diagnostic report.
+    let outcome_str = format!("{result:?}");
     eprintln!("rebar3_probe: decoded = {outcome_str}");
 
     let green = matches!(
-        result.view(),
-        ReprView::Tuple(elems)
+        &result,
+        EtfTerm::Tuple(elems)
             if elems.len() == 2
-                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok")
-                && matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "rebar3_loaded")
+                && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == "ok")
+                && matches!(&elems[1], EtfTerm::Atom(a) if a.as_str() == "rebar3_loaded")
     );
     assert!(green, "rebar3 archive startup failed: {outcome_str}");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Decode an Erlang term to a readable Erlang-like string for the probe report.
-fn term_to_string(t: &Term) -> Option<String> {
-    Some(format_term(t))
-}
-
-fn format_term(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
-        ReprView::Int(n) => n.to_string(),
-        ReprView::Nil => "[]".to_owned(),
-        ReprView::Tuple(elems) => {
-            let inner: Vec<String> = elems.iter().map(format_term).collect();
-            format!("{{{}}}", inner.join(", "))
-        }
-        ReprView::Cons(pair_h, pair_t) => {
-            // Check if this is a charlist (all integers in printable ASCII range).
-            let mut chars: Vec<char> = Vec::new();
-            let mut cur: &Term = t;
-            let mut is_charlist = true;
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tail) => {
-                        if let ReprView::Int(n) = h.view() {
-                            if (32..=126).contains(&n) {
-                                chars.push(char::from_u32(n as u32).unwrap_or('?'));
-                                cur = tail;
-                            } else {
-                                is_charlist = false;
-                                break;
-                            }
-                        } else {
-                            is_charlist = false;
-                            break;
-                        }
-                    }
-                    _ => {
-                        is_charlist = false;
-                        break;
-                    }
-                }
-            }
-            if is_charlist && !chars.is_empty() {
-                return format!("\"{}\"", chars.iter().collect::<String>());
-            }
-            // Otherwise format as a list.
-            let (h, tl) = (pair_h, pair_t);
-            format!("[{} | {}]", format_term(h), format_term(tl))
-        }
-        _ => format!("{t:?}"),
-    }
 }

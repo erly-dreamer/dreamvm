@@ -53,7 +53,6 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -95,11 +94,13 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 /// Spin the scheduler until the entry process exits or raises.
 /// Returns the exit value or panics with the failure details.
-fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> EtfTerm {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return value,
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable probe result");
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("probe process raised an exception: {exc:?}")
             }
@@ -258,8 +259,8 @@ fn application_get_env_via_real_ac() {
     let result = drive_entry(&mut sched, &entry, 500_000);
 
     // Assertion: the probe must return the atom `pass`.
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
+    match &result {
+        EtfTerm::Atom(a) if a.as_str() == "pass" => {
             // All four contract variants passed.
         }
         other => panic!(
