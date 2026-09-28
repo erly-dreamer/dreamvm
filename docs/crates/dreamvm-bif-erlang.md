@@ -120,6 +120,11 @@ token; every other value raises `badarg`. These are scalar terminals with no
 owned term roles. The default bodies apply the same validation, matching the
 pinned OTP emulator when VM probes are disabled.
 
+The selected `erts_internal:time_unit/0` and `perf_counter_unit/0`
+providers return the nanosecond frequency of DREAM's native clock through
+lexical scalar terminals. They replace the owning-term callbacks while
+preserving the values used by OTP's `erlang.erl` time conversions.
+
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame
 without detaching the reason or trace. The interpreter must return the atom

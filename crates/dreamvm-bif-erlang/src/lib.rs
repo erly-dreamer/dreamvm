@@ -186,6 +186,8 @@ pub(crate) mod stdlib;
 pub mod system_profile;
 mod term_to_binary;
 pub(crate) mod time_calendar;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod time_units_selected;
 pub mod trace;
 mod type_tests;
 mod unicode;
@@ -230,6 +232,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         checksum::bif_crc32_1_selected_shim as *const (),
         cmp::bif_eq_selected_shim as *const (),
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
+        time_units_selected::bif_erts_internal_time_unit_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
         stdlib::bif_and_selected_shim as *const (),

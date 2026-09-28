@@ -593,43 +593,6 @@ fn extract_base(base: &Term) -> Result<u32, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:time_unit/0  +  erts_internal:perf_counter_unit/0
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:time_unit() -> pos_integer()`.
-///
-/// Returns the number of time-unit ticks per second for the native clock.
-/// On a 64-bit POSIX host (OTP 28+), this is 1_000_000_000 (nanoseconds).
-///
-/// Called from `erlang.erl` when converting `native` / `perf_counter` time
-/// units: `native -> erts_internal:time_unit()`.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:548` (NIF stub);
-/// `erts/emulator/beam/time.c` `erts_internal_time_unit_0`.
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "time_unit", arity = 0, cost = 1)]
-pub fn bif_erts_internal_time_unit() -> Result<Term, Exception> {
-    // NATIVE_TIME_UNIT = 1_000_000_000 (nanoseconds per second), matching
-    // DREAM's clock resolution (see dreamvm-bif-erlang::stdlib NATIVE_TIME_UNIT).
-    Ok(Term::int(1_000_000_000))
-}
-
-/// `erts_internal:perf_counter_unit() -> pos_integer()`.
-///
-/// Returns the performance counter frequency. On Linux with `CLOCK_MONOTONIC`
-/// the perf counter is the same as the native clock (nanoseconds).
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:553` (NIF stub).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "perf_counter_unit",
-    arity = 0,
-    cost = 1
-)]
-pub fn bif_erts_internal_perf_counter_unit() -> Result<Term, Exception> {
-    Ok(Term::int(1_000_000_000))
-}
-
-// ---------------------------------------------------------------------------
 // erts_internal:term_to_string/1,2
 // ---------------------------------------------------------------------------
 
@@ -3078,22 +3041,6 @@ mod tests {
         let b = Term::binary(b"FF".to_vec());
         let r = bif_erts_internal_binary_to_integer_inner(b, int(16)).unwrap();
         assert_eq!(r, int(255));
-    }
-
-    // ---- time_unit / perf_counter_unit ----
-
-    #[test]
-    fn time_unit_is_nanosecond_hz() {
-        let r = bif_erts_internal_time_unit_inner().unwrap();
-        assert_eq!(r, int(1_000_000_000));
-    }
-
-    #[test]
-    fn perf_counter_unit_equals_time_unit() {
-        assert_eq!(
-            bif_erts_internal_time_unit_inner().unwrap(),
-            bif_erts_internal_perf_counter_unit_inner().unwrap()
-        );
     }
 
     // ---- term_to_string ----
