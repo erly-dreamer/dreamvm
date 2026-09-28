@@ -295,6 +295,7 @@ mod end_to_end {
     pub struct ReadTotal;
 
     #[derive(Encode, Decode, PartialEq, Debug, Clone)]
+    #[cfg_attr(feature = "term-heap-kernel-migration", term(tuple))]
     pub struct Total {
         pub value: i64,
     }

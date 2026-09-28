@@ -6,16 +6,21 @@
 
 #![allow(dead_code)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_native::process::ExitReason as ProcessExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_native::process::SelectedNativeExitSource as ProcessExitReason;
 use dreamvm_native::process::ServiceContext as SvcCtx;
 
 use dreamvm_native::prelude::*;
 
-#[derive(Clone, Debug, Decode, Encode)]
+#[derive(Clone, Debug, Encode)]
 struct Payload {
     bytes: Bytes,
     dynamic: OwnedTerm,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug, DecodeRef)]
 struct BorrowedPayload<'a> {
     label: &'a str,
@@ -62,7 +67,7 @@ fn process_body() {
                 );
             }
         }
-        Err(ExitReason::stop("mailbox_closed".to_owned()))
+        Err(ProcessExitReason::stop("mailbox_closed".to_owned()))
     })
     .registered(Atom::known("prelude_contract"));
 }
