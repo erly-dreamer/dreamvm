@@ -19,8 +19,6 @@ arc-swap = { workspace = true }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
-dreamvm-etf = { path = "../dreamvm-etf" }
-dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-etf = { workspace = true }

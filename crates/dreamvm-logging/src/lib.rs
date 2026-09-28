@@ -60,8 +60,8 @@
 //!   installs the log bridge, and writes crash dumps.
 //! - `dreamvm-config` resolves the `[logging]` settings (`level`, `file`,
 //!   rotation) this crate consumes.
-//! - `dreamvm-resources` holds the per-VM settings the native `error_logger`
-//!   BIFs read (`get_format_depth`, `warning_map`).
+//! - `dreamvm-resources` holds the per-VM settings, including the native
+//!   `error_logger:warning_map/0` mode.
 //! - `erly-crashdump` and `erly-crashdump-encode` provide the OTP text-format
 //!   encoder this crate maps its [`crashdump::CrashDump`] model onto.
 //!
@@ -80,8 +80,6 @@ pub mod backend;
 pub mod bifs;
 pub mod boot_preamble;
 pub mod crashdump;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub mod dispatch;
 pub mod event;
 pub mod handler;
 pub mod level;
@@ -90,10 +88,7 @@ pub mod native_panic;
 pub mod ring;
 pub mod rolling;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
-
-pub use backend::{Backend, configure, recent_events, set_format_depth, set_primary_level};
+pub use backend::{Backend, configure, recent_events, set_primary_level};
 pub use bifs::{WarningMapMode, set_warning_map};
 pub use boot_preamble::make_logger_preamble;
 pub use crashdump::{
@@ -106,6 +101,17 @@ pub use level::{Level, Threshold};
 pub use log_bridge::{ContextFn, DreamLogBridge, VmLogContext, install as install_log_bridge};
 pub use native_panic::capture_crash_backtrace;
 
+/// Retain the selected logging BIF providers in the final binary.
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        bifs::bif_dreamvm_internal_emit_log_event_1_shim as *const (),
+        bifs::bif_error_logger_warning_map_0_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
+
 pub mod subscriber;
 pub use subscriber::{FileTarget, Format, Rotation, init, init_with_target};
 
@@ -114,8 +120,8 @@ pub use subscriber::{FileTarget, Format, Rotation, init, init_with_target};
 ///
 /// Registered via `logger:add_handler(dream_ring_buffer, dreamvm_log_handler,
 /// #{})` at startup. Its `log/2` callback calls
-/// `dreamvm_internal:emit_log_event/1` to forward events into the ring buffer
-/// and the `tracing` bridge.
+/// `dreamvm_internal:emit_log_event/1` with an ETF binary to forward events
+/// into the ring buffer and the `tracing` bridge.
 ///
 /// Source: `crates/dreamvm-logging/sources/dreamvm_log_handler.erl`, compiled
 /// by `cargo xtask gen-fixtures` against the pinned OTP.

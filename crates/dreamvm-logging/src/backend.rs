@@ -327,32 +327,6 @@ pub fn unregister_handler_config(id: &str) -> bool {
     with_backend(|backend| backend.unregister_handler_config(id))
 }
 
-/// Set `error_logger_format_depth` on the VM active on this thread.
-///
-/// Compatibility setter for callers already executing in a current-VM slot.
-/// The CLI boot path writes its explicit target scheduler's settings directly.
-/// Pass `Some(d)` for an integer setting and `None` when the key is absent.
-///
-/// Mirrors `error_logger:get_format_depth/0`, which reads
-/// `application:get_env(kernel, error_logger_format_depth, unlimited)`.
-pub fn set_format_depth(depth: Option<i64>) {
-    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
-        settings.set_format_depth(depth);
-    });
-}
-
-/// Set the exact `error_logger_format_depth` term on the active VM.
-pub fn set_format_depth_term(value: Option<&dreamvm_term::Term>) {
-    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| {
-        settings.set_format_depth_term(value);
-    });
-}
-
-/// The current `error_logger_format_depth` setting.
-pub(crate) fn format_depth() -> dreamvm_resources::vm_settings::ErrorLoggerFormatDepth {
-    dreamvm_resources::vm_settings::with_current_or_fallback(|settings| settings.format_depth())
-}
-
 /// The `logger:allow/2` hot-gate.
 ///
 /// Returns `true` iff an event at `level` from `module` would pass the

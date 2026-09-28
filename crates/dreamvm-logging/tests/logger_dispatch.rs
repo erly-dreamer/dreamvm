@@ -1,5 +1,5 @@
 //! End-to-end: a real `.beam` fixture calls `dreamvm_internal:emit_log_event/1`
-//! via `call_ext`, and the event reaches the `dreamvm-logging` ring buffer with
+//! with an ETF binary, and the event reaches the `dreamvm-logging` ring with
 //! the right level -- proving the BIF is wired into the merged dispatch table
 //! (`dreamvm::build_bif_table`) and that the ring-buffer bridge works.
 //!
@@ -16,8 +16,7 @@ use dreamvm_test_harness::Harness;
 
 #[test]
 fn emit_log_event_bif_reaches_ring_buffer() {
-    // dreamvm_internal:emit_log_event/1 called with a well-formed OTP log-event
-    // map must push the event into the ring buffer with the correct level.
+    // A serialized OTP log-event map must reach the ring with its level.
     let mut h = Harness::new();
     h.load_fixture("logger_calls")
         .expect("logger_calls fixture loads");

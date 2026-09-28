@@ -21,17 +21,14 @@ module. The boot preamble starts `logger_server` when necessary and registers
 the module under the `dream_ring_buffer` handler id. The handler is additive:
 OTP's `default` handler and application-installed handlers continue to run.
 
-The callback sends the standard event map
-`#{level := Level, msg := Msg, meta := Meta}` to
-`dreamvm_internal:emit_log_event/1`. That internal BIF validates the event,
-renders its message, stores it in the current VM's ring, and emits a host
-`tracing` event. Format messages use the same `erly-io-lib` formatter as
-DREAM's `io:format` implementation. Malformed formatting input falls back to a
-readable representation; logging must not crash the VM. The DREAM-to-erly
-conversion before that formatter uses an explicit worklist, including nested
-list heads and tails, maps, fun environments, and native-record fields, so an
-accepted deeply nested message does not consume native stack in the bridge.
-Display-only resource and diagnostic substitutions remain local to their leaf.
+The callback serializes the standard event map
+`#{level := Level, msg := Msg, meta := Meta}` with `term_to_binary/1` and
+passes the binary to `dreamvm_internal:emit_log_event/1`. The internal lexical
+BIF decodes the portable tree, renders the message, stores it in the current
+VM's ring, and emits a host `tracing` event. This private wire payload keeps
+the native bridge outside the resident process heap. Format messages use the
+same `erly-io-lib` formatter as DREAM's `io:format` implementation. Malformed
+formatting input falls back to a readable representation.
 Flattened metadata follows `logger_formatter`: printable Latin-1 list values
 are emitted as text, while non-printable lists and other terms retain their
 structural rendering.
@@ -46,12 +43,12 @@ and its group leader in `gl` without retaining Process or Store authority. A
 captured logger pid is revalidated at delivery, with OTP's registered `logger`
 fallback if that pid has gone stale.
 
-The crate provides the native `error_logger` accessors that need VM settings:
-`get_format_depth/0`, `limit_term/1`, and `warning_map/0`. Legacy report and
-message calls run through OTP's `error_logger.beam`, which feeds the normal
-logger chain. Format-depth settings retain the exact application-environment
-term: integers are clamped to OTP's minimum, `unlimited` stays unbounded, and
-invalid values raise `case_clause` with the original value.
+The crate intercepts OTP's native `error_logger:warning_map/0` stub to read
+the current VM's parsed `+W` setting. `get_format_depth/0` and `limit_term/1`
+run as ordinary OTP `error_logger.beam` functions. They read the live kernel
+application environment, clamp integer depths to OTP's minimum, and let an
+invalid value raise the original `case_clause`. The kernel application
+environment is the sole format-depth authority.
 
 ### Per-VM backend
 
@@ -71,9 +68,8 @@ snapshot. The `allow` hot gate takes no lock and performs one borrowed hash
 lookup; rare configuration writes clone and atomically replace the snapshot
 under a writer mutex.
 
-The native `emit_log_event/1` bridge borrows `level`, `msg`, and `meta` from
-both compact and HAMT maps in one pass. Large event maps are not copied or
-sorted before rendering.
+The native `emit_log_event/1` bridge reads a bounded ETF payload produced by
+the BEAM handler; no resident map storage escapes the lexical call.
 
 The Rust handler registry is a DREAM extension, not OTP's handler registry.
 Adding an extension with an existing id replaces it. BEAM applications use
@@ -172,21 +168,14 @@ but cannot perturb one another's captured order.
 
 ## Dependencies
 
-- `dreamvm-term`, `dreamvm-etf`, and `erly-io-lib` render BEAM log messages.
+- `erly-etf` and `erly-io-lib` decode and render BEAM log messages.
 - `dreamvm-resources` supplies the current VM's logging settings and backend.
 - `dreamvm-code-server` supplies boot instructions for handler installation.
 - `tracing`, `tracing-subscriber`, and `log` provide host logging integration.
 - `serde`, `ciborium`, `erly-crashdump`, and `erly-crashdump-encode` provide
   crashdump serialization.
 - `dreamvm-bif-traits` and `dreamvm-bif-macro` expose the internal bridge and
-  legacy `error_logger` BIFs.
-
-Under `term-heap-kernel-migration`, this crate forwards the selected boundary
-through every direct runtime dependency and removes its default owning-term
-dispatch registry. The BIF declarations remain the lexical inventory
-authority. Logging bodies still using the legacy authoring signature do not
-receive a selected adapter; migrating those bodies is a separate behavioral
-packet. The backend, handler, crashdump, and boot-preamble APIs are unchanged.
+  `error_logger:warning_map/0` as lexical BIFs.
 
 ## Testing
 

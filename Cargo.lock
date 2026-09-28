@@ -2106,8 +2106,6 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-code-server",
- "dreamvm-error",
- "dreamvm-etf",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-harness",

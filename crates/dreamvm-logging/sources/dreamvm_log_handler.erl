@@ -4,7 +4,8 @@
 %% at DREAM daemon startup (and in any test helper that boots `:logger`). Receives
 %% every log event that passes `logger_backend`'s filter chain and forwards it to
 %% the DREAM ring buffer + tracing bridge via the native BIF
-%% `dreamvm_internal:emit_log_event/1`.
+%% `dreamvm_internal:emit_log_event/1`. The event is serialized in BEAM so
+%% the native bridge never borrows a resident process map.
 %%
 %% The source lives at `crates/dreamvm-logging/sources/dreamvm_log_handler.erl`.
 %% The compiled `.beam` fixture is regenerated via `cargo xtask gen-fixtures`
@@ -25,7 +26,7 @@
 %% Forward each allowed event to DREAM's host logging bridge.
 -spec log(logger:log_event(), logger:handler_config()) -> ok.
 log(LogEvent, _Config) ->
-    dreamvm_internal:emit_log_event(LogEvent).
+    dreamvm_internal:emit_log_event(term_to_binary(LogEvent)).
 
 -spec adding_handler(logger:handler_config()) -> {ok, logger:handler_config()}.
 adding_handler(Config) ->
