@@ -34,6 +34,7 @@ use crate::table::{
     AccessMode, CounterOp, HeirConfig, Stored, Table, TableOptions, TableType, WriteConcurrency,
     atom_term, pid_term,
 };
+pub use crate::types::TableId;
 
 #[inline]
 fn callback_requested_halt<P: BifProcess + ?Sized>(
@@ -101,14 +102,6 @@ pub struct EtsTableSnapshot {
 // ---------------------------------------------------------------------------
 // TableId
 // ---------------------------------------------------------------------------
-
-/// An opaque ETS table identifier.
-///
-/// Assigned by [`EtsRegistry::new_table`] as a monotonically increasing
-/// integer and used only by Rust-side registry callers. BEAM code receives an
-/// Erlang reference for an anonymous table, matching OTP's `make_tid` result.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TableId(pub u64);
 
 impl TableId {
     /// Convert to the integer term accepted by internal registry callers.

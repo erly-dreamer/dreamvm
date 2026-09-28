@@ -134,11 +134,17 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod error;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ets_bif_table;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod match_spec;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ordered_tree;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod owner_exit;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod registry;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_ordered_store;
@@ -148,9 +154,13 @@ mod selected_registry;
 mod selected_store;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected_trace_match;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod table;
+mod types;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use error::{EtsCause, EtsError};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ets_bif_table::{
     ETS_BIF_REGISTRY, ETS_HO_BIF_REGISTRY, EtsBifEntry, EtsBifFn, EtsBifTable, EtsHoBifEntry,
     EtsHoBifTable, FoldKind,
@@ -158,15 +168,18 @@ pub use ets_bif_table::{
 // `Pattern` and `Expr` are the field types of `MatchSpecClause`'s public
 // `head` / `guards` / `result`, so they are nameable here rather than only
 // inside the private module that defines them.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use match_spec::{
     Expr, MatchEnv, MatchSpec, MatchSpecClause, MatchSpecCompileError, Pattern, TraceActions,
     TraceFlagAction, TraceMatchResult, compile_match_spec, compile_match_spec_cached,
     compile_trace_match_spec, term_to_list, validate_trace_match_spec, vec_to_list,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use owner_exit::EtsOwnerExitHook;
 // `Tab2FileMeta` is `EtsRegistry::tab2file_meta`'s return type.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use registry::{
-    EtsRegistry, EtsTableSnapshot, Tab2FileMeta, TableId, parse_table_options, resume_ets_fold,
+    EtsRegistry, EtsTableSnapshot, Tab2FileMeta, parse_table_options, resume_ets_fold,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_ordered_store::{
@@ -202,9 +215,9 @@ pub use selected_store::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_trace_match::{
-    SelectedEtsPatternMatchCapacity, SelectedEtsPatternMatchProgress,
-    SelectedEtsPatternMatchRejection, SelectedEtsPatternMatchWorkspace,
-    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
+    MAX_SELECTED_TRACE_PATTERN_NODES, SelectedEtsPatternMatchCapacity,
+    SelectedEtsPatternMatchProgress, SelectedEtsPatternMatchRejection,
+    SelectedEtsPatternMatchWorkspace, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
     SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
     SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileFailure,
     SelectedTraceMatchCompileProgress, SelectedTraceMatchCompileRejection,
@@ -221,7 +234,6 @@ pub use selected_trace_match::{
 };
 // `HeirConfig` is `TableOptions::heir`'s type and `Stored` is the type of that
 // variant's `data` field, so both are nameable from the root.
-pub use table::{
-    AccessMode, HeirConfig, Stored, Table, TableOptions, TableType, WriteConcurrency,
-    effective_write_concurrency,
-};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use table::{HeirConfig, Stored, Table, TableOptions};
+pub use types::{AccessMode, TableId, TableType, WriteConcurrency, effective_write_concurrency};

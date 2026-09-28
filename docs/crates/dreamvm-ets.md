@@ -48,6 +48,12 @@ preliminary membership lookup.
 
 ## Runtime ownership
 
+In the selected term-kernel composition, the VM uses `ResidentEtsRegistry`
+with typed table roots. The old `EtsRegistry`, table store, match-spec
+compiler, and BIF table modules are excluded from that build. Table identity
+and option enums live in one representation-neutral module shared by both
+compositions while the inverse callers are retired.
+
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
 behind an `RwLock`:
 
