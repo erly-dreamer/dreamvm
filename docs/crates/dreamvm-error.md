@@ -74,6 +74,11 @@ returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
 
+The closed crypto hash failure purpose includes one-shot `hash_nif/2` and
+streaming private NIFs. Its scalar variant supplies pinned OTP `hash.c`
+metadata; the scheduler joins the original argument roots and private-NIF
+identity before publishing the structured reason and top frame.
+
 `DeferredMessageBuilder` is a separate process-owned protocol for payloads
 built in the receiving mailbox residency. Selected builders expose their
 actual `ExecutionWord` fields through an exact root visitor, and the signal

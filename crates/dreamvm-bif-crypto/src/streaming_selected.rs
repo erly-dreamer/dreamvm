@@ -153,6 +153,43 @@ fn return_binary<'call>(
     }
 }
 
+/// Selected private `crypto:hash_nif/2` leaf. OTP's `hash/2` wrapper converts
+/// iodata to a binary and dispatches large inputs through the streaming NIFs.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "hash_nif",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
+pub fn bif_hash_nif_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let algorithm = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(algorithm))) => algorithm,
+        Ok(Ok(None)) => return nif_error(CryptoHashNifErrorKind::OneShotBadDigestType),
+        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
+        Err(rejection) => return raise(call, access_exception(rejection)),
+    };
+    let Some(mut state) = new_hash_state(algorithm.as_str()) else {
+        return nif_error(CryptoHashNifErrorKind::OneShotBadDigestType);
+    };
+    let data = match args.with_term_ref(1, |value| value.as_binary_bytes()) {
+        Ok(Ok(Some(data))) => data,
+        Ok(Ok(None)) => return nif_error(CryptoHashNifErrorKind::OneShotNotIolist),
+        Ok(Err(rejection)) => return raise(call, projection_exception(rejection)),
+        Err(rejection) => return raise(call, access_exception(rejection)),
+    };
+    state.update(&data);
+    match state.finalize_default() {
+        Ok(digest) => return_binary(call, args, digest),
+        Err(HashStateFailure::Allocation) => raise(call, ExceptionSpec::SystemLimit),
+        Err(HashStateFailure::Badarg) => raise(call, ExceptionSpec::Badarg),
+        Err(HashStateFailure::LowLevel) => raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
 /// Selected private `crypto:hash_init_nif/1` leaf.
 #[dreamvm_bif_macro::bif(
     module = "crypto",

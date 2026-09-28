@@ -77,9 +77,9 @@ instead of rolling the module back after its `load_nif/2` call.
 
 The source is split by cryptographic contract:
 
-- `hash`, `streaming`, `mac`, and `hash_equals` implement fixed and
-  extendable-output hashes, streaming state, HMAC/CMAC/Poly1305, and
-  constant-time comparison;
+- `hash`, `streaming`, `mac`, and `hash_equals` provide fixed and
+  extendable-output digest backends, selected hash NIFs, HMAC/CMAC/Poly1305,
+  and constant-time comparison;
 - `cipher` implements streaming and one-shot block, stream, and AEAD ciphers;
 - `rand_selected`, `pbkdf2`, and `exor` implement random NIF leaves, PBKDF2,
   and XOR;

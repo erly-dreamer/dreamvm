@@ -33717,6 +33717,8 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         &mut self,
         kind: dreamvm_error::CryptoHashNifErrorKind,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        // One-shot and streaming failures share the same exact argument-root
+        // and private-NIF identity check before any reason graph is built.
         let Some((bif, argument_roots)) = self.task.interp.resident_yielding_bif_origin() else {
             return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
         };

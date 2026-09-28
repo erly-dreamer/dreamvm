@@ -69,7 +69,7 @@ fn cached_atom(slot: &'static OnceLock<Atom>, s: &'static str) -> Atom {
 }
 
 fn hash_atoms() -> Vec<Atom> {
-    // Mirrors the algorithms wired in `hash::bif_hash_2_inner` + streaming.
+    // Mirrors the algorithms wired in the selected hash NIFs.
     // v0.6: blake2b, blake2s, md4, shake128, shake256 added.
     //
     // shake128/shake256: OTP 29.0.5 includes both in crypto:supports(hashs).

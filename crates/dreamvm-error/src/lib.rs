@@ -32,7 +32,7 @@ pub use exception::{
 pub use flags::ExceptionFlags;
 pub use stack_trace::{Location, StackFrame, StackTrace};
 
-/// Exact structured failures emitted by crypto's streaming-hash private NIFs.
+/// Exact structured failures emitted by crypto's hash private NIFs.
 ///
 /// This closed purpose type carries only pinned scalar metadata. The selected
 /// scheduler joins it with the retained private-NIF identity and original
@@ -40,6 +40,10 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CryptoHashNifErrorKind {
+    /// `hash_nif/2` received an unknown digest type.
+    OneShotBadDigestType,
+    /// `hash_nif/2` received data that is not iodata.
+    OneShotNotIolist,
     /// `hash_init_nif/1` received an unknown digest type.
     InitBadDigestType,
     /// `hash_update_nif/2` received an invalid state.
@@ -59,6 +63,7 @@ impl CryptoHashNifErrorKind {
     #[must_use]
     pub const fn function(self) -> &'static str {
         match self {
+            Self::OneShotBadDigestType | Self::OneShotNotIolist => "hash_nif",
             Self::InitBadDigestType => "hash_init_nif",
             Self::UpdateBadState => "hash_update_nif",
             Self::FinalBadState => "hash_final_nif",
@@ -70,6 +75,7 @@ impl CryptoHashNifErrorKind {
     #[must_use]
     pub const fn arity(self) -> u32 {
         match self {
+            Self::OneShotBadDigestType | Self::OneShotNotIolist => 2,
             Self::InitBadDigestType | Self::FinalBadState => 1,
             Self::UpdateBadState | Self::XofBadState | Self::XofBadLength | Self::XofLowLevel => 2,
         }
@@ -80,6 +86,7 @@ impl CryptoHashNifErrorKind {
     pub const fn reason_id(self) -> &'static str {
         match self {
             Self::XofLowLevel => "error",
+            Self::OneShotBadDigestType | Self::OneShotNotIolist => "badarg",
             Self::InitBadDigestType
             | Self::UpdateBadState
             | Self::FinalBadState
@@ -92,6 +99,8 @@ impl CryptoHashNifErrorKind {
     #[must_use]
     pub const fn c_argument(self) -> i64 {
         match self {
+            Self::OneShotBadDigestType => 0,
+            Self::OneShotNotIolist => 1,
             Self::InitBadDigestType
             | Self::UpdateBadState
             | Self::FinalBadState
@@ -105,6 +114,8 @@ impl CryptoHashNifErrorKind {
     #[must_use]
     pub const fn c_line(self) -> i64 {
         match self {
+            Self::OneShotBadDigestType => 111,
+            Self::OneShotNotIolist => 118,
             Self::InitBadDigestType => 175,
             Self::UpdateBadState => 219,
             Self::FinalBadState => 253,
@@ -118,6 +129,8 @@ impl CryptoHashNifErrorKind {
     #[must_use]
     pub const fn message(self) -> &'static str {
         match self {
+            Self::OneShotBadDigestType => "Bad digest type",
+            Self::OneShotNotIolist => "Not iolist",
             Self::InitBadDigestType => "Bad digest type",
             Self::UpdateBadState | Self::FinalBadState | Self::XofBadState => "Bad state",
             Self::XofBadLength => "Bad len",
@@ -2492,7 +2505,7 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
-    /// Install one exact streaming-hash private-NIF structured error.
+    /// Install one exact hash private-NIF structured error.
     ///
     /// The destination must join the closed scalar kind to the retained
     /// private-NIF identity and original argument roots. No caller-supplied

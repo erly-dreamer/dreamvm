@@ -25,7 +25,6 @@ use crate::cipher::{
 use crate::generate_key::{
     bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
 };
-use crate::hash::{bif_hash_2_shim, bif_hash_xof_3_shim};
 use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
@@ -54,12 +53,6 @@ pub use dreamvm_error::BifFn;
 // ---------------------------------------------------------------------------
 // Reduction costs
 // ---------------------------------------------------------------------------
-
-/// Baseline cost for a one-shot hash BIF.
-const CRYPTO_HASH_COST: u32 = 10;
-
-/// Baseline cost for `hash_xof/3` (same as hash/2 for now).
-const CRYPTO_HASH_XOF_COST: u32 = 10;
 
 /// Baseline cost for HMAC (two hash passes over the data).
 const CRYPTO_MAC_COST: u32 = 20;
@@ -169,20 +162,6 @@ pub struct BifEntry {
 
 /// Native `crypto:*` and `public_key:*` entries supplied by this crate.
 pub static BIF_REGISTRY: &[BifEntry] = &[
-    BifEntry {
-        module: "crypto",
-        function: "hash",
-        arity: 2,
-        cost: CRYPTO_HASH_COST,
-        func: bif_hash_2_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "hash_xof",
-        arity: 3,
-        cost: CRYPTO_HASH_XOF_COST,
-        func: bif_hash_xof_3_shim,
-    },
     BifEntry {
         module: "crypto",
         function: "mac",

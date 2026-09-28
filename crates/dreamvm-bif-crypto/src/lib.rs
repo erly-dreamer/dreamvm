@@ -138,6 +138,7 @@ pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
+        streaming_selected::bif_hash_nif_2_selected_shim as *const (),
         streaming_selected::bif_hash_init_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),
         streaming_selected::bif_hash_final_nif_1_selected_shim as *const (),
