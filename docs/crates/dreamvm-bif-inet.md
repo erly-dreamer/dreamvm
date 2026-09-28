@@ -178,6 +178,14 @@ only way Ranch passes a port at all — `ranch_tcp:listen/1` calls
 `gen_tcp:listen(0, [..., {port, P}])` — so it is the shape every Cowboy acceptor
 pool and every Phoenix endpoint on the Cowboy adapter arrives in.
 
+The selected `gen_tcp:listen/2` prepares its host listener privately and
+publishes the typed resource only after the return terminal installs. Its
+paired selected `accept/1,2` keeps an accepted descriptor private across the
+trap and publishes it when the resumed destination build succeeds. The current
+selected parser covers explicit kernel and soft listen options; the kernel
+application default-listen environment and descriptor adoption still need a
+typed projection before the inverse callback can be deleted.
+
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
 ownership transfer, active delivery, socket monitoring, and owner-exit cleanup.

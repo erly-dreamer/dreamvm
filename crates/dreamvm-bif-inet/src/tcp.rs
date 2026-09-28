@@ -47,9 +47,14 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef, TermRefListItem,
+    TermRefListVisit,
+};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::OwnedMessagePayload;
 use dreamvm_resources::Resource;
@@ -87,6 +92,8 @@ use crate::resource::{
     socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
     socket_shutdown, spawn_socket_reader,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io_build};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::trap::{trap_io, trap_io_build};
 
@@ -774,7 +781,6 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
 /// The caller's `Term` cannot cross into the off-thread connect trap. This
 /// compact plan preserves source order while carrying only host-owned values.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectKernelOpt {
     NoDelay(bool),
     KeepAlive(bool),
@@ -806,7 +812,6 @@ enum ConnectKernelOpt {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectKernelOptName {
     NoDelay,
     KeepAlive,
@@ -832,7 +837,6 @@ enum ConnectKernelOptName {
     UserTimeout,
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ConnectKernelOpt {
     fn name(&self) -> Option<ConnectKernelOptName> {
         Some(match self {
@@ -1597,6 +1601,933 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 // gen_tcp:accept/1,2
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("one selected TCP BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            dreamvm_term::RegionSetTermBuildRejection::Allocation
+            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_projection<T>(
+    result: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
+) -> Result<T, ExceptionSpec> {
+    result.map_err(|failure| match failure {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reason: erly_symbols::Atom,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let error = builder.atom(atom_error())?;
+        let reason = builder.atom(reason)?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_resource_arg(
+    value: TermRef<'_>,
+) -> Result<Option<dreamvm_term::ResourceRef>, ExceptionSpec> {
+    selected_tcp_projection(value.retain_resource())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_field<R>(
+    tuple: TermRef<'_>,
+    index: usize,
+    read: impl for<'field> FnOnce(TermRef<'field>) -> Result<R, ExceptionSpec>,
+) -> Result<R, ExceptionSpec> {
+    selected_tcp_projection(tuple.with_tuple_element(index, read))?
+        .ok_or(ExceptionSpec::ExitBadarg)?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_atom(value: TermRef<'_>) -> Result<Option<erly_symbols::Atom>, ExceptionSpec> {
+    selected_tcp_projection(value.as_atom())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_bool(value: TermRef<'_>) -> Result<bool, ExceptionSpec> {
+    match selected_tcp_atom(value)?.as_ref().map(|atom| atom.as_str()) {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(ExceptionSpec::ExitBadarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_u32(value: TermRef<'_>) -> Result<u32, ExceptionSpec> {
+    u32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+        .map_err(|_| ExceptionSpec::ExitBadarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_bytes(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
+    if let Some(bytes) = selected_tcp_projection(value.as_binary_bytes())? {
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let end = selected_tcp_projection(value.visit_list(usize::MAX, |item| {
+        match item {
+            TermRefListItem::Element(head) => match head.as_small() {
+                Some(byte @ 0..=255) if bytes.try_reserve(1).is_ok() => bytes.push(byte as u8),
+                Some(0..=255) => failure = Some(ExceptionSpec::SystemLimit),
+                _ => failure = Some(ExceptionSpec::ExitBadarg),
+            },
+            TermRefListItem::ImproperTail(_) => failure = Some(ExceptionSpec::ExitBadarg),
+        }
+        failure.is_none()
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if matches!(end, TermRefListVisit::Proper { .. }) {
+        Ok(bytes)
+    } else {
+        Err(ExceptionSpec::ExitBadarg)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum SelectedTcpListenAddress {
+    Any,
+    Loopback,
+    Ip(IpAddr),
+    Unix(Vec<u8>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_ip(value: TermRef<'_>) -> Result<SelectedTcpListenAddress, ExceptionSpec> {
+    if let Some(atom) = selected_tcp_atom(value)? {
+        return match atom.as_str() {
+            "any" => Ok(SelectedTcpListenAddress::Any),
+            "loopback" => Ok(SelectedTcpListenAddress::Loopback),
+            _ => Err(ExceptionSpec::ExitBadarg),
+        };
+    }
+    match selected_tcp_projection(value.tuple_arity())? {
+        Some(4) => {
+            let mut octets = [0u8; 4];
+            for (index, byte) in octets.iter_mut().enumerate() {
+                *byte = u8::try_from(selected_tcp_field(value, index, |part| {
+                    part.as_small().ok_or(ExceptionSpec::ExitBadarg)
+                })?)
+                .map_err(|_| ExceptionSpec::ExitBadarg)?;
+            }
+            Ok(SelectedTcpListenAddress::Ip(IpAddr::V4(Ipv4Addr::from(
+                octets,
+            ))))
+        }
+        Some(8) => {
+            let mut segments = [0u16; 8];
+            for (index, segment) in segments.iter_mut().enumerate() {
+                *segment = u16::try_from(selected_tcp_field(value, index, |part| {
+                    part.as_small().ok_or(ExceptionSpec::ExitBadarg)
+                })?)
+                .map_err(|_| ExceptionSpec::ExitBadarg)?;
+            }
+            Ok(SelectedTcpListenAddress::Ip(IpAddr::V6(Ipv6Addr::from(
+                segments,
+            ))))
+        }
+        Some(2) => {
+            let tag = selected_tcp_field(value, 0, |part| {
+                selected_tcp_atom(part)?.ok_or(ExceptionSpec::ExitBadarg)
+            })?;
+            if tag.as_str() != "local" {
+                return Err(ExceptionSpec::ExitBadarg);
+            }
+            selected_tcp_field(value, 1, selected_tcp_bytes).map(SelectedTcpListenAddress::Unix)
+        }
+        _ => Err(ExceptionSpec::ExitBadarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTcpListenOptions {
+    port: u16,
+    family: Option<bool>,
+    address: SelectedTcpListenAddress,
+    soft: crate::resource::SoftOpts,
+    active: ActiveMode,
+    notify_passive: bool,
+    reuseaddr: bool,
+    reuseport: bool,
+    ipv6_only: Option<bool>,
+    recbuf: Option<usize>,
+    sndbuf: Option<usize>,
+    priority: Option<i32>,
+    netns: Option<Vec<u8>>,
+    backlog: i32,
+    kernel: Vec<ConnectKernelOpt>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTcpListenOptions {
+    fn new(port: u16) -> Self {
+        Self {
+            port,
+            family: None,
+            address: SelectedTcpListenAddress::Any,
+            soft: crate::resource::SoftOpts::default(),
+            active: ActiveMode::True,
+            notify_passive: false,
+            reuseaddr: false,
+            reuseport: false,
+            ipv6_only: None,
+            recbuf: None,
+            sndbuf: None,
+            priority: None,
+            netns: None,
+            backlog: 128,
+            kernel: Vec::new(),
+        }
+    }
+
+    fn bind_address(&self) -> Result<Option<SocketAddr>, ExceptionSpec> {
+        if matches!(self.address, SelectedTcpListenAddress::Unix(_)) {
+            return Ok(None);
+        }
+        let inet6 = self.family.unwrap_or(matches!(
+            self.address,
+            SelectedTcpListenAddress::Ip(IpAddr::V6(_))
+        ));
+        let ip = match (&self.address, inet6) {
+            (SelectedTcpListenAddress::Any, false) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            (SelectedTcpListenAddress::Any, true) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            (SelectedTcpListenAddress::Loopback, false) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            (SelectedTcpListenAddress::Loopback, true) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            (SelectedTcpListenAddress::Ip(IpAddr::V4(ip)), false) => IpAddr::V4(*ip),
+            (SelectedTcpListenAddress::Ip(IpAddr::V6(ip)), true) => IpAddr::V6(*ip),
+            _ => return Err(ExceptionSpec::ExitBadarg),
+        };
+        Ok(Some(SocketAddr::new(ip, self.port)))
+    }
+
+    fn push_kernel(&mut self, option: ConnectKernelOpt) -> Result<(), ExceptionSpec> {
+        self.kernel
+            .try_reserve(1)
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        self.kernel.push(option);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_listen_port(value: TermRef<'_>) -> Result<u16, ExceptionSpec> {
+    if let Some(port) = value.as_small() {
+        return u16::try_from(port).map_err(|_| ExceptionSpec::ExitBadarg);
+    }
+    if let Some(name) = selected_tcp_atom(value)? {
+        return service_name_to_port(name.as_str()).ok_or(ExceptionSpec::ExitBadarg);
+    }
+    Err(ExceptionSpec::ExitBadarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_listen_option(
+    option: TermRef<'_>,
+    config: &mut SelectedTcpListenOptions,
+) -> Result<(), ExceptionSpec> {
+    if let Some(atom) = selected_tcp_atom(option)? {
+        match atom.as_str() {
+            "inet" if config.family.is_none() => config.family = Some(false),
+            "inet6" if config.family.is_none() => config.family = Some(true),
+            "inet" | "inet6" => {}
+            "binary" => config.soft.binary_mode = true,
+            "list" => config.soft.binary_mode = false,
+            _ => return Err(ExceptionSpec::ExitBadarg),
+        }
+        return Ok(());
+    }
+    if selected_tcp_projection(option.tuple_arity())? != Some(2) {
+        return Err(ExceptionSpec::ExitBadarg);
+    }
+    let name = selected_tcp_field(option, 0, |field| {
+        selected_tcp_atom(field)?.ok_or(ExceptionSpec::ExitBadarg)
+    })?;
+    selected_tcp_field(option, 1, |value| {
+        match name.as_str() {
+            "ip" | "ifaddr" => config.address = selected_tcp_ip(value)?,
+            "port" => {
+                config.port = u16::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?;
+            }
+            "mode" => {
+                let mode = selected_tcp_atom(value)?.ok_or(ExceptionSpec::ExitBadarg)?;
+                config.soft.binary_mode = match mode.as_str() {
+                    "binary" => true,
+                    "list" => false,
+                    _ => return Err(ExceptionSpec::ExitBadarg),
+                };
+            }
+            "packet" => {
+                config.soft.packet = if let Some(size) = value.as_small() {
+                    match size {
+                        0 | 1 | 2 | 4 => PacketMode::Size(size as u8),
+                        _ => return Err(ExceptionSpec::ExitBadarg),
+                    }
+                } else {
+                    let name = selected_tcp_atom(value)?.ok_or(ExceptionSpec::ExitBadarg)?;
+                    PacketMode::Named(name.as_str().to_owned())
+                };
+            }
+            "active" => {
+                if let Some(mode) = selected_tcp_atom(value)? {
+                    config.active = match mode.as_str() {
+                        "true" => ActiveMode::True,
+                        "false" => ActiveMode::Passive,
+                        "once" => ActiveMode::Once,
+                        _ => return Err(ExceptionSpec::ExitBadarg),
+                    };
+                    config.notify_passive = false;
+                } else {
+                    let count = value.as_small().ok_or(ExceptionSpec::ExitBadarg)?;
+                    if !(-32768..=32767).contains(&count) {
+                        return Err(ExceptionSpec::ExitBadarg);
+                    }
+                    config.active = if count > 0 {
+                        ActiveMode::Multi(count as u32)
+                    } else {
+                        ActiveMode::Passive
+                    };
+                    config.notify_passive = count <= 0;
+                }
+            }
+            "reuseaddr" => config.reuseaddr = selected_tcp_bool(value)?,
+            "reuseport" => config.reuseport = selected_tcp_bool(value)?,
+            "ipv6_v6only" => config.ipv6_only = Some(selected_tcp_bool(value)?),
+            "recbuf" | "sndbuf" => {
+                let bytes = usize::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?;
+                if bytes == 0 {
+                    return Err(ExceptionSpec::ExitBadarg);
+                }
+                if name.as_str() == "recbuf" {
+                    config.recbuf = Some(bytes);
+                    if !config.soft.buffer_explicit && bytes > config.soft.buffer as usize {
+                        config.soft.buffer = u32::try_from(bytes).unwrap_or(u32::MAX);
+                    }
+                } else {
+                    config.sndbuf = Some(bytes);
+                }
+            }
+            "priority" => {
+                let priority = i32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?;
+                config.priority = Some(priority);
+                config.soft.priority = priority;
+                config.soft.priority_explicit = true;
+            }
+            "nodelay" => {
+                config.push_kernel(ConnectKernelOpt::NoDelay(selected_tcp_bool(value)?))?
+            }
+            "keepalive" => {
+                config.push_kernel(ConnectKernelOpt::KeepAlive(selected_tcp_bool(value)?))?
+            }
+            "recvtos" => {
+                config.push_kernel(ConnectKernelOpt::RecvTos(selected_tcp_bool(value)?))?
+            }
+            "recvtclass" => {
+                config.push_kernel(ConnectKernelOpt::RecvTclass(selected_tcp_bool(value)?))?
+            }
+            "recvttl" => {
+                config.push_kernel(ConnectKernelOpt::RecvTtl(selected_tcp_bool(value)?))?
+            }
+            "tos" => config.push_kernel(ConnectKernelOpt::Tos(selected_tcp_u32(value)?))?,
+            "tclass" => config.push_kernel(ConnectKernelOpt::Tclass(selected_tcp_u32(value)?))?,
+            "ttl" => config.push_kernel(ConnectKernelOpt::Ttl(selected_tcp_u32(value)?))?,
+            "keepcnt" => {
+                config.push_kernel(ConnectKernelOpt::KeepCount(selected_tcp_u32(value)?))?
+            }
+            "keepidle" => {
+                config.push_kernel(ConnectKernelOpt::KeepIdle(selected_tcp_u32(value)?))?
+            }
+            "keepintvl" => {
+                config.push_kernel(ConnectKernelOpt::KeepInterval(selected_tcp_u32(value)?))?
+            }
+            "user_timeout" => {
+                let ms = selected_tcp_u32(value)?;
+                config.soft.user_timeout = ms;
+                config.push_kernel(ConnectKernelOpt::UserTimeout(ms))?;
+            }
+            "linger" => {
+                if selected_tcp_projection(value.tuple_arity())? != Some(2) {
+                    return Err(ExceptionSpec::ExitBadarg);
+                }
+                let on = selected_tcp_field(value, 0, selected_tcp_bool)?;
+                let seconds = selected_tcp_field(value, 1, selected_tcp_u32)?;
+                config.push_kernel(ConnectKernelOpt::Linger(on, seconds))?;
+            }
+            "deliver" => {
+                config.soft.deliver_term =
+                    match selected_tcp_atom(value)?.as_ref().map(|atom| atom.as_str()) {
+                        Some("term") => true,
+                        Some("port") => false,
+                        _ => return Err(ExceptionSpec::ExitBadarg),
+                    };
+            }
+            "delay_send" => config.soft.delay_send = selected_tcp_bool(value)?,
+            "exit_on_close" => config.soft.exit_on_close = selected_tcp_bool(value)?,
+            "show_econnreset" => config.soft.show_econnreset = selected_tcp_bool(value)?,
+            "read_ahead" => config.soft.read_ahead = selected_tcp_bool(value)?,
+            "debug" => config.soft.debug = selected_tcp_bool(value)?,
+            "send_timeout_close" => config.soft.send_timeout_close = selected_tcp_bool(value)?,
+            "send_timeout" => {
+                config.soft.send_timeout_ms = match value.as_small() {
+                    Some(ms) => Some(u64::try_from(ms).map_err(|_| ExceptionSpec::ExitBadarg)?),
+                    None if selected_tcp_atom(value)?
+                        .as_ref()
+                        .is_some_and(|atom| atom.as_str() == "infinity") =>
+                    {
+                        None
+                    }
+                    _ => return Err(ExceptionSpec::ExitBadarg),
+                };
+            }
+            "packet_size" => config.soft.packet_size = selected_tcp_u32(value)?,
+            "high_watermark" => config.soft.high_watermark = selected_tcp_u32(value)?,
+            "low_watermark" => config.soft.low_watermark = selected_tcp_u32(value)?,
+            "high_msgq_watermark" => config.soft.high_msgq_watermark = selected_tcp_u32(value)?,
+            "low_msgq_watermark" => config.soft.low_msgq_watermark = selected_tcp_u32(value)?,
+            "buffer" => {
+                config.soft.buffer =
+                    u32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                        .map_err(|_| ExceptionSpec::ExitBadarg)?
+                        .max(1);
+                config.soft.buffer_explicit = true;
+            }
+            "header" => {
+                config.soft.header =
+                    u32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                        .map_err(|_| ExceptionSpec::ExitBadarg)?;
+            }
+            "netns" => config.netns = Some(selected_tcp_bytes(value)?),
+            "backlog" => {
+                config.backlog = i32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?;
+            }
+            _ => return Err(ExceptionSpec::ExitBadarg),
+        }
+        Ok(())
+    })?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_listen_options(
+    value: TermRef<'_>,
+    port: u16,
+) -> Result<SelectedTcpListenOptions, ExceptionSpec> {
+    let mut config = SelectedTcpListenOptions::new(port);
+    let mut failure = None;
+    let end = selected_tcp_projection(value.visit_list(usize::MAX, |item| {
+        match item {
+            TermRefListItem::Element(option) => {
+                if let Err(error) = selected_tcp_listen_option(option, &mut config) {
+                    failure = Some(error);
+                }
+            }
+            TermRefListItem::ImproperTail(_) => failure = Some(ExceptionSpec::ExitBadarg),
+        }
+        failure.is_none()
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if matches!(end, TermRefListVisit::Proper { .. }) {
+        Ok(config)
+    } else {
+        Err(ExceptionSpec::ExitBadarg)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedSelectedTcpListen {
+    resource: Option<Resource<ListenerState>>,
+    socket: dreamvm_term::ResourceRef,
+    owner: Option<dreamvm_term::Pid>,
+    notify_passive: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedTcpListen {
+    fn commit(mut self) {
+        let resource = self
+            .resource
+            .take()
+            .expect("one selected TCP listen publication");
+        current_or_standalone_tcp_registry()
+            .insert_listener(self.socket.as_ptr() as usize, resource);
+        if self.notify_passive
+            && let Some(owner) = self.owner.take()
+        {
+            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTcpListenResult {
+    Ready(PreparedSelectedTcpListen),
+    Error(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_tcp_listen(config: SelectedTcpListenOptions) -> SelectedTcpListenResult {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return SelectedTcpListenResult::Raise(ExceptionSpec::NoRuntime);
+    }
+    let endpoint = match config.bind_address() {
+        Ok(endpoint) => endpoint,
+        Err(reason) => return SelectedTcpListenResult::Raise(reason),
+    };
+    let opened: std::io::Result<(ListenerKind, Endpoint)> = (|| {
+        if let SelectedTcpListenAddress::Unix(path) = &config.address {
+            if config.port != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            let socket = crate::resource::bound_unix_socket(path, socket2::Type::STREAM)?;
+            socket.listen(config.backlog)?;
+            let std_listener: std::os::unix::net::UnixListener = socket.into();
+            let listener = tokio::net::UnixListener::from_std(std_listener)?;
+            return Ok((
+                ListenerKind::Unix(Arc::new(listener)),
+                Endpoint::Unix(path.clone()),
+            ));
+        }
+        let address = endpoint.expect("inet selected listen has bind address");
+        let domain = socket2::Domain::for_address(address);
+        let socket = match config.netns.as_deref() {
+            Some(path) => crate::resource::namespace_socket(
+                path,
+                domain,
+                socket2::Type::STREAM,
+                Some(socket2::Protocol::TCP),
+            )?,
+            None => {
+                socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?
+            }
+        };
+        socket.set_reuse_address(config.reuseaddr)?;
+        if config.reuseport {
+            socket.set_reuse_port(true)?;
+        }
+        if let Some(value) = config.ipv6_only {
+            socket.set_only_v6(value)?;
+        }
+        if let Some(value) = config.recbuf {
+            socket.set_recv_buffer_size(value)?;
+        }
+        if let Some(value) = config.sndbuf {
+            socket.set_send_buffer_size(value)?;
+        }
+        if let Some(value) = config.priority {
+            socket_set_priority(&socket, value)?;
+        }
+        for option in &config.kernel {
+            option.apply(&socket)?;
+        }
+        socket.bind(&address.into())?;
+        socket.listen(config.backlog)?;
+        socket.set_nonblocking(true)?;
+        let std_listener: std::net::TcpListener = socket.into();
+        let listener = TcpListener::from_std(std_listener)?;
+        let bound = listener.local_addr().unwrap_or(address);
+        Ok((ListenerKind::Tcp(Arc::new(listener)), Endpoint::Inet(bound)))
+    })();
+    let (kind, bound) = match opened {
+        Ok(opened) => opened,
+        Err(error) => return SelectedTcpListenResult::Error(io_error_atom(&error)),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let state = ListenerState::new(
+        kind,
+        bound,
+        owner.clone(),
+        config.soft,
+        dreamvm_resources::io_accounting::current_or_standalone(),
+    );
+    state.set_listen_active(config.active);
+    let resource = Resource::new_unregistered(state);
+    let socket = resource.as_resource_ref();
+    SelectedTcpListenResult::Ready(PreparedSelectedTcpListen {
+        resource: Some(resource),
+        socket,
+        owner,
+        notify_passive: config.notify_passive,
+    })
+}
+
+/// Selected listen publishes the listener only after the owned `{ok, Socket}`
+/// terminal installs. Failed construction closes the unpublished descriptor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "listen", arity = 2, cost = 20)]
+pub fn bif_listen_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let port = match args.with_term_ref(0, selected_tcp_listen_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let options = match args.with_term_ref(1, |value| selected_tcp_listen_options(value, port)) {
+        Ok(Ok(options)) => options,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    match prepare_selected_tcp_listen(options) {
+        SelectedTcpListenResult::Error(reason) => selected_tcp_error(call, args, reason),
+        SelectedTcpListenResult::Raise(reason) => selected_tcp_raise(call, reason),
+        SelectedTcpListenResult::Ready(prepared) => {
+            let socket = prepared.socket.clone();
+            let outcome = match call.return_built(args, &[], move |builder| {
+                let ok = builder.atom(atom_ok())?;
+                let socket = builder.resource(socket)?;
+                let result = builder.tuple(&[ok, socket])?;
+                builder.select(result)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    return selected_tcp_raise(call, selected_tcp_install_exception(failure));
+                }
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                prepared.commit();
+            }
+            outcome
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct SelectedTcpAcceptMeta {
+    registry: Arc<TcpRegistry>,
+    owner: Option<dreamvm_term::Pid>,
+    soft: crate::resource::SoftOpts,
+    active: ActiveMode,
+    accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
+    handle: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedSelectedTcpAccept {
+    registry: Arc<TcpRegistry>,
+    resource: Option<Resource<SocketState>>,
+    socket: dreamvm_term::ResourceRef,
+    delivery: Option<u64>,
+    owner: Option<dreamvm_term::Pid>,
+    active: ActiveMode,
+    handle: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedTcpAccept {
+    fn commit(mut self) {
+        let resource = self
+            .resource
+            .take()
+            .expect("one selected TCP accept publication");
+        self.registry
+            .insert_socket(self.socket.as_ptr() as usize, resource.clone());
+        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.take()) {
+            let inner = resource
+                .with_value(|state| state.clone_inner())
+                .expect("fresh selected TCP resource is open");
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(
+                socket_delivery::arm(delivery, self.active, owner, Some(rx)),
+                "private selected TCP delivery survives publication"
+            );
+            inner.arm_budget(self.active);
+            spawn_socket_reader(inner, tx, socket_delivery::waker(), &self.handle);
+            resource
+                .with_value(|state| state.set_delivery_id(delivery))
+                .expect("fresh selected TCP resource is open");
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PreparedSelectedTcpAccept {
+    fn drop(&mut self) {
+        if let Some(delivery) = self.delivery.take() {
+            socket_delivery::deregister(delivery);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTcpAcceptCompletion {
+    Ready(PreparedSelectedTcpAccept),
+    Error(erly_symbols::Atom),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_accept_completion(
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, std::io::Error>,
+) -> SelectedTcpAcceptCompletion {
+    let stream = match io {
+        Ok(stream) => stream,
+        Err(error) => return SelectedTcpAcceptCompletion::Error(io_error_atom(&error)),
+    };
+    if meta.soft.priority_explicit && socket_set_priority(&stream, meta.soft.priority).is_err() {
+        return SelectedTcpAcceptCompletion::Error(atom_einval());
+    }
+    let state = SocketState::new(stream, meta.owner.clone(), meta.accounting);
+    state.set_soft_opts(meta.soft);
+    let resource = Resource::new_unregistered(state);
+    let socket = resource.as_resource_ref();
+    let delivery = if meta.active.is_active() {
+        match meta.owner.clone() {
+            Some(owner) => {
+                match socket_delivery::register(owner, socket.clone(), SocketKind::Tcp) {
+                    Some(delivery) => Some(delivery),
+                    None => return SelectedTcpAcceptCompletion::Error(atom_einval()),
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    SelectedTcpAcceptCompletion::Ready(PreparedSelectedTcpAccept {
+        registry: meta.registry,
+        resource: Some(resource),
+        socket,
+        delivery,
+        owner: meta.owner,
+        active: meta.active,
+        handle: meta.handle,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTcpAcceptResume {
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, std::io::Error>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedTcpAcceptResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match selected_tcp_accept_completion(self.meta, self.io) {
+            SelectedTcpAcceptCompletion::Error(reason) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                crate::selected_build::error_result(builder, reason)
+            }),
+            SelectedTcpAcceptCompletion::Ready(prepared) => {
+                let socket = prepared.socket.clone();
+                let disposition = context.return_term(move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    crate::selected_build::resource_result(builder, socket)
+                })?;
+                if disposition.returned() {
+                    prepared.commit();
+                }
+                Ok(disposition)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_accept_resume(
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, std::io::Error>,
+) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedTcpAcceptResume { meta, io })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_accept_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, std::io::Error>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match selected_tcp_accept_completion(meta, io) {
+        SelectedTcpAcceptCompletion::Error(reason) => selected_tcp_error(call, args, reason),
+        SelectedTcpAcceptCompletion::Ready(prepared) => {
+            let socket = prepared.socket.clone();
+            let outcome = match call.return_built(args, &[], move |builder| {
+                let ok = builder.atom(atom_ok())?;
+                let socket = builder.resource(socket)?;
+                let result = builder.tuple(&[ok, socket])?;
+                builder.select(result)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    return selected_tcp_raise(call, selected_tcp_install_exception(failure));
+                }
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                prepared.commit();
+            }
+            outcome
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_accept_timeout(value: TermRef<'_>) -> Result<Option<u64>, ExceptionSpec> {
+    if let Some(ms) = value.as_small() {
+        return u64::try_from(ms)
+            .map(Some)
+            .map_err(|_| ExceptionSpec::Badarg);
+    }
+    if selected_tcp_atom(value)?
+        .as_ref()
+        .is_some_and(|atom| atom.as_str() == "infinity")
+    {
+        return Ok(None);
+    }
+    Err(ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_accept<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    timeout: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(listener) = lookup_listener(&resource) else {
+        return if is_closed_handle(&resource) {
+            selected_tcp_error(call, args, atom_closed())
+        } else {
+            selected_tcp_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let (cell, soft, active, accounting) = match listener.with_value(|listener| {
+        (
+            listener.clone_inner(),
+            listener.soft_opts(),
+            listener.listen_active(),
+            listener.io_accounting(),
+        )
+    }) {
+        Ok(parts) => parts,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+    };
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
+    };
+    let meta = SelectedTcpAcceptMeta {
+        registry: current_or_standalone_tcp_registry(),
+        owner: async_bif::owning_pid_attribution(),
+        soft,
+        active,
+        accounting,
+        handle,
+    };
+    let dead_meta = meta.clone();
+    let task_meta = meta.clone();
+    match trap_io_build(
+        async move {
+            match timeout {
+                None => listener_accept(&cell).await,
+                Some(ms) => match tokio::time::timeout(
+                    std::time::Duration::from_millis(ms),
+                    listener_accept(&cell),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                },
+            }
+        },
+        || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "accept cancelled",
+            ))
+        },
+        move |io| selected_tcp_accept_resume(task_meta, io),
+        move || {
+            selected_tcp_accept_resume(
+                dead_meta,
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "accept cancelled",
+                )),
+            )
+        },
+    ) {
+        Ok(InetTrapAdmission::Immediate(io)) => selected_tcp_accept_terminal(call, args, meta, io),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
+pub fn bif_accept_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_accept(call, args, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
+pub fn bif_accept_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let timeout = match args.with_term_ref(1, selected_tcp_accept_timeout) {
+        Ok(Ok(timeout)) => timeout,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_tcp_accept(call, args, timeout)
+}
 
 /// `gen_tcp:accept(ListenSocket) -> {ok, Socket} | {error, Reason}`
 ///
