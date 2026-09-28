@@ -5,9 +5,8 @@
 //! `pkix_path_validation/3` (and `pkix_verify/2`, `pkix_is_issuer/2`) are
 //! pure-BEAM OTP code; the only *native* work DREAM does for a chain is:
 //!
-//!   1. `public_key:pem_decode/1` / `der_decode('OTPCertificate', _)` -- ASN.1
-//!      decode of each cert (shape pinned by `pki.rs` unit tests), and
-//!   2. `crypto:verify/{5,6}` -- the per-link signature check.
+//!   `crypto:verify/{5,6}` -- the per-link signature check. PEM and DER
+//!   parsing remain in OTP BEAM code.
 //!
 //! Tracing OTP 29.0.5 (`public_key:pkix_path_validation/3` ->
 //! `pubkey_cert:validate_signature/6` -> `verify_signature/4` ->
@@ -110,21 +109,6 @@ fn list2(a: Term, b: Term) -> Term {
     Term::cons(a, Term::cons(b, Term::nil()))
 }
 
-fn list_to_vec(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return out,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
-            }
-            _ => panic!("improper list"),
-        }
-    }
-}
-
 /// Drive `crypto:verify/5`; return the boolean or the raised exception value.
 fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
     let bif = tbl
@@ -176,49 +160,6 @@ const ROOT_SIG: &str = "3045022100cefefe5c75cdc00b9c86dd36f1a5f6b82f6ebeb79de249
 // SPKI EC points (uncompressed SEC1) -- the `#'ECPoint'{}` each issuer presents.
 const ROOT_POINT: &str = "04ae415c1d88ea9a9ad889fda90081db90ceb30b4159804acf222e0ff86778f8bfd5b1a3331df5d0ce030fab39325a0f5efeebb8b94a68fc1deb02f3bce3dfcd57";
 const INT_POINT: &str = "04a600d7a9475056ed7412f86ac2f3eed1c295c16cb60b092125a596e8e06c0ceb3fb198c48a68949d68a6ea5eafb627d10a93e9300d9ffa05ee042fba396fbca1";
-
-fn fixture_path() -> String {
-    format!(
-        "{}/tests/fixtures/pkix_chain.pem",
-        env!("CARGO_MANIFEST_DIR")
-    )
-}
-
-/// DREAM's native `public_key:pem_decode/1` parses the committed chain into
-/// three `{'Certificate', Der, not_encrypted}` entries -- the entry shape
-/// `pkix_path_validation` callers (`ssl`, `pubkey_cert`) consume.
-#[test]
-fn pem_decode_chain_yields_three_certificate_entries() {
-    let tbl = BifTable::new();
-    let pem = std::fs::read(fixture_path()).expect("fixture readable");
-    let bif = tbl
-        .lookup("public_key", "pem_decode", 1)
-        .expect("public_key:pem_decode/1 registered");
-    let entries = match tbl.dispatch(bif, &[bin(pem)]) {
-        Ok(NativeOutcome::Return(t)) => list_to_vec(&t),
-        other => panic!("pem_decode/1 must return a list, got {other:?}"),
-    };
-    assert_eq!(entries.len(), 3, "chain PEM has root + intermediate + leaf");
-    for e in &entries {
-        match e.view() {
-            ReprView::Tuple(t) if t.len() == 3 => {
-                assert!(
-                    matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Certificate"),
-                    "entry tag must be 'Certificate'"
-                );
-                assert!(
-                    matches!(t[1].view(), ReprView::Binary(_)),
-                    "entry DER must be a binary"
-                );
-                assert!(
-                    matches!(t[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted"),
-                    "unencrypted cert entry tag"
-                );
-            }
-            other => panic!("each entry must be a 3-tuple, got {other:?}"),
-        }
-    }
-}
 
 /// Each chain link verifies `true` against its real issuer's key -- exactly what
 /// `pkix_path_validation` asserts walking root -> intermediate -> leaf.

@@ -26,7 +26,7 @@
 //!
 //! On OTP, `crypto` is a NIF application backed by OpenSSL. Erlang, Elixir,
 //! and Gleam code calls `crypto:hash(sha, Data)`, `crypto:strong_rand_bytes/1`,
-//! `public_key:pem_decode/1`, and so on. OTP BEAM wrappers call native NIF
+//! `public_key:der_decode/2`, and so on. OTP BEAM wrappers call native NIF
 //! leaves for the work they cannot perform themselves. This crate supplies
 //! those leaves for a DREAM VM so BEAM code can keep the OTP wrapper behavior.
 //!

@@ -117,15 +117,13 @@ num-traits = { workspace = true }
 rand = { workspace = true }
 sha1 = { workspace = true }
 md4 = { workspace = true }
-# #pk-1/#pk-2: public_key:pem_decode + pem_entry_decode + der_decode BIFs.
-# rustls-pemfile 2.x: PEM section parsing; maps headers to OTP pki_asn1_type atoms.
+# #pk-1/#pk-2: public_key:pem_entry_decode + der_decode BIFs.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
 # pkcs8 0.10.x: PKCS#8 PrivateKeyInfo DER parser for der_decode('PrivateKeyInfo', Der).
 # The `verify` feature turns on x509-parser's ring-backed signature verification
 # (RSA PKCS#1/PSS, ECDSA P-256/P-384, Ed25519), reused by the OCSP staple
 # validator (src/ocsp.rs). ring is already a direct dependency, so this pulls in
 # no new backend -- just the feature-gated verify path.
-rustls-pemfile = { workspace = true }
 x509-parser = { workspace = true, features = ["verify"] }
 pkcs8 = { workspace = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
@@ -144,6 +142,9 @@ ml-dsa = { workspace = true }
 openssl = { version = "0.10", optional = true }
 
 [dev-dependencies]
+# Parse PEM fixtures for DER and entry unit tests. Production PEM scanning
+# belongs to OTP's pubkey_pem BEAM module.
+rustls-pemfile = { workspace = true }
 dreamvm-gc = { path = "../dreamvm-gc" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

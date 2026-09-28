@@ -25,7 +25,7 @@ use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{
-    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_decode_1_shim, bif_pem_encode_1_shim,
+    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_encode_1_shim,
     bif_pem_entry_decode_1_shim, bif_pem_entry_decode_2_shim, bif_pem_entry_encode_2_shim,
     bif_pem_entry_encode_3_shim,
 };
@@ -106,10 +106,6 @@ const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs
 // ---------------------------------------------------------------------------
-
-/// PEM decode: base64 scan + section-kind mapping; cost scales with input size.
-/// Fixed baseline of 20 reductions (proportional cost deferred to perf bar measurement).
-const PK_PEM_DECODE_COST: u32 = 20;
 
 /// DER decode: ASN.1 parse of a single entry; moderate cost.
 const PK_DER_DECODE_COST: u32 = 50;
@@ -337,16 +333,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CRYPTO_GENERATE_KEY_COST,
         func: bif_decapsulate_key_3_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // #pk-1: public_key:pem_decode/1
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "public_key",
-        function: "pem_decode",
-        arity: 1,
-        cost: PK_PEM_DECODE_COST,
-        func: bif_pem_decode_1_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-1/#pk-2: public_key:pem_entry_decode/1,2

@@ -89,8 +89,10 @@ The source is split by cryptographic contract:
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
-- `pki` and `ocsp` implement native `public_key` leaves for PEM, DER,
-  certificates, and revocation data;
+- `pki` and `ocsp` implement native `public_key` leaves for PEM entry and DER
+  operations, certificates, and revocation data. OTP's `public_key:pem_decode/1`
+  calls `pubkey_pem:decode/1` in BEAM, so no native decoder or scanner is
+  registered;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `info_fips` reports the absence of a FIPS provider and handles OTP's
