@@ -751,6 +751,12 @@ needs that exact liveness check before claiming dead-target parity.
 The selected send and sendv leaves treat an interrupted write like a
 temporarily unavailable descriptor, preserving the writer's FIFO slot and
 arming the same readiness retry as the pinned OTP send path.
+The private `nif_shutdown/2` leaf serves `socket:shutdown/2` and the TLS
+transport's directional close. It validates the resource and `How` in OTP's
+order, applies the nonblocking host shutdown to the live descriptor, and
+returns the host errno or `closed` through a destination-owned terminal.
+An invalid `How` retains the exact lexical value in OTP's
+`error:{invalid,{how,How}}` exception.
 The private `nif_recv/4` path accepts OTP's select reference or poll-only
 `zero` marker, reads the connected stream without blocking, and builds its
 binary or partial/error terminal under the caller's destination owner. Its

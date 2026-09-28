@@ -7100,6 +7100,76 @@ pub fn bif_ps_shutdown_2(sref: Term, how: Term) -> Result<Term, Exception> {
     )
 }
 
+/// OTP's private shutdown leaf applies a directional half-close to the live
+/// descriptor. The public `socket:shutdown/2` and TLS transport wrapper both
+/// reach this NIF through the loaded `prim_socket.erl` module.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_shutdown",
+    arity = 2,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_shutdown_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    // A bare reference is not an esock resource. A closed socket retains its
+    // identity snapshot, so it remains valid even though no live slot exists.
+    let slot = registry.get(&key);
+    if slot.is_none() && registry.closed_info(&key).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let how = match selected_socket_atom_arg(args, 1) {
+        Ok(Some(atom)) if atom.as_str() == "read" => std::net::Shutdown::Read,
+        Ok(Some(atom)) if atom.as_str() == "write" => std::net::Shutdown::Write,
+        Ok(Some(atom)) if atom.as_str() == "read_write" => std::net::Shutdown::Both,
+        Ok(_) => {
+            return match args.with_term_ref(1, |value| call.raise_socket_invalid_how(value)) {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(failure)) => {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                }
+                Err(BifArgAccessRejection::Projection(
+                    RegionSetTermProjectionRejection::Allocation,
+                )) => selected_socket_raise(call, ExceptionSpec::SystemLimit),
+                Err(_) => selected_socket_raise(call, ExceptionSpec::RustPanic),
+            };
+        }
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = slot else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    let result = {
+        let state = slot.state.lock().expect("slot lock");
+        match &*state {
+            SockState::Closed => None,
+            // `shutdown(2)` on an in-progress connection reports the host's
+            // actual errno; it does not wait for connect completion.
+            SockState::Connecting(stream) => Some(socket2::SockRef::from(stream).shutdown(how)),
+            _ => Some(with_host_socket(&state, |socket| socket.shutdown(how))),
+        }
+    };
+    match result {
+        None => selected_open_result(call, args, "error", "closed"),
+        Some(Ok(())) => call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            }),
+        Some(Err(error)) => selected_open_result(call, args, "error", io_reason(&error)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // prim_socket:sockname/1, peername/1
 // ---------------------------------------------------------------------------
