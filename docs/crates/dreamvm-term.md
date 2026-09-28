@@ -874,7 +874,15 @@ Each overlay token is traced through a separate `ResidentMapOriginDescriptor`
 containing the shallow key and value execution words. Relocation rewrites those
 tokens, and reachability, binary-vheap census, consuming drop, and collection
 deduplicate the overlay and origin graph. Selected map updates may publish this
-Hybrid representation. Ordinary lexical pair and hash operations retain their
+Hybrid representation. The same stopped point transaction admits key-only
+deletion: a Flat map copies its bounded child slice, while a Hybrid map removes
+one selected base or overlay entry through a persistent path copy. An absent
+key preserves the original map root. Each changed result joins the complete
+root inventory and publishes its binary virtual-heap totals with the owner
+swap. A 33-entry Hybrid map may retain its HAMT descriptor after deletion to
+32 entries; the semantic size and surviving associations are exact, while
+physical demotion remains a reversible layout choice. Ordinary lexical pair
+and hash operations retain their
 resident operands and any admitted Hybrid descendants in one process-owned
 holder while the shared bounded semantic schedule merges the immutable base
 and current overlay. Collection rewrites those roots and refreshes the

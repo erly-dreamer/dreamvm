@@ -3686,12 +3686,43 @@ impl PreparedMapUpdateCandidateRouteReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum PreparedMapUpdatePointRoute {
-    Overlay { candidate: usize },
-    Base { candidate: usize, insertion: usize },
-    Missing { insertion: usize },
-    FlatReplace { pair: usize, pair_count: usize },
-    FlatInsert { insertion: usize, pair_count: usize },
-    FlatPromote { insertion: usize, pair_count: usize },
+    Overlay {
+        candidate: usize,
+    },
+    Base {
+        candidate: usize,
+        insertion: usize,
+    },
+    Missing {
+        insertion: usize,
+    },
+    FlatReplace {
+        pair: usize,
+        pair_count: usize,
+    },
+    FlatInsert {
+        insertion: usize,
+        pair_count: usize,
+    },
+    FlatPromote {
+        insertion: usize,
+        pair_count: usize,
+    },
+    /// Remove one selected Flat-map pair after exact key matching.
+    FlatRemove {
+        pair: usize,
+        pair_count: usize,
+    },
+    /// Remove one exact resident overlay candidate.
+    OverlayRemove {
+        candidate: usize,
+    },
+    /// Remove one exact persistent-store candidate.
+    BaseRemove {
+        candidate: usize,
+    },
+    /// An absent key returns the unchanged source map.
+    RemoveMissing,
 }
 
 /// Move-only exact hashes for the resident keys in one Flat-to-HAMT point.
@@ -23059,7 +23090,28 @@ impl RegionSetOwner {
         if current_map_role == key_role || current_map_role == value_role {
             return Err(RegionSetMapUpdatePointRejection::RootOrdinal);
         }
+        if matches!(route, PreparedMapUpdatePointRoute::RemoveMissing) {
+            if self.map_update_flat_descriptor(current_map).is_none()
+                && self.map_update_hamt_descriptor(current_map).is_none()
+            {
+                return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+            }
+            return Ok(PreparedMapUpdatePointReceipt {
+                update_generation,
+                current_map_role,
+                key_role,
+                value_role,
+                hash: MapKeyHash64::from_raw(hash),
+                route,
+                base_candidate_count: 0,
+                base_depth: 0,
+                overlay_candidate_count: 0,
+                overlay_depth: 0,
+                flat_promotion: None,
+            });
+        }
         if let PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count }
+        | PreparedMapUpdatePointRoute::FlatRemove { pair, pair_count }
         | PreparedMapUpdatePointRoute::FlatInsert {
             insertion: pair,
             pair_count,
@@ -23075,7 +23127,8 @@ impl RegionSetOwner {
             if descriptor.order != FlatMapPhysicalOrder::CanonicalAtBuild
                 || descriptor.pair_count != pair_count
                 || match route {
-                    PreparedMapUpdatePointRoute::FlatReplace { .. } => pair >= pair_count,
+                    PreparedMapUpdatePointRoute::FlatReplace { .. }
+                    | PreparedMapUpdatePointRoute::FlatRemove { .. } => pair >= pair_count,
                     PreparedMapUpdatePointRoute::FlatInsert { .. }
                     | PreparedMapUpdatePointRoute::FlatPromote { .. } => pair > pair_count,
                     _ => unreachable!("the outer pattern selected a Flat point"),
@@ -23114,11 +23167,13 @@ impl RegionSetOwner {
             })?;
         match route {
             PreparedMapUpdatePointRoute::Overlay { candidate }
+            | PreparedMapUpdatePointRoute::OverlayRemove { candidate }
                 if candidate >= overlay.candidate_count() =>
             {
                 return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
             }
             PreparedMapUpdatePointRoute::Base { candidate, .. }
+            | PreparedMapUpdatePointRoute::BaseRemove { candidate }
                 if candidate >= base.candidate_count() =>
             {
                 return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
@@ -23134,9 +23189,13 @@ impl RegionSetOwner {
                 return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
             }
             PreparedMapUpdatePointRoute::Overlay { .. }
+            | PreparedMapUpdatePointRoute::OverlayRemove { .. }
             | PreparedMapUpdatePointRoute::Base { .. }
-            | PreparedMapUpdatePointRoute::Missing { .. } => {}
+            | PreparedMapUpdatePointRoute::BaseRemove { .. }
+            | PreparedMapUpdatePointRoute::Missing { .. }
+            | PreparedMapUpdatePointRoute::RemoveMissing => {}
             PreparedMapUpdatePointRoute::FlatReplace { .. }
+            | PreparedMapUpdatePointRoute::FlatRemove { .. }
             | PreparedMapUpdatePointRoute::FlatInsert { .. }
             | PreparedMapUpdatePointRoute::FlatPromote { .. } => {
                 unreachable!("Flat points returned before HAMT route validation")
@@ -23155,6 +23214,45 @@ impl RegionSetOwner {
             overlay_depth: overlay.report().route_depth,
             flat_promotion: None,
         })
+    }
+
+    /// Bind one source-free selected map deletion to the exact inventoried map
+    /// and key roots. The key role also fills the unused value role so the
+    /// stopped point transaction retains one complete root protocol.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_map_remove_point_receipt(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        current_map_role: usize,
+        current_map: ExecutionWord,
+        key_role: usize,
+        key: ExecutionWord,
+        hash: u64,
+        route: PreparedMapUpdatePointRoute,
+    ) -> Result<PreparedMapUpdatePointReceipt, RegionSetMapUpdatePointRejection> {
+        if !matches!(
+            route,
+            PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::OverlayRemove { .. }
+                | PreparedMapUpdatePointRoute::BaseRemove { .. }
+                | PreparedMapUpdatePointRoute::RemoveMissing
+        ) {
+            return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
+        }
+        self.prepare_map_update_point_receipt(
+            lease,
+            update_generation,
+            current_map_role,
+            current_map,
+            key_role,
+            key,
+            key_role,
+            key,
+            hash,
+            route,
+        )
     }
 
     /// Install one logical point through a single stopped owner transaction.
@@ -23335,9 +23433,18 @@ impl RegionSetOwner {
             self.shallow_validate_root_word(&identity, word)
                 .map_err(|_| RegionSetMapUpdatePointRejection::SourceChanged)?;
         }
+        if matches!(receipt.route, PreparedMapUpdatePointRoute::RemoveMissing) {
+            if self.map_update_flat_descriptor(current_map).is_none()
+                && self.map_update_hamt_descriptor(current_map).is_none()
+            {
+                return Err(RegionSetMapUpdatePointRejection::SourceChanged);
+            }
+            return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
+        }
         if matches!(
             receipt.route,
             PreparedMapUpdatePointRoute::FlatReplace { .. }
+                | PreparedMapUpdatePointRoute::FlatRemove { .. }
                 | PreparedMapUpdatePointRoute::FlatInsert { .. }
                 | PreparedMapUpdatePointRoute::FlatPromote { .. }
         ) {
@@ -23434,29 +23541,42 @@ impl RegionSetOwner {
 
         let source = LiveB5Source::open(self).map_err(map_map_update_point_relocation_rejection)?;
         let new_result_index = source.descriptor.cold_len;
+        let removing = matches!(
+            receipt.route,
+            PreparedMapUpdatePointRoute::OverlayRemove { .. }
+                | PreparedMapUpdatePointRoute::BaseRemove { .. }
+        );
         let new_origin_index = new_result_index
             .checked_add(1)
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
         let new_cold_len = source
             .descriptor
             .cold_len
-            .checked_add(2)
+            .checked_add(if removing { 1 } else { 2 })
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let new_one_based = u32::try_from(new_cold_len)
-            .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?;
-        let token = |offset| {
-            ExecutionWord::external(ExternalKind::Boxed, new_one_based, offset)
-                .map(|word| ResidentMapOriginToken {
-                    word,
-                    generation: DescriptorSlotGeneration::INITIAL,
-                })
-                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)
+        let incoming = if removing {
+            None
+        } else {
+            let new_one_based = u32::try_from(new_cold_len)
+                .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?;
+            let token = |offset| {
+                ExecutionWord::external(ExternalKind::Boxed, new_one_based, offset)
+                    .map(|word| ResidentMapOriginToken {
+                        word,
+                        generation: DescriptorSlotGeneration::INITIAL,
+                    })
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)
+            };
+            Some((
+                token(ResidentMapOriginDescriptor::KEY_OFFSET)?,
+                token(ResidentMapOriginDescriptor::VALUE_OFFSET)?,
+            ))
         };
-        let incoming_key = token(ResidentMapOriginDescriptor::KEY_OFFSET)?;
-        let incoming_value = token(ResidentMapOriginDescriptor::VALUE_OFFSET)?;
 
         let (replacement_store, replacement_overlay) = match receipt.route {
             PreparedMapUpdatePointRoute::Overlay { candidate } => {
+                let (incoming_key, incoming_value) =
+                    incoming.ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?;
                 let selected = overlay_route.select(candidate).map_err(|rejection| {
                     map_map_update_point_persistent_rejection(map_overlay_query_rejection(
                         rejection,
@@ -23480,6 +23600,8 @@ impl RegionSetOwner {
                 candidate,
                 insertion,
             } => {
+                let (incoming_key, incoming_value) =
+                    incoming.ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?;
                 let prepared_base = base_route
                     .try_prepare_selected_remove(candidate)
                     .map_err(map_map_update_point_persistent_rejection)?;
@@ -23499,6 +23621,8 @@ impl RegionSetOwner {
                 )
             }
             PreparedMapUpdatePointRoute::Missing { insertion } => {
+                let (incoming_key, incoming_value) =
+                    incoming.ok_or(RegionSetMapUpdatePointRejection::InvalidPoint)?;
                 let prepared_overlay = overlay_route
                     .try_prepare_missing_insert(incoming_key, incoming_value, insertion)
                     .map_err(|failure| {
@@ -23514,18 +23638,43 @@ impl RegionSetOwner {
                     )),
                 )
             }
+            PreparedMapUpdatePointRoute::OverlayRemove { candidate } => {
+                let selected = overlay_route.select(candidate).map_err(|rejection| {
+                    map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                        rejection,
+                    ))
+                })?;
+                let prepared = selected.try_prepare_remove().map_err(|failure| {
+                    let (cause, _) = failure.into_parts();
+                    map_map_update_point_persistent_rejection(map_overlay_query_rejection(cause))
+                })?;
+                (
+                    Arc::clone(&descriptor.store),
+                    Arc::new(ResidentMapOriginOverlay::changed(prepared.commit().map)),
+                )
+            }
+            PreparedMapUpdatePointRoute::BaseRemove { candidate } => {
+                let prepared = base_route
+                    .try_prepare_selected_remove(candidate)
+                    .map_err(map_map_update_point_persistent_rejection)?;
+                (Arc::new(prepared.commit()), Arc::clone(&descriptor.origins))
+            }
             PreparedMapUpdatePointRoute::FlatReplace { .. }
             | PreparedMapUpdatePointRoute::FlatInsert { .. }
-            | PreparedMapUpdatePointRoute::FlatPromote { .. } => {
+            | PreparedMapUpdatePointRoute::FlatPromote { .. }
+            | PreparedMapUpdatePointRoute::FlatRemove { .. }
+            | PreparedMapUpdatePointRoute::RemoveMissing => {
                 unreachable!("Flat points take the separate stopped builder")
             }
         };
         let mut origin_children = Vec::new();
-        origin_children
-            .try_reserve_exact(ResidentMapOriginDescriptor::CHILD_COUNT)
-            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
-        if !has_exact_capacity(&origin_children, ResidentMapOriginDescriptor::CHILD_COUNT) {
-            return Err(RegionSetMapUpdatePointRejection::Allocation);
+        if !removing {
+            origin_children
+                .try_reserve_exact(ResidentMapOriginDescriptor::CHILD_COUNT)
+                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?;
+            if !has_exact_capacity(&origin_children, ResidentMapOriginDescriptor::CHILD_COUNT) {
+                return Err(RegionSetMapUpdatePointRejection::Allocation);
+            }
         }
         let descriptor_layout = CanonicalDescriptor {
             young_len: source.descriptor.young_len,
@@ -23546,7 +23695,9 @@ impl RegionSetOwner {
         }
         record_kinds.extend(source.record_kinds());
         record_kinds.push(DescriptorRecordKind::HamtMap);
-        record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
+        if !removing {
+            record_kinds.push(DescriptorRecordKind::ResidentMapOrigin);
+        }
         let layout = B5LayoutPlan::prepare_descriptor(Some(descriptor_layout), &record_kinds)
             .map_err(map_map_update_point_build_rejection)?;
         let (mut draft, destination) = begin_stopped_replacement(
@@ -23629,27 +23780,29 @@ impl RegionSetOwner {
             faults,
         )
         .map_err(map_map_update_point_relocation_rejection)?;
-        origin_children.push(rewritten_roots[receipt.key_role]);
-        origin_children.push(rewritten_roots[receipt.value_role]);
-        let origin = ResidentMapOriginDescriptor::new(
-            finish_exact_box(origin_children, ResidentMapOriginDescriptor::CHILD_COUNT)
-                .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
-        )
-        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
-        let origin_plan = write_resident_descriptor_record(
-            &mut draft,
-            new_origin_index,
-            ResidentDescriptorInput::MapOrigin(origin),
-        )
-        .map_err(map_map_update_point_build_rejection)?;
-        initialize_relocated_descriptor_slot(
-            &mut draft,
-            new_origin_index,
-            DescriptorSlotGeneration::INITIAL,
-            origin_plan,
-            faults,
-        )
-        .map_err(map_map_update_point_relocation_rejection)?;
+        if !removing {
+            origin_children.push(rewritten_roots[receipt.key_role]);
+            origin_children.push(rewritten_roots[receipt.value_role]);
+            let origin = ResidentMapOriginDescriptor::new(
+                finish_exact_box(origin_children, ResidentMapOriginDescriptor::CHILD_COUNT)
+                    .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
+            )
+            .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let origin_plan = write_resident_descriptor_record(
+                &mut draft,
+                new_origin_index,
+                ResidentDescriptorInput::MapOrigin(origin),
+            )
+            .map_err(map_map_update_point_build_rejection)?;
+            initialize_relocated_descriptor_slot(
+                &mut draft,
+                new_origin_index,
+                DescriptorSlotGeneration::INITIAL,
+                origin_plan,
+                faults,
+            )
+            .map_err(map_map_update_point_relocation_rejection)?;
+        }
         rewritten_roots[receipt.current_map_role] = ExecutionWord::external(
             ExternalKind::Boxed,
             u32::try_from(new_result_index + 1)
@@ -23721,7 +23874,7 @@ impl RegionSetOwner {
                 faults,
             );
         }
-        let (replace, position, replacement_pair_count) = match receipt.route {
+        let (replace, remove, position, replacement_pair_count) = match receipt.route {
             PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count }
                 if pair_count == descriptor.pair_count && pair < pair_count =>
             {
@@ -23738,7 +23891,12 @@ impl RegionSetOwner {
                 {
                     return Ok(PreparedRegionSetMapUpdatePoint::NoOp);
                 }
-                (true, pair, pair_count)
+                (true, false, pair, pair_count)
+            }
+            PreparedMapUpdatePointRoute::FlatRemove { pair, pair_count }
+                if pair_count == descriptor.pair_count && pair < pair_count =>
+            {
+                (false, true, pair, pair_count - 1)
             }
             PreparedMapUpdatePointRoute::FlatInsert {
                 insertion,
@@ -23750,7 +23908,7 @@ impl RegionSetOwner {
                 if replacement_pair_count > FLAT_MAP_LIMIT {
                     return Err(RegionSetMapUpdatePointRejection::InvalidPoint);
                 }
-                (false, insertion, replacement_pair_count)
+                (false, false, insertion, replacement_pair_count)
             }
             PreparedMapUpdatePointRoute::FlatPromote { .. } => {
                 unreachable!("Flat promotion uses the separate HAMT builder")
@@ -23868,12 +24026,14 @@ impl RegionSetOwner {
             Ok(rewritten)
         };
         for output_pair in 0..replacement_pair_count {
-            if !replace && output_pair == position {
+            if !replace && !remove && output_pair == position {
                 children.push(rewritten_roots[receipt.key_role]);
                 children.push(rewritten_roots[receipt.value_role]);
                 continue;
             }
-            let source_pair = if !replace && output_pair > position {
+            let source_pair = if remove && output_pair >= position {
+                output_pair + 1
+            } else if !replace && output_pair > position {
                 output_pair - 1
             } else {
                 output_pair
@@ -61067,6 +61227,344 @@ mod tests {
             alias,
             RegionSetMapUpdatePointCommit::Changed { .. }
         ));
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_remove_point_reuses_complete_roots_and_preserves_missing_no_op() {
+        let domain = Domain::new();
+        let store = persistent_store(&domain);
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(1).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(1))
+            .unwrap();
+        let receipt = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                75,
+                1,
+                source,
+                2,
+                key,
+                hash,
+                PreparedMapUpdatePointRoute::BaseRemove { candidate: 0 },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                75,
+                vec![source, source, key].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            result_root_ordinal,
+            ..
+        } = commit
+        else {
+            panic!("present base key must produce a new map")
+        };
+        assert_eq!(result_root_ordinal, 1);
+        assert_eq!(roots[0].raw(), source.raw());
+        assert_ne!(roots[1].raw(), source.raw());
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(roots[0])
+                .unwrap()
+                .store
+                .len(),
+            1
+        );
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(roots[1])
+                .unwrap()
+                .store
+                .len(),
+            0
+        );
+
+        let missing = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                76,
+                1,
+                roots[1],
+                2,
+                roots[2],
+                hash,
+                PreparedMapUpdatePointRoute::RemoveMissing,
+            )
+            .unwrap();
+        let missing = owner
+            .install_prepared_map_update_point(&domain.lease, 76, roots, missing)
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::NoOp {
+            rewritten_existing_roots: roots,
+            ..
+        } = missing
+        else {
+            panic!("missing key must return the same map root")
+        };
+
+        let value = ExecutionWord::small(11).unwrap();
+        let replacement = owner
+            .prepare_map_update_point_receipt(
+                &domain.lease,
+                77,
+                1,
+                roots[0],
+                2,
+                roots[2],
+                3,
+                value,
+                hash,
+                PreparedMapUpdatePointRoute::Base {
+                    candidate: 0,
+                    insertion: 0,
+                },
+            )
+            .unwrap();
+        let replacement = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                77,
+                vec![roots[0], roots[0], roots[2], value].into_boxed_slice(),
+                replacement,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            ..
+        } = replacement
+        else {
+            panic!("replacement must create a resident overlay")
+        };
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(roots[1])
+                .unwrap()
+                .origins
+                .len(),
+            1
+        );
+        let receipt = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                78,
+                1,
+                roots[1],
+                2,
+                roots[2],
+                hash,
+                PreparedMapUpdatePointRoute::OverlayRemove { candidate: 0 },
+            )
+            .unwrap();
+        let removed = owner
+            .install_prepared_map_update_point(&domain.lease, 78, roots, receipt)
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            ..
+        } = removed
+        else {
+            panic!("present overlay key must produce a new map")
+        };
+        assert_eq!(
+            owner
+                .map_update_hamt_descriptor(roots[0])
+                .unwrap()
+                .origins
+                .len(),
+            1
+        );
+        let result = owner.map_update_hamt_descriptor(roots[1]).unwrap();
+        assert_eq!(result.store.len(), 0);
+        assert_eq!(result.origins.len(), 0);
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_flat_map_remove_point_deletes_exact_pair() {
+        let domain = Domain::new();
+        let descriptor = ResidentFlatMapDescriptor::new(
+            2,
+            FlatMapPhysicalOrder::CanonicalAtBuild,
+            vec![
+                ExecutionWord::small(1).unwrap(),
+                ExecutionWord::small(10).unwrap(),
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(30).unwrap(),
+            ]
+            .into_boxed_slice(),
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::FlatMap(descriptor))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(1).unwrap();
+        let receipt = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                77,
+                1,
+                source,
+                2,
+                key,
+                0,
+                PreparedMapUpdatePointRoute::FlatRemove {
+                    pair: 0,
+                    pair_count: 2,
+                },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                77,
+                vec![source, source, key].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            ..
+        } = commit
+        else {
+            panic!("present flat key must produce a new map")
+        };
+        assert_eq!(roots[0].raw(), source.raw());
+        let (_, result) = owner.map_update_flat_descriptor(roots[1]).unwrap();
+        assert_eq!(result.pair_count, 1);
+        assert_eq!(
+            result.children.slots.as_ref(),
+            [
+                ExecutionWord::small(3).unwrap(),
+                ExecutionWord::small(30).unwrap(),
+            ]
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn stopped_map_remove_point_keeps_33_to_32_boundary_semantics() {
+        let domain = Domain::new();
+        let store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (0..33)
+                    .map(|key| (persistent_small(key), persistent_small(key * 2)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: vec![hamt_descriptor_for_store(&store, 0)].into_boxed_slice(),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        let source = external_word(1);
+        let key = ExecutionWord::small(16).unwrap();
+        let hash = store
+            .map_update_hash_for_test(&persistent_small(16))
+            .unwrap();
+        let route = store
+            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        let candidate = (0..route.candidate_count())
+            .find(|candidate| {
+                route
+                    .candidate_key(*candidate)
+                    .unwrap()
+                    .as_inline()
+                    .is_some_and(|value| value.as_small() == Some(16))
+            })
+            .unwrap();
+        let receipt = owner
+            .prepare_map_remove_point_receipt(
+                &domain.lease,
+                79,
+                1,
+                source,
+                2,
+                key,
+                hash,
+                PreparedMapUpdatePointRoute::BaseRemove { candidate },
+            )
+            .unwrap();
+        let commit = owner
+            .install_prepared_map_update_point(
+                &domain.lease,
+                79,
+                vec![source, source, key].into_boxed_slice(),
+                receipt,
+            )
+            .unwrap();
+        let RegionSetMapUpdatePointCommit::Changed {
+            rewritten_existing_roots: roots,
+            ..
+        } = commit
+        else {
+            panic!("removing a present key from a 33-entry map changes it")
+        };
+        assert_eq!(
+            owner
+                .with_owner_term_ref(roots[0], |value| value.class())
+                .unwrap()
+                .unwrap(),
+            LexicalTermClass::Map { pairs: 33 }
+        );
+        assert_eq!(
+            owner
+                .with_owner_term_ref(roots[1], |value| value.class())
+                .unwrap()
+                .unwrap(),
+            LexicalTermClass::Map { pairs: 32 }
+        );
+        let result = owner.map_update_hamt_descriptor(roots[1]).unwrap();
+        assert_eq!(result.store.len(), 32);
+        assert_eq!(result.origins.len(), 0);
+        let absent = result
+            .store
+            .prepare_map_update_query_route(MapKeyHash64::from_raw(hash))
+            .unwrap();
+        assert!((0..absent.candidate_count()).all(|candidate| {
+            absent
+                .candidate_key(candidate)
+                .unwrap()
+                .as_inline()
+                .is_none_or(|value| value.as_small() != Some(16))
+        }));
         owner.close();
     }
 
