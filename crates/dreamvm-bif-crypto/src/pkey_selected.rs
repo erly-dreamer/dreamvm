@@ -958,8 +958,9 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     check_algorithm(&algorithm)?;
     let digest = atom_at(args, 1)?;
     let input = resolve_input(&algorithm, &digest, read_input(args, 2)?)?;
-    let signature = binary_at(args, 3)?;
     let options = read_options(args, 5, &algorithm, &digest, true)?;
+    // pkey.c validates options before inspecting the signature binary.
+    let signature = binary_at(args, 3)?;
     match algorithm.as_str() {
         "rsa" => {
             let key = read_rsa_public(args, 4)?;
@@ -1056,3 +1057,7 @@ pub fn bif_pkey_verify_nif_6_selected<'call>(
         Err(failure) => raise(call, failure),
     }
 }
+
+#[cfg(test)]
+#[path = "pkey_selected_kat.rs"]
+mod kat_vectors;

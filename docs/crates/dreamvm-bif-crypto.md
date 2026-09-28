@@ -46,6 +46,19 @@ invalid bounds or provider failure. OTP's `rand_uniform/2` wrapper owns signed
 integer normalization and binary sign extension. The retired raw public random
 callbacks no longer bypass those wrappers.
 
+OTP's public `crypto:sign/4,5` and `crypto:verify/5,6` remain in
+`crypto.beam`. The selected lexical providers register the shared private
+`pkey_sign_nif/5` and `pkey_verify_nif/6` leaves. One normalized key and
+digest parser dispatches RSA, ECDSA, EdDSA, DSS, and ML-DSA after the BEAM
+wrapper has converted key integers and curve names. The old raw public
+callbacks and their duplicate signature implementation are removed. The
+separate `pkey_sign_heavy_nif/5` belongs to OTP's SLH-DSA path and is outside
+this ordinary signer. The default backend returns `notsup` for DSS, Ed448,
+and RSA X9.31 because it has no pure-Rust provider for those algorithms.
+Their optional OpenSSL adaptation and exact native EEP-54 reason tuples remain
+an acceptance gap for this selected provider; a simple atom error is not an
+exact substitute for OTP's structured native failure.
+
 The selected `hash_info/1` and `cipher_info_nif/1` leaves publish the pinned
 algorithm metadata maps. OTP registers `hash_info/1` as a NIF, replacing its
 BEAM body even though that body calls an unregistered `hash_info_nif/1` stub.
@@ -83,7 +96,7 @@ The source is split by cryptographic contract:
   and XOR;
 - `mod_exp_selected` implements OTP's private `mod_exp_nif/4`; the
   `crypto.beam:mod_pow/3` wrapper converts integers and owns its return shape;
-- `pubkey`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
+- `pubkey`, `pkey_selected`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
@@ -477,9 +490,12 @@ The most useful focused suites are:
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `oneshot_sweep_oracle` for utility operations; PBKDF2's pinned OTP byte
   vectors and direct/worker threshold have focused owner tests;
-- `pss`, `oaep_padding`,
-  `sign_digest`, and the ECDSA/EdDSA suites for public keys;
-- selected `mlkem_kat_vectors` owner tests, `mldsa_kat`, and
+- selected `pkey_selected_kat` OTP PSS vectors and the real-BEAM
+  `pubkey_crypto_diff` fixture for RSA/ECDSA signatures; the old direct-table
+  `pss`, `sign_digest`, and ECDSA/EdDSA tests are tied to the retired callback
+  registry and require lexical harness ports before they can serve as selected
+  evidence;
+- selected `mlkem_kat_vectors` and `mldsa_kat_vectors` owner tests, and
   `c_openssl_backend` for optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
   `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
