@@ -73,6 +73,9 @@ root slot. Structured walks are iterative, reserve before mutation, and
 report typed storage or projection failures.
 `TermRef::bounded_map_pairs` returns a source-free bounded lexical view of
 Flat or Hybrid map pairs for selected NIF argument decoding.
+Native-record metadata is borrowed through `TermRef::with_native_record`;
+`with_native_record_field` lends a field child only inside the same owner
+read, so a BIF can return that child without detaching it.
 
 The runtime's `NativeCallBackend` joins the current process owner to the
 complete argument cohort. It prepares returns and exceptions under that

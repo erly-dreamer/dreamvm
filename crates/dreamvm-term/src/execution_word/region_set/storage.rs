@@ -108,22 +108,22 @@ use super::super::fragment_lifecycle::{
 use super::super::persistent_map::{PersistentMapPairRoot, PersistentRoot, PortableImmediate};
 use super::super::persistent_map_store::{
     CanonicalBigInt, CanonicalSmall, ExactFiniteFloat, ExactMapKeySemanticSource, FixedMapKeyState,
-    MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES, PersistentMapCensusScratchReport,
-    PersistentMapExternalLeaseObservation, PersistentMapObservation, PersistentMapRejection,
-    PersistentMapSnapshotBorrowedSelection, PersistentMapSnapshotCheckpoint,
-    PersistentMapSnapshotDirection, PersistentMapSnapshotImport, PersistentMapSnapshotRole,
-    PersistentMapSnapshotSelection, PersistentMapStore, PersistentMapUpdateQueryRoute,
-    PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
-    PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
-    ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
-    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
-    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SemanticWorkspaceScratchBudget, LexicalBoundedMapField, compare_scalars, hash_scalar,
-    lexical_atom_map_scalar, lexical_bounded_map_field, lexical_bounded_persistent_root,
-    lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
-    lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
-    scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
-    semantic_equal_prepared_operation, semantic_hash_prepared_operation,
+    LexicalBoundedMapField, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+    PersistentMapCensusScratchReport, PersistentMapExternalLeaseObservation,
+    PersistentMapObservation, PersistentMapRejection, PersistentMapSnapshotBorrowedSelection,
+    PersistentMapSnapshotCheckpoint, PersistentMapSnapshotDirection, PersistentMapSnapshotImport,
+    PersistentMapSnapshotRole, PersistentMapSnapshotSelection, PersistentMapStore,
+    PersistentMapUpdateQueryRoute, PersistentNestedStoreEdge, PersistentSemanticForest,
+    PersistentSemanticPlan, PersistentSemanticPlanBindingSession, PreparedSemanticObject,
+    PreparedSemanticOperation, ReachableSemanticBindingFamily, ReachableSemanticBindingNeed,
+    SemanticBinary, SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality,
+    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
+    lexical_binary_bit_len, lexical_bounded_map_field, lexical_bounded_persistent_root,
+    lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument,
+    lexical_is_tagged_tuple, lexical_otp_utf_sizing_role, scalar_equal_with, scalar_rank,
+    semantic_compare_prepared_operation, semantic_equal_prepared_operation,
+    semantic_hash_prepared_operation,
 };
 #[cfg(test)]
 use super::super::persistent_map_store::{
@@ -10540,8 +10540,12 @@ impl RegionSetTermRef<'_> {
         let project_resident = |word| {
             let source = LiveRegionSemanticSource::new(self.owner, word)
                 .map_err(map_live_semantic_rejection)?;
-            lexical_bounded_map_field(&source, source.root_value().map_err(map_live_semantic_rejection)?, tuple_small_limit)
-                .map_err(map_live_semantic_rejection)
+            lexical_bounded_map_field(
+                &source,
+                source.root_value().map_err(map_live_semantic_rejection)?,
+                tuple_small_limit,
+            )
+            .map_err(map_live_semantic_rejection)
         };
 
         if let DecodedExecutionWord::External(reference) = self
@@ -10574,9 +10578,9 @@ impl RegionSetTermRef<'_> {
                     return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
                 }
                 let mut pairs = Vec::new();
-                pairs.try_reserve_exact(pair_count).map_err(|_| {
-                    RegionSetTermProjectionRejection::Allocation
-                })?;
+                pairs
+                    .try_reserve_exact(pair_count)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
                 let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
                 loop {
                     match descriptor
@@ -10618,8 +10622,10 @@ impl RegionSetTermRef<'_> {
                             .child(qualified.offset)
                             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
                     };
-                    let key = project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
-                    let value = project_resident(role_word(*entry.value(), ResidentMapOriginRole::Value)?)?;
+                    let key =
+                        project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
+                    let value =
+                        project_resident(role_word(*entry.value(), ResidentMapOriginRole::Value)?)?;
                     pairs.push((key, value));
                 }
                 if pairs.len() != pair_count {
@@ -10631,12 +10637,14 @@ impl RegionSetTermRef<'_> {
 
         let source = LiveRegionSemanticSource::new(self.owner, self.word)
             .map_err(map_live_semantic_rejection)?;
-        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
+        let SemanticValue::Object(map) =
+            source.root_value().map_err(map_live_semantic_rejection)?
         else {
             return Ok(RegionSetBoundedMapProjection::NotMap);
         };
-        let SemanticObjectHeader::Map { pair_count, .. } =
-            source.object_header(map).map_err(map_live_semantic_rejection)?
+        let SemanticObjectHeader::Map { pair_count, .. } = source
+            .object_header(map)
+            .map_err(map_live_semantic_rejection)?
         else {
             return Ok(RegionSetBoundedMapProjection::NotMap);
         };
@@ -10644,9 +10652,9 @@ impl RegionSetTermRef<'_> {
             return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
         }
         let mut pairs = Vec::new();
-        pairs.try_reserve_exact(pair_count).map_err(|_| {
-            RegionSetTermProjectionRejection::Allocation
-        })?;
+        pairs
+            .try_reserve_exact(pair_count)
+            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
         for index in 0..pair_count {
             let key = source
                 .object_field_value(map, index)
@@ -10697,6 +10705,36 @@ impl RegionSetTermRef<'_> {
             )
             | None => None,
         })
+    }
+
+    /// Lend one native-record value field under this exact owner borrow.
+    ///
+    /// A non-record or absent field returns `None`. The child execution word
+    /// stays inside the lexical callback and is validated before the read.
+    pub fn with_native_record_field<R>(
+        &self,
+        field: &Atom,
+        read: impl for<'child> FnOnce(RegionSetTermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        let Some(ResidentDescriptorView::NativeRecord(record)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        let Some(index) = record
+            .field_names
+            .iter()
+            .position(|candidate| candidate.atom() == field)
+        else {
+            return Ok(None);
+        };
+        let word = record.children.slots[index];
+        self.owner
+            .validate_owner_term_word(word)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            _thread_bound: PhantomData,
+        })))
     }
 
     /// Test one tuple's exact arity and leading canonical atom.
@@ -52365,6 +52403,25 @@ mod tests {
         assert_eq!(
             record.children.slots.as_ref(),
             [ExecutionWord::small(29).unwrap()]
+        );
+        let lexical = RegionSetTermRef {
+            owner: &owner,
+            word: commit.exported_root,
+            _thread_bound: PhantomData,
+        };
+        assert_eq!(
+            lexical
+                .with_native_record_field(&Atom::known("record_builder_field"), |field| {
+                    field.as_small()
+                })
+                .unwrap(),
+            Some(Some(29))
+        );
+        assert!(
+            lexical
+                .with_native_record_field(&Atom::known("missing"), |_| ())
+                .unwrap()
+                .is_none()
         );
         owner.close();
     }

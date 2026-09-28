@@ -415,6 +415,32 @@ impl<'view> TermRef<'view> {
             .with_native_record(|record| (record.module().clone(), record.name().clone()))
     }
 
+    /// Inspect native-record metadata while the exact owner is borrowed.
+    pub fn with_native_record<R>(
+        self,
+        read: impl for<'record> FnOnce(dreamvm_term::RegionSetNativeRecordRef<'record>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_native_record(read)
+    }
+
+    /// Lend one native-record field through the source's exact lexical owner.
+    ///
+    /// A non-record or absent field returns `None`. The child cannot escape
+    /// the callback as an execution word or owner coordinate.
+    pub fn with_native_record_field<R>(
+        self,
+        field: &Atom,
+        read: impl for<'child> FnOnce(TermRef<'child>) -> R,
+    ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
+        self.joined.with_native_record_field(field, |child| {
+            read(TermRef {
+                brand: self.brand,
+                joined: &child,
+                _thread_bound: PhantomData,
+            })
+        })
+    }
+
     /// Project one finite number into owned scalar vocabulary.
     ///
     /// # Errors

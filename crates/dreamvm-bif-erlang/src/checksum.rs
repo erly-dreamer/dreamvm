@@ -30,7 +30,7 @@
 use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
 use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
@@ -924,12 +924,66 @@ impl YieldingBifContinuation for Crc32Continuation {
 /// whose zero-length semantics diverge from zlib (it returns CRC1 unchanged
 /// where zlib returns `CRC1 ^ CRC2`; OTP 29.0.5 gives `172` for
 /// `crc32_combine(100, 200, 0)`, which is `100 bxor 200`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
 pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
     let c1 = term_to_u32(&crc1)?;
     let c2 = term_to_u32(&crc2)?;
     let len = term_to_u32(&len2)?;
     Ok(Term::int(crc32_combine(c1, c2, len as u64) as i64))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_u32_argument(args: BifArgs<'_>, index: usize) -> Result<u32, ExceptionSpec> {
+    let value = match args.with_term_ref(index, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(value)) => value,
+        Ok(Err(rejection)) => return Err(crate::arith::selected_projection_exception(rejection)),
+        Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+    };
+    match value {
+        TermIntegerSignMagnitude::Nonnegative(value) => {
+            u32::try_from(value).map_err(|_| ExceptionSpec::Badarg)
+        }
+        TermIntegerSignMagnitude::Negative(_)
+        | TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow
+        | TermIntegerSignMagnitude::Float
+        | TermIntegerSignMagnitude::NotInteger => Err(ExceptionSpec::Badarg),
+    }
+}
+
+/// Selected `erlang:crc32_combine/3` shares zlib's zero-length GF(2) rule.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
+pub fn bif_crc32_combine_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let inputs = (|| {
+        Ok::<_, ExceptionSpec>((
+            selected_u32_argument(args, 0)?,
+            selected_u32_argument(args, 1)?,
+            selected_u32_argument(args, 2)?,
+        ))
+    })();
+    let (crc1, crc2, len2) = match inputs {
+        Ok(inputs) => inputs,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("invalid CRC32 combine arguments leave the terminal available");
+        }
+    };
+    let result = i64::from(crc32_combine(crc1, crc2, u64::from(len2)));
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.small(result)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected CRC32 combine build leaves the terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

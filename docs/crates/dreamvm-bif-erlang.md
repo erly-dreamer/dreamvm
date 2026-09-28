@@ -108,6 +108,10 @@ Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
 accepts both aligned and partial-byte binary classes; unary `is_record`
 accepts native records only, while tuple record checks belong to its
 separate arity forms.
+The selected `records` accessors read module, name, export status, and field
+names from the resident record descriptor. `records:get/2` lends the field
+value through the same owner and installs it directly as the call result;
+invalid records and missing fields raise `badarg`.
 Selected `erlang:+/1` returns the original numeric argument, and selected
 `erlang:'/2` converts both numbers with OTP's word-at-a-time bignum rounding
 before building a finite float. A non-number, conversion overflow, zero
@@ -510,7 +514,9 @@ OTP's file layout exactly:
   `adler32_combine/3` short-circuits `Len2 = 0` to `Adler1`, because zlib's
   `adler32_combine_` folds `(adler2 & 0xffff) - 1` in unconditionally and OTP
   carries an explicit C workaround for it; `crc32_combine/3` needs no such
-  shortcut. `erlang:decode_packet/3` requires a whole-byte binary subject:
+  shortcut. The selected `crc32_combine/3` leaf validates every argument as
+  an unsigned 32-bit integer and reuses the same GF(2) core, including zlib's
+  zero-length XOR result. `erlang:decode_packet/3` requires a whole-byte binary subject:
   OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
   partial-byte bitstring are `badarg`. `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
