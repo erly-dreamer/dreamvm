@@ -42660,6 +42660,10 @@ impl ProcessKernel {
         };
         if selection == ResidentTerminalSelection::Deferred {
             park_deferred_selected_owner_exit_on_lease(lease, terminal);
+            // The complete close now owns the callback's reason and terminal
+            // authority. Release its rootless FIFO head so the callback's
+            // ordered reply and completion fence can enter behind it.
+            host_attachments.complete_selected_hosted_exit_preparation(&pid);
             return Ok(None);
         }
         if terminal
@@ -45023,7 +45027,7 @@ impl ProcessKernel {
                     .directory_generation(&from)
                     == Some(generation)
                     && self.contains_resident(&from)
-                    && self.host_attachments.active_identity(&from).map(|(active, _)| active)
+                    && self.host_attachments.selected_native_effect_identity(&from).map(|(active, _)| active)
                         == Some(generation)
             });
         if !valid_subject || self.selected_host_op_cutoff_active() {
@@ -45233,7 +45237,7 @@ impl ProcessKernel {
             } if self.state().pid_directory_handle().directory_generation(&pending.from)
                 != Some(*generation)
                 || !self.contains_resident(&pending.from)
-                || self.host_attachments.active_identity(&pending.from)
+                || self.host_attachments.selected_native_effect_identity(&pending.from)
                     .map(|(active, _)| active) != Some(*generation)
         ) {
             let incident = match pending.state {
@@ -45807,7 +45811,7 @@ impl ProcessKernel {
                 .directory_generation(&from)
                 != Some(generation)
                 || !self.contains_resident(&from)
-                || self.host_attachments.active_identity(&from).map(|(active, _)| active)
+                || self.host_attachments.selected_native_effect_identity(&from).map(|(active, _)| active)
                     != Some(generation)
         }) {
             if let Some(incident) = retire_selected_send_values(message) {
@@ -48700,10 +48704,12 @@ impl ProcessKernel {
                         );
                         #[cfg(not(feature = "beam"))]
                         {
-                            let source = envelope.into_source();
-                            if let Some(incident) = source.retire_with_incident() {
-                                crate::host_attachment::retire_panic_contained(incident);
-                            }
+                            self.accept_selected_native_exit_source(
+                                subject,
+                                generation,
+                                envelope.into_source(),
+                                None,
+                            );
                         }
                         return;
                     }

@@ -1208,6 +1208,24 @@ impl HostAttachmentStore {
         Some((entry.key.directory_generation(), entry.key))
     }
 
+    /// A native callback may publish effects after selecting its own exit.
+    /// The terminal-pending phase still owns that callback and its exact
+    /// generation until the ordered completion fence closes it.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    pub(crate) fn selected_native_effect_identity(
+        &self,
+        pid: &Pid,
+    ) -> Option<(DirectoryGeneration, HostAttachmentKey)> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.pid == *pid
+                && matches!(
+                    entry.phase,
+                    HostAttachmentPhase::Active(_) | HostAttachmentPhase::TerminalPending { .. }
+                )
+        })?;
+        Some((entry.key.directory_generation(), entry.key))
+    }
+
     /// Install one exact-generation reply before later HostOps may advance.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn install_selected_send(
