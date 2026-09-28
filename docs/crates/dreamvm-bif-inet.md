@@ -873,9 +873,11 @@ Host errors carry their own POSIX name. The errno-to-atom mapping is the full
 platform table rather than a curated subset, matching `erl_errno_id`, so
 `socket:ioctl(S, gifmtu, "nosuchif0")` reports `enodev` and `atmark` on a
 datagram socket reports `enotty` instead of both collapsing onto `einval`.
-Selected `prim_socket:ioctl/2,3` reads retain only the socket slot and copied
-host results, then build the reply in the caller. Their superseded raw term
-encoders and dispatch rows have been removed. The selected write arity still
+Selected `prim_socket:nif_ioctl/2,3` reads receive numeric request codes from
+OTP's public wrapper and its boot-time capability table. They retain only the
+socket slot and copied host results, then build the reply in the caller. The
+superseded selected public request parser and raw term encoders are removed.
+The selected write arity still
 requires a bounded owner projection of the `sifflags` and sockaddr maps; the
 raw `ioctl/4` callback remains confined to the inverse feature graph until
 that producer and terminal can be replaced together.

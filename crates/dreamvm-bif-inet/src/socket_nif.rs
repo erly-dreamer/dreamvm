@@ -7482,9 +7482,7 @@ pub fn bif_ps_ioctl_4(
 #[derive(Clone, Copy)]
 enum SelectedIoctlRequest {
     Known(&'static str, libc::c_ulong),
-    InvalidName,
     Unsupported,
-    Badarg,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7492,65 +7490,24 @@ fn selected_ioctl_request(
     args: BifArgs<'_>,
     shapes: &[IoctlShape],
 ) -> Result<SelectedIoctlRequest, ExceptionSpec> {
-    enum Source {
-        Atom(Atom),
-        Unsigned(u64),
-        Badarg,
-        Other,
-    }
-    let source = args.with_term_ref(1, |value| {
-        if let Some(atom) = value.as_atom()? {
-            return Ok(Source::Atom(atom));
+    // `prim_socket.erl` has already mapped the public request name through
+    // its boot-time table. The private NIF accepts only an unsigned long.
+    let number = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => {
+            libc::c_ulong::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
         }
-        Ok(match value.integer_sign_magnitude()? {
-            TermIntegerSignMagnitude::Nonnegative(value) => Source::Unsigned(value),
-            TermIntegerSignMagnitude::Negative(_)
-            | TermIntegerSignMagnitude::PositiveOverflow
-            | TermIntegerSignMagnitude::NegativeOverflow => Source::Badarg,
-            TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => Source::Other,
-        })
-    });
-    let source = match source {
-        Ok(Ok(source)) => source,
+        Ok(Ok(_)) => return Err(ExceptionSpec::Badarg),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return Err(ExceptionSpec::SystemLimit);
         }
         Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
     };
-    let match_request = |code, shape| {
-        if shapes.contains(&shape) {
-            socket_ioctl::IOCTL_REQUESTS
-                .iter()
-                .find(|(_, candidate, candidate_shape)| {
-                    *candidate == code && *candidate_shape == shape
-                })
-                .map(|(name, _, _)| SelectedIoctlRequest::Known(name, code))
-                .unwrap_or(SelectedIoctlRequest::Unsupported)
-        } else {
-            SelectedIoctlRequest::Unsupported
-        }
-    };
-    Ok(match source {
-        Source::Atom(name) => match socket_ioctl::ioctl_request(name.as_str()) {
-            Some((code, shape)) => match_request(code, shape),
-            None => SelectedIoctlRequest::InvalidName,
-        },
-        Source::Unsigned(value) => match libc::c_ulong::try_from(value) {
-            Ok(code) => match socket_ioctl::IOCTL_REQUESTS
-                .iter()
-                .find(|(_, candidate, _)| *candidate == code)
-            {
-                Some((name, _, shape)) if shapes.contains(shape) => {
-                    SelectedIoctlRequest::Known(name, code)
-                }
-                _ => SelectedIoctlRequest::Unsupported,
-            },
-            Err(_) => SelectedIoctlRequest::Badarg,
-        },
-        Source::Badarg => SelectedIoctlRequest::Badarg,
-        Source::Other => SelectedIoctlRequest::InvalidName,
-    })
+    Ok(socket_ioctl::IOCTL_REQUESTS
+        .iter()
+        .find(|(_, code, shape)| *code == number && shapes.contains(shape))
+        .map(|(name, _, _)| SelectedIoctlRequest::Known(name, number))
+        .unwrap_or(SelectedIoctlRequest::Unsupported))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7630,24 +7587,6 @@ fn selected_ioctl_fd<T>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_ioctl_invalid_request<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.return_built(args, &[1], |builder| {
-        let request = builder.argument(0)?;
-        let kind = builder.atom(Atom::known("ioctl_request"))?;
-        let what = builder.tuple(&[kind, request])?;
-        let invalid = builder.atom(Atom::known("invalid"))?;
-        let reason = builder.tuple(&[invalid, what])?;
-        let error = builder.atom(Atom::known("error"))?;
-        let result = builder.tuple(&[error, reason])?;
-        builder.select(result)
-    })
-    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_ioctl_read_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7668,8 +7607,8 @@ fn selected_ioctl_read_terminal<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 2, cost = 10)]
-pub fn bif_ps_ioctl_2_selected<'call>(
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 2, cost = 10)]
+pub fn bif_ps_nif_ioctl_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -7677,9 +7616,6 @@ pub fn bif_ps_ioctl_2_selected<'call>(
         Ok(request) => request,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if matches!(request, SelectedIoctlRequest::InvalidName) {
-        return selected_ioctl_invalid_request(call, args);
-    }
     let slot = match selected_ioctl_slot(args) {
         Ok(Some(slot)) => slot,
         Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
@@ -7690,8 +7626,6 @@ pub fn bif_ps_ioctl_2_selected<'call>(
         SelectedIoctlRequest::Unsupported => {
             return selected_ioctl_read_terminal(call, args, Err("enotsup"));
         }
-        SelectedIoctlRequest::Badarg => return selected_socket_raise(call, ExceptionSpec::Badarg),
-        SelectedIoctlRequest::InvalidName => unreachable!("handled before socket lookup"),
     };
     let result = selected_ioctl_fd(&slot, |fd| {
         socket_ioctl::selected_ioctl_nullary(fd, name, code)
@@ -7700,8 +7634,8 @@ pub fn bif_ps_ioctl_2_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 3, cost = 10)]
-pub fn bif_ps_ioctl_3_selected<'call>(
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 3, cost = 10)]
+pub fn bif_ps_nif_ioctl_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -7709,9 +7643,6 @@ pub fn bif_ps_ioctl_3_selected<'call>(
         Ok(request) => request,
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    if matches!(request, SelectedIoctlRequest::InvalidName) {
-        return selected_ioctl_invalid_request(call, args);
-    }
     let slot = match selected_ioctl_slot(args) {
         Ok(Some(slot)) => slot,
         Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
@@ -7722,8 +7653,6 @@ pub fn bif_ps_ioctl_3_selected<'call>(
         SelectedIoctlRequest::Unsupported => {
             return selected_ioctl_read_terminal(call, args, Err("enotsup"));
         }
-        SelectedIoctlRequest::Badarg => return selected_socket_raise(call, ExceptionSpec::Badarg),
-        SelectedIoctlRequest::InvalidName => unreachable!("handled before socket lookup"),
     };
     let result = if name == "gifname" {
         let index = match args.with_term_ref(2, |value| value.as_small()) {
