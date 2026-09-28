@@ -567,7 +567,6 @@ mod tests {
     use super::super::{MAX_ATOM_INDEX, SMALL_MAX, SMALL_MIN};
     use super::*;
 
-    use erly_symbols::Atom;
     use proptest::prelude::*;
 
     #[test]
@@ -664,23 +663,19 @@ mod tests {
     }
 
     #[test]
-    fn portable_immediates_reuse_canonical_bits() {
+    fn portable_immediates_reuse_execution_word_bits() {
         for value in [SMALL_MIN, -1, 0, 1, SMALL_MAX] {
             assert_eq!(
                 FragmentStorageWord::small(value).unwrap().raw(),
-                crate::Term::int(value).raw_word()
+                ExecutionWord::small(value).unwrap().raw()
             );
         }
-        assert_eq!(
-            FragmentStorageWord::nil().raw(),
-            crate::Term::nil().raw_word()
-        );
+        assert_eq!(FragmentStorageWord::nil().raw(), ExecutionWord::nil().raw());
 
-        let current = crate::Term::atom(Atom::from_utf8(b"fragment_word_contract").unwrap());
-        let index = (current.raw_word() >> TAG_BITS) as u32;
+        let index = 17;
         assert_eq!(
             FragmentStorageWord::atom(index).unwrap().raw(),
-            current.raw_word()
+            ExecutionWord::atom(index).unwrap().raw()
         );
     }
 

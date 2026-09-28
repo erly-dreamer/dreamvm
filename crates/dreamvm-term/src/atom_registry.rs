@@ -1,8 +1,8 @@
 //! Process-wide atom identities used by immediate atom terms.
 //!
-//! An atom [`Term`](crate::Term) stores a compact registry index. This module
+//! An atom execution word stores a compact registry index. This module
 //! maps that index back to the canonical `erly_symbols::Atom` needed by term
-//! comparison, hashing, formatting, and [`Term::view`](crate::Term::view).
+//! comparison, hashing, and formatting.
 //!
 //! # Guarantees
 //!

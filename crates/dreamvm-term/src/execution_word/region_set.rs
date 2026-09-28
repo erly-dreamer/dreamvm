@@ -282,7 +282,7 @@ impl ExecutionWordProof {
     /// Run a migration proof with one empty canonical RegionSet owner.
     ///
     /// The owner exists only inside the higher-ranked callback, cannot escape,
-    /// and is never installed in [`crate::Term`] or `dreamvm_gc::ProcessHeap`.
+    /// and is never installed in `dreamvm_gc::ProcessHeap`.
     /// Its marker issues one initial lexical scope epoch. Root-scan identity
     /// capture does not advance that epoch.
     ///

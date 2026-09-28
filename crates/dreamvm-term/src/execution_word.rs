@@ -1,12 +1,11 @@
 //! Private selected encoding and structural seal for `execution-word-v1`,
 //! `fragment-word-v1`, and `object-header-v1`.
 //!
-//! This module is available only under `term-heap-kernel-migration`. It fixes
-//! one representation contract and contains the private B5 RegionSet owner,
+//! This module fixes one representation contract and contains the private
+//! B5 RegionSet owner,
 //! guarded append and projection core, root-admission identity, Fragment
 //! lifecycle, and typed build and transfer authorities used by the selected
-//! `dreamvm-gc::ProcessHeap`. It does not change legacy [`crate::Term`]
-//! constructors or the default runtime composition. All minting and raw
+//! `dreamvm-gc::ProcessHeap`. All minting and raw
 //! classification stays behind
 //! [`ExecutionWordProof`]. Decoding a direct word yields an address candidate
 //! only. A heap owner must validate that candidate
@@ -333,14 +332,14 @@ const _: () = {
     assert!(size_of::<usize>() == 8);
     assert!(size_of::<*const ()>() == 8);
     assert!(align_of::<u64>() == 8);
-    assert!(ExecutionPrimaryTag::DirectBoxed.bits() == crate::tagged::TAG_BOXED);
-    assert!(ExecutionPrimaryTag::DirectCons.bits() == crate::tagged::TAG_CONS);
-    assert!(ExecutionPrimaryTag::Small.bits() == crate::tagged::TAG_SMALL);
-    assert!(ExecutionPrimaryTag::Atom.bits() == crate::tagged::TAG_ATOM);
-    assert!(ExecutionPrimaryTag::Special.bits() == crate::tagged::NIL_WORD & TAG_MASK);
-    assert!(ExecutionPrimaryTag::HeapControl.bits() == crate::tagged::TAG_MASK);
-    assert!(SMALL_MIN == crate::tagged::SMALL_MIN);
-    assert!(SMALL_MAX == crate::tagged::SMALL_MAX);
+    assert!(ExecutionPrimaryTag::DirectBoxed.bits() == 0);
+    assert!(ExecutionPrimaryTag::DirectCons.bits() == crate::fixnum::HEAP_TAG_MAX);
+    assert!(ExecutionPrimaryTag::Small.bits() == crate::fixnum::SMALL_TAG);
+    assert!(ExecutionPrimaryTag::Atom.bits() == 3);
+    assert!(ExecutionPrimaryTag::Special.bits() == crate::fixnum::NIL_WORD & TAG_MASK);
+    assert!(ExecutionPrimaryTag::HeapControl.bits() == crate::fixnum::TAG_MASK);
+    assert!(SMALL_MIN == crate::fixnum::FIXNUM_MIN);
+    assert!(SMALL_MAX == crate::fixnum::FIXNUM_MAX);
     assert!(MAX_EXECUTION_EXTERNAL_OWNER_SLOT == crate::external_manifest::MAX_EXTERNAL_OWNER_SLOT);
     assert!(MAX_PROCESS_HEAP_WORDS == 1_u64 << 50);
     assert!(((1_u64 << 24) - 1 + 1) * WORD_BYTES < 64 * 1024 * 1024 * 1024);
@@ -1276,34 +1275,28 @@ pub enum ExecutionWordError {
 mod tests {
     use super::*;
 
-    use erly_symbols::Atom;
     use proptest::prelude::*;
 
     #[test]
-    fn primary_table_is_exact_disjoint_and_pinned_to_current_term() {
+    fn primary_table_is_exact_disjoint_and_pinned_to_word_encoding() {
         for (bits, tag) in ExecutionPrimaryTag::ALL.into_iter().enumerate() {
             assert_eq!(u64::try_from(bits).unwrap(), tag.bits());
             assert_eq!(tag.bits() & !TAG_MASK, 0);
         }
 
         for value in [SMALL_MIN, -1, 0, 1, SMALL_MAX] {
-            let current = crate::Term::int(value);
             assert_eq!(
                 ExecutionWord::small(value).unwrap().raw(),
-                current.raw_word()
+                ((value as u64) << TAG_BITS) | crate::fixnum::SMALL_TAG
             );
         }
-        assert_eq!(ExecutionWord::nil().raw(), crate::Term::nil().raw_word());
-        assert_eq!(
-            ExecutionWord::non_value().raw(),
-            crate::Term::NON_VALUE.raw_word()
-        );
+        assert_eq!(ExecutionWord::nil().raw(), crate::fixnum::NIL_WORD);
+        assert_eq!(ExecutionWord::non_value().raw(), 14);
 
-        let current = crate::Term::atom(Atom::from_utf8(b"execution_word_contract").unwrap());
-        let index = current.raw_word() >> TAG_BITS;
+        let index = 17;
         assert_eq!(
-            ExecutionWord::atom(index as u32).unwrap().raw(),
-            current.raw_word()
+            ExecutionWord::atom(index).unwrap().raw(),
+            (u64::from(index) << TAG_BITS) | ExecutionPrimaryTag::Atom.bits()
         );
     }
 
