@@ -929,6 +929,60 @@ impl SocketDeliveryRegistry {
         reg.sockets.get(&id).map(|s| s.active)
     }
 
+    /// Spend the active credit for an SCTP association notification consumed
+    /// by `gen_sctp:connect` instead of published to the process mailbox.
+    ///
+    /// The reader calls `deliver` while holding the registration lock. It may
+    /// only complete the already prepared, nonblocking waiter send. A failed
+    /// send leaves the registration unchanged so the notification can follow
+    /// the ordinary channel path. OTP's active `once` connect re-arms `once`
+    /// after receiving the association event; doing both state changes under
+    /// this lock keeps a concurrent socket drain from observing a stale credit.
+    /// Returns whether `once` was re-armed only when the waiter accepted the
+    /// event. The reader keeps its own budget for already queued messages;
+    /// that budget can be lower than the registry's mode until it drains them.
+    pub fn consume_sctp_connect_notification(
+        &self,
+        id: u64,
+        deliver: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let mut reg = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (rearmed_once, passive) = {
+            let registration = reg.sockets.get_mut(&id)?;
+            if registration.kind != SocketKind::Sctp || !registration.active.is_active() {
+                return None;
+            }
+            if !deliver() {
+                return None;
+            }
+            let was_once = registration.active == ActiveMode::Once;
+            let emit_passive = registration.active.consume_one();
+            if was_once {
+                registration.active = ActiveMode::Once;
+            }
+            let passive = emit_passive.then(|| PendingPassive {
+                owner: registration.owner.clone(),
+                socket: registration.socket.clone(),
+                kind: SocketKind::Sctp,
+            });
+            (was_once, passive)
+        };
+        let emit_passive = passive.is_some();
+        if let Some(passive) = passive {
+            reg.pending_passive.push_back(passive);
+            self.pending_passive_count
+                .store(reg.pending_passive.len(), Ordering::Relaxed);
+        }
+        drop(reg);
+        if emit_passive {
+            self.waker().wake();
+        }
+        Some(rearmed_once)
+    }
+
     /// Refresh just the owner pid (called by `controlling_process/2`).
     pub fn set_owner(&self, id: u64, owner: Pid) -> bool {
         if !self.accepts_owner(&owner) {

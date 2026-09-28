@@ -206,7 +206,9 @@ and applies entries in the order produced by OTP's `prim_inet` option encoder.
 For repeated settings, the first source-list entry wins. The TCP and UDP
 paths share typed kernel, soft, active, and timeout setters; SCTP option
 values use the selected SCTP socket helper. Some descriptor-specific options
-still need typed effects before this route is complete.
+still need typed effects before this route is complete. The selected UDP path
+also applies multicast TTL, loopback, interface, and IPv4 or IPv6 membership
+settings through the live descriptor.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
@@ -514,6 +516,9 @@ visible host names, and checks timeout and address family before host work.
 Service-name lookup uses the host resolver with the SCTP protocol key.
 Connect options carrying `{active,N}` apply the signed delta to the current
 delivery mode, including zero's passive notification.
+The selected SCTP reader consumes active credit when an association event is
+intercepted by a pending connect, and parks a concurrent in-flight message if
+delivery turned passive before it could publish that message.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,

@@ -334,6 +334,10 @@ pub(crate) enum DatagramSocket {
 /// consults.
 pub(crate) struct SctpDescriptor {
     io: tokio::io::unix::AsyncFd<socket2::Socket>,
+    /// An active reader can finish one receive while a concurrent mode change
+    /// makes the socket passive. Preserve that message for the next passive
+    /// receive instead of stranding it in the active delivery channel.
+    parked_receive: std::sync::Mutex<std::collections::VecDeque<crate::sctp::DecodedMessage>>,
     /// A `gen_sctp:connect` awaiting its `#sctp_assoc_change{}`.
     ///
     /// On an active socket the reader task owns the descriptor, so the connect
@@ -360,8 +364,27 @@ impl SctpDescriptor {
     pub(crate) fn new(io: tokio::io::unix::AsyncFd<socket2::Socket>) -> Self {
         Self {
             io,
+            parked_receive: std::sync::Mutex::new(std::collections::VecDeque::new()),
             pending_connect: std::sync::Mutex::new(SctpPendingConnects::default()),
         }
+    }
+
+    /// Return the oldest message read by an active reader after it went
+    /// passive, before looking at newer messages in the kernel queue.
+    pub(crate) fn take_parked_receive(&self) -> Option<crate::sctp::DecodedMessage> {
+        self.parked_receive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// Retain an in-flight read for the passive path. The active reader stops
+    /// reading at zero budget, so at most its one in-flight result is parked.
+    pub(crate) fn park_received(&self, message: crate::sctp::DecodedMessage) {
+        self.parked_receive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(message);
     }
 
     /// The readiness handle, for `readable()` / `writable()`.
@@ -411,7 +434,10 @@ impl SctpDescriptor {
             .pending_connect
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let index = pending.waiters.iter().position(|waiter| waiter.peer == peer)?;
+        let index = pending
+            .waiters
+            .iter()
+            .position(|waiter| waiter.peer == peer)?;
         pending.waiters.remove(index)
     }
 

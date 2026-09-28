@@ -78,7 +78,6 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
 use dreamvm_resources::socket_delivery::{
     self, ActiveMode, SctpAddrState, SctpAssocState, SctpEvent, SctpMsgFlag, SctpPayload,
@@ -1636,6 +1635,7 @@ struct PreparedSelectedSctpOpen {
     owner: Option<Pid>,
     active: ActiveMode,
     notify_passive: bool,
+    registry: Arc<SocketDeliveryRegistry>,
     handle: tokio::runtime::Handle,
 }
 
@@ -1655,24 +1655,31 @@ impl PreparedSelectedSctpOpen {
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected SCTP resource is open");
             let (tx, rx) = std::sync::mpsc::channel();
-            if !socket_delivery::arm(delivery, self.active, owner, Some(rx)) {
+            if !self.registry.arm(delivery, self.active, owner, Some(rx)) {
                 // The owning process can exit between private registration
                 // and terminal commit. Drop retracts the private delivery and
                 // descriptor; no resource is published for a dead owner.
                 return;
             }
             inner.arm_budget(self.active);
-            reader = Some((inner, tx));
+            reader = Some((inner, tx, delivery));
         }
         crate::udp::publish_selected_sctp_resource(resource);
         self.delivery.take();
-        if let Some((inner, tx)) = reader {
-            spawn_sctp_reader(inner, tx, socket_delivery::waker(), &self.handle);
+        if let Some((inner, tx, delivery)) = reader {
+            spawn_sctp_reader(
+                inner,
+                tx,
+                Arc::clone(&self.registry),
+                delivery,
+                &self.handle,
+            );
         }
         if self.notify_passive
             && let Some(owner) = self.owner.take()
         {
-            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Sctp);
+            self.registry
+                .notify_passive(owner, self.socket.clone(), SocketKind::Sctp);
         }
     }
 }
@@ -1681,7 +1688,7 @@ impl PreparedSelectedSctpOpen {
 impl Drop for PreparedSelectedSctpOpen {
     fn drop(&mut self) {
         if let Some(delivery) = self.delivery.take() {
-            socket_delivery::deregister(delivery);
+            self.registry.deregister(delivery);
         }
     }
 }
@@ -1752,10 +1759,11 @@ fn prepare_selected_sctp_open(
     });
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
+    let registry = socket_delivery::current_or_fallback();
     let delivery = if opts.active.is_active()
         && let Some(owner) = owner.clone()
     {
-        match socket_delivery::register(owner, socket.clone(), SocketKind::Sctp) {
+        match registry.register(owner, socket.clone(), SocketKind::Sctp) {
             Some(delivery) => Some(delivery),
             None => return SelectedSctpOpenResult::Raise(ExceptionSpec::Badarg),
         }
@@ -1769,6 +1777,7 @@ fn prepare_selected_sctp_open(
         owner,
         active: opts.active,
         notify_passive: opts.active_notify_passive,
+        registry,
         handle,
     })
 }
@@ -2308,6 +2317,9 @@ const RECV_BUFFER_BYTES: usize = 65536;
 /// Returns `Ok(None)` for a notification DREAM does not model, so the caller
 /// can loop rather than surfacing a message with no record behind it.
 async fn recv_one(descriptor: &SctpDescriptor) -> std::io::Result<Option<DecodedMessage>> {
+    if let Some(message) = descriptor.take_parked_receive() {
+        return Ok(Some(message));
+    }
     let mut buffer = vec![0u8; RECV_BUFFER_BYTES];
     loop {
         let mut guard = descriptor.io().readable().await?;
@@ -2744,13 +2756,17 @@ impl Drop for PendingConnectClaim {
 fn spawn_sctp_reader(
     inner: crate::udp::UdpInner,
     tx: std::sync::mpsc::Sender<socket_delivery::SocketMessage>,
-    waker: socket_delivery::SocketDeliveryWaker,
+    registry: Arc<SocketDeliveryRegistry>,
+    delivery_id: u64,
     handle: &tokio::runtime::Handle,
 ) {
     handle.spawn(async move {
+        use std::sync::atomic::Ordering;
+
         let Some(descriptor) = as_sctp(&inner.sock_handle) else {
             return;
         };
+        let waker = registry.waker();
         loop {
             // Arm the close signal before observing the closed flag: the
             // shutdown notification is a `notify_waiters` broadcast now that the
@@ -2762,9 +2778,20 @@ fn spawn_sctp_reader(
             if inner.is_closed() {
                 break;
             }
+            let changed = inner.arm_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if inner.active_budget.load(Ordering::SeqCst) == 0 {
+                tokio::select! {
+                    biased;
+                    () = &mut closed => break,
+                    _ = &mut changed => continue,
+                }
+            }
             let received = tokio::select! {
                 biased;
                 () = &mut closed => break,
+                _ = &mut changed => continue,
                 received = recv_one(descriptor) => received,
             };
             let message = match received {
@@ -2774,18 +2801,39 @@ fn spawn_sctp_reader(
                 Ok(None) => continue,
                 Err(_) => break,
             };
+            // A concurrent setopts can turn the socket passive while the
+            // descriptor read is in flight. Keep that one message ahead of
+            // the kernel queue for the next passive recv or active re-arm.
+            let budget = inner.active_budget.load(Ordering::SeqCst);
+            if budget == 0 {
+                descriptor.park_received(message);
+                continue;
+            }
             // A `connect` waiting on this association takes its notification
             // instead of the mailbox, reproducing `inet_sctp:connect_get_assoc`
             // consuming the message out of the caller's queue.
             if let DecodedPayload::Event(SctpEvent::AssocChange { .. }) = &message.payload
-                && descriptor
-                    .take_pending_connect(message.from)
-                    .is_some_and(|pending| match &message.payload {
-                        DecodedPayload::Event(event) => pending.reply.send(event.clone()).is_ok(),
-                        DecodedPayload::Data(_) => false,
-                    })
+                && let Some(pending) = descriptor.take_pending_connect(message.from)
             {
-                continue;
+                let DecodedPayload::Event(event) = &message.payload else {
+                    unreachable!("association change has event payload")
+                };
+                let event = event.clone();
+                if let Some(rearmed_once) = registry
+                    .consume_sctp_connect_notification(delivery_id, || {
+                        pending.reply.send(event).is_ok()
+                    })
+                {
+                    if rearmed_once {
+                        inner.arm_budget(ActiveMode::Once);
+                    } else if budget > 0 {
+                        inner.active_budget.store(budget - 1, Ordering::SeqCst);
+                    }
+                    continue;
+                }
+            }
+            if budget > 0 {
+                inner.active_budget.store(budget - 1, Ordering::SeqCst);
             }
             let list = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
             let payload = match message.payload {
@@ -2822,18 +2870,20 @@ pub(crate) fn arm_active_mode(
     let Some(res) = lookup_sctp(rref) else {
         return Ok(());
     };
+    let registry = socket_delivery::current_or_fallback();
     let (existing, inner) = res
         .with_value(|us| (us.delivery_id(), us.clone_inner()))
         .map_err(|_| badarg())?;
     if let Some(id) = existing {
-        socket_delivery::arm(id, mode, owner, None);
+        registry.arm(id, mode, owner, None);
         return Ok(());
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), rref.clone(), SocketKind::Sctp)
+    let id = registry
+        .register(owner.clone(), rref.clone(), SocketKind::Sctp)
         .ok_or_else(badarg)?;
-    socket_delivery::arm(id, mode, owner, Some(rx));
-    spawn_sctp_reader(inner, tx, socket_delivery::waker(), handle);
+    registry.arm(id, mode, owner, Some(rx));
+    spawn_sctp_reader(inner, tx, registry, id, handle);
     res.with_value(|us| us.set_delivery_id(id))
         .map_err(|_| badarg())?;
     Ok(())
@@ -3197,7 +3247,7 @@ fn apply_selected_sctp_connect_option(
                     return Err(erly_symbols::Atom::known("closed"));
                 }
                 inner.arm_budget(mode);
-                spawn_sctp_reader(inner.clone(), tx, registry.waker(), handle);
+                spawn_sctp_reader(inner.clone(), tx, Arc::clone(registry), id, handle);
             }
             if notify_passive {
                 registry.notify_passive(owner, resource.clone(), SocketKind::Sctp);

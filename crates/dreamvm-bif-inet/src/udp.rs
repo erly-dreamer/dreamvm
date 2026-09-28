@@ -236,7 +236,7 @@ pub(crate) struct UdpInner {
     /// Wakes a parked reader when [`Self::active_budget`] changes, so a
     /// re-arm to an active mode resumes reading without waiting for a datagram
     /// that the parked reader is not watching for.
-    arm_changed: Arc<tokio::sync::Notify>,
+    pub(crate) arm_changed: Arc<tokio::sync::Notify>,
     /// Datagrams the reader had already taken off the descriptor when the
     /// socket went passive underneath it.
     ///
@@ -5361,6 +5361,30 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
 /// resource. The caller owns the reversed OTP option walk and stops on the
 /// first reported driver error. This method never reads a process-local term.
 #[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedUdpMembership {
+    V4 {
+        group: Ipv4Addr,
+        interface: Ipv4Addr,
+        index: u32,
+    },
+    V6 {
+        group: Ipv6Addr,
+        index: u32,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedUdpSetOpt {
+    MulticastTtl(u32),
+    MulticastLoop(bool),
+    MulticastIf(u32),
+    Membership {
+        join: bool,
+        membership: SelectedUdpMembership,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn apply_selected_udp_setopt(
     resource: &dreamvm_term::ResourceRef,
     option: &crate::tcp::SelectedInetSetOpt,
@@ -5370,6 +5394,78 @@ pub(crate) fn apply_selected_udp_setopt(
         .with_value(|state| state.clone_inner())
         .map_err(|_| atom_einval())?;
     match option {
+        crate::tcp::SelectedInetSetOpt::Udp(option) => {
+            let sock = inner.sock_handle.as_inet().ok_or(atom_einval())?;
+            match option {
+                SelectedUdpSetOpt::MulticastTtl(ttl) => {
+                    // inet_drv leaves propagation disabled for multicast
+                    // writes, so a kernel rejection does not change `ok`.
+                    let _ = sock.set_multicast_ttl_v4(*ttl);
+                }
+                SelectedUdpSetOpt::MulticastLoop(on) => {
+                    let _ = sock.set_multicast_loop_v4(*on);
+                }
+                SelectedUdpSetOpt::MulticastIf(encoded) => {
+                    let sock_ref = socket2::SockRef::from(sock);
+                    if sock.local_addr().is_ok_and(|address| address.is_ipv6()) {
+                        let _ = sock_ref.set_multicast_if_v6(encoded.to_be());
+                    } else {
+                        let address = Ipv4Addr::from(encoded.to_be_bytes());
+                        let _ = sock_ref.set_multicast_if_v4(&address);
+                    }
+                }
+                SelectedUdpSetOpt::Membership { join, membership } => {
+                    let is_v6 = sock.local_addr().is_ok_and(|address| address.is_ipv6());
+                    match membership {
+                        SelectedUdpMembership::V4 {
+                            group,
+                            interface,
+                            index,
+                        } if !is_v6 => {
+                            // On Linux, OTP passes `ip_mreqn`, including the
+                            // index. All host errors remain nonpropagating.
+                            #[cfg(any(target_os = "linux", target_os = "android"))]
+                            {
+                                let mut request = [0u8; 12];
+                                request[..4].copy_from_slice(&group.octets());
+                                request[4..8].copy_from_slice(&interface.octets());
+                                request[8..].copy_from_slice(&(*index as i32).to_ne_bytes());
+                                let option = if *join {
+                                    libc::IP_ADD_MEMBERSHIP
+                                } else {
+                                    libc::IP_DROP_MEMBERSHIP
+                                };
+                                let _ = crate::raw_sockopt::raw_setsockopt(
+                                    sock,
+                                    libc::IPPROTO_IP,
+                                    option,
+                                    &request,
+                                );
+                            }
+                            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                            {
+                                if *index != 0 {
+                                    return Err(atom_einval());
+                                }
+                                let _ = if *join {
+                                    sock.join_multicast_v4(*group, *interface)
+                                } else {
+                                    sock.leave_multicast_v4(*group, *interface)
+                                };
+                            }
+                        }
+                        SelectedUdpMembership::V6 { group, index } if is_v6 => {
+                            let _ = if *join {
+                                sock.join_multicast_v6(group, *index)
+                            } else {
+                                sock.leave_multicast_v6(group, *index)
+                            };
+                        }
+                        _ => return Err(atom_einval()),
+                    }
+                }
+            }
+        }
         crate::tcp::SelectedInetSetOpt::Sctp(option) => {
             return crate::sctp::with_sctp_socket(resource, |descriptor| {
                 crate::sctp_opts::apply_selected_open_option(descriptor, option)

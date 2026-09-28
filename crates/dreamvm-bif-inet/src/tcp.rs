@@ -6181,6 +6181,77 @@ pub(crate) enum SelectedInetSetOpt {
     Action(SetoptsEntry),
     Kernel(ConnectKernelOpt, Option<SoftOptSet>),
     Sctp(crate::sctp_opts::SelectedOpenOption),
+    Udp(crate::udp::SelectedUdpSetOpt),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_ip_tuple(value: TermRef<'_>) -> Result<IpAddr, ExceptionSpec> {
+    match selected_tcp_projection(value.tuple_arity())? {
+        Some(4) => {
+            let mut octets = [0u8; 4];
+            for (index, octet) in octets.iter_mut().enumerate() {
+                *octet = selected_tcp_field(value, index, |part| {
+                    u8::try_from(part.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                        .map_err(|_| ExceptionSpec::ExitBadarg)
+                })?;
+            }
+            Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        Some(8) => {
+            let mut segments = [0u16; 8];
+            for (index, segment) in segments.iter_mut().enumerate() {
+                *segment = selected_tcp_field(value, index, |part| {
+                    u16::try_from(part.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                        .map_err(|_| ExceptionSpec::ExitBadarg)
+                })?;
+            }
+            Ok(IpAddr::V6(Ipv6Addr::from(segments)))
+        }
+        _ => Err(ExceptionSpec::ExitBadarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_membership(
+    value: TermRef<'_>,
+) -> Result<crate::udp::SelectedUdpMembership, ExceptionSpec> {
+    let arity = selected_tcp_projection(value.tuple_arity())?.ok_or(ExceptionSpec::ExitBadarg)?;
+    if !matches!(arity, 2 | 3) {
+        return Err(ExceptionSpec::ExitBadarg);
+    }
+    let group = selected_tcp_field(value, 0, selected_inet_ip_tuple)?;
+    let index = if arity == 3 {
+        selected_tcp_field(value, 2, |part| {
+            part.as_small().ok_or(ExceptionSpec::ExitBadarg)
+        })? as u32
+    } else {
+        0
+    };
+    match group {
+        IpAddr::V4(group) => {
+            let interface = selected_tcp_field(value, 1, |part| {
+                if selected_tcp_atom(part)?.is_some_and(|atom| atom.as_str() == "any") {
+                    return Ok(Ipv4Addr::UNSPECIFIED);
+                }
+                match selected_inet_ip_tuple(part)? {
+                    IpAddr::V4(ip) => Ok(ip),
+                    IpAddr::V6(_) => Err(ExceptionSpec::ExitBadarg),
+                }
+            })?;
+            Ok(crate::udp::SelectedUdpMembership::V4 {
+                group,
+                interface,
+                index,
+            })
+        }
+        IpAddr::V6(group) if arity == 2 => {
+            let index = selected_tcp_field(value, 1, |part| {
+                part.as_small().ok_or(ExceptionSpec::ExitBadarg)
+            })? as u32;
+            Ok(crate::udp::SelectedUdpMembership::V6 { group, index })
+        }
+        IpAddr::V6(_) => Err(ExceptionSpec::ExitBadarg),
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6389,6 +6460,31 @@ fn selected_inet_setopt(
                 let seconds = selected_tcp_field(value, 1, selected_tcp_u32)?;
                 kernel(ConnectKernelOpt::Linger(on, seconds), None)
             }
+            "multicast_ttl" => Ok(Opt::Udp(crate::udp::SelectedUdpSetOpt::MulticastTtl(
+                number.ok_or(ExceptionSpec::ExitBadarg)? as u32,
+            ))),
+            "multicast_loop" => Ok(Opt::Udp(crate::udp::SelectedUdpSetOpt::MulticastLoop(
+                boolean()?,
+            ))),
+            "multicast_if" => {
+                let encoded = if let Some(index) = number {
+                    index as u32
+                } else {
+                    match selected_inet_ip_tuple(value)? {
+                        IpAddr::V4(ip) => u32::from_be_bytes(ip.octets()),
+                        IpAddr::V6(_) => return Err(ExceptionSpec::ExitBadarg),
+                    }
+                };
+                Ok(Opt::Udp(crate::udp::SelectedUdpSetOpt::MulticastIf(
+                    encoded,
+                )))
+            }
+            "add_membership" | "drop_membership" => {
+                Ok(Opt::Udp(crate::udp::SelectedUdpSetOpt::Membership {
+                    join: name.as_str() == "add_membership",
+                    membership: selected_inet_membership(value)?,
+                }))
+            }
             name if name.starts_with("sctp_") && is_sctp => {
                 crate::sctp_opts::selected_open_option(name, value)
                     .map(Opt::Sctp)
@@ -6503,7 +6599,7 @@ fn selected_tcp_setopt_apply(
     option: &SelectedInetSetOpt,
 ) -> Result<(), erly_symbols::Atom> {
     match option {
-        SelectedInetSetOpt::Sctp(_) => return Err(atom_einval()),
+        SelectedInetSetOpt::Sctp(_) | SelectedInetSetOpt::Udp(_) => return Err(atom_einval()),
         SelectedInetSetOpt::Kernel(kernel, soft) => {
             if let Some(socket) = lookup_socket(resource) {
                 let fd = socket
