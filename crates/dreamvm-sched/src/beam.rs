@@ -117,8 +117,6 @@ use dreamvm_code_server::{
     StageModuleInvariantError,
 };
 use dreamvm_config::BootMode;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ets::EtsRegistry;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::{
     ResidentAcTabApplicationMastersStep, ResidentAcTabHostKey, ResidentAcTabHostQueryRejection,
@@ -1883,8 +1881,6 @@ impl Scheduler {
             Arc::clone(&atom_table),
             bif_table,
             module_registry,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            EtsRegistry::new(kernel.state().identity_domain().clone()),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
             kernel.state().identity_domain().clone(),
@@ -5498,43 +5494,8 @@ impl Scheduler {
 
     /// Return whether OTP's application controller reports `app` as running.
     ///
-    /// # Panics
-    ///
-    /// Panics if interning `"ac_tab"`, `"application_master"`, or `app`
-    /// fails. The two fixed literals only fail via
-    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] (an atom table at
-    /// its configured cap); `app` is caller-supplied and can additionally
-    /// fail via `AtomTableError::NameTooLong` if it is longer than 255
-    /// characters. Unlike the sibling lookup in `Self::application_env_value`,
-    /// which treats a failed intern as "no such env value" via `.ok()?`, this
-    /// path panics on the same condition -- calling this with an
-    /// attacker-influenced or unbounded `app` string can exhaust the atom
-    /// table and crash the VM rather than returning `false`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn is_application_running(&self, app: &str) -> bool {
-        let atoms = &self.env.atom_table;
-        let table = Term::atom_indexed(atoms.intern("ac_tab").expect("atom table cap"));
-        let key = Term::tuple2(
-            Term::atom_indexed(atoms.intern("application_master").expect("atom table cap")),
-            // NOTE: `app` is caller-supplied; unlike `application_env_value`'s
-            // `.ok()?`, an intern failure here (name too long, or the atom
-            // table at cap) panics instead of returning a typed result. See
-            // the `# Panics` section on this function.
-            Term::atom_indexed(atoms.intern(app).expect("atom table cap")),
-        );
-        self.env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .lookup(&table, &self.runtime_helper_pid, key)
-            .is_ok_and(|objects| !matches!(objects.view(), ReprView::Nil))
-    }
-
-    /// Return whether OTP's application controller reports `app` as running.
-    ///
-    /// The selected path observes the live named table through its immutable
-    /// resident snapshot. A failed atom admission has the same panic behavior
-    /// as the inverse host API; a missing table or key returns `false`.
+    /// Observe the live named table through its immutable resident snapshot.
+    /// A missing table or key returns `false`.
     ///
     /// # Panics
     ///
@@ -5561,32 +5522,6 @@ impl Scheduler {
                 Ok(ResidentAcTabHostQueryStep::Missing) | Err(_) => return false,
             }
         }
-    }
-
-    /// Read an application environment value from OTP's named `ac_tab`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn application_env_value(&self, app: &str, key: &str) -> Option<Term> {
-        let atoms = &self.env.atom_table;
-        let table = Term::atom_indexed(atoms.intern("ac_tab").ok()?);
-        let row_key = Term::tuple3(
-            Term::atom_indexed(atoms.intern("env").ok()?),
-            Term::atom_indexed(atoms.intern(app).ok()?),
-            Term::atom_indexed(atoms.intern(key).ok()?),
-        );
-        let rows = self
-            .env
-            .ets_registry
-            .read()
-            .ok()?
-            .lookup(&table, &self.runtime_helper_pid, row_key)
-            .ok()?;
-        let ReprView::Cons(row, _) = rows.view() else {
-            return None;
-        };
-        let ReprView::Tuple(fields) = row.view() else {
-            return None;
-        };
-        fields.get(1).cloned()
     }
 
     /// Read one independently owned value from OTP's named `ac_tab`.
@@ -5746,54 +5681,6 @@ impl Scheduler {
             .kernel
             .with_resident_ops(|residents| residents.resident_exit_watch());
         !exit_watch.all_absent(&application_masters)
-    }
-
-    /// Snapshot application master pids from OTP's live `ac_tab`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn running_application_masters(&self) -> Vec<dreamvm_term::Pid> {
-        let atoms = &self.env.atom_table;
-        let Ok(application_master) = atoms.intern("application_master") else {
-            return Vec::new();
-        };
-        let Ok(app_variable) = atoms.intern("$1") else {
-            return Vec::new();
-        };
-        let Ok(pid_variable) = atoms.intern("$2") else {
-            return Vec::new();
-        };
-        let Ok(ac_tab) = atoms.intern("ac_tab") else {
-            return Vec::new();
-        };
-        let pattern = Term::tuple2(
-            Term::tuple2(
-                Term::atom_indexed(application_master),
-                Term::atom_indexed(app_variable),
-            ),
-            Term::atom_indexed(pid_variable),
-        );
-        let Ok(registry) = self.env.ets_registry.read() else {
-            return Vec::new();
-        };
-        let Ok(rows) = registry.match_object(
-            &Term::atom_indexed(ac_tab),
-            &self.runtime_helper_pid,
-            &pattern,
-        ) else {
-            return Vec::new();
-        };
-
-        let mut masters = Vec::new();
-        let mut rows = &rows;
-        while let ReprView::Cons(row, tail) = rows.view() {
-            if let ReprView::Tuple(fields) = row.view()
-                && let Some(master) = fields.get(1)
-                && let ReprView::Pid(pid) = master.view()
-            {
-                masters.push(pid.clone());
-            }
-            rows = tail;
-        }
-        masters
     }
 
     /// Snapshot every matching application-master PID from the resident
@@ -5967,113 +5854,6 @@ impl Scheduler {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .delete(&logger, &owner);
-    }
-
-    /// Pre-seed the OTP `application_controller` ETS table (`ac_tab`) so
-    /// that `application:get_env/2` returns values rather than raising
-    /// `badarg` in isolated test harnesses (no `application_controller`
-    /// gen_server running).
-    ///
-    /// `application_controller:get_env/2` does:
-    ///
-    /// ```erlang
-    /// ets:lookup_element(ac_tab, {env, AppName, Key}, 2, NotFound)
-    /// ```
-    ///
-    /// If `ac_tab` does not exist the 4-arg `lookup_element` raises `badarg`.
-    /// Creating the named table (empty) makes the lookup return `NotFound`
-    /// (i.e. `undefined`) for absent keys, which is the correct semantics
-    /// when no kernel application is loaded.
-    ///
-    /// Additionally, two kernel environment keys are pre-populated so that
-    /// `global:init/1`'s `application:get_env(kernel, connect_all)` and
-    /// `application:get_env(kernel, prevent_overlapping_partitions)` return
-    /// `{ok, true}` directly, bypassing the `application:set_env` path that
-    /// requires a live `application_controller` gen_server process.
-    ///
-    /// OTP source: `kernel/src/application_controller.erl::get_env/2`,
-    /// `kernel/src/global.erl::init/1` (lines 826-855).
-    ///
-    /// # Panics
-    ///
-    /// Panics if interning any of the fixed literal atoms this function
-    /// creates (`"ac_tab"`, `"env"`, `"kernel"`, `"connect_all"`,
-    /// `"prevent_overlapping_partitions"`, `"true"`) fails. Every name is a
-    /// short, hardcoded ASCII literal, so the only failure mode is
-    /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] -- this VM's atom
-    /// table already at its configured cap when this boot-time call runs.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn init_otp_ac_tab_ets(&mut self) {
-        use dreamvm_ets::{AccessMode, TableOptions, TableType};
-        use dreamvm_term::Term;
-
-        // No-op if ac_tab already exists (full OTP boot created it).
-        // get_by_name is &self: read lock.
-        if self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_by_name("ac_tab")
-            .is_some()
-        {
-            return;
-        }
-
-        let mk_atom = |this: &mut Self, s: &str| -> Term {
-            let idx = this.env.atom_table.intern(s).expect("atom table cap");
-            Term::atom_indexed(idx)
-        };
-
-        let ac_tab_term = mk_atom(self, "ac_tab");
-        let owner = self.runtime_helper_pid.clone();
-
-        let opts = TableOptions {
-            table_type: TableType::Set,
-            access: AccessMode::Public,
-            named_table: true,
-            read_concurrency: true,
-            // public so application_controller:get_env can read it from any
-            // process (matches ac_tab's actual OTP options).
-            ..TableOptions::default()
-        };
-
-        // new_table mutates the directory: write lock.
-        let tid = match self
-            .env
-            .ets_registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .new_table(ac_tab_term, opts, owner.clone())
-        {
-            Ok(tid) => tid,
-            Err(_) => return, // race: already created between the is_some check and here
-        };
-
-        let tid_term = dreamvm_ets::TableId(tid.0).to_term();
-
-        // Insert {env, kernel, connect_all} => true and
-        // {env, kernel, prevent_overlapping_partitions} => true so that
-        // global:init/1's two application:get_env calls return {ok, true}
-        // immediately, bypassing the application:set_env path which
-        // requires a live application_controller gen_server.
-        let env = mk_atom(self, "env");
-        let kernel = mk_atom(self, "kernel");
-        let ca_key = mk_atom(self, "connect_all");
-        let pop_key = mk_atom(self, "prevent_overlapping_partitions");
-        let true_term = mk_atom(self, "true");
-
-        // insert is &self (per-table lock only): read lock.
-        let ets = self
-            .env
-            .ets_registry
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for app_key in [ca_key, pop_key] {
-            let key_tuple = Term::tuple(vec![env.clone(), kernel.clone(), app_key]);
-            let row = Term::tuple(vec![key_tuple, true_term.clone()]);
-            let _ = ets.insert(&tid_term, &owner, row);
-        }
     }
 
     /// Publish the isolated-boot `ac_tab` through one unpublished resident

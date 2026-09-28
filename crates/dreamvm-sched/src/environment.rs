@@ -4,8 +4,7 @@
 //!
 //! To prevent deadlock, locks must always be acquired in this fixed order:
 //!
-//!   `Environment::ets_registry` → `Environment::code_server` →
-//!   `Environment::code_path`
+//!   `Environment::code_server` → `Environment::code_path`
 //!
 //! Any acquisition that inverts this order is a deadlock.
 
@@ -21,10 +20,7 @@ use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::ResidentEtsRegistry;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_resources::ResourceOwnerRegistry;
@@ -243,18 +239,6 @@ pub struct BifDispatch {
     /// `bif_table` because their function signature carries `ProcessBifCtx`,
     /// which the pure `BifFn` type cannot accommodate.
     pub process_bif_table: ProcessBifTable,
-
-    /// ETS BIF dispatch table.
-    ///
-    /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
-    /// `EtsRegistry` at execution time. Shared read-only; each slot's
-    /// `ProcessBifCtx` borrows from this.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_bif_table: EtsBifTable,
-
-    /// ETS higher-order BIF dispatch table (`ets:foldl/3`, `ets:foldr/3`).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_ho_bif_table: EtsHoBifTable,
 }
 
 impl BifDispatch {
@@ -280,14 +264,6 @@ impl BifDispatch {
             insert(module, function, arity);
         }
         for (module, function, arity) in self.bif_table.iter_native_mfas() {
-            insert(module, function, arity);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        for (module, function, arity) in self.ets_bif_table.iter_native_mfas() {
-            insert(module, function, arity);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        for (module, function, arity) in self.ets_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
         inventory
@@ -501,35 +477,10 @@ pub struct Environment {
     // -----------------------------------------------------------------------
     // Mutable VM-wide state
     // -----------------------------------------------------------------------
-    /// Per-VM ETS registry.
-    ///
-    /// Owns all live ETS tables for this scheduler's VM.  The directory
-    /// (table map, name map, next-id counter) is behind an `RwLock`:
-    ///
-    /// - Directory-mutating ops (`new_table`, `delete_table`, `rename`,
-    ///   `handle_owner_exit`) acquire a write lock.
-    /// - Data ops and directory-read ops (`insert`, `lookup`, `select`, …,
-    ///   `first`, `next`) acquire a read lock; per-table data is protected
-    ///   by the per-`Table` `Arc<RwLock<Table>>` layer inside `EtsRegistry`.
-    ///
-    /// Lock ordering:
-    ///   controllers -> **ets_registry** -> code_server -> code_path -> modules
-    ///
-    /// No lock is held across an ETS BIF dispatch call or across a fold
-    /// snapshot; the read guard is dropped before re-entering the interpreter
-    /// to eliminate any risk of re-entrant acquisition.
-    ///
-    /// The inner `Arc` lets a slot own the registry handle without retaining an
-    /// `Environment` borrow.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_registry: Arc<RwLock<EtsRegistry>>,
-
     /// VM-qualified selected ETS owner.
     ///
     /// Selected execution resolves table identities and publishes immutable
-    /// table versions here. The default composition continues to use
-    /// [`Self::ets_registry`] without consulting this directory.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    /// table versions here.
     pub resident_ets_registry: Arc<ResidentEtsRegistry>,
 
     /// Per-VM atomic module, export, and ETF publication owner.
@@ -963,7 +914,6 @@ impl Environment {
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         modules: ModuleRegistry,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] ets_registry: EtsRegistry,
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
         identity_domain: dreamvm_term::VmIdentityDomain,
@@ -986,10 +936,6 @@ impl Environment {
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),
             process_bif_table,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_bif_table: EtsBifTable::new(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_ho_bif_table: EtsHoBifTable::new(),
         });
         vm_registries
             .services
@@ -1019,9 +965,6 @@ impl Environment {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
             bifs,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_registry: Arc::new(RwLock::new(ets_registry)),
-            #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets_registry: Arc::new(ResidentEtsRegistry::new(identity_domain.clone())),
             modules,
             code_load_epoch,

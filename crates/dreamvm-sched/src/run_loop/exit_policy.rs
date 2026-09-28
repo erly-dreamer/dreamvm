@@ -359,55 +359,27 @@ impl Scheduler {
     /// behind; the restarted supervisor's `:ets.new(Name, [named_table, ...])`
     /// then raises `:badarg` and the cascade repeats.
     pub(super) fn cleanup_owned_ets_tables(&mut self, pid: &DreamPid) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            let Some(owner) = self.kernel.resident_pid(pid) else {
-                return;
-            };
-            let hook = dreamvm_ets::EtsOwnerExitHook::new(owner);
-            // handle_owner_exit mutates the directory: write lock.
-            let transfers = self
-                .env
-                .ets_registry
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .handle_owner_exit(&hook.owner);
-            for (heir_pid, msg) in transfers {
-                if heir_pid
-                    .local_parts(self.kernel.state().identity_domain())
-                    .is_none()
-                {
-                    continue;
-                }
-                self.deliver_to_mailbox(&heir_pid, msg);
+        let settled = self
+            .env
+            .resident_ets_registry
+            .handle_owner_exit(pid, |heir| self.kernel.resident_is_alive_observed(heir));
+        let (transfers, retired) = settled.into_parts();
+        for transfer in transfers {
+            let sender = self
+                .kernel
+                .host_op_sender_for_resident(transfer.recipient());
+            if let Some(sender) = sender {
+                super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
+            } else {
+                let sender = self.host_op_sender();
+                super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
             }
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let settled = self
-                .env
-                .resident_ets_registry
-                .handle_owner_exit(pid, |heir| self.kernel.resident_is_alive_observed(heir));
-            let (transfers, retired) = settled.into_parts();
-            for transfer in transfers {
-                let sender = self
-                    .kernel
-                    .host_op_sender_for_resident(transfer.recipient());
-                if let Some(sender) = sender {
-                    super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
-                } else {
-                    let sender = self.host_op_sender();
-                    super::helpers::queue_selected_ets_owner_transfer(&sender, transfer);
-                }
-            }
-            for table in retired {
-                if let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        drop(table);
-                    }))
-                {
-                    crate::host_attachment::retire_panic_contained(incident);
-                }
+        for table in retired {
+            if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(table);
+            })) {
+                crate::host_attachment::retire_panic_contained(incident);
             }
         }
     }
