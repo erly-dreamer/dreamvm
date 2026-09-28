@@ -167,8 +167,8 @@ If ownership of the reply leaves the receiving process, move the `ReplyTo`
 into that work and use `node.reply(from, response).await`. The node waits for
 bounded VM ingress capacity and rejects a reply capability received by another
 VM. An ordinary OS thread uses `reply_blocking`. These forms are for detached
-work, where there is no longer a process context to apply the effect. With
-`term-heap-kernel-migration`, the response must implement
+work, where there is no longer a process context to apply the effect. The
+response must implement
 `Encode + Send + 'static`. The capability tag and response move together into
 ordered ingress, and the scheduler constructs their reply tuple without an
 off-thread DREAM term.
@@ -241,12 +241,10 @@ when the server exits, or `noconnection` when a remote peer disappears, in
 addition to timeout, VM shutdown, invalid reply-envelope, and reply-decoding
 failures.
 
-With `term-heap-kernel-migration`, generic `Node` and `ProcessHandle` send and
-cast payloads must implement `Encode + Send + 'static`. The payload moves into
-the VM once and stays semantic until the scheduler constructs the
-destination-local message or gen-cast envelope. The default composition
-continues to accept any `Encode` payload and constructs its detached term before
-ingress.
+Generic `Node` and `ProcessHandle` send and cast payloads must implement
+`Encode + Send + 'static`. The payload moves into the VM once and stays
+semantic until the scheduler constructs the destination-local message or
+gen-cast envelope.
 
 All four owned-send methods use the same destination resolution and VM
 identity admission as generic sends. Portable values and existing external
@@ -436,7 +434,7 @@ queued, not to busy-poll for future messages. The [process
 recipes](../../guides/cookbook.md#drain-messages-that-are-already-queued) show the complete
 shutdown pattern.
 
-With `term-heap-kernel-migration`, an async or thread home receives the exact
+An async or thread home receives the exact
 owned mailbox value. After a receive removes that value from its bridge
 channel, DREAM completes typed delivery classification synchronously in
 bounded work slices before returning to the body. A cancelled async receive or

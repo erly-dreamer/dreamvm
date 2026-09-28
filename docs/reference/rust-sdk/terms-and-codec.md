@@ -452,9 +452,9 @@ protocol when another node needs to interact with the resource.
 
 A synchronous `#[bif]` can name `Resource<T>` directly in its arguments and
 return type. The macro decodes and encodes the opaque handle without exposing
-its raw term representation. The
-[native extension example](../../../examples/native-extension) passes one
-resource through several BEAM calls and reads the shared Rust state each time.
+its raw term representation. The selected resource echo fixture passes one
+resource through BEAM calls and checks that decoding recovers the same Rust
+allocation.
 
 ## Conversion failures
 

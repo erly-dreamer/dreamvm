@@ -51,6 +51,9 @@ the matching SDK sources under `.dreamvm/source`.
 
 The default `beam` feature includes `native-processes`, so Cargo feature
 unification can add BEAM support without removing the Rust process APIs.
+The selected runtime compiles the BIF authoring surface but does not yet
+register BEAM-started Rust entries; the Rust-only process model remains
+available.
 
 The feature set controls what is compiled into the binary. It does not decide
 what a particular VM loads. A Rust-only build has no BEAM engine. In a
@@ -138,21 +141,13 @@ For mixed Rust and BEAM applications:
   Erlang application from a Rust build.
 - [Embedded Elixir](../../../examples/embedded-elixir) boots and reloads Elixir
   from a Rust application.
-- [Supervised counter](../../../examples/supervised-counter) lets an Elixir
-  supervisor own a Rust service.
-- [Erlang interop](../../../examples/erlang-interop) and
-  [Gleam interop](../../../examples/gleam-interop) assemble complete
-  language-specific applications.
 
 For extensions and tests:
 
-- [Native functions](native-functions.md) starts with the two checked paths and
-  explains their scheduling and compatibility contracts.
-- [Native extension](../../../examples/native-extension) defines BEAM-callable
-  Rust functions and resource-backed state.
-- [Ported NIF](../../../examples/ported-nif) keeps an Elixir NIF wrapper
-  intact, then compares its Rustler implementation with a linked DREAM-native
-  port.
+- [Native functions](native-functions.md) explains the selected codec and
+  scheduling contracts while BEAM-started Rust registration is being rebuilt.
+- [Ported NIF](../../../examples/ported-nif) retains a stock OTP Rustler oracle
+  for a future selected runtime port.
 - [Testing from Rust](../../guides/testing-from-rust.md) and
   [testing from BEAM](../../guides/testing-from-beam.md) cover the two
   test-side workflows, including hermetic clusters and virtual time.
@@ -160,7 +155,8 @@ For extensions and tests:
   caller and Rust service in one live VM, then shows the fixture-and-oracle
   path for compatibility tests.
 
-Every example above uses the public SDK and has automated coverage.
+The runnable SDK examples above have automated coverage. The ported-NIF
+directory is an OTP oracle, not a DREAM application example.
 
 ## Continue by task
 

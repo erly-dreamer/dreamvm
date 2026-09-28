@@ -25,8 +25,7 @@ selection and supervision setup, see [Where Rust code runs](process-homes.md).
 | `Node::multi_call` | Ordered `MultiCallOutcome` values | One `CallError` per failed destination |
 | `Fiber::multi_call` | Ordered `FiberMultiCallOutcome` values | One `FiberCallError` per input pid |
 | `ProcessHandle::wait`, `wait_timeout`, `wait_blocking`, or `wait_timeout_blocking` | BEAM monitor reason | `WaitError` if the VM closes, a deadline elapses, or the completion route is invalid |
-| Default `ProcessSpec` body | `Ok(())` exits `normal` | `Err(ExitReason)` exits the process |
-| Selected `ProcessSpec` body | `Ok(())` exits `normal` | `Err(SelectedNativeExitSource)` exits the process |
+| `ProcessSpec` body | `Ok(())` exits `normal` | `Err(SelectedNativeExitSource)` exits the process |
 | `Node::spawn_supervisor` | Settled initial tree | `SpecError::StartFailed` with a typed cause |
 | Typed gen_server call | Decoded reply | `CallError::ServerDown` if the service stops without replying or panics |
 
@@ -223,15 +222,15 @@ thread. [Environment and suspension](env-and-suspend.md) owns that contract.
 
 ### Process homes
 
-In the default configuration, async, thread, and fiber process bodies return
-`Result<(), ExitReason>`:
+Async, thread, and fiber process bodies return
+`Result<(), SelectedNativeExitSource>`:
 
 ```rust
 let worker = ProcessSpec::thread(move |mut ctx| {
     ctx.ready();
 
     run_blocking_worker(&mut ctx)
-        .map_err(|error| ExitReason::stop(error.to_string()))?;
+        .map_err(|error| SelectedNativeExitSource::stop(error.to_string()))?;
 
     Ok(())
 }).registered(name);
@@ -239,12 +238,7 @@ let worker = ProcessSpec::thread(move |mut ctx| {
 let handle = node.spawn_process_blocking(worker)?;
 ```
 
-`Ok(())` exits with reason `normal`. `ExitReason::stop(value)` creates an
-arbitrary abnormal reason from any `Encode` value.
-`ExitReason::shutdown(value)` creates `{shutdown, Value}`, the usual graceful
-supervisor shutdown shape.
-
-Under `term-heap-kernel-migration`, all three homes instead return
+`Ok(())` exits with reason `normal`. Async, thread, and fiber homes return
 `Result<(), SelectedNativeExitSource>`. Use `normal`, `kill`, `stop`, or
 `shutdown` on that type. Typed `stop` and `shutdown` payloads require
 `Encode + Send + 'static` because the exact source crosses into the scheduler
@@ -371,7 +365,7 @@ form returns `SpecError::InvalidShutdownTimeout` with the child id and original
 duration.
 
 For a transient child, `normal`, `shutdown`, and `{shutdown, _}` are graceful
-and do not trigger a restart. Use an abnormal reason from `ExitReason::stop`
+and do not trigger a restart. Use an abnormal reason from `SelectedNativeExitSource::stop`
 when a transient child should be restarted.
 
 Rust-authored trees use `Child::service` and `Node::spawn_supervisor`.
@@ -413,10 +407,8 @@ also have blocking twins for ordinary threads.
 Keep ownership aligned with the tree's author. Rust-authored trees supervise
 Rust services, process homes, and nested Rust supervisors. Put BEAM `{M, F, A}`
 children under an Erlang or Elixir supervisor so OTP owns the `start_link`
-handshake. That BEAM tree can supervise a registered Rust service through
-`dreamvm:spawn_native/3`; the
-[`supervised-counter` example](../../../examples/supervised-counter) shows the
-complete shape.
+handshake. BEAM-started Rust service registration awaits the selected resident
+binding; the native-only supervisor examples cover Rust-authored trees today.
 
 ## Panic containment
 

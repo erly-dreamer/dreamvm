@@ -1,16 +1,15 @@
 # Building a mixed Rust and BEAM application
 
-`dreamvm build` creates an application-specific DREAM executable. It can link
-native Rust crates, compile Mix, rebar3, and Gleam projects, and embed their
+`dreamvm build` creates an application-specific DREAM executable. It can
+compile Mix, rebar3, and Gleam projects and embed their
 `ebin` and `priv` trees. The resulting executable can run on a compatible host
 without loose application files or an installed Erlang, Elixir, or Gleam
 runtime.
 
-The [supervised counter](../../../examples/supervised-counter) is a small Mix
-example. Its Elixir supervisor starts a Rust service linked into the assembled
-executable. The larger [Tokenboard acceptance
-application](../../../acceptance/README.md) packages a Phoenix LiveView graph the
-same way. Both run from copied executables without loose application files.
+The [Phoenix acceptance application](../../../acceptance/phoenix_app/) packages
+a Mix application into an assembled executable. Its selected C1 path runs
+BEAM processes. Generated native execution and BEAM-started Rust services
+await a selected resident binding.
 
 If the application needs only DREAM's Rust process model, start with
 `dreamvm new --native PATH` instead. That command creates a native-only Cargo
@@ -316,12 +315,9 @@ The default profile runs `rebar3 compile` and reads `_build/default/lib`. Any
 other simple profile name runs `rebar3 as PROFILE compile` and reads
 `_build/PROFILE/lib`. With no `tool`, DREAM uses its pinned producer-tool
 cache. A project may begin without `rebar.lock`, but the build fails if rebar3
-creates or changes that file; review the new lock and run assembly again. The
-checked
-[Erlang interop example](../../../examples/erlang-interop) uses this producer to
-bundle an Erlang caller and typed Rust `gen_server` in one executable. Its
-development workflow also runs rebar3 through that assembled executable and
-loads changed source and `priv` content ahead of the bundle.
+creates or changes that file; review the new lock and run assembly again.
+Rebar3 can also run through an assembled executable's compatibility commands
+and load changed source and `priv` content ahead of the bundle.
 
 For Gleam:
 
@@ -337,12 +333,9 @@ project = "services/rules"
 The producer runs `gleam export erlang-shipment` and consumes
 `build/erlang-shipment`. The project must target Erlang and already contain
 `manifest.toml`; the build fails if that file changes. `tool` defaults to
-the pinned cached Gleam compiler. The checked
-[Gleam interop example](../../../examples/gleam-interop)
-uses this producer to bundle a Gleam caller and a typed Rust `gen_server` in
-one executable. Gleam's compiler subprocesses use DREAM's `escript` and `erlc`
-commands during assembly. The cached compiler remains a build input and is not
-copied into the assembled executable.
+the pinned cached Gleam compiler. Its subprocesses use DREAM's `escript` and
+`erlc` commands during assembly. The cached compiler remains a build input and
+is not copied into the assembled executable.
 
 Each producer must yield complete OTP application directories with one
 `ebin/*.app` resource and at least one `.beam` file. DREAM embeds the whole
@@ -451,8 +444,8 @@ crates = [
 
 Paths are relative to `dream.build.toml`. Cargo resolves registry requirements
 and transitive dependencies into `dream.build.lock`; use a Git `rev` when the
-source must be pinned. The generated binary links each listed crate so its
-native registrations enter the executable.
+source must be pinned. The generated binary links each listed crate, but the
+selected C1 runtime does not yet register its BEAM-callable native entries.
 
 Enable a native crate's opt-in Cargo features in the same entry:
 
@@ -483,12 +476,11 @@ crates = [
 ]
 ```
 
-The generated Cargo project patches that crate's `rustler` dependency to
-DREAM's shim and links the crate into the executable; it does not load the
-crate's `.so`. The [ported-NIF example](../../../examples/ported-nif) checks this
-manifest shape against the same Rustler source on stock BEAM. Rustler APIs
-outside the supported subset currently require a hand-written DREAM port. The
-general C NIF ABI and dynamic NIF libraries are not supported.
+The generated Cargo project can patch that crate's `rustler` dependency to
+DREAM's shim. The [ported-NIF directory](../../../examples/ported-nif/) retains
+the stock BEAM Rustler oracle; it no longer builds a DREAM port. The selected
+C1 runtime does not execute generated native entries. The general C NIF ABI
+and dynamic NIF libraries are not supported.
 
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.
@@ -503,10 +495,8 @@ surface and its scheduler rules.
 
 While DREAM's Rust packages remain unpublished, an external path-native crate
 resolves its exact `dreamvm-native` version from the source bundle carried by
-the distribution CLI. A crate that directly depends on the public
-`dreamvm-liveview` companion resolves that exact package from the same bundle.
-The generator does not patch other DREAM crates; application code must not use
-this mechanism to reach runtime internals.
+the distribution CLI. The generator does not patch other DREAM crates;
+application code must not use this mechanism to reach runtime internals.
 
 ## Start bundled applications
 
@@ -640,12 +630,15 @@ instead.
 For a Rustler assembly, `./build/bin/my_app inspect
 rustler-compatibility` correlates that manifest choice with the generated
 Rustler module, NIF, scheduling, cost, and automatic resource inventory linked
-into the exact executable. The
+into the exact executable. This inventory does not imply those callbacks can
+execute under C1. The
 [report reference](../rustler-compatibility-report.md) explains its
 limits.
 
 ## Current limitations
 
+- Selected C1 executes BEAM applications but does not yet register linked
+  BEAM-callable Rust entries or execute generated native code.
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
 - Pinned rebar3 and Gleam releases have checked acquisition and offline cache

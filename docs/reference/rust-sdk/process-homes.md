@@ -81,9 +81,8 @@ Use raw `GenServer` instead when callbacks need `EtfTerm` values, gen-call
 envelopes, or system messages. It starts through the same `Node` API.
 
 The [native counter](../../../examples/native-counter) is a complete Rust-only
-typed service. The
-[supervised counter](../../../examples/supervised-counter) uses the same protocol
-from Elixir and lets an OTP supervisor own the service.
+typed service. BEAM-started Rust service registration awaits the selected
+resident binding.
 
 ## Use an async process for async Rust
 
@@ -168,10 +167,8 @@ async process.
 Fibers are experimental. A fiber stays on the scheduler thread that first
 polls it and has a finite stack, which defaults to 1 MiB. Size the stack for
 recursion and large frames, and keep values that cross a fiber wait owned.
-Default fiber bodies return `Result<(), ExitReason>`. With
-`term-heap-kernel-migration`, they return
-`Result<(), SelectedNativeExitSource>` and typed exit payloads require
-`Encode + Send + 'static`. The source stays rootless until the scheduler owns
+Fiber bodies return `Result<(), SelectedNativeExitSource>`. Typed exit
+payloads require `Encode + Send + 'static`. The source stays rootless until the scheduler owns
 the exact parked process and builds its terminal reason.
 
 ## Keep caller-owned work in a BIF
@@ -196,8 +193,8 @@ blocking pool and supplies a `CancelToken`. Check the token at useful
 boundaries; DREAM cannot forcibly interrupt arbitrary Rust or FFI code.
 
 BIF authoring requires the `beam` feature, which is enabled by default. See
-[Native call context and suspension](env-and-suspend.md) and the
-[native extension](../../../examples/native-extension).
+[Native call context and suspension](env-and-suspend.md) for the callback
+contract.
 
 ## Process contracts shared by every home
 

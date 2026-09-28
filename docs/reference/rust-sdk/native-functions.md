@@ -1,17 +1,19 @@
 # Write Rust functions that BEAM code can call
 
-You can expose Rust as ordinary `module:function/arity` calls in Erlang,
-Elixir, or Gleam. Use DREAM-native for new DREAM-specific code. Choose Rustler
-compatibility when keeping the same Rust source runnable on standard
-Erlang/OTP is a concrete requirement.
+`#[bif]` and the Rustler shim define typed Rust callback surfaces for BEAM
+code. The selected C1 runtime retains their term and resource codecs, while
+BEAM-started Rust registration and generated native execution await a selected
+resident binding. Use DREAM-native for new DREAM-specific code. Choose
+Rustler compatibility when keeping the source runnable on standard Erlang/OTP
+is a concrete requirement.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
 | DREAM-native | You control the Rust source and want DREAM's typed codec, resources, call context, and scheduling choices | `dreamvm-native` |
 | Rustler compatibility | A high-level Rustler 0.37.4 crate must keep the same source on standard Erlang/OTP and stays within DREAM's supported shim subset | `rustler`, patched during `dreamvm build` |
 
-Both doors compile the Rust crate into the application executable. DREAM does
-not dynamically load its `.so`.
+The assembly model links native crates into the application executable; DREAM
+does not dynamically load their `.so`.
 
 If you have not written native Rust for DREAM before, start with
 [Call Rust from BEAM code](../../guides/calling-rust-from-beam.md): it covers the
@@ -22,34 +24,15 @@ If you are deciding between the doors rather than implementing one already,
 start with [Rustler or DREAM-native?](../../guides/rustler-vs-native.md) for the
 one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
-## Start with the checked examples
+## Current examples and evidence
 
-The [native-extension example](../../../examples/native-extension) is the
-DREAM-native path in the default owning-term composition. It gives BEAM code a
-typed Rust resource and reads the live OTP application environment. The
-selected term-kernel composition does not expose `#[app_env]` until its
-resident ETS lookup and typed decode can run as a bounded continuation. From
-the repository root, check the default example with:
-
-```console
-cargo xtask check-native-extension
-```
-
-The [ported-NIF example](../../../examples/ported-nif) runs one checked Rustler
-source file on standard Erlang/OTP and through DREAM's compatibility shim, then
-compares both with a hand-written DREAM port:
-
-```console
-just ported-nif
-```
-
-Use the first example to learn DREAM's full native API. Use the second to
-decide whether an existing Rustler crate fits the shim or needs a port.
-The Rustler path also compiles `rustler_logger` 0.4.3 unchanged and compares
-its received Elixir log tuple after normalizing source-location metadata. That
-proves the dependency's wrapped normal-NIF logging path; it does not yet
-certify the crate's optional process-global panic-hook initialization or other
-Rustler dependencies.
+The [ported-NIF directory](../../../examples/ported-nif/) retains an unchanged
+Elixir wrapper and Rustler source as a stock OTP oracle. It is no longer a
+DREAM assembly example. Selected `dreamvm-nif` tests cover typed resource
+encoding and decoding, and `dreamvm-test` runs a real BEAM resource echo
+fixture to check exact owner identity. See the
+[Rust boundary evidence](acceptance.md#rust-boundary-evidence) for the active
+integration scope.
 
 Existing Rustler resources can keep their normal- and dirty-call `ResourceArc`
 allocation, owned and borrowed arguments, and opaque BEAM handles. Start with
@@ -89,8 +72,7 @@ fn checksum(binary: &[u8]) -> u64 {
 }
 ```
 
-The bodies and signatures are taken from the checked ported-NIF implementation;
-the module-once form is also compile-pass checked. DREAM derives each BEAM
+These bodies illustrate the typed callback contract. DREAM derives each BEAM
 function name from the Rust identifier and derives its arity from the typed
 parameters. Write `name` or `arity` only when overriding or asserting those
 derived values.
@@ -126,7 +108,7 @@ semantics instead of receiving this DREAM-native diagnostic. Return
 exception.
 
 A Rust resource gives BEAM an opaque, reference-counted handle to Rust state.
-This shape is condensed from the checked native-extension example:
+This shape illustrates a typed resource callback:
 
 ```rust
 use dreamvm_native::resources::{Resource, resource};
@@ -598,11 +580,10 @@ The current subset includes:
   plus `SchedulerFlags` at the crate root and under `schedule` with values
   `Normal = 0`, `DirtyCpu = 1`, and `DirtyIo = 2`.
 
-Treat this as a bounded compatibility surface, not as all of Rustler. Keep a
-stock-BEAM test as the reference and run the same calls through DREAM. The
-ported-NIF check compares the resulting Erlang external term format (ETF)
-corpus byte for byte; extend that corpus when adopting another supported type
-or return path.
+Treat this as a bounded compatibility surface, not as all of Rustler. The
+retained ported-NIF corpus supplies stock OTP oracle inputs. A future selected
+runtime port can compare its Erlang external term format (ETF) results with
+that corpus.
 
 ### Work with ordinary atoms, structs, ETF, and hashes
 
@@ -721,8 +702,9 @@ the shim because its result is a C `sys` enum. Use the safe
 default NIF 2.15 classification it includes partial-byte bitstrings.
 `term.is_binary()`, `Binary::from_term`, and a `Binary<'_>` NIF argument still
 require a whole-byte binary and return or raise `badarg` for a partial value.
-The ported-NIF oracle checks both a copied 511-bit value and a retained 513-bit
-value so this contract does not depend on DREAM's private ownership shape.
+The retained stock OTP oracle covers copied 511-bit and retained 513-bit
+values. Selected-runtime coverage for this intersection belongs with a future
+ported NIF.
 
 ### Ask about processes from normal or dirty work
 
@@ -1001,12 +983,10 @@ general resource registry.
 
 The lifetime-generic `in_env` methods support checked rebranding within one
 callback arena. Copying into an independently owned Rustler environment, raw
-C-handle operations, and `Env` constructors remain unavailable. Incoming
-normal-call rooting clones DREAM's owning term before moving it into the arena;
-dirty argv is already detached and moves into the worker arena. The production
-arena shares compound backing; the safe fallback may rebuild a compound value,
-so treat this as value-preserving call scoping rather than an unconditional
-zero-copy promise.
+C-handle operations, and `Env` constructors remain unavailable. The selected
+normal-call boundary keeps callback arguments under the exact process owner;
+dirty argv uses detached owned sources. Treat this as value-preserving call
+scoping rather than an unconditional zero-copy promise.
 
 Three compatibility details matter when code observes representation rather
 than value. Rustler 0.37.4 changed a `Binary` made from iodata so converting or

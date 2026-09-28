@@ -77,22 +77,10 @@ same delivery work in the other direction. Monitors, timeouts, name resolution,
 and cross-node distribution can add more work.
 
 Message shape matters. Immediate values are cheap to copy. Tuples, lists, and
-maps have structure that must be copied into the receiver's term arena. DREAM
-binaries share their `Arc<[u8]>` byte backing across a term copy, but the term
-wrapper and atomic reference count still have a cost. Measure the actual mix of
-small control messages, nested terms, and binaries used by the application.
-
-The focused copy benchmark covers immediates, gen-server-shaped tuples, lists,
-maps, nested terms, and binaries from 64 bytes through 1 MiB:
-
-```console
-cargo bench -p dreamvm-term --bench term_copy --features unsafe-arena
-```
-
-The `unsafe-arena` feature selects the copying-collector path shipped by the
-default `dreamvm` runtime. Running the benchmark without that feature measures
-the alternative RAII term path and is not a substitute for the shipped-path
-result.
+maps require storage in the receiver's selected process heap. Binaries may
+share byte backing while their term owners still move through admission and
+delivery. Measure the actual mix of small control messages, nested terms, and
+binaries used by the application on the selected runtime.
 
 Choose a process home from its scheduling needs:
 

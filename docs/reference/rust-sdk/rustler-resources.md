@@ -1,9 +1,11 @@
 # Keep Rustler resources when moving a NIF to DREAM
 
-DREAM can run the common Rustler resource pattern unchanged: allocate shared
-Rust state in a NIF, return an opaque handle to BEAM code, and accept that
-handle in later normal or dirty NIF calls. The same Rust source can run with
-Rustler 0.37.4 on stock BEAM and with DREAM's Rustler shim.
+DREAM's Rustler shim models the common resource pattern: allocate shared Rust
+state in a NIF, return an opaque handle to BEAM code, and accept that handle
+in later calls. Selected C1 resource codec tests cover exact owner identity;
+BEAM-started Rustler registration awaits a selected resident binding. The
+[ported-NIF directory](../../../examples/ported-nif/) remains a stock BEAM
+Rustler oracle for that future integration.
 
 ## Start with a counter
 
@@ -54,9 +56,8 @@ Sending the term to another local process shares the same Rust allocation.
 The process cannot inspect `Counter`; it can only pass the handle to native
 functions that registered the matching resource type.
 
-The checked [ported-NIF example](../../../examples/ported-nif) contains this
-pattern and compares its normalized behavior on stock Rustler, the DREAM shim,
-and a hand-written DREAM implementation.
+The retained stock Rustler source contains this pattern. The selected DREAM
+resource echo fixture checks that a BEAM round trip preserves one allocation.
 
 ## Build the ownership model
 
@@ -330,7 +331,7 @@ return `None`, exactly as upstream does.
 ## Put the pieces together
 
 A stateful resource can combine these contracts without adding another
-coordination layer. The checked ported-NIF example includes a watched buffer
+coordination layer. The retained stock ported-NIF source includes a watched buffer
 that owns:
 
 - an atomic counter updated by ordinary NIF calls;
@@ -350,8 +351,8 @@ See
 [`WatchedBuffer`](../../../examples/ported-nif/native/rustler/src/lib.rs) for the
 Rust callbacks and NIFs, and
 [`rustler_stateful_resource_probe/0`](../../../examples/ported-nif/lib/ported_nif.ex)
-for the BEAM-side ownership barriers. `just ported-nif` runs this source on
-stock Rustler and unchanged through DREAM's shim.
+for the BEAM-side ownership barriers. The current directory is a stock OTP
+oracle; it does not run through DREAM's selected runtime.
 
 There is deliberately no hand-written DREAM lifecycle twin for this probe.
 DREAM-native resources have explicit close and owner-down semantics, while a
@@ -454,14 +455,11 @@ keeps it alive. Expired allocations and references returned after a node
 incarnation changes remain ordinary references. Do not use serialized
 identities as a resource owner.
 
-The checked ported-NIF source certifies the user-visible intersections against
-stock Rustler: resource clones, ordinary ETF, `LOCAL_EXT`, and textual
-references compare and hash as the same reference and remain interchangeable
-as map keys; safe and trusted decoding recover the live allocation; and a
-normal NIF can resolve a registered recipient and send that resource through
-`Env`. DREAM-only focused tests cover foreign, expired, stale-incarnation, and
-terminal-VM fallbacks plus returned distribution identities. Those cases need
-explicit VM ownership control that the unchanged stock NIF cannot construct.
+The stock ported-NIF source records the oracle behavior for resource clones,
+ETF, `LOCAL_EXT`, textual references, map keys, and normal NIF sends. DREAM's
+focused selected tests cover owner identity and foreign, expired,
+stale-incarnation, and terminal-VM fallbacks. The full stock-versus-DREAM
+intersection needs a selected runtime port.
 
 During graceful shutdown, DREAM cancels active resource monitors that have not
 yet been claimed by target exit and drains already-queued callbacks and
