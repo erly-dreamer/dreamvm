@@ -33,6 +33,9 @@ a named process or runtime operation with its own holder and terminal.
 - `SocketInvalidState` carries OTP's `{invalid, state}` reason when one
   process queues a second accept on the same modern listener. The scheduler
   builds that reason in the destination process with the native call frame.
+- `SocketInvalidHow` pins the rejected lexical shutdown direction. The
+  scheduler builds OTP's `{invalid, {how, How}}` reason with the original
+  value in the destination process.
 - `CryptoNifError` carries the pinned C source location, argument ordinal,
   and diagnostic text for a structured crypto private-NIF reason. The
   scheduler installs it with the original arguments and private-NIF frame.
