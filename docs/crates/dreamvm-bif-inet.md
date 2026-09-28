@@ -488,6 +488,10 @@ The crate implements the `inet` address parsers and formatter, forward lookup,
 common reverse lookup, hostname lookup, service lookup, and host-interface
 enumeration. `prim_net` supplies the corresponding modern `net` operations,
 including `getaddrinfo`, interface name/index conversion, and service lookup.
+The selected address BIFs inspect the resident charlist or tuple through a
+lexical term reference and build their result in one destination transaction.
+They retain the distinct `function_clause` and `{error,einval}` outcomes of
+OTP's entry clauses for non-list, improper-list, and invalid proper-list input.
 
 The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
 just the dotted-quad. A trailing field expands to fill every octet the leading

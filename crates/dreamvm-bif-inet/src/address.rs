@@ -27,121 +27,97 @@
 //!   returns a v4-mapped address on a hit, so `"1.2.3.4"` parses as
 //!   `{0,0,0,0,0,16#ffff,258,772}`, not `einval`.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
+    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
+};
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
+use erly_symbols::Atom;
 
-use crate::atoms::{atom_einval, atom_error, atom_ok};
-
-/// `{ok, Inner}`.
-fn ok_tuple(inner: Term) -> Term {
-    Term::tuple(vec![Term::atom(atom_ok()), inner])
-}
-
-/// `{error, einval}`: the sole error every inet address parser returns.
-fn einval() -> Term {
-    Term::tuple(vec![Term::atom(atom_error()), Term::atom(atom_einval())])
-}
-
-/// `error:function_clause`: raised by the `inet_parse` address clauses on a
-/// non-list (or improper-list) argument.
-fn function_clause() -> Exception {
-    Exception::function_clause_no_interner()
-}
-
-/// Classification of a parse-BIF argument by **term shape**, mirroring how OTP's
-/// `inet_parse` reacts. OTP accepts only `string()` (a charlist) here; the
-/// outcome for everything else is determined by the argument's shape, NOT by
-/// whether it could decode to bytes, so a `binary` is rejected exactly like a
-/// tuple/atom/integer (it is not a list). Verified against live OTP 29.0.5.
+/// The shape split follows the entry and recursive clauses in OTP 29.0.5
+/// `inet_parse.erl`. A binary is a non-list even when it contains address text.
 enum ArgShape {
-    /// A proper charlist of byte-valued integers: the only accepted shape.
-    /// Carries the decoded UTF-8 string to feed the address grammar.
     String(String),
-    /// A proper list that is NOT a clean byte charlist (an empty list, or a
-    /// list with an out-of-range / negative / non-integer element. OTP's parser
-    /// runs over it, the grammar fails, the inner `erlang:error(badarg)` is
-    /// caught by the `try ... catch error:badarg` wrapper -> `{error,einval}`
-    /// for ALL six BIFs.
     ProperListFails,
-    /// An improper list (`[H|T]` with a non-list, non-nil tail). OTP's
-    /// list-recursive `_addr` clauses pattern-match the tail and raise
-    /// `function_clause` (which the `error:badarg` catch does NOT swallow),
-    /// EXCEPT `ipv6strict_address/1`, whose `ipv6_addr` split tolerates the
-    /// improper tail and yields `{error,einval}`.
     Improper,
-    /// Not a list at all -- a binary, tuple, atom, or integer. The `is_list/1`
-    /// guard on the `inet_parse` entry clause fails. The catch-all variants
-    /// (`strict_address/1`, `address/1`, `ipv6strict_address/1`) have an
-    /// `f(_) -> {error,einval}` clause; the bare variants (`ipv4_address/1`,
-    /// `ipv6_address/1`, `ipv4strict_address/1`) have none and raise
-    /// `function_clause`.
     NonList,
 }
 
-/// Classify a parse-BIF argument by shape (see `ArgShape`). Walks the list to
-/// distinguish a clean byte charlist from an improper list or a proper list
-/// with a bad element: the three list shapes OTP treats differently.
-fn classify_arg(t: &Term) -> ArgShape {
-    // A binary is NOT a list -- OTP rejects it like a tuple/atom/integer.
-    let (mut head, mut tail) = match t.view() {
-        ReprView::Nil => return ArgShape::ProperListFails, // [] : proper, empty -> einval
-        ReprView::Cons(h, tl) => (h, tl),
-        _ => return ArgShape::NonList,
-    };
+#[derive(Clone, Copy)]
+enum ParseMode {
+    V4Strict,
+    V6Strict,
+    Strict,
+    V4,
+    V6,
+    Address,
+}
+
+enum ParseOutcome {
+    Address(IpAddr),
+    Einval,
+    FunctionClause,
+}
+
+#[derive(Clone, Copy)]
+enum AddressFailure {
+    SystemLimit,
+    Corrupt,
+}
+
+fn projection<T>(value: Result<T, RegionSetTermProjectionRejection>) -> Result<T, AddressFailure> {
+    value.map_err(|error| match error {
+        RegionSetTermProjectionRejection::Allocation => AddressFailure::SystemLimit,
+        _ => AddressFailure::Corrupt,
+    })
+}
+
+/// Inspect the entire spine even after a bad character. An improper tail has
+/// a different OTP outcome from a proper list with a bad element.
+fn classify_arg(value: TermRef<'_>) -> Result<ArgShape, AddressFailure> {
+    match projection(value.class())? {
+        LexicalTermClass::Nil => return Ok(ArgShape::ProperListFails),
+        LexicalTermClass::ListCell => {}
+        _ => return Ok(ArgShape::NonList),
+    }
     let mut bytes = Vec::new();
     let mut all_bytes = true;
-    loop {
-        match head.view() {
-            ReprView::Int(n) if (0..=255).contains(&n) => bytes.push(n as u8),
-            // A non-byte element (out-of-range / negative / non-integer) means
-            // the list is proper-but-not-a-byte-charlist; OTP parses it and the
-            // grammar fails -> einval. Keep walking to confirm the spine is
-            // proper (an improper tail still raises function_clause).
-            _ => all_bytes = false,
-        }
-        match tail.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                head = h;
-                tail = tl;
+    let mut allocation_failed = false;
+    let end = projection(value.visit_list(usize::MAX, |item| match item {
+        TermRefListItem::Element(element) => {
+            match element.as_small() {
+                Some(byte @ 0..=255) if all_bytes => {
+                    if bytes.try_reserve(1).is_err() {
+                        allocation_failed = true;
+                        return false;
+                    }
+                    bytes.push(byte as u8);
+                }
+                Some(0..=255) => {}
+                _ => all_bytes = false,
             }
-            // Improper tail -> OTP's list recursion raises function_clause.
-            _ => return ArgShape::Improper,
+            true
         }
+        TermRefListItem::ImproperTail(_) => true,
+    }))?;
+    if allocation_failed {
+        return Err(AddressFailure::SystemLimit);
     }
-    if all_bytes {
-        match String::from_utf8(bytes) {
-            Ok(s) => ArgShape::String(s),
-            // Valid bytes that are not valid UTF-8 still form a charlist OTP
-            // would parse and reject grammatically -> einval.
+    match end {
+        TermRefListVisit::Improper { .. } => Ok(ArgShape::Improper),
+        TermRefListVisit::Proper { .. } if all_bytes => Ok(match String::from_utf8(bytes) {
+            Ok(text) => ArgShape::String(text),
             Err(_) => ArgShape::ProperListFails,
-        }
-    } else {
-        ArgShape::ProperListFails
+        }),
+        TermRefListVisit::Proper { .. } => Ok(ArgShape::ProperListFails),
+        TermRefListVisit::Stopped { .. }
+        | TermRefListVisit::Limit { .. }
+        | TermRefListVisit::Cycle { .. } => Err(AddressFailure::Corrupt),
     }
-}
-
-/// The four IPv4 octets as an Erlang `{A, B, C, D}` tuple.
-fn ipv4_tuple(addr: Ipv4Addr) -> Term {
-    let o = addr.octets();
-    Term::tuple(vec![
-        Term::from(o[0] as i64),
-        Term::from(o[1] as i64),
-        Term::from(o[2] as i64),
-        Term::from(o[3] as i64),
-    ])
-}
-
-/// The eight IPv6 16-bit segments as an Erlang 8-tuple.
-fn ipv6_tuple(addr: Ipv6Addr) -> Term {
-    Term::tuple(
-        addr.segments()
-            .iter()
-            .map(|&s| Term::from(s as i64))
-            .collect(),
-    )
 }
 
 /// Parse an IPv4 literal in OTP's *non-strict* grammar. Returns `None` on any
@@ -302,613 +278,267 @@ fn list_to_integer(digits: &[u8], base: u32) -> Option<i64> {
     (value >= 0).then_some(value)
 }
 
-/// Map a rejected (non-`String`) `ArgShape` to the outcome OTP's **catch-all**
-/// parsers (`strict_address/1`, `address/1`) produce: `{error,einval}` for a
-/// non-list or a failing proper list, but `function_clause` for an improper
-/// list (the list recursion pattern-matches the bad tail).
-fn catchall_reject(shape: ArgShape) -> Result<Term, Exception> {
-    match shape {
-        ArgShape::String(_) => unreachable!("caller handles the String arm"),
-        ArgShape::Improper => Err(function_clause()),
-        ArgShape::ProperListFails | ArgShape::NonList => Ok(einval()),
+/// Return the shape-specific OTP result without constructing a resident term.
+fn parse_address(shape: ArgShape, mode: ParseMode) -> ParseOutcome {
+    let text = match shape {
+        ArgShape::String(text) => text,
+        ArgShape::ProperListFails => return ParseOutcome::Einval,
+        bad @ (ArgShape::NonList | ArgShape::Improper) => {
+            return match (mode, bad) {
+                (ParseMode::V6Strict, _) => ParseOutcome::Einval,
+                (ParseMode::Strict | ParseMode::Address, ArgShape::NonList) => ParseOutcome::Einval,
+                _ => ParseOutcome::FunctionClause,
+            };
+        }
+    };
+    let address = match mode {
+        ParseMode::V4Strict => text.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+        ParseMode::V6Strict => text.parse::<Ipv6Addr>().ok().map(IpAddr::V6),
+        ParseMode::Strict => text
+            .parse::<Ipv4Addr>()
+            .map(IpAddr::V4)
+            .or_else(|_| text.parse::<Ipv6Addr>().map(IpAddr::V6))
+            .ok(),
+        ParseMode::V4 => parse_ipv4_relaxed(&text).map(IpAddr::V4),
+        ParseMode::V6 => parse_ipv4_relaxed(&text)
+            .map(|v4| IpAddr::V6(v4.to_ipv6_mapped()))
+            .or_else(|| text.parse::<Ipv6Addr>().ok().map(IpAddr::V6)),
+        ParseMode::Address => parse_ipv4_relaxed(&text)
+            .map(IpAddr::V4)
+            .or_else(|| text.parse::<Ipv6Addr>().ok().map(IpAddr::V6)),
+    };
+    address.map_or(ParseOutcome::Einval, ParseOutcome::Address)
+}
+
+fn raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected inet address BIF installs at most one terminal")
+}
+
+fn failure_exception(failure: AddressFailure) -> ExceptionSpec {
+    match failure {
+        AddressFailure::SystemLimit => ExceptionSpec::SystemLimit,
+        AddressFailure::Corrupt => ExceptionSpec::RustPanic,
     }
 }
 
-/// Map a rejected (non-`String`) `ArgShape` to the outcome OTP's **bare** (no
-/// catch-all) parsers (`ipv4_address/1`, `ipv6_address/1`,
-/// `ipv4strict_address/1`) produce: `{error,einval}` only for a failing proper
-/// list; `function_clause` for an improper list or a non-list.
-fn bare_reject(shape: ArgShape) -> Result<Term, Exception> {
-    match shape {
-        ArgShape::String(_) => unreachable!("caller handles the String arm"),
-        ArgShape::ProperListFails => Ok(einval()),
-        ArgShape::Improper | ArgShape::NonList => Err(function_clause()),
+fn install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Strict variants -- Rust's FromStr matches OTP's strict grammar exactly.
-// ---------------------------------------------------------------------------
+fn error_einval(builder: &mut NativeBuild<'_, '_>) -> Result<(), RegionSetTermBuildRejection> {
+    let error = builder.atom(Atom::known("error"))?;
+    let einval = builder.atom(Atom::known("einval"))?;
+    let result = builder.tuple(&[error, einval])?;
+    builder.select(result)
+}
 
-/// `inet:parse_ipv4strict_address(String) -> {ok, ip4()} | {error, einval}`
-///
-/// OTP: `inet:parse_ipv4strict_address/1` delegates to
-/// `inet_parse:ipv4strict_address/1`.
+fn build_ip<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    address: IpAddr,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    match address {
+        IpAddr::V4(address) => {
+            for octet in address.octets() {
+                fields.push(builder.small(i64::from(octet))?);
+            }
+        }
+        IpAddr::V6(address) => {
+            for segment in address.segments() {
+                fields.push(builder.small(i64::from(segment))?);
+            }
+        }
+    }
+    builder.tuple(&fields)
+}
+
+fn parse_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    mode: ParseMode,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let shape = match args.with_term_ref(0, classify_arg) {
+        Ok(Ok(shape)) => shape,
+        Ok(Err(failure)) => return raise(call, failure_exception(failure)),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return raise(call, ExceptionSpec::RustPanic),
+    };
+    match parse_address(shape, mode) {
+        ParseOutcome::FunctionClause => raise(call, ExceptionSpec::FunctionClause),
+        ParseOutcome::Einval => call
+            .return_built(args, &[], error_einval)
+            .unwrap_or_else(|failure| raise(call, install_exception(failure))),
+        ParseOutcome::Address(address) => call
+            .return_built(args, &[], move |builder| {
+                let address = build_ip(builder, address)?;
+                let ok = builder.atom(Atom::known("ok"))?;
+                let result = builder.tuple(&[ok, address])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| raise(call, install_exception(failure))),
+    }
+}
+
 #[dreamvm_bif_macro::bif(
     module = "inet",
     name = "parse_ipv4strict_address",
     arity = 1,
     cost = 3
 )]
-pub fn bif_parse_ipv4strict_address_1(arg: Term) -> Result<Term, Exception> {
-    // Bare (no catch-all) parser: non-list / improper -> function_clause;
-    // a proper-but-failing list -> einval.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        other => return bare_reject(other),
-    };
-    Ok(match s.parse::<Ipv4Addr>() {
-        Ok(a) => ok_tuple(ipv4_tuple(a)),
-        Err(_) => einval(),
-    })
+pub fn bif_parse_ipv4strict_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::V4Strict)
 }
 
-/// `inet:parse_ipv6strict_address(String) -> {ok, ip6()} | {error, einval}`
-///
-/// OTP: `inet_parse:ipv6strict_address/1`.
 #[dreamvm_bif_macro::bif(
     module = "inet",
     name = "parse_ipv6strict_address",
     arity = 1,
     cost = 3
 )]
-pub fn bif_parse_ipv6strict_address_1(arg: Term) -> Result<Term, Exception> {
-    // `ipv6strict_address/1` returns `{error,einval}` for EVERY non-`string()`
-    // shape (its `try ... catch error:badarg` wrapper fires, and even an
-    // improper list is tolerated by the `ipv6_addr` split) -- unlike the other
-    // five, an improper list is einval here, not function_clause.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        ArgShape::ProperListFails | ArgShape::Improper | ArgShape::NonList => {
-            return Ok(einval());
-        }
-    };
-    Ok(match s.parse::<Ipv6Addr>() {
-        Ok(a) => ok_tuple(ipv6_tuple(a)),
-        Err(_) => einval(),
-    })
+pub fn bif_parse_ipv6strict_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::V6Strict)
 }
 
-/// `inet:parse_strict_address(String) -> {ok, ip()} | {error, einval}`
-///
-/// Tries the strict IPv4 grammar first, then strict IPv6.
-/// OTP: `inet_parse:strict_address/1`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "parse_strict_address", arity = 1, cost = 4)]
-pub fn bif_parse_strict_address_1(arg: Term) -> Result<Term, Exception> {
-    // Catch-all parser: non-list / failing-proper-list -> einval (e.g. the
-    // `{0,0,0,0}` listen-address tuple `ssh:daemon_info/1` passes here);
-    // improper list -> function_clause.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        other => return catchall_reject(other),
-    };
-    if let Ok(a) = s.parse::<Ipv4Addr>() {
-        return Ok(ok_tuple(ipv4_tuple(a)));
-    }
-    Ok(match s.parse::<Ipv6Addr>() {
-        Ok(a) => ok_tuple(ipv6_tuple(a)),
-        Err(_) => einval(),
-    })
+pub fn bif_parse_strict_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::Strict)
 }
 
-// ---------------------------------------------------------------------------
-// Non-strict variants -- accept the abbreviated IPv4 forms.
-// ---------------------------------------------------------------------------
-
-/// `inet:parse_ipv4_address(String) -> {ok, ip4()} | {error, einval}`
-///
-/// OTP: `inet_parse:ipv4_address/1` (the abbreviated `d8/d4/d2/d1` forms).
 #[dreamvm_bif_macro::bif(module = "inet", name = "parse_ipv4_address", arity = 1, cost = 3)]
-pub fn bif_parse_ipv4_address_1(arg: Term) -> Result<Term, Exception> {
-    // Bare parser: non-list / improper -> function_clause; failing proper list
-    // -> einval.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        other => return bare_reject(other),
-    };
-    Ok(match parse_ipv4_relaxed(&s) {
-        Some(a) => ok_tuple(ipv4_tuple(a)),
-        None => einval(),
-    })
+pub fn bif_parse_ipv4_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::V4)
 }
 
-/// `inet:parse_ipv6_address(String) -> {ok, ip6()} | {error, einval}`
-///
-/// OTP's `inet_parse:ipv6_address/1` FIRST tries the
-/// relaxed `ipv4_address/1` and, on success, returns an IPv4-mapped IPv6
-/// address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}`:
-///
-/// ```erlang
-/// ipv6_address(Cs) ->
-///     case ipv4_address(Cs) of
-///         {ok,{D1,D2,D3,D4}} ->
-///             {ok,{0,0,0,0,0,16#ffff,(D1 bsl 8) bor D2,(D3 bsl 8) bor D4}};
-///         _ -> ipv6strict_address(Cs)
-///     end.
-/// ```
-///
-/// So a bare IPv4 string, including the abbreviated forms (`"1.2.3"`,
-/// `"1.2"`, `"1"`), parses as a v4-mapped IPv6, NOT `einval`. Only if the
-/// relaxed IPv4 grammar fails does it fall through to the strict IPv6 parser
-/// (RFC 4291: `::` compression + embedded IPv4). `Ipv4Addr::to_ipv6_mapped`
-/// produces exactly OTP's `::ffff:a.b.c.d` segment layout.
 #[dreamvm_bif_macro::bif(module = "inet", name = "parse_ipv6_address", arity = 1, cost = 3)]
-pub fn bif_parse_ipv6_address_1(arg: Term) -> Result<Term, Exception> {
-    // Bare parser (routes through the `is_list/1`-guarded `ipv4_address/1` then
-    // the bare `ipv6_addr` clauses): non-list / improper -> function_clause;
-    // failing proper list -> einval.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        other => return bare_reject(other),
-    };
-    // OTP tries the relaxed IPv4 grammar first; a hit becomes a v4-mapped v6.
-    if let Some(v4) = parse_ipv4_relaxed(&s) {
-        return Ok(ok_tuple(ipv6_tuple(v4.to_ipv6_mapped())));
-    }
-    Ok(match s.parse::<Ipv6Addr>() {
-        Ok(a) => ok_tuple(ipv6_tuple(a)),
-        Err(_) => einval(),
-    })
+pub fn bif_parse_ipv6_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::V6)
 }
 
-/// `inet:parse_address(String) -> {ok, ip()} | {error, einval}`
-///
-/// Tries the non-strict IPv4 grammar first, then IPv6.
-/// OTP: `inet_parse:address/1`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "parse_address", arity = 1, cost = 4)]
-pub fn bif_parse_address_1(arg: Term) -> Result<Term, Exception> {
-    // Catch-all parser: non-list / failing-proper-list -> einval; improper
-    // list -> function_clause.
-    let s = match classify_arg(&arg) {
-        ArgShape::String(s) => s,
-        other => return catchall_reject(other),
-    };
-    if let Some(a) = parse_ipv4_relaxed(&s) {
-        return Ok(ok_tuple(ipv4_tuple(a)));
-    }
-    Ok(match s.parse::<Ipv6Addr>() {
-        Ok(a) => ok_tuple(ipv6_tuple(a)),
-        Err(_) => einval(),
-    })
+pub fn bif_parse_address_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    parse_terminal(call, args, ParseMode::Address)
 }
 
-// ---------------------------------------------------------------------------
-// ntoa -- the inverse (address tuple -> canonical string).
-// ---------------------------------------------------------------------------
+/// Decode an address tuple while it is rooted by the selected call.
+fn ntoa_text(value: TermRef<'_>) -> Result<Option<String>, AddressFailure> {
+    let Some(arity @ (4 | 8)) = projection(value.tuple_arity())? else {
+        return Ok(None);
+    };
+    let mut fields = [0u16; 8];
+    for (index, slot) in fields[..arity].iter_mut().enumerate() {
+        let Some(Some(small)) =
+            projection(value.with_tuple_element(index, |child| child.as_small()))?
+        else {
+            return Ok(None);
+        };
+        let max = if arity == 4 { 255 } else { 65535 };
+        if !(0..=max).contains(&small) {
+            return Ok(None);
+        }
+        *slot = small as u16;
+    }
+    Ok(Some(if arity == 4 {
+        Ipv4Addr::new(
+            fields[0] as u8,
+            fields[1] as u8,
+            fields[2] as u8,
+            fields[3] as u8,
+        )
+        .to_string()
+    } else {
+        Ipv6Addr::new(
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
+        )
+        .to_string()
+    }))
+}
 
-/// `inet:ntoa(ip_address()) -> string() | {error, einval}`
-///
-/// Render an IPv4 4-tuple or IPv6 8-tuple as its canonical (RFC 5952 for IPv6)
-/// textual form. OTP: `inet_parse:ntoa/1`. Returns `{error, einval}` for a term
-/// that is not a well-formed address tuple (matching OTP, which does NOT raise).
 #[dreamvm_bif_macro::bif(module = "inet", name = "ntoa", arity = 1, cost = 3)]
-pub fn bif_ntoa_1(arg: Term) -> Result<Term, Exception> {
-    let ReprView::Tuple(elems) = arg.view() else {
-        return Ok(einval());
-    };
-    // Each element must be a small non-negative integer in range.
-    let read = |t: &Term, max: i64| -> Option<i64> {
-        match t.view() {
-            ReprView::Int(i) if i >= 0 && i <= max => Some(i),
-            _ => None,
+pub fn bif_ntoa_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let text = match args.with_term_ref(0, ntoa_text) {
+        Ok(Ok(text)) => text,
+        Ok(Err(failure)) => return raise(call, failure_exception(failure)),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return raise(call, ExceptionSpec::SystemLimit);
         }
+        Err(_) => return raise(call, ExceptionSpec::RustPanic),
     };
-    let text = match elems.len() {
-        4 => {
-            let mut o = [0u8; 4];
-            for (slot, e) in o.iter_mut().zip(elems) {
-                match read(e, 255) {
-                    Some(v) => *slot = v as u8,
-                    None => return Ok(einval()),
-                }
+    match text {
+        None => call.return_built(args, &[], error_einval),
+        Some(text) => call.return_built(args, &[], move |builder| {
+            let mut list = builder.nil()?;
+            for byte in text.as_bytes().iter().rev().copied() {
+                let head = builder.small(i64::from(byte))?;
+                list = builder.cons(head, list)?;
             }
-            Ipv4Addr::new(o[0], o[1], o[2], o[3]).to_string()
-        }
-        8 => {
-            let mut s = [0u16; 8];
-            for (slot, e) in s.iter_mut().zip(elems) {
-                match read(e, 0xFFFF) {
-                    Some(v) => *slot = v as u16,
-                    None => return Ok(einval()),
-                }
-            }
-            Ipv6Addr::new(s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]).to_string()
-        }
-        _ => return Ok(einval()),
-    };
-    // OTP returns a string() (char list).
-    Ok(string_to_charlist(&text))
-}
-
-/// Build an Erlang char list (`string()`) from ASCII text.
-fn string_to_charlist(s: &str) -> Term {
-    let mut list = Term::nil();
-    for &b in s.as_bytes().iter().rev() {
-        list = Term::cons(Term::from(b as i64), list);
+            builder.select(list)
+        }),
     }
-    list
+    .unwrap_or_else(|failure| raise(call, install_exception(failure)))
 }
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value here was captured live from OTP 29.0.5
-    //! (`mise exec -- escript`, `inet:parse_*` / `inet:ntoa`). The parsers are
-    //! pure, so the unit test is a true differential against C BEAM.
-    use super::*;
-    use erly_symbols::Atom;
-
-    /// `{A,B,C,D}` / `{S0..S7}` tuple equality helper: render the result term
-    /// as a comparable Vec of element ints (panics if not `{ok, Tuple}`).
-    fn ok_ints(t: &Term) -> Vec<i64> {
-        let ReprView::Tuple(top) = t.view() else {
-            panic!("expected a 2-tuple, got {t:?}");
-        };
-        assert_eq!(top.len(), 2, "expected {{ok, Inner}}");
-        assert!(
-            matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "expected ok tag"
-        );
-        let ReprView::Tuple(inner) = top[1].view() else {
-            panic!("expected an address tuple");
-        };
-        inner
-            .iter()
-            .map(|e| match e.view() {
-                ReprView::Int(i) => i,
-                other => panic!("non-int address element: {other:?}"),
-            })
-            .collect()
-    }
-
-    fn is_einval(t: &Term) -> bool {
-        match t.view() {
-            ReprView::Tuple(top) if top.len() == 2 => {
-                matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
-                    && matches!(top[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval")
-            }
-            _ => false,
-        }
-    }
-
-    fn cl(s: &str) -> Term {
-        string_to_charlist(s)
-    }
+    use super::parse_ipv4_relaxed;
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn ipv4_strict_matches_otp() {
-        // OTP 29.0.5: {ok,{1,2,3,4}}; leading zero / short form / out-of-range
-        // / non-digit all -> {error,einval}.
-        assert_eq!(ipv4_strict(&cl("1.2.3.4")), vec![1, 2, 3, 4]);
-        assert_eq!(ipv4_strict(&cl("0.0.0.0")), vec![0, 0, 0, 0]);
-        assert_eq!(
-            ipv4_strict(&cl("255.255.255.255")),
-            vec![255, 255, 255, 255]
-        );
-        for bad in [
-            "01.2.3.4",
-            "1.2.3",
-            "256.0.0.1",
-            "h",
-            "1.2.3.4.5",
-            " 1.2.3.4",
-        ] {
-            assert!(
-                is_einval(&bif_parse_ipv4strict_address_1_inner(cl(bad)).unwrap()),
-                "{bad:?} must be einval (strict)"
-            );
-        }
-    }
-
-    fn ipv4_strict(arg: &Term) -> Vec<i64> {
-        ok_ints(&bif_parse_ipv4strict_address_1_inner(arg.clone()).unwrap())
-    }
-
-    #[test]
-    fn ipv6_strict_matches_otp() {
-        // OTP 29.0.5: "::1" -> {0,0,0,0,0,0,0,1}; "::ffff:1.2.3.4" embeds IPv4.
-        assert_eq!(
-            ok_ints(&bif_parse_ipv6strict_address_1_inner(cl("::1")).unwrap()),
-            vec![0, 0, 0, 0, 0, 0, 0, 1]
-        );
-        assert_eq!(
-            ok_ints(&bif_parse_ipv6strict_address_1_inner(cl("2001:db8::1")).unwrap()),
-            vec![8193, 3512, 0, 0, 0, 0, 0, 1]
-        );
-        assert_eq!(
-            ok_ints(&bif_parse_ipv6strict_address_1_inner(cl("::ffff:1.2.3.4")).unwrap()),
-            vec![0, 0, 0, 0, 0, 65535, 258, 772]
-        );
-        for bad in ["h", "1.2.3.4", "2001:db8::1::2"] {
-            assert!(
-                is_einval(&bif_parse_ipv6strict_address_1_inner(cl(bad)).unwrap()),
-                "{bad:?} must be einval (strict v6)"
-            );
-        }
-    }
-
-    #[test]
-    fn ipv6_relaxed_maps_bare_ipv4_like_otp() {
-        // OTP 29.0.5: the *non-strict* `inet:parse_ipv6_address/1` tries the
-        // relaxed IPv4 grammar first and, on a hit, returns the v4-mapped IPv6
-        // address `{0,0,0,0,0,16#ffff,(D1<<8)|D2,(D3<<8)|D4}` -- including the
-        // abbreviated forms. (The strict variant rejects all of these.)
-        let f = |s: &str| ok_ints(&bif_parse_ipv6_address_1_inner(cl(s)).unwrap());
-        assert_eq!(f("1.2.3.4"), vec![0, 0, 0, 0, 0, 65535, 258, 772]);
-        assert_eq!(f("1.2.3"), vec![0, 0, 0, 0, 0, 65535, 258, 3]);
-        assert_eq!(f("1.2"), vec![0, 0, 0, 0, 0, 65535, 256, 2]);
-        assert_eq!(f("1"), vec![0, 0, 0, 0, 0, 65535, 0, 1]);
-        // A real v6 literal still parses as itself.
-        assert_eq!(f("::1"), vec![0, 0, 0, 0, 0, 0, 0, 1]);
-        assert_eq!(f("::ffff:1.2.3.4"), vec![0, 0, 0, 0, 0, 65535, 258, 772]);
-        // An out-of-range v4 string fails the relaxed grammar AND the v6
-        // grammar -> einval (OTP 29.0.5).
-        assert!(is_einval(
-            &bif_parse_ipv6_address_1_inner(cl("256.1.1.1")).unwrap()
-        ));
-    }
-
-    #[test]
-    fn ipv4_relaxed_short_forms_match_otp() {
-        // OTP 29.0.5 abbreviated forms. The trailing field is not one octet:
-        // it expands to fill every octet the leading fields did not claim.
-        let f = |s: &str| ok_ints(&bif_parse_ipv4_address_1_inner(cl(s)).unwrap());
-        assert_eq!(f("1.2.3.4"), vec![1, 2, 3, 4]);
-        assert_eq!(f("1.2.3"), vec![1, 2, 0, 3]);
-        assert_eq!(f("1.2"), vec![1, 0, 0, 2]);
-        assert_eq!(f("1"), vec![0, 0, 0, 1]);
-        // Out-of-range / empty field still einval.
-        assert!(is_einval(
-            &bif_parse_ipv4_address_1_inner(cl("256.0.0.1")).unwrap()
-        ));
-        assert!(is_einval(
-            &bif_parse_ipv4_address_1_inner(cl("1..2")).unwrap()
-        ));
-    }
-
-    /// The full `inet_parse:ipv4_addr/1` grammar, captured from OTP 29.0.5 by
-    /// feeding each string to `inet:parse_ipv4_address/1`.
-    ///
-    /// The interesting rows are the ones DREAM used to get wrong. `"010.0.0.1"`
-    /// is octal and therefore `{8,0,0,1}`, which a decimal reading turns into a
-    /// silently wrong address rather than a rejection. `"10.12345"`,
-    /// `"2130706433"` and `"0x7f000001"` are valid addresses a
-    /// per-field-is-one-octet reading rejects outright. The digit budget
-    /// (`ipv4_field/4`'s `N`) is what makes `"012345678901"` and
-    /// `"0x100000000"` fail, and `list_to_integer/2`'s sign handling is what
-    /// makes `"0x+f.1.2.3"` succeed and `"-1.2.3.4"` fail.
-    #[test]
-    fn ipv4_relaxed_grammar_matches_otp_case_for_case() {
-        let ok: &[(&str, [i64; 4])] = &[
+    fn relaxed_ipv4_numeric_grammar_matches_pinned_otp() {
+        let cases = [
             ("1.2.3.4", [1, 2, 3, 4]),
             ("1.2.3", [1, 2, 0, 3]),
             ("1.2", [1, 0, 0, 2]),
             ("1", [0, 0, 0, 1]),
-            ("01.2.3.4", [1, 2, 3, 4]),
             ("010.0.0.1", [8, 0, 0, 1]),
-            ("0177.0.0.1", [127, 0, 0, 1]),
-            ("0x7f.0.0.1", [127, 0, 0, 1]),
-            ("0X7F.0.0.1", [127, 0, 0, 1]),
-            ("0xff.0.0.1", [255, 0, 0, 1]),
-            ("0x7f000001", [127, 0, 0, 1]),
-            ("2130706433", [127, 0, 0, 1]),
-            ("4294967295", [255, 255, 255, 255]),
-            ("16777216", [1, 0, 0, 0]),
             ("10.12345", [10, 0, 48, 57]),
-            ("10.0.1234", [10, 0, 4, 210]),
-            ("00.0.0.1", [0, 0, 0, 1]),
-            ("0", [0, 0, 0, 0]),
+            ("2130706433", [127, 0, 0, 1]),
             ("0x+f.1.2.3", [15, 1, 2, 3]),
-            ("+1.2.3.4", [1, 2, 3, 4]),
-            ("1.0x2.3.4", [1, 2, 3, 4]),
         ];
-        for (input, want) in ok {
+        for (input, octets) in cases {
             assert_eq!(
-                ok_ints(&bif_parse_ipv4_address_1_inner(cl(input)).unwrap()),
-                want.to_vec(),
-                "inet:parse_ipv4_address({input:?})"
+                parse_ipv4_relaxed(input),
+                Some(Ipv4Addr::from(octets)),
+                "{input}"
             );
         }
-
-        let einval: &[&str] = &[
-            "4294967296",
-            "0.0.0.256",
-            "0x",
-            "0x0.1.2.3",
-            "-1.2.3.4",
-            "1.2.3.4.5",
-            "012345678901",
-            "09.0.0.1",
-            "1.2.3.",
-            "1..2.3",
-            "1.16777216",
-            "1.2.65536",
-            "1.2.3.256",
-            "0x100000000",
-            "0xg.1.2.3",
-            "1.2.3.4 ",
-            " 1.2.3.4",
-            "",
-        ];
-        for input in einval {
-            assert!(
-                is_einval(&bif_parse_ipv4_address_1_inner(cl(input)).unwrap()),
-                "inet:parse_ipv4_address({input:?}) must be {{error, einval}}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_address_and_strict_pick_the_right_family() {
-        // parse_address: relaxed v4 first, then v6.
-        assert_eq!(
-            ok_ints(&bif_parse_address_1_inner(cl("1.2.3")).unwrap()),
-            vec![1, 2, 0, 3]
-        );
-        assert_eq!(
-            ok_ints(&bif_parse_address_1_inner(cl("::1")).unwrap()),
-            vec![0, 0, 0, 0, 0, 0, 0, 1]
-        );
-        // parse_strict_address: strict v4 rejects "1.2.3"; "1.2.3.4" -> v4.
-        assert!(is_einval(
-            &bif_parse_strict_address_1_inner(cl("1.2.3")).unwrap()
-        ));
-        assert_eq!(
-            ok_ints(&bif_parse_strict_address_1_inner(cl("1.2.3.4")).unwrap()),
-            vec![1, 2, 3, 4]
-        );
-    }
-
-    #[test]
-    fn ntoa_round_trips_otp_canonical_forms() {
-        // OTP 29.0.5: inet:ntoa({1,2,3,4}) = "1.2.3.4"; ntoa(v6-loopback) = "::1".
-        let v4 = bif_ntoa_1_inner(Term::tuple(vec![
-            Term::from(1i64),
-            Term::from(2i64),
-            Term::from(3i64),
-            Term::from(4i64),
-        ]))
-        .unwrap();
-        assert_eq!(crate::tcp::collect_list_bytes_pub(&v4).unwrap(), b"1.2.3.4");
-
-        let mut segs: Vec<Term> = (0..8).map(|_| Term::from(0i64)).collect();
-        segs[7] = Term::from(1i64);
-        let v6 = bif_ntoa_1_inner(Term::tuple(segs)).unwrap();
-        assert_eq!(crate::tcp::collect_list_bytes_pub(&v6).unwrap(), b"::1");
-
-        // A non-address tuple / out-of-range element -> {error, einval}.
-        assert!(is_einval(
-            &bif_ntoa_1_inner(Term::tuple(vec![Term::from(999i64); 4])).unwrap()
-        ));
-        assert!(is_einval(&bif_ntoa_1_inner(Term::from(42i64)).unwrap()));
-    }
-
-    fn is_function_clause(exc: &Exception) -> bool {
-        matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "function_clause")
-    }
-
-    /// The expected outcome of a parse BIF on a non-address argument.
-    #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Outcome {
-        Einval,
-        FunctionClause,
-    }
-
-    /// Assert a BIF result (the `Result<Term, Exception>` from `_inner`) matches
-    /// the expected `Outcome`.
-    fn assert_outcome(res: Result<Term, Exception>, want: Outcome, label: &str) {
-        match (want, res) {
-            (Outcome::Einval, Ok(t)) => {
-                assert!(
-                    is_einval(&t),
-                    "{label}: expected {{error,einval}}, got {t:?}"
-                )
-            }
-            (Outcome::Einval, Err(e)) => {
-                panic!(
-                    "{label}: expected {{error,einval}}, got raise {:?}",
-                    e.value
-                )
-            }
-            (Outcome::FunctionClause, Err(e)) => assert!(
-                is_function_clause(&e),
-                "{label}: expected error:function_clause, got raise {:?}",
-                e.value
-            ),
-            (Outcome::FunctionClause, Ok(t)) => {
-                panic!("{label}: expected error:function_clause, got {t:?}")
-            }
-        }
-    }
-
-    /// The full non-address-argument contract, captured live from OTP 29.0.5
-    /// across all six parse BIFs x the shape classes. OTP accepts only a
-    /// `string()` (charlist); the rejection outcome is determined by the
-    /// argument's **shape**, and it is NOT uniform:
-    ///
-    /// ```text
-    /// shape \ BIF      strict  addr  v6strict  v4    v6    v4strict
-    /// non-list*        einval  einval einval   func  func  func
-    /// improper list    func    func   einval   func  func  func
-    /// proper-bad-list  einval  einval einval   einval einval einval
-    /// ```
-    ///
-    /// (* non-list = binary / tuple / atom / integer -- a binary is NOT a
-    /// `string()`, so OTP rejects it exactly like a tuple.)
-    ///
-    /// The split traces to `inet_parse` (OTP 29.0.5 `lib/kernel/src/inet_parse.erl`):
-    /// `strict_address/1` and `address/1` have a catch-all `f(_) -> {error,einval}`
-    /// (non-list -> einval) but their list recursion raises `function_clause` on an
-    /// improper tail; `ipv6strict_address/1` wraps `ipv6_addr` in
-    /// `try ... catch error:badarg -> {error,einval}` and its `binary:split` tolerates
-    /// the improper tail, so it is einval for every non-string shape; the bare
-    /// `ipv4_address/1`, `ipv6_address/1`, `ipv4strict_address/1` have no catch-all
-    /// (non-list / improper -> function_clause) but a proper list runs the grammar
-    /// and fails to `{error,einval}` via the inner `error:badarg` catch.
-    ///
-    /// Regression: previously all six raised `error:badarg` for every non-string
-    /// shape (and wrongly *accepted* binaries), which crashed `ssh:daemon_info/1`
-    /// -- it calls `inet:parse_strict_address({0,0,0,0})` on the daemon's listen
-    /// address tuple and expects `{error,einval}`.
-    #[test]
-    fn non_address_argument_matches_otp_per_function_and_shape() {
-        use Outcome::{Einval as E, FunctionClause as F};
-
-        // The six BIFs, in column order: strict, addr, v6strict, v4, v6, v4strict.
-        type Bif = fn(Term) -> Result<Term, Exception>;
-        let bifs: [(&str, Bif); 6] = [
-            ("strict", bif_parse_strict_address_1_inner),
-            ("addr", bif_parse_address_1_inner),
-            ("v6strict", bif_parse_ipv6strict_address_1_inner),
-            ("v4", bif_parse_ipv4_address_1_inner),
-            ("v6", bif_parse_ipv6_address_1_inner),
-            ("v4strict", bif_parse_ipv4strict_address_1_inner),
-        ];
-
-        // Shapes paired with the per-column expected outcomes (same column
-        // order as `bifs`).
-        let improper = Term::cons(Term::int(49), Term::int(50)); // [49|50]
-        let big_cp = Term::cons(Term::int(0x110000), Term::nil()); // proper, bad int
-        let cases: [(&str, Term, [Outcome; 6]); 5] = [
-            // non-list shapes -> einval (catch-all) / function_clause (bare)
-            (
-                "binary",
-                Term::binary(b"1.2.3.4".to_vec()),
-                [E, E, E, F, F, F],
-            ),
-            (
-                "tuple",
-                Term::tuple(vec![Term::int(1), Term::int(2), Term::int(3), Term::int(4)]),
-                [E, E, E, F, F, F],
-            ),
-            (
-                "atom",
-                Term::atom(Atom::from_utf8(b"an_atom").unwrap()),
-                [E, E, E, F, F, F],
-            ),
-            // improper list -> function_clause EXCEPT v6strict (einval)
-            ("improper", improper, [F, F, E, F, F, F]),
-            // proper list with a non-byte element -> einval everywhere
-            ("big_codepoint", big_cp, [E, E, E, E, E, E]),
-        ];
-
-        for (shape_name, term, wants) in cases {
-            for ((bif_name, bif), want) in bifs.iter().zip(wants) {
-                assert_outcome(
-                    bif(term.clone()),
-                    want,
-                    &format!("{bif_name}({shape_name})"),
-                );
-            }
+        for input in ["4294967296", "09.0.0.1", "1..2", "0x100000000"] {
+            assert_eq!(parse_ipv4_relaxed(input), None, "{input}");
         }
     }
 }

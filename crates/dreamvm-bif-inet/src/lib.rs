@@ -81,6 +81,7 @@
 //! and option structures. Each module documents its pointer and lifetime
 //! contract.
 
+#[cfg(feature = "term-heap-kernel-migration")]
 mod address;
 mod atoms;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -13,11 +13,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::address::{
-    bif_ntoa_1_shim, bif_parse_address_1_shim, bif_parse_ipv4_address_1_shim,
-    bif_parse_ipv4strict_address_1_shim, bif_parse_ipv6_address_1_shim,
-    bif_parse_ipv6strict_address_1_shim, bif_parse_strict_address_1_shim,
-};
 use crate::getifaddrs::bif_getifaddrs_0_shim;
 use crate::net_nif::{
     bif_pn_getaddrinfo_2_shim, bif_pn_gethostname_0_shim, bif_pn_getifaddrs_1_shim,
@@ -538,59 +533,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 30,
         func: bif_gethostbyname_3_shim,
-    },
-    // Pure IP-address parsers (no socket or I/O). uri_string's host
-    // classification (validate_ipv4_address / validate_ipv6_address) calls the
-    // strict variants; without them recompose/normalize/parse-with-host raised
-    // undef. OTP: lib/kernel/src/inet_parse.erl.
-    BifEntry {
-        module: "inet",
-        function: "parse_ipv4_address",
-        arity: 1,
-        cost: 3,
-        func: bif_parse_ipv4_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "parse_ipv4strict_address",
-        arity: 1,
-        cost: 3,
-        func: bif_parse_ipv4strict_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "parse_ipv6_address",
-        arity: 1,
-        cost: 3,
-        func: bif_parse_ipv6_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "parse_ipv6strict_address",
-        arity: 1,
-        cost: 3,
-        func: bif_parse_ipv6strict_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "parse_address",
-        arity: 1,
-        cost: 4,
-        func: bif_parse_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "parse_strict_address",
-        arity: 1,
-        cost: 4,
-        func: bif_parse_strict_address_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "ntoa",
-        arity: 1,
-        cost: 3,
-        func: bif_ntoa_1_shim,
     },
     // Name and address resolution -- the surface OTP routes through the
     // `inet_gethost_native` port program (forward/reverse) or `prim_inet`
