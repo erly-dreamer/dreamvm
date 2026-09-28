@@ -2502,7 +2502,6 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "erly-term-hash",
- "imbl",
  "num-bigint",
  "num-traits",
  "proc-macro2",

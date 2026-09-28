@@ -14,7 +14,6 @@ pub enum EtfError {
     },
 
     /// A selected immutable owner could not produce its sealed semantic value.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     #[error("owned term projection failed: {reason}")]
     OwnedTermProjection {
