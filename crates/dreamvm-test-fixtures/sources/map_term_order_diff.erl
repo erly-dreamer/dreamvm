@@ -268,10 +268,28 @@ ets_probes() ->
     Last = ets:last(Tab),
     Next = ets:next(Tab, First),
     ets:delete(Tab),
+    PatternTab = ets:new(map_term_order_patterns, [bag]),
+    ets:insert(PatternTab, [{repeat_key, red, red},
+                            {repeat_key, red, blue},
+                            {nested_key,
+                             #{{key, 1} => #{x => 1, y => 9}, extra => 0},
+                             1},
+                            {nested_key, #{{key, 1} => #{x => 2}}, 3}]),
+    Repeated = ets:match_object(PatternTab,
+                                {repeat_key, '$1', '$1'}),
+    Nested = ets:match_object(PatternTab,
+                              {nested_key,
+                               #{{key, 1} => #{x => '$1'}}, '$1'}),
+    ets:delete(PatternTab),
     [{t1_iteration_agrees_with_sort, sigs(Keys) =:= sorted_corpus()},
      {t2_first, sig(First)},
      {t3_last, sig(Last)},
-     {t4_next, sig(Next)}].
+     {t4_next, sig(Next)},
+     {t5_match_repeated_variable, Repeated =:= [{repeat_key, red, red}]},
+     {t6_match_nested_map_subset,
+      Nested =:= [{nested_key,
+                  #{{key, 1} => #{x => 1, y => 9}, extra => 0},
+                  1}]}].
 
 %% --- large maps take the hash-array representation ------------------------
 
@@ -439,6 +457,8 @@ expected() ->
      {t2_first, {[], []}},
      {t3_last, {[b, c], [0, 0]}},
      {t4_next, {[1], [x]}},
+     {t5_match_repeated_variable, true},
+     {t6_match_nested_map_subset, true},
 
      {l1_size, 41},
      {l2_key_decides, lt},
