@@ -38,14 +38,12 @@
 //! - [`hash_bcrypt`] / [`verify_bcrypt`]: bcrypt in `$2b$` format.
 //! - [`hash_scrypt`] / [`verify_scrypt`]: scrypt in PHC string format.
 //! - [`PasswordError`]: error type returned by the direct functions.
-//! - `BIF_REGISTRY`: the default intercepted `Elixir.Bcrypt.Base` and
-//!   `Elixir.Argon2.Base` MFAs. Selected stateless builds use lexical macro
-//!   inventory instead.
+//! - [`nif`]: lexical BIF providers for the intercepted
+//!   `Elixir.Bcrypt.Base` and `Elixir.Argon2.Base` kernels.
 //!
 //! ## Related crates
 //!
-//! - `dreamvm-bif-erlang`: the aggregate BIF table this crate's registry
-//!   merges into at VM startup.
+//! - `dreamvm-bif-erlang`: sibling lexical BIF providers.
 //! - `dreamvm-bif-crypto`: sibling BIF crate for the `:crypto` NIF kernels.
 //!
 //! ## Runtime stance
@@ -63,16 +61,28 @@
 
 pub mod argon2id;
 pub mod bcrypt;
-pub mod dispatch;
 pub mod nif;
 pub mod scrypt;
 
 pub use argon2id::{Argon2idParams, hash_argon2id, verify_argon2id};
 pub use bcrypt::{hash_bcrypt, verify_bcrypt};
-pub use dispatch::PASSWORD_NIF_MODULES;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use scrypt::{ScryptParams, hash_scrypt, verify_scrypt};
+
+/// Retain selected password NIF providers in the final binary.
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        nif::bif_bcrypt_gensalt_nif_3_shim as *const (),
+        nif::bif_bcrypt_hash_nif_2_shim as *const (),
+        nif::bif_bcrypt_checkpass_nif_2_shim as *const (),
+        nif::bif_argon2_hash_nif_10_shim as *const (),
+        nif::bif_argon2_verify_nif_3_shim as *const (),
+        nif::bif_argon2_error_nif_1_shim as *const (),
+        nif::bif_argon2_encodedlen_nif_6_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
 
 /// Errors from password hashing/verification.
 ///

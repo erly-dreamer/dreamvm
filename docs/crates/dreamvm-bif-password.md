@@ -120,14 +120,13 @@ while a scheduler VM state is installed without its required pid attribution.
 
 ## Dispatch and module loading
 
-The default BIF registry is merged into the aggregate table by
-`dreamvm::build_bif_table`. Under `term-heap-kernel-migration`, the owning
-`BifFn` table and generated `[Term]` shims are absent; selected stateless
-registration comes only from lexical `dreamvm-bif-traits` inventory.
-Converting the package-facing bodies to that authority is separate body work.
-The wrapper-module routing constant remains available in both compositions.
-`dreamvm-interp::try_intercept_password_nif` handles external and `apply`
-calls, while IR lowering replaces local calls to a registered NIF stub.
+The package-facing kernels register through lexical `dreamvm-bif-traits`
+inventory. The provider reads binary, integer, and bounded LATIN-1 list
+arguments from call-local resident projections. Heavy operations copy plain
+host bytes before worker admission and return typed resume recipes; no owning
+`BifFn` registry, `[Term]` shim, off-slot term bridge, or module selector
+remains. The lexical BIF inventory handles external and `apply` calls, while
+IR lowering replaces local calls to a registered NIF stub.
 Unrecognised functions in the wrapper modules continue to run as bytecode.
 
 Both packages use `@on_load` and reject a failed `erlang:load_nif/2` call.
@@ -137,10 +136,8 @@ receive `{error, {load, not_supported}}`.
 
 ## Tests
 
-- Unit tests cover the Rust primitives, published known-answer vectors, exact
-  term marshalling, and the package-facing return shapes.
-- `tests/nif_dispatch_round_trip.rs` exercises the aggregate BIF dispatch path
-  and cross-implementation credential round trips.
+- Unit tests cover the Rust primitives, published known-answer vectors, salt
+  parsing, and the reference error and encoded-length formulas.
 - `crates/dreamvm/tests/password_fairness.rs` loads real `.beam` fixtures. It
   compares fixed bytes, outputs, and errors captured from the pinned Hex
   packages, proves a separate BEAM ticker advances during all four expensive

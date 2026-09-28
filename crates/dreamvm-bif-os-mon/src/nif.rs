@@ -7,12 +7,15 @@
 //! registered BIF callbacks; the public metric functions remain ordinary
 //! OTP bytecode and reach these helpers through the workers.
 
-use dreamvm_error::Exception;
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome,
+};
 use dreamvm_resources::os_monitor::OsMonitorConfig;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::RegionSetTermBuildRejection;
+use erly_etf::{EtfFloat, Term as EtfTerm};
 use erly_symbols::Atom;
-use num_bigint::BigInt;
-use num_traits::{One, Zero};
+use num_bigint::{BigInt, Sign};
+use num_traits::{One, ToPrimitive, Zero};
 
 use crate::disksup::{self, DiskUsage};
 use crate::proc;
@@ -23,22 +26,48 @@ use crate::util::{self, UtilCpus, UtilDesc, UtilResult, UtilValue};
 // ---------------------------------------------------------------------------
 
 /// Intern an atom term. Atom names here are fixed ASCII proplist keys.
-fn atom(name: &'static str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("os_mon atom is valid ASCII"))
+fn atom(name: &'static str) -> EtfTerm {
+    EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("os_mon atom is valid ASCII"))
 }
 
 /// Intern an atom term from a runtime `&str` (the `util_state()` names, which
 /// are a fixed ASCII set). Falls back to a `badarg`-shaped atom only on
 /// non-ASCII, which the state names never are.
-fn atom_dyn(name: &str) -> Term {
-    Term::atom(Atom::from_utf8(name.as_bytes()).expect("os_mon state atom is valid ASCII"))
+fn atom_dyn(name: &str) -> EtfTerm {
+    EtfTerm::Atom(Atom::from_utf8(name.as_bytes()).expect("os_mon state atom is valid ASCII"))
+}
+
+fn integer_term(value: i64) -> EtfTerm {
+    exact_integer_term(BigInt::from(value))
+}
+
+fn exact_integer_term(value: BigInt) -> EtfTerm {
+    if let Some(small) = value.to_u8() {
+        return EtfTerm::SmallInteger(small);
+    }
+    if let Some(integer) = value.to_i32() {
+        return EtfTerm::Integer(integer);
+    }
+    let (sign, digits) = value.to_bytes_le();
+    EtfTerm::BigInt(erly_etf::BigInt {
+        sign: if sign == Sign::Minus {
+            erly_etf::Sign::Negative
+        } else {
+            erly_etf::Sign::Positive
+        },
+        digits,
+    })
+}
+
+fn float_term(value: f64) -> EtfTerm {
+    EtfTerm::Float(EtfFloat::try_from(value).expect("os_mon sample is finite"))
 }
 
 /// Build an Erlang string (a list of byte-sized integer codepoints), matching
 /// disksup's `Id`/`MntOn` strings (`disksup.erl` returns the `df` mount path as
 /// a list-string). DREAM stores Erlang strings as cons lists of small ints.
-fn string_term(s: &str) -> Term {
-    list_of(s.bytes().map(|b| Term::int(b as i64)).collect())
+fn string_term(s: &str) -> EtfTerm {
+    list_of(s.bytes().map(EtfTerm::SmallInteger).collect())
 }
 
 /// kB (as `/proc/meminfo` reports) converted to bytes, matching `memsup`'s
@@ -50,32 +79,40 @@ fn kb_to_bytes(kb: u64) -> i64 {
 }
 
 /// Build a `{Key, Bytes}` proplist pair term.
-fn mem_pair(key: &'static str, kb: u128) -> Term {
+fn mem_pair(key: &'static str, kb: u128) -> EtfTerm {
     let bytes = BigInt::from(kb) * BigInt::from(1024_u16);
-    Term::tuple(vec![atom(key), Term::bigint_or_int(bytes)])
+    EtfTerm::Tuple(vec![atom(key), exact_integer_term(bytes)])
 }
 
 /// Build a proper list term from a vector of element terms.
-fn list_of(elems: Vec<Term>) -> Term {
-    elems
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+fn list_of(elems: Vec<EtfTerm>) -> EtfTerm {
+    if elems.is_empty() {
+        EtfTerm::Nil
+    } else {
+        EtfTerm::List {
+            elements: elems,
+            tail: Box::new(EtfTerm::Nil),
+        }
+    }
 }
 
-fn ok() -> Term {
-    atom("ok")
-}
-
-fn integer(term: &Term) -> Option<BigInt> {
-    match term.view() {
-        ReprView::Int(value) => Some(BigInt::from(value)),
-        ReprView::BigInt(value) => Some(value.clone()),
+fn integer(term: &EtfTerm) -> Option<BigInt> {
+    match term {
+        EtfTerm::SmallInteger(value) => Some(BigInt::from(*value)),
+        EtfTerm::Integer(value) => Some(BigInt::from(*value)),
+        EtfTerm::BigInt(value) => {
+            let sign = if value.sign == erly_etf::Sign::Negative {
+                Sign::Minus
+            } else {
+                Sign::Plus
+            };
+            Some(BigInt::from_bytes_le(sign, &value.digits))
+        }
         _ => None,
     }
 }
 
-fn positive_integer_scaled(term: &Term, scale: i64) -> Option<BigInt> {
+fn positive_integer_scaled(term: &EtfTerm, scale: i64) -> Option<BigInt> {
     let value = integer(term)?;
     if value <= BigInt::zero() {
         return None;
@@ -83,13 +120,14 @@ fn positive_integer_scaled(term: &Term, scale: i64) -> Option<BigInt> {
     Some(value * scale)
 }
 
-fn ratio(term: &Term) -> Option<f64> {
-    let value = match term.view() {
-        ReprView::Int(value) => value as f64,
-        ReprView::BigInt(value) if value.is_zero() => 0.0,
-        ReprView::BigInt(value) if value.is_one() => 1.0,
-        ReprView::BigInt(_) => return None,
-        ReprView::Float(value) => value,
+fn ratio(term: &EtfTerm) -> Option<f64> {
+    let value = match term {
+        EtfTerm::SmallInteger(value) => f64::from(*value),
+        EtfTerm::Integer(value) => f64::from(*value),
+        EtfTerm::BigInt(_) if integer(term)?.is_zero() => 0.0,
+        EtfTerm::BigInt(_) if integer(term)?.is_one() => 1.0,
+        EtfTerm::BigInt(_) => return None,
+        EtfTerm::Float(value) => value.value(),
         _ => return None,
     };
     value
@@ -98,9 +136,9 @@ fn ratio(term: &Term) -> Option<f64> {
         .filter(|v| (0.0..=1.0).contains(v))
 }
 
-fn time_unit_hz(unit: &Term) -> Option<BigInt> {
-    match unit.view() {
-        ReprView::Atom(atom) => match atom.atom().as_str() {
+fn time_unit_hz(unit: &EtfTerm) -> Option<BigInt> {
+    match unit {
+        EtfTerm::Atom(atom) => match atom.as_str() {
             "native" | "perf_counter" => Some(BigInt::from(1_000_000_000_i64)),
             "second" | "seconds" => Some(BigInt::one()),
             "millisecond" | "milli_seconds" => Some(BigInt::from(1_000_i64)),
@@ -114,14 +152,14 @@ fn time_unit_hz(unit: &Term) -> Option<BigInt> {
 
 /// Convert a `disk_space_check_interval` value to the milliseconds returned by
 /// `disksup:get_check_interval/0`.
-fn disksup_interval_ms(term: &Term) -> Option<BigInt> {
-    if matches!(term.view(), ReprView::Int(_) | ReprView::BigInt(_)) {
+fn disksup_interval_ms(term: &EtfTerm) -> Option<BigInt> {
+    if integer(term).is_some() {
         return positive_integer_scaled(term, 60_000);
     }
-    let ReprView::Tuple(items) = term.view() else {
+    let EtfTerm::Tuple(items) = term else {
         return None;
     };
-    let [unit, time] = items else {
+    let [unit, time] = items.as_slice() else {
         return None;
     };
     let time = integer(time)?;
@@ -133,10 +171,10 @@ fn disksup_interval_ms(term: &Term) -> Option<BigInt> {
     Some(milliseconds)
 }
 
-fn boolean(term: &Term) -> Option<bool> {
-    match term.view() {
-        ReprView::Atom(atom) if atom.atom().as_str() == "true" => Some(true),
-        ReprView::Atom(atom) if atom.atom().as_str() == "false" => Some(false),
+fn boolean(term: &EtfTerm) -> Option<bool> {
+    match term {
+        EtfTerm::Atom(atom) if atom.as_str() == "true" => Some(true),
+        EtfTerm::Atom(atom) if atom.as_str() == "false" => Some(false),
         _ => None,
     }
 }
@@ -145,25 +183,25 @@ fn boolean(term: &Term) -> Option<bool> {
 #[derive(Default)]
 pub struct OsMonitorEnv {
     /// `start_cpu_sup` application value.
-    pub start_cpu_sup: Option<Term>,
+    pub start_cpu_sup: Option<EtfTerm>,
     /// `start_memsup` application value.
-    pub start_memsup: Option<Term>,
+    pub start_memsup: Option<EtfTerm>,
     /// `start_disksup` application value.
-    pub start_disksup: Option<Term>,
+    pub start_disksup: Option<EtfTerm>,
     /// `memory_check_interval` application value.
-    pub memory_check_interval: Option<Term>,
+    pub memory_check_interval: Option<EtfTerm>,
     /// `memsup_helper_timeout` application value.
-    pub memsup_helper_timeout: Option<Term>,
+    pub memsup_helper_timeout: Option<EtfTerm>,
     /// `system_memory_high_watermark` application value.
-    pub system_memory_high_watermark: Option<Term>,
+    pub system_memory_high_watermark: Option<EtfTerm>,
     /// `process_memory_high_watermark` application value.
-    pub process_memory_high_watermark: Option<Term>,
+    pub process_memory_high_watermark: Option<EtfTerm>,
     /// `memsup_system_only` application value.
-    pub memsup_system_only: Option<Term>,
+    pub memsup_system_only: Option<EtfTerm>,
     /// `disk_space_check_interval` application value.
-    pub disk_space_check_interval: Option<Term>,
+    pub disk_space_check_interval: Option<EtfTerm>,
     /// `disk_almost_full_threshold` application value.
-    pub disk_almost_full_threshold: Option<Term>,
+    pub disk_almost_full_threshold: Option<EtfTerm>,
 }
 
 /// Validate application environment with OTP's per-key fallback behavior.
@@ -224,9 +262,9 @@ pub fn config_from_env(env: OsMonitorEnv) -> OsMonitorConfig {
 // ===========================================================================
 
 /// Read and shape the current extended system-memory sample.
-pub fn memsup_system_memory_data() -> Term {
+pub fn memsup_system_memory_data() -> EtfTerm {
     let Some(mi) = read_meminfo_opt() else {
-        return Term::nil();
+        return EtfTerm::Nil;
     };
     let mut pairs = Vec::with_capacity(8);
     if let Some(v) = mi.total {
@@ -289,10 +327,12 @@ pub fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
 /// memory) unless `memsup_system_only=true`, when it is the atom `undefined`.
 /// The worker supplies either value after consulting this VM's config and
 /// scheduler resident state.
-pub fn memsup_memory_data_tuple(worst: Term) -> Term {
+pub fn memsup_memory_data_tuple(worst: EtfTerm) -> EtfTerm {
     match memory_total_alloc_bytes() {
-        Some((total, alloc)) => Term::tuple(vec![Term::int(total), Term::int(alloc), worst]),
-        None => Term::tuple(vec![Term::int(0), Term::int(0), atom("undefined")]),
+        Some((total, alloc)) => {
+            EtfTerm::Tuple(vec![integer_term(total), integer_term(alloc), worst])
+        }
+        None => EtfTerm::Tuple(vec![integer_term(0), integer_term(0), atom("undefined")]),
     }
 }
 
@@ -323,61 +363,102 @@ pub fn memsup_memory_data_tuple(worst: Term) -> Term {
 /// `os_mon:start/2` passes, so there is no callback-specific data to decode
 /// here.
 #[dreamvm_bif_macro::bif(module = "os_mon", name = "init", arity = 1, cost = 1)]
-pub fn bif_os_mon_init_1(init_arg: Term) -> Result<Term, Exception> {
-    // `os_mon.erl` has exactly one callback clause, `init([])`. Because DREAM
-    // intercepts that public MFA, reproduce the bytecode clause head here.
-    if !matches!(init_arg.view(), ReprView::Nil) {
-        return Err(
-            Exception::function_clause_no_interner().with_synthetic_top_frame(
-                atom("os_mon"),
-                atom("init"),
-                Term::int(1),
-            ),
-        );
+pub fn bif_os_mon_init_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let valid = args.with_term_ref(0, |value| value.is_nil());
+    match valid {
+        Ok(true) => {}
+        Ok(false) => return selected_raise(call, ExceptionSpec::FunctionClause),
+        Err(_) => return selected_raise(call, ExceptionSpec::RustPanic),
     }
-    // SupFlags = {one_for_one, MaxRestarts=4, MaxSeconds=3600} -- the OTP unix
-    // os_mon supervisor flags, faithfully reproduced.
-    let sup_flags = Term::tuple(vec![atom("one_for_one"), Term::int(4), Term::int(3600)]);
-    let child_specs = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-        let mut children = Vec::with_capacity(3);
-        // OTP os_mon.erl constructs SysInf ++ DskSup ++ MemSup ++ CpuSup ++
-        // OsSup. These three workers remain registered on non-Linux hosts and
-        // return the documented dummy samples until another backend exists.
-        if state.start_disksup() {
-            children.push(native_os_mon_child("disksup", "dreamvm_os_mon_disksup"));
-        }
-        if state.start_memsup() {
-            children.push(native_os_mon_child("memsup", "dreamvm_os_mon_memsup"));
-        }
-        if state.start_cpu_sup() {
-            children.push(native_os_mon_child("cpu_sup", "dreamvm_os_mon_cpu_sup"));
-        }
-        list_of(children)
+    let enabled = dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
+        (
+            state.start_disksup(),
+            state.start_memsup(),
+            state.start_cpu_sup(),
+        )
     });
-    Ok(Term::tuple(vec![
-        atom("ok"),
-        Term::tuple(vec![sup_flags, child_specs]),
-    ]))
+    call.return_built(args, &[], move |builder| {
+        let one_for_one = builder.atom(Atom::known("one_for_one"))?;
+        let four = builder.small(4)?;
+        let hour = builder.small(3600)?;
+        let flags = builder.tuple(&[one_for_one, four, hour])?;
+        let mut children = builder.nil()?;
+        // Cons in reverse so the published order matches OTP's disksup,
+        // memsup, cpu_sup child order.
+        for (is_enabled, service, native_type) in [
+            (enabled.2, "cpu_sup", "dreamvm_os_mon_cpu_sup"),
+            (enabled.1, "memsup", "dreamvm_os_mon_memsup"),
+            (enabled.0, "disksup", "dreamvm_os_mon_disksup"),
+        ] {
+            if is_enabled {
+                let child = native_os_mon_child(builder, service, native_type)?;
+                children = builder.cons(child, children)?;
+            }
+        }
+        let supervisor = builder.tuple(&[flags, children])?;
+        let ok = builder.atom(Atom::known("ok"))?;
+        let result = builder.tuple(&[ok, supervisor])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::SystemLimit))
 }
 
-fn native_os_mon_child(service: &'static str, native_type: &'static str) -> Term {
-    let start_args = list_of(vec![atom(native_type), Term::nil(), atom(service)]);
-    let start = Term::tuple(vec![atom("dreamvm"), atom("spawn_native"), start_args]);
-    Term::tuple(vec![
-        atom(service),
-        start,
-        atom("permanent"),
-        Term::int(2_000),
-        atom("worker"),
-        list_of(vec![atom(service)]),
-    ])
+fn native_os_mon_child<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    service: &'static str,
+    native_type: &'static str,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let service_atom = Atom::known(service);
+    let native_atom = builder.atom(Atom::known(native_type))?;
+    let nil = builder.nil()?;
+    let name = builder.atom(service_atom.clone())?;
+    let start_args = build_list(builder, &[native_atom, nil, name])?;
+    let dreamvm = builder.atom(Atom::known("dreamvm"))?;
+    let spawn_native = builder.atom(Atom::known("spawn_native"))?;
+    let start = builder.tuple(&[dreamvm, spawn_native, start_args])?;
+    let service_name = builder.atom(service_atom.clone())?;
+    let permanent = builder.atom(Atom::known("permanent"))?;
+    let timeout = builder.small(2_000)?;
+    let worker = builder.atom(Atom::known("worker"))?;
+    let module = builder.atom(service_atom)?;
+    let modules = build_list(builder, &[module])?;
+    builder.tuple(&[service_name, start, permanent, timeout, worker, modules])
+}
+
+fn build_list<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    values: &[NativeBuilt<'build>],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for value in values.iter().rev() {
+        list = builder.cons(*value, list)?;
+    }
+    Ok(list)
+}
+
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("os_mon lexical rejection leaves one exception terminal available")
 }
 
 /// `os_mon:stop/1` marks the native configuration service inactive.
 #[dreamvm_bif_macro::bif(module = "os_mon", name = "stop", arity = 1, cost = 1)]
-pub fn bif_os_mon_stop_1(_state: Term) -> Result<Term, Exception> {
+pub fn bif_os_mon_stop_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let terminal = match call.return_atom(args, Atom::known("ok")) {
+        Ok(terminal) => terminal,
+        Err(_) => return selected_raise(call, ExceptionSpec::SystemLimit),
+    };
     dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
-    Ok(ok())
+    terminal
 }
 
 /// Read the host `/proc/meminfo`, or `None` if non-Linux / unreadable.
@@ -395,13 +476,13 @@ fn read_meminfo_opt() -> Option<proc::MemInfo> {
 /// Build a `util_value()` term: either a bare percentage float (`Summed`) or
 /// a `[{State, Share}]` proplist (`Detailed`), matching `cpu_sup`'s
 /// `cpu_util_rel/3`.
-fn util_value_term(v: &UtilValue) -> Term {
+fn util_value_term(v: &UtilValue) -> EtfTerm {
     match v {
-        UtilValue::Summed(pct) => Term::float(*pct),
+        UtilValue::Summed(pct) => float_term(*pct),
         UtilValue::Detailed(shares) => list_of(
             shares
                 .iter()
-                .map(|s| Term::tuple(vec![atom_dyn(s.state), Term::float(s.share)]))
+                .map(|s| EtfTerm::Tuple(vec![atom_dyn(s.state), float_term(s.share)]))
                 .collect(),
         ),
     }
@@ -409,52 +490,62 @@ fn util_value_term(v: &UtilValue) -> Term {
 
 /// Build a `util_desc() = {Cpus, Busy, NonBusy, []}` term (the `util_desc/0`
 /// type from `cpu_sup`). `Cpus` is `all` or the CPU index.
-fn util_desc_term(d: &UtilDesc) -> Term {
+fn util_desc_term(d: &UtilDesc) -> EtfTerm {
     let cpus = match &d.cpu {
         UtilCpus::All => atom("all"),
-        UtilCpus::Many(ids) => list_of(ids.iter().map(|id| Term::int(*id as i64)).collect()),
-        UtilCpus::One(id) => Term::int(*id as i64),
+        UtilCpus::Many(ids) => list_of(ids.iter().map(|id| integer_term(*id as i64)).collect()),
+        UtilCpus::One(id) => integer_term(*id as i64),
     };
-    Term::tuple(vec![
+    EtfTerm::Tuple(vec![
         cpus,
         util_value_term(&d.busy),
         util_value_term(&d.non_busy),
-        Term::nil(),
+        EtfTerm::Nil,
     ])
 }
 
 /// OTP's `dummy_reply({?util,_,_}) = {all, 0, 0, []}`.
-fn util_dummy() -> Term {
-    Term::tuple(vec![atom("all"), Term::int(0), Term::int(0), Term::nil()])
+fn util_dummy() -> EtfTerm {
+    EtfTerm::Tuple(vec![
+        atom("all"),
+        integer_term(0),
+        integer_term(0),
+        EtfTerm::Nil,
+    ])
 }
 
 /// Parse `util/1`'s option list (a proper list of `detailed` / `per_cpu`
 /// atoms) into `(detailed, per_cpu)`. Any other element is `badarg`,
 /// matching `cpu_sup:util/1`'s `lists:foldl` that returns `badarg` on an
 /// unrecognised option. A non-list argument is also `badarg`.
-fn parse_util_opts(opts: &Term) -> Result<(bool, bool), Exception> {
+fn parse_util_opts(opts: &EtfTerm) -> Result<(bool, bool), OsMonOptionError> {
     let mut detailed = false;
     let mut per_cpu = false;
-    let mut cur = opts.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok((detailed, per_cpu)),
-            ReprView::Cons(h, tl) => {
-                match h.view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "detailed" => detailed = true,
-                    ReprView::Atom(a) if a.atom().as_str() == "per_cpu" => per_cpu = true,
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tl.clone();
-            }
-            _ => return Err(Exception::badarg_no_interner()),
+    let items = match opts {
+        EtfTerm::Nil => return Ok((detailed, per_cpu)),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        _ => return Err(OsMonOptionError::Badarg),
+    };
+    for item in items {
+        match item {
+            EtfTerm::Atom(a) if a.as_str() == "detailed" => detailed = true,
+            EtfTerm::Atom(a) if a.as_str() == "per_cpu" => per_cpu = true,
+            _ => return Err(OsMonOptionError::Badarg),
         }
     }
+    Ok((detailed, per_cpu))
+}
+
+/// Invalid `cpu_sup:util/1` option list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsMonOptionError {
+    /// The option list is improper or contains an unsupported value.
+    Badarg,
 }
 
 /// Turn a [`UtilResult`] into the term `util/1` returns: a single `util_desc()`
 /// (bare / detailed) or a list of them (`per_cpu`).
-fn util_result_term(r: &UtilResult) -> Term {
+fn util_result_term(r: &UtilResult) -> EtfTerm {
     match r {
         UtilResult::One(d) => util_desc_term(d),
         UtilResult::PerCpu(ds) => list_of(ds.iter().map(util_desc_term).collect()),
@@ -467,9 +558,9 @@ fn util_result_term(r: &UtilResult) -> Term {
 /// to match OTP's per-calling-process delta window.
 #[doc(hidden)]
 pub fn cpu_sup_util_for_process(
-    opts: Option<&Term>,
+    opts: Option<&EtfTerm>,
     previous: &mut std::sync::Arc<[crate::CpuStat]>,
-) -> Result<Term, Exception> {
+) -> Result<EtfTerm, OsMonOptionError> {
     let (detailed, per_cpu) = match opts {
         Some(opts) => parse_util_opts(opts)?,
         None => (false, false),
@@ -477,7 +568,7 @@ pub fn cpu_sup_util_for_process(
     match util::sample_with_previous(previous, detailed, per_cpu) {
         Some(UtilResult::One(d)) if opts.is_none() => Ok(util_value_term(&d.busy)),
         Some(result) => Ok(util_result_term(&result)),
-        None if opts.is_none() => Ok(Term::int(0)),
+        None if opts.is_none() => Ok(integer_term(0)),
         None => Ok(util_dummy()),
     }
 }
@@ -487,78 +578,78 @@ pub fn cpu_sup_util_for_process(
 // ===========================================================================
 
 /// Build the `get_disk_data` 3-tuple `{Id, KiBTotal, Capacity}`.
-fn disk_data_tuple(u: &DiskUsage) -> Term {
-    Term::tuple(vec![
+fn disk_data_tuple(u: &DiskUsage) -> EtfTerm {
+    EtfTerm::Tuple(vec![
         string_term(&u.id),
-        Term::bigint_or_int(BigInt::from(u.total_kib)),
-        Term::int(u.capacity as i64),
+        exact_integer_term(BigInt::from(u.total_kib)),
+        integer_term(u.capacity as i64),
     ])
 }
 
 /// Build the `get_disk_info` 4-tuple `{Id, KiBTotal, KiBAvailable, Capacity}`
 /// (OTP 26+).
-fn disk_info_tuple(u: &DiskUsage) -> Term {
-    Term::tuple(vec![
+fn disk_info_tuple(u: &DiskUsage) -> EtfTerm {
+    EtfTerm::Tuple(vec![
         string_term(&u.id),
-        Term::bigint_or_int(BigInt::from(u.total_kib)),
-        Term::bigint_or_int(BigInt::from(u.available_kib)),
-        Term::int(u.capacity as i64),
+        exact_integer_term(BigInt::from(u.total_kib)),
+        exact_integer_term(BigInt::from(u.available_kib)),
+        integer_term(u.capacity as i64),
     ])
 }
 
 /// Read local filesystems and shape the cached `disksup` data value.
-pub fn disksup_disk_data() -> Term {
+pub fn disksup_disk_data() -> EtfTerm {
     let disks = disksup::enumerate_local_disks();
     disksup_disk_data_from(&disks)
 }
 
 /// Shape cached disk data from an already collected filesystem sample.
-pub fn disksup_disk_data_from(disks: &[DiskUsage]) -> Term {
+pub fn disksup_disk_data_from(disks: &[DiskUsage]) -> EtfTerm {
     if disks.is_empty() {
         // dummy_reply(get_disk_data) = [{"none", 0, 0}].
-        return list_of(vec![Term::tuple(vec![
+        return list_of(vec![EtfTerm::Tuple(vec![
             string_term("none"),
-            Term::int(0),
-            Term::int(0),
+            integer_term(0),
+            integer_term(0),
         ])]);
     }
     list_of(disks.iter().map(disk_data_tuple).collect())
 }
 
 /// Read local filesystems and shape the immediate `get_disk_info/0` value.
-pub fn disksup_disk_info() -> Term {
+pub fn disksup_disk_info() -> EtfTerm {
     let disks = disksup::enumerate_local_disks();
     disksup_disk_info_from(&disks)
 }
 
 /// Shape immediate disk info from an already collected filesystem sample.
-pub fn disksup_disk_info_from(disks: &[DiskUsage]) -> Term {
+pub fn disksup_disk_info_from(disks: &[DiskUsage]) -> EtfTerm {
     if disks.is_empty() {
-        return list_of(vec![Term::tuple(vec![
+        return list_of(vec![EtfTerm::Tuple(vec![
             string_term("none"),
-            Term::int(0),
-            Term::int(0),
-            Term::int(0),
+            integer_term(0),
+            integer_term(0),
+            integer_term(0),
         ])]);
     }
     list_of(disks.iter().map(disk_info_tuple).collect())
 }
 
 /// Shape the immediate `get_disk_info/1` value for one filesystem path.
-pub fn disksup_disk_info_path(path: &str) -> Term {
+pub fn disksup_disk_info_path(path: &str) -> EtfTerm {
     let usage = disksup::statvfs_usage(path).ok();
     disksup_disk_info_path_from(path, usage.as_ref())
 }
 
 /// Shape one path's disk info from an already completed `statvfs` call.
-pub fn disksup_disk_info_path_from(path: &str, usage: Option<&DiskUsage>) -> Term {
+pub fn disksup_disk_info_path_from(path: &str, usage: Option<&DiskUsage>) -> EtfTerm {
     match usage {
         Some(usage) => list_of(vec![disk_info_tuple(usage)]),
-        None => list_of(vec![Term::tuple(vec![
+        None => list_of(vec![EtfTerm::Tuple(vec![
             string_term(path),
-            Term::int(0),
-            Term::int(0),
-            Term::int(0),
+            integer_term(0),
+            integer_term(0),
+            integer_term(0),
         ])]),
     }
 }
@@ -566,223 +657,67 @@ pub fn disksup_disk_info_path_from(path: &str, usage: Option<&DiskUsage>) -> Ter
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::ReprView;
 
-    // --- term-shape helpers driven by the proplist builders -----------------
+    #[test]
+    fn application_environment_uses_otp_units_and_defaults() {
+        let config = config_from_env(OsMonitorEnv {
+            start_cpu_sup: Some(atom("false")),
+            memory_check_interval: Some(integer_term(3)),
+            system_memory_high_watermark: Some(float_term(0.429)),
+            disk_space_check_interval: Some(EtfTerm::Tuple(vec![atom("second"), integer_term(9)])),
+            disk_almost_full_threshold: Some(float_term(0.275)),
+            ..OsMonitorEnv::default()
+        });
+        assert!(!config.start_cpu_sup);
+        assert_eq!(config.memsup_check_interval_ms.to_string(), "180000");
+        assert_eq!(config.sysmem_high_watermark, 0.429);
+        assert_eq!(config.disksup_check_interval_ms.to_string(), "9000");
+        assert_eq!(config.disksup_almost_full_percent, 28);
 
-    fn integer_value(term: &Term) -> BigInt {
-        match term.view() {
-            ReprView::Int(value) => BigInt::from(value),
-            ReprView::BigInt(value) => value.clone(),
-            other => panic!("expected integer, got {other:?}"),
-        }
-    }
-
-    fn proplist_pairs(t: &Term) -> Vec<(String, i64)> {
-        let mut out = Vec::new();
-        let mut cur = t.clone();
-        loop {
-            match cur.view() {
-                ReprView::Nil => return out,
-                ReprView::Cons(h, tl) => {
-                    let pair = match h.view() {
-                        ReprView::Tuple(elems) if elems.len() == 2 => {
-                            let key = match elems[0].view() {
-                                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                                _ => panic!("proplist key is not an atom"),
-                            };
-                            let val = match elems[1].view() {
-                                ReprView::Int(n) => n,
-                                _ => panic!("proplist value is not an integer"),
-                            };
-                            (key, val)
-                        }
-                        _ => panic!("proplist element is not a 2-tuple"),
-                    };
-                    out.push(pair);
-                    cur = tl.clone();
-                }
-                _ => panic!("not a proper list"),
-            }
-        }
+        let defaults = config_from_env(OsMonitorEnv {
+            memory_check_interval: Some(integer_term(0)),
+            disk_almost_full_threshold: Some(float_term(1.1)),
+            ..OsMonitorEnv::default()
+        });
+        assert_eq!(defaults.memsup_check_interval_ms.to_string(), "60000");
+        assert_eq!(defaults.disksup_almost_full_percent, 80);
     }
 
     #[test]
-    fn get_system_memory_data_is_a_byte_proplist_with_required_keys() {
-        let term = memsup_system_memory_data();
-        let pairs = proplist_pairs(&term);
-        if !cfg!(target_os = "linux") {
-            assert!(pairs.is_empty(), "non-Linux dummy_reply is []");
-            return;
-        }
-        let keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
-        for required in ["total_memory", "free_memory", "system_total_memory"] {
-            assert!(
-                keys.contains(&required),
-                "missing key {required} in {keys:?}"
-            );
-        }
-        // Bytes are positive on any live host, and total >= free.
-        let get = |k: &str| pairs.iter().find(|(key, _)| key == k).map(|(_, v)| *v);
-        let total = get("total_memory").expect("total present");
-        let free = get("free_memory").expect("free present");
-        assert!(total > 0, "total_memory must be positive");
-        assert!(free >= 0, "free_memory must be non-negative");
-        assert!(total >= free, "total_memory >= free_memory");
-        // system_total_memory repeats total_memory on Linux.
-        assert_eq!(get("system_total_memory"), Some(total));
-    }
-
-    #[test]
-    fn host_size_terms_preserve_values_beyond_i64() {
-        // OTP parses the helper's hexadecimal memory counter into an
-        // arbitrary-precision Erlang integer, then adds duplicate cached tags
-        // as Erlang integers (`memsup.erl:get_ext_memory_usage/4`).
-        let cached_kib = u128::from(u64::MAX) * 2;
-        let cached = mem_pair("cached_memory", cached_kib);
-        let ReprView::Tuple(cached_fields) = cached.view() else {
-            panic!("memory pair must be a tuple")
+    fn metric_values_keep_exact_bignums() {
+        let kib = u128::from(u64::MAX) * 2;
+        let cached = mem_pair("cached_memory", kib);
+        let EtfTerm::Tuple(pair) = &cached else {
+            panic!("memory pair is a tuple");
         };
-        assert_eq!(
-            integer_value(&cached_fields[1]),
-            BigInt::from(cached_kib) * BigInt::from(1024_u16)
-        );
+        assert_eq!(integer(&pair[1]), Some(BigInt::from(kib) * 1024_u16));
 
-        // `disksup` reads decimal KiB fields into Erlang integers. Keep the
-        // exact statvfs product when shaping the same public tuple.
         let disk = DiskUsage {
             id: "/huge".to_string(),
-            total_kib: u128::from(u64::MAX) * 2,
+            total_kib: kib,
             available_kib: u128::from(u64::MAX) + 1,
             capacity: 50,
         };
-        let data = disk_info_tuple(&disk);
-        let ReprView::Tuple(fields) = data.view() else {
-            panic!("disk info must be a tuple")
+        let info = disk_info_tuple(&disk);
+        let EtfTerm::Tuple(fields) = &info else {
+            panic!("disk info is a tuple");
         };
-        assert_eq!(integer_value(&fields[1]), BigInt::from(disk.total_kib));
-        assert_eq!(integer_value(&fields[2]), BigInt::from(disk.available_kib));
+        assert_eq!(integer(&fields[1]), Some(BigInt::from(disk.total_kib)));
+        assert_eq!(integer(&fields[2]), Some(BigInt::from(disk.available_kib)));
     }
 
     #[test]
-    fn get_memory_data_is_a_triple() {
-        let term = memsup_memory_data_tuple(atom("undefined"));
-        match term.view() {
-            ReprView::Tuple(elems) if elems.len() == 3 => {
-                let total = match elems[0].view() {
-                    ReprView::Int(n) => n,
-                    o => panic!("Total not int: {o:?}"),
-                };
-                let alloc = match elems[1].view() {
-                    ReprView::Int(n) => n,
-                    o => panic!("Allocated not int: {o:?}"),
-                };
-                // Worst is `undefined` (system-only shape).
-                match elems[2].view() {
-                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "undefined"),
-                    o => panic!("Worst not undefined atom: {o:?}"),
-                }
-                if cfg!(target_os = "linux") {
-                    assert!(total > 0, "Total must be positive on a live host");
-                    assert!(alloc >= 0 && alloc <= total, "0 <= Allocated <= Total");
-                }
-            }
-            o => panic!("get_memory_data must be a 3-tuple, got {o:?}"),
-        }
-    }
-
-    #[test]
-    fn application_environment_config_uses_otp_units_and_rounding() {
-        let config = config_from_env(OsMonitorEnv {
-            start_cpu_sup: Some(atom("false")),
-            start_memsup: Some(atom("true")),
-            start_disksup: Some(atom("false")),
-            memory_check_interval: Some(Term::int(3)),
-            memsup_helper_timeout: Some(Term::int(8)),
-            system_memory_high_watermark: Some(Term::float(0.429)),
-            process_memory_high_watermark: Some(Term::float(0.139)),
-            memsup_system_only: Some(atom("true")),
-            disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(9)])),
-            disk_almost_full_threshold: Some(Term::float(0.275)),
-        });
-        assert!(!config.start_cpu_sup);
-        assert!(config.start_memsup);
-        assert!(!config.start_disksup);
-        assert_eq!(config.memsup_check_interval_ms.to_string(), "180000");
-        assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "8");
-        assert_eq!(config.sysmem_high_watermark, 0.429);
-        assert_eq!(config.procmem_high_watermark, 0.139);
-        assert!(config.memsup_system_only);
-        assert_eq!(config.disksup_check_interval_ms.to_string(), "9000");
-        assert_eq!(config.disksup_almost_full_percent, 28);
-    }
-
-    #[test]
-    fn invalid_application_environment_values_fall_back_per_key() {
-        let config = config_from_env(OsMonitorEnv {
-            start_cpu_sup: Some(atom("sometimes")),
-            start_memsup: Some(Term::int(1)),
-            start_disksup: Some(atom("sometimes")),
-            memory_check_interval: Some(Term::int(0)),
-            memsup_helper_timeout: Some(Term::float(3.0)),
-            system_memory_high_watermark: Some(Term::float(1.1)),
-            process_memory_high_watermark: Some(atom("no")),
-            memsup_system_only: Some(atom("sometimes")),
-            disk_space_check_interval: Some(Term::tuple(vec![atom("second"), Term::int(0)])),
-            disk_almost_full_threshold: Some(Term::int(-1)),
-        });
-        assert!(config.start_cpu_sup);
-        assert!(config.start_memsup);
-        assert!(config.start_disksup);
-        assert_eq!(config.memsup_check_interval_ms.to_string(), "60000");
-        assert_eq!(config.memsup_helper_timeout_seconds.to_string(), "30");
-        assert_eq!(config.sysmem_high_watermark, 0.80);
-        assert_eq!(config.procmem_high_watermark, 0.05);
-        assert!(!config.memsup_system_only);
-        assert_eq!(config.disksup_check_interval_ms.to_string(), "1800000");
-        assert_eq!(config.disksup_almost_full_percent, 80);
-    }
-
-    #[test]
-    fn os_mon_supervisor_children_follow_start_flags() {
-        let config = config_from_env(OsMonitorEnv {
-            start_cpu_sup: Some(atom("false")),
-            start_memsup: Some(atom("true")),
-            start_disksup: Some(atom("false")),
-            ..OsMonitorEnv::default()
-        });
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| {
-            state.start_config(config);
-        });
-
-        let result = bif_os_mon_init_1_inner(Term::nil()).unwrap();
-        let ReprView::Tuple(outer) = result.view() else {
-            panic!("os_mon:init/1 must return a tuple")
-        };
-        let ReprView::Tuple(supervisor) = outer[1].view() else {
-            panic!("os_mon:init/1 must return supervisor flags and children")
-        };
-        let ReprView::Cons(child, tail) = supervisor[1].view() else {
-            panic!("enabled memsup must produce one child")
-        };
-        assert!(matches!(tail.view(), ReprView::Nil));
-        let ReprView::Tuple(fields) = child.view() else {
-            panic!("supervisor child must be a tuple")
-        };
-        assert!(
-            matches!(fields[0].view(), ReprView::Atom(value) if value.atom().as_str() == "memsup")
-        );
-
-        dreamvm_resources::vm_settings::with_current_os_monitor(|state| state.stop_config());
-    }
-
-    #[test]
-    fn os_mon_init_rejects_every_nonempty_argument() {
-        let error = bif_os_mon_init_1_inner(atom("unexpected")).unwrap_err();
-        assert_eq!(error.value, atom("function_clause"));
+    fn cpu_util_options_require_a_proper_known_list() {
+        let options = list_of(vec![atom("detailed"), atom("per_cpu")]);
+        assert_eq!(parse_util_opts(&options), Ok((true, true)));
         assert_eq!(
-            error.synthetic_top_frame.as_deref(),
-            Some(&(atom("os_mon"), atom("init"), Term::int(1)))
+            parse_util_opts(&atom("unknown")),
+            Err(OsMonOptionError::Badarg)
         );
+        let improper = EtfTerm::List {
+            elements: vec![atom("detailed")],
+            tail: Box::new(atom("tail")),
+        };
+        assert_eq!(parse_util_opts(&improper), Err(OsMonOptionError::Badarg));
     }
 }

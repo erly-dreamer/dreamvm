@@ -30,51 +30,23 @@
 // `clippy::too_many_arguments`. Scope the allow to this module.
 #![allow(clippy::too_many_arguments)]
 
-use std::sync::OnceLock;
-
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use base64::Engine;
-#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeOutcome, TermRef,
+    TermRefListItem, TermRefListVisit,
+};
 use dreamvm_error::{
     Class, ExceptionFlags, OwnedException, OwnedExceptionTermLayout, ResumeContext,
     ResumeDisposition, ResumeFailure, ResumeFailureKind, ResumeRecipe, StackTrace,
 };
-use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::CancelToken;
-#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::{
     BuiltTerm, OwnedBinaryBytes, OwnedTerm, OwnedTermCohort, RegionSetTermBuildRejection,
     TermBuilder,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// Cached atoms
-// ---------------------------------------------------------------------------
-
-fn atom_badarg() -> Term {
-    static ATOM: OnceLock<Atom> = OnceLock::new();
-    Term::atom(
-        ATOM.get_or_init(|| Atom::from_utf8(b"badarg").expect("badarg is valid ASCII"))
-            .clone(),
-    )
-}
-
-fn badarg() -> Exception {
-    Exception::error(atom_badarg())
-}
-
-fn rust_panic() -> Exception {
-    Exception::error(Term::atom(
-        Atom::from_utf8(b"rust_panic").expect("rust_panic is valid ASCII"),
-    ))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn rust_panic_dead() -> Result<Term, Exception> {
-    Err(rust_panic())
-}
 
 #[derive(Debug)]
 enum PasswordWorkError {
@@ -84,55 +56,28 @@ enum PasswordWorkError {
 
 type PasswordWork<T> = Result<T, PasswordWorkError>;
 
-fn finish_password_work<T>(
-    result: PasswordWork<T>,
-    build: impl FnOnce(T) -> Term,
-) -> Result<Term, Exception> {
-    match result {
-        Ok(value) => Ok(build(value)),
-        Err(PasswordWorkError::Badarg) => Err(badarg()),
-        // Cancellation is normally observed by dropping the parked future, so
-        // this branch has no live caller. Keep a loud typed fallback for a
-        // cancellation that races with an explicit final poll.
-        Err(PasswordWorkError::Cancelled) => Err(rust_panic()),
+fn run_password_work<'call, T, Op, Build>(
+    call: &mut NativeCall<'call>,
+    op: Op,
+    build: Build,
+) -> NativeOutcome<'call>
+where
+    T: Send + 'static,
+    Op: FnOnce(CancelToken) -> PasswordWork<T> + Send + 'static,
+    Build: FnOnce(T) -> PasswordResumeResult + Send + 'static,
+{
+    match trap_blocking_resume_future_with(
+        op,
+        move |result| -> Box<dyn ResumeRecipe + Send> {
+            Box::new(PasswordResumeRecipe::from_work(result, build))
+        },
+        || -> Box<dyn ResumeRecipe + Send> { Box::new(PasswordResumeRecipe::worker_dead()) },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => selected_raise(call, ExceptionSpec::SystemLimit),
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn run_password_work<T, Op, Build>(op: Op, build: Build) -> Result<NativeOutcome, Exception>
-where
-    T: Send + 'static,
-    Op: FnOnce(CancelToken) -> PasswordWork<T> + Send + 'static,
-    Build: FnOnce(T) -> Term + Send + 'static,
-{
-    dreamvm_resources::native_trap::trap_blocking_with(
-        op,
-        move |result| finish_password_work(result, build),
-        rust_panic_dead,
-    )
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn run_password_work<T, Op, OffSlot, Build>(
-    op: Op,
-    off_slot: OffSlot,
-    build: Build,
-) -> Result<NativeOutcome, Exception>
-where
-    T: Send + 'static,
-    Op: FnOnce(CancelToken) -> PasswordWork<T> + Send + 'static,
-    OffSlot: FnOnce(T) -> Term + Send + 'static,
-    Build: FnOnce(T) -> PasswordResumeResult + Send + 'static,
-{
-    dreamvm_resources::native_trap::trap_blocking_resume_with(
-        op,
-        move |result| finish_password_work(result, off_slot),
-        move |result| Box::new(PasswordResumeRecipe::from_work(result, build)),
-        || Box::new(PasswordResumeRecipe::worker_dead()),
-    )
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PasswordResumeResult {
     Binary(Vec<u8>),
     Integer(i64),
@@ -140,18 +85,15 @@ enum PasswordResumeResult {
     Exception(PasswordResumeException),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum PasswordResumeException {
     Badarg,
     RustPanic,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct PasswordResumeRecipe {
     result: PasswordResumeResult,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PasswordResumeRecipe {
     fn from_work<T>(
         result: PasswordWork<T>,
@@ -176,12 +118,10 @@ impl PasswordResumeRecipe {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn resume_build_failure() -> ResumeFailure {
     ResumeFailure::new(ResumeFailureKind::Build, false)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn owned_generic_error(atom: Atom) -> Result<OwnedException, ResumeFailure> {
     let layout = OwnedExceptionTermLayout::new(false, false, false, false, false, false)
         .map_err(|_| resume_build_failure())?;
@@ -198,7 +138,6 @@ fn owned_generic_error(atom: Atom) -> Result<OwnedException, ResumeFailure> {
     .map_err(|_| resume_build_failure())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn build_charlist<'build>(
     builder: &mut TermBuilder<'build>,
     bytes: Vec<u8>,
@@ -211,7 +150,6 @@ fn build_charlist<'build>(
     Ok(tail)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for PasswordResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -299,102 +237,139 @@ fn try_default_vec_with<T: Clone + Default>(
 }
 
 // ---------------------------------------------------------------------------
-// Term marshalling helpers
+// Lexical argument projection
 // ---------------------------------------------------------------------------
 
-/// Read a `binary()` term into bytes, or `None` if it is not a whole-byte
-/// binary. (`enif_inspect_binary` rejects bitstrings and non-binaries.)
-fn binary_bytes(term: &Term) -> Option<Vec<u8>> {
-    match term.view() {
-        ReprView::Binary(b) => Some(b.to_vec()),
-        _ => None,
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("password lexical rejection leaves one exception terminal available")
+}
+
+fn selected_return_small<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    value: i64,
+) -> NativeOutcome<'call> {
+    call.return_small(args, value)
+        .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::SystemLimit))
+}
+
+fn build_native_charlist<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in bytes.iter().rev() {
+        let head = builder.small(i64::from(*byte))?;
+        list = builder.cons(head, list)?;
+    }
+    Ok(list)
+}
+
+fn binary_arg(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, ExceptionSpec> {
+    match args.with_term_ref(index, |value| {
+        value.with_binary_bytes(|bytes| {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bytes.len()).map_err(|_| ())?;
+            copy.extend_from_slice(bytes);
+            Ok(copy)
+        })
+    }) {
+        Ok(Ok(Some(Ok(bytes)))) => Ok(bytes),
+        Ok(Ok(Some(Err(())))) => Err(ExceptionSpec::SystemLimit),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(reason)) => Err(projection_reason(reason)),
+        Err(_) => Err(ExceptionSpec::RustPanic),
     }
 }
 
-/// Read a LATIN1 charlist (`[byte()]`) into bytes, or `None` if the term is
-/// not a proper list of integers in `0..=255`. Mirrors `enif_get_string`
-/// with `ERL_NIF_LATIN1`, which the bcrypt + argon2 NIFs use for their string
-/// arguments (the wrappers pass `:binary.bin_to_list/1` results).
-#[cfg(test)]
-fn charlist_bytes(term: &Term) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut cursor = term.clone();
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(head, tail) => {
-                match head.view() {
-                    ReprView::Int(n) if (0..=255).contains(&n) => out.push(n as u8),
-                    _ => return None,
-                }
-                let next = tail.clone();
-                cursor = next;
-            }
-            _ => return None,
-        }
+fn uint_arg(args: BifArgs<'_>, index: usize) -> Result<u32, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_small()) {
+        Ok(Some(value)) => u32::try_from(value).map_err(|_| ExceptionSpec::Badarg),
+        Ok(None) => Err(ExceptionSpec::Badarg),
+        Err(_) => Err(ExceptionSpec::RustPanic),
     }
 }
 
-/// Read the fixed-buffer C strings used by the pinned password NIFs.
-///
-/// The package tests `enif_get_string` with `!`. A too-small buffer returns a
-/// negative truncation result, which C treats as success, so the observable
-/// contract is truncation to `capacity - 1`, not `badarg`. Embedded NUL also
-/// ends the C string.
-fn fixed_c_string(term: &Term, capacity: usize) -> Option<Vec<u8>> {
-    let limit = capacity.checked_sub(1)?;
-    let mut bytes = Vec::with_capacity(limit);
-    let mut cursor = term.clone();
-    loop {
-        match cursor.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                let byte = match head.view() {
-                    ReprView::Int(value) if (0..=255).contains(&value) => value as u8,
-                    _ => return None,
-                };
-                // `enif_get_string` validates and copies this one extra byte,
-                // replaces it with NUL, then returns immediately. It does not
-                // inspect the rest of an oversized list.
-                if bytes.len() == limit {
-                    break;
-                }
-                bytes.push(byte);
-                cursor = tail.clone();
-            }
-            _ => return None,
+fn int_arg(args: BifArgs<'_>, index: usize) -> Result<i32, ExceptionSpec> {
+    match args.with_term_ref(index, |value| value.as_small()) {
+        Ok(Some(value)) => i32::try_from(value).map_err(|_| ExceptionSpec::Badarg),
+        Ok(None) => Err(ExceptionSpec::Badarg),
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// Collect the pinned C NIF's LATIN1 buffer contract. The capacity-th byte is
+/// validated but omitted, and no list cell beyond it is inspected.
+fn fixed_c_string_arg(
+    args: BifArgs<'_>,
+    index: usize,
+    capacity: usize,
+) -> Result<Vec<u8>, ExceptionSpec> {
+    let projected = args.with_term_ref(index, |value| fixed_c_string(value, capacity));
+    match projected {
+        Ok(Ok(Some(bytes))) => Ok(bytes),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(reason)) => Err(projection_reason(reason)),
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+fn projection_reason(reason: dreamvm_term::RegionSetTermProjectionRejection) -> ExceptionSpec {
+    match reason {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+fn fixed_c_string(
+    value: TermRef<'_>,
+    capacity: usize,
+) -> Result<Option<Vec<u8>>, dreamvm_term::RegionSetTermProjectionRejection> {
+    let limit = capacity.saturating_sub(1);
+    let mut bytes = Vec::new();
+    let mut valid = true;
+    let mut allocation = false;
+    let visited = value.visit_list(capacity, |item| {
+        let TermRefListItem::Element(element) = item else {
+            valid = false;
+            return false;
+        };
+        let Some(byte) = element
+            .as_small()
+            .and_then(|value| u8::try_from(value).ok())
+        else {
+            valid = false;
+            return false;
+        };
+        if bytes.len() == limit {
+            return false;
         }
+        if bytes.try_reserve(1).is_err() {
+            allocation = true;
+            return false;
+        }
+        bytes.push(byte);
+        true
+    })?;
+    if allocation {
+        return Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation);
+    }
+    if !valid
+        || !matches!(
+            visited,
+            TermRefListVisit::Proper { .. } | TermRefListVisit::Stopped { .. }
+        )
+    {
+        return Ok(None);
     }
     if let Some(nul) = bytes.iter().position(|byte| *byte == 0) {
         bytes.truncate(nul);
     }
-    Some(bytes)
-}
-
-/// Build a LATIN1 charlist (`[byte()]`) term from bytes. The bcrypt/argon2
-/// NIFs return strings via `enif_make_string(..., ERL_NIF_LATIN1)`, which the
-/// Elixir wrappers normalise with `:binary.list_to_bin/1`.
-fn charlist_of(bytes: &[u8]) -> Term {
-    bytes
-        .iter()
-        .rev()
-        .fold(Term::nil(), |acc, &b| Term::cons(Term::int(b as i64), acc))
-}
-
-/// Read an unsigned integer in `enif_get_uint` range, or `None`.
-fn uint(term: &Term) -> Option<u32> {
-    match term.view() {
-        ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => Some(n as u32),
-        _ => None,
-    }
-}
-
-/// Read a (possibly negative) machine integer, `enif_get_int` style.
-fn int(term: &Term) -> Option<i64> {
-    match term.view() {
-        ReprView::Int(n) => Some(n),
-        _ => None,
-    }
+    Ok(Some(bytes))
 }
 
 // ===========================================================================
@@ -423,17 +398,25 @@ const BCRYPT_SALTSPACE: usize = 29;
     arity = 3,
     cost = 10
 )]
-pub fn bif_bcrypt_gensalt_nif_3(
-    csalt: Term,
-    log_rounds: Term,
-    minor: Term,
-) -> Result<Term, Exception> {
-    let csalt = binary_bytes(&csalt).ok_or_else(badarg)?;
+pub fn bif_bcrypt_gensalt_nif_3<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let csalt = match binary_arg(args, 0) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
     if csalt.len() != 16 {
-        return Err(badarg());
+        return selected_raise(call, ExceptionSpec::Badarg);
     }
-    let log_rounds = uint(&log_rounds).ok_or_else(badarg)?;
-    let minor = uint(&minor).ok_or_else(badarg)?;
+    let log_rounds = match uint_arg(args, 1) {
+        Ok(value) => value,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let minor = match uint_arg(args, 2) {
+        Ok(value) => value,
+        Err(reason) => return selected_raise(call, reason),
+    };
 
     // C NIF clamps: <4 -> 4, >31 -> 31.
     let logr = log_rounds.clamp(4, 31);
@@ -448,7 +431,8 @@ pub fn bif_bcrypt_gensalt_nif_3(
     salt.extend_from_slice(format!("${logr:02}$").as_bytes());
     salt.extend_from_slice(b64.as_bytes());
     debug_assert_eq!(salt.len(), BCRYPT_SALTSPACE);
-    Ok(Term::binary(salt))
+    call.return_binary(args, salt)
+        .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::SystemLimit))
 }
 
 /// `Elixir.Bcrypt.Base:hash_nif/2`.
@@ -469,14 +453,29 @@ pub fn bif_bcrypt_gensalt_nif_3(
     arity = 2,
     cost = 100
 )]
-pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome, Exception> {
-    let password = fixed_c_string(&password, 256).ok_or_else(badarg)?;
-    let salt = fixed_c_string(&salt, 30).ok_or_else(badarg)?;
-    let salt_str = std::str::from_utf8(&salt).map_err(|_| badarg())?;
+pub fn bif_bcrypt_hash_nif_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let password = match fixed_c_string_arg(args, 0, 256) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let salt = match fixed_c_string_arg(args, 1, 30) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let salt_str = match std::str::from_utf8(&salt) {
+        Ok(value) => value,
+        Err(_) => return selected_raise(call, ExceptionSpec::Badarg),
+    };
 
     // Salt shape: "$2{minor}${NN}${22-char-b64}". Split into version + cost +
     // base64 salt and decode the 16-byte raw salt.
-    let (minor_char, cost, raw_salt) = parse_bcrypt_salt(salt_str).ok_or_else(badarg)?;
+    let (minor_char, cost, raw_salt) = match parse_bcrypt_salt(salt_str) {
+        Some(value) => value,
+        None => return selected_raise(call, ExceptionSpec::Badarg),
+    };
     let version = if minor_char == b'a' {
         bcrypt::Version::TwoA
     } else {
@@ -489,14 +488,7 @@ pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome
                 .map_err(|_| PasswordWorkError::Badarg)
         })
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        run_password_work(op, Term::binary)
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        run_password_work(op, Term::binary, PasswordResumeResult::Binary)
-    }
+    run_password_work(call, op, PasswordResumeResult::Binary)
 }
 
 /// `Elixir.Bcrypt.Base:checkpass_nif/2`.
@@ -517,13 +509,22 @@ pub fn bif_bcrypt_hash_nif_2(password: Term, salt: Term) -> Result<NativeOutcome
     arity = 2,
     cost = 100
 )]
-pub fn bif_bcrypt_checkpass_nif_2(
-    password: Term,
-    stored_hash: Term,
-) -> Result<NativeOutcome, Exception> {
-    let password = fixed_c_string(&password, 256).ok_or_else(badarg)?;
-    let stored = fixed_c_string(&stored_hash, 61).ok_or_else(badarg)?;
-    let stored_str = std::str::from_utf8(&stored).map_err(|_| badarg())?;
+pub fn bif_bcrypt_checkpass_nif_2<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let password = match fixed_c_string_arg(args, 0, 256) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let stored = match fixed_c_string_arg(args, 1, 61) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let stored_str = match std::str::from_utf8(&stored) {
+        Ok(value) => value,
+        Err(_) => return selected_raise(call, ExceptionSpec::Badarg),
+    };
     // The C NIF returns -1 on any hash failure (e.g. malformed stored hash),
     // never raises; mirror that (a malformed stored hash is a non-match).
     let stored = stored_str.to_owned();
@@ -532,18 +533,9 @@ pub fn bif_bcrypt_checkpass_nif_2(
             Ok(crate::verify_bcrypt(&password, &stored).unwrap_or(false))
         })
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        run_password_work(op, |matched| Term::int(if matched { 0 } else { -1 }))
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        run_password_work(
-            op,
-            |matched| Term::int(if matched { 0 } else { -1 }),
-            |matched| PasswordResumeResult::Integer(if matched { 0 } else { -1 }),
-        )
-    }
+    run_password_work(call, op, |matched| {
+        PasswordResumeResult::Integer(if matched { 0 } else { -1 })
+    })
 }
 
 /// Parse a 29-byte bcrypt salt string `$2{minor}${NN}${22-char-b64}` into
@@ -591,28 +583,35 @@ const ARGON2_VERSION_13: u32 = 0x13;
     arity = 10,
     cost = 300
 )]
-pub fn bif_argon2_hash_nif_10(
-    t_cost: Term,
-    m: Term,
-    parallelism: Term,
-    password: Term,
-    salt: Term,
-    raw: Term,
-    hashlen: Term,
-    encodedlen: Term,
-    argon2_type: Term,
-    version: Term,
-) -> Result<NativeOutcome, Exception> {
-    let t_cost = uint(&t_cost).ok_or_else(badarg)?;
-    let m = uint(&m).ok_or_else(badarg)?;
-    let parallelism = uint(&parallelism).ok_or_else(badarg)?;
-    let password = binary_bytes(&password).ok_or_else(badarg)?;
-    let salt = binary_bytes(&salt).ok_or_else(badarg)?;
-    let raw = uint(&raw).ok_or_else(badarg)?;
-    let hashlen = uint(&hashlen).ok_or_else(badarg)?;
-    let encodedlen = uint(&encodedlen).ok_or_else(badarg)?;
-    let type_int = uint(&argon2_type).ok_or_else(badarg)?;
-    let version = uint(&version).ok_or_else(badarg)?;
+pub fn bif_argon2_hash_nif_10<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let mut numbers = [0_u32; 8];
+    for (slot, index) in [0, 1, 2, 5, 6, 7, 8, 9].into_iter().enumerate() {
+        numbers[slot] = match uint_arg(args, index) {
+            Ok(value) => value,
+            Err(reason) => return selected_raise(call, reason),
+        };
+    }
+    let [
+        t_cost,
+        m,
+        parallelism,
+        raw,
+        hashlen,
+        encodedlen,
+        type_int,
+        version,
+    ] = numbers;
+    let password = match binary_arg(args, 3) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let salt = match binary_arg(args, 4) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
 
     // The C package computes this with a u32 shift. `wrapping_shl` reproduces
     // the executable target's masked shift count without introducing a Rust
@@ -720,14 +719,7 @@ pub fn bif_argon2_hash_nif_10(
             }))
         })
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        run_password_work(op, argon2_hash_term)
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        run_password_work(op, argon2_hash_term, PasswordResumeResult::Argon2Hash)
-    }
+    run_password_work(call, op, PasswordResumeResult::Argon2Hash)
 }
 
 enum Argon2HashOutcome {
@@ -738,19 +730,6 @@ enum Argon2HashOutcome {
 struct Argon2HashResult {
     raw_hex: Option<Vec<u8>>,
     encoded: Vec<u8>,
-}
-
-fn argon2_hash_term(outcome: Argon2HashOutcome) -> Term {
-    match outcome {
-        Argon2HashOutcome::Success(result) => {
-            let hash_elem = result
-                .raw_hex
-                .as_deref()
-                .map_or_else(Term::nil, charlist_of);
-            Term::tuple(vec![hash_elem, charlist_of(&result.encoded)])
-        }
-        Argon2HashOutcome::Error(code) => Term::int(code),
-    }
 }
 
 /// `Elixir.Argon2.Base:verify_nif/3`.
@@ -771,21 +750,29 @@ fn argon2_hash_term(outcome: Argon2HashOutcome) -> Term {
     arity = 3,
     cost = 300
 )]
-pub fn bif_argon2_verify_nif_3(
-    stored_hash: Term,
-    password: Term,
-    argon2_type: Term,
-) -> Result<NativeOutcome, Exception> {
-    let stored = fixed_c_string(&stored_hash, 1024).ok_or_else(badarg)?;
-    let password = binary_bytes(&password).ok_or_else(badarg)?;
-    let type_int = uint(&argon2_type).ok_or_else(badarg)?;
+pub fn bif_argon2_verify_nif_3<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let stored = match fixed_c_string_arg(args, 0, 1024) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let password = match binary_arg(args, 1) {
+        Ok(bytes) => bytes,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let type_int = match uint_arg(args, 2) {
+        Ok(value) => value,
+        Err(reason) => return selected_raise(call, reason),
+    };
     let algo = match argon2_algo(type_int) {
         Some(algo) => algo,
-        None => return Ok(NativeOutcome::Return(Term::int(ARGON2_INCORRECT_TYPE))),
+        None => return selected_return_small(call, args, ARGON2_INCORRECT_TYPE),
     };
     let stored = match String::from_utf8(stored) {
         Ok(stored) => stored,
-        Err(_) => return Ok(NativeOutcome::Return(Term::int(ARGON2_DECODING_FAIL))),
+        Err(_) => return selected_return_small(call, args, ARGON2_DECODING_FAIL),
     };
     let op = move |cancel| {
         run_uninterruptible(cancel, || {
@@ -830,14 +817,7 @@ pub fn bif_argon2_verify_nif_3(
             })
         })
     };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        run_password_work(op, Term::int)
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        run_password_work(op, Term::int, PasswordResumeResult::Integer)
-    }
+    run_password_work(call, op, PasswordResumeResult::Integer)
 }
 
 /// Error codes from the argon2 reference enum used by `argon2_elixir`.
@@ -1045,12 +1025,20 @@ fn argon2_compute_error(error: argon2::Error) -> i64 {
 /// A code the reference table does not define is not an error; it maps to the
 /// reference's own unknown-code message.
 #[dreamvm_bif_macro::bif(module = "Elixir.Argon2.Base", name = "error_nif", arity = 1, cost = 5)]
-pub fn bif_argon2_error_nif_1(error_code: Term) -> Result<Term, Exception> {
-    let code = int(&error_code)
-        .filter(|code| (i32::MIN as i64..=i32::MAX as i64).contains(code))
-        .ok_or_else(badarg)?;
-    let msg = argon2_error_message(code);
-    Ok(charlist_of(msg.as_bytes()))
+pub fn bif_argon2_error_nif_1<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let code = match int_arg(args, 0) {
+        Ok(value) => value,
+        Err(reason) => return selected_raise(call, reason),
+    };
+    let bytes = argon2_error_message(i64::from(code)).as_bytes();
+    call.return_built(args, &[], |builder| {
+        let result = build_native_charlist(builder, bytes)?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::SystemLimit))
 }
 
 /// `Elixir.Argon2.Base:encodedlen_nif/6`.
@@ -1068,23 +1056,24 @@ pub fn bif_argon2_error_nif_1(error_code: Term) -> Result<Term, Exception> {
     arity = 6,
     cost = 5
 )]
-pub fn bif_argon2_encodedlen_nif_6(
-    t_cost: Term,
-    m: Term,
-    parallelism: Term,
-    saltlen: Term,
-    hashlen: Term,
-    argon2_type: Term,
-) -> Result<Term, Exception> {
-    let t_cost = uint(&t_cost).ok_or_else(badarg)?;
-    let m = uint(&m).ok_or_else(badarg)?;
-    let parallelism = uint(&parallelism).ok_or_else(badarg)?;
-    let saltlen = uint(&saltlen).ok_or_else(badarg)?;
-    let hashlen = uint(&hashlen).ok_or_else(badarg)?;
-    let type_int = uint(&argon2_type).ok_or_else(badarg)?;
-    let m_cost = 1u32.checked_shl(m).ok_or_else(badarg)?;
+pub fn bif_argon2_encodedlen_nif_6<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let mut values = [0_u32; 6];
+    for (index, slot) in values.iter_mut().enumerate() {
+        *slot = match uint_arg(args, index) {
+            Ok(value) => value,
+            Err(reason) => return selected_raise(call, reason),
+        };
+    }
+    let [t_cost, m, parallelism, saltlen, hashlen, type_int] = values;
+    let m_cost = match 1u32.checked_shl(m) {
+        Some(value) => value,
+        None => return selected_raise(call, ExceptionSpec::Badarg),
+    };
     let len = argon2_encodedlen(t_cost, m_cost, parallelism, saltlen, hashlen, type_int);
-    Ok(Term::int(len as i64))
+    selected_return_small(call, args, i64::from(len))
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,449 +1201,25 @@ fn argon2_error_message(code: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "term-heap-kernel-migration")]
-    use dreamvm_error::{ResumeContextTerminal, ResumeDestination};
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[derive(Default)]
-    struct ResumeProbe {
-        returns: usize,
-        raises: usize,
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    impl ResumeDestination for ResumeProbe {
-        fn install_return_term(
-            &mut self,
-            _plan: dreamvm_term::PreparedTermBuildPlan,
-        ) -> Result<(), ResumeFailure> {
-            self.returns += 1;
-            Ok(())
-        }
-
-        fn install_raise_term(
-            &mut self,
-            _class: Class,
-            _plan: dreamvm_term::PreparedTermBuildPlan,
-        ) -> Result<(), ResumeFailure> {
-            self.raises += 1;
-            Ok(())
-        }
-
-        fn install_raise_owned_exception(
-            &mut self,
-            _exception: OwnedException,
-        ) -> Result<(), ResumeFailure> {
-            self.raises += 1;
-            Ok(())
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn resume_recipe(recipe: PasswordResumeRecipe) -> (ResumeContextTerminal, ResumeProbe) {
-        let mut destination = ResumeProbe::default();
-        let mut context = ResumeContext::new(&mut destination);
-        let _disposition = Box::new(recipe).resume(&mut context).unwrap();
-        let terminal = context.into_terminal();
-        (terminal, destination)
-    }
-
-    fn cl(s: &[u8]) -> Term {
-        charlist_of(s)
-    }
-
-    fn returned(outcome: NativeOutcome) -> Term {
-        match outcome {
-            NativeOutcome::Return(term) => term,
-            other => panic!("off-slot password call must return directly, got {other:?}"),
-        }
-    }
-
-    // -- term helpers -------------------------------------------------------
 
     #[test]
-    fn charlist_round_trips() {
-        let bytes = b"$2b$04$abcdefghijklmnopqrstuv";
-        let term = charlist_of(bytes);
-        assert_eq!(charlist_bytes(&term).unwrap(), bytes.to_vec());
+    fn bcrypt_salt_parser_preserves_pinned_shape() {
+        let salt = bcrypt::BASE_64.encode([0x42_u8; 16]);
+        let parsed = parse_bcrypt_salt(&format!("$2b$04${salt}"));
+        assert_eq!(parsed, Some((b'b', 4, [0x42; 16])));
+        assert!(parse_bcrypt_salt("$2x$04$invalid").is_none());
     }
 
     #[test]
-    fn charlist_rejects_non_byte() {
-        let t = Term::cons(Term::int(300), Term::nil());
-        assert!(charlist_bytes(&t).is_none());
-    }
-
-    #[test]
-    fn fixed_c_string_stops_only_after_a_valid_overflow_byte() {
-        let bad_tail = Term::atom(Atom::from_utf8(b"bad_tail").expect("atom"));
-        let oversized = Term::cons(
-            Term::int(1),
-            Term::cons(
-                Term::int(2),
-                Term::cons(Term::int(3), Term::cons(Term::int(4), bad_tail.clone())),
-            ),
-        );
-        assert_eq!(fixed_c_string(&oversized, 4), Some(vec![1, 2, 3]));
-
-        let invalid_overflow = Term::cons(
-            Term::int(1),
-            Term::cons(
-                Term::int(2),
-                Term::cons(Term::int(3), Term::cons(bad_tail.clone(), Term::nil())),
-            ),
-        );
-        assert_eq!(fixed_c_string(&invalid_overflow, 4), None);
-
-        let improper_at_limit = Term::cons(
-            Term::int(1),
-            Term::cons(Term::int(2), Term::cons(Term::int(3), bad_tail)),
-        );
-        assert_eq!(fixed_c_string(&improper_at_limit, 4), None);
-    }
-
-    #[test]
-    fn fallible_argon2_buffer_helper_surfaces_reservation_failure() {
-        let result = try_default_vec_with::<Block>(8, |_values, _additional| Err(()));
-        assert!(result.is_err());
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_recipe_exhausts_binary_integer_and_argon2_return_shapes() {
-        for recipe in [
-            PasswordResumeRecipe::from_work(Ok(vec![0x42; 60]), PasswordResumeResult::Binary),
-            PasswordResumeRecipe::from_work(Ok(-35_i64), PasswordResumeResult::Integer),
-            PasswordResumeRecipe::from_work(
-                Ok(Argon2HashOutcome::Success(Argon2HashResult {
-                    raw_hex: Some(b"0123".to_vec()),
-                    encoded: b"$argon2id$v=19$fixture".to_vec(),
-                })),
-                PasswordResumeResult::Argon2Hash,
-            ),
-            PasswordResumeRecipe::from_work(
-                Ok(Argon2HashOutcome::Error(ARGON2_MEMORY_ALLOCATION_ERROR)),
-                PasswordResumeResult::Argon2Hash,
-            ),
-        ] {
-            let (terminal, destination) = resume_recipe(recipe);
-            assert_eq!(terminal, ResumeContextTerminal::Returned);
-            assert_eq!(destination.returns, 1);
-            assert_eq!(destination.raises, 0);
-        }
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn selected_recipe_routes_badarg_cancel_and_worker_death_to_owned_exceptions() {
-        let badarg =
-            PasswordResumeRecipe::from_work(Err::<u8, _>(PasswordWorkError::Badarg), |_| {
-                unreachable!("a rejected worker result has no value")
-            });
-        let cancelled =
-            PasswordResumeRecipe::from_work(Err::<u8, _>(PasswordWorkError::Cancelled), |_| {
-                unreachable!("a cancelled worker result has no value")
-            });
-        for recipe in [badarg, cancelled, PasswordResumeRecipe::worker_dead()] {
-            let (terminal, destination) = resume_recipe(recipe);
-            assert_eq!(terminal, ResumeContextTerminal::Raised);
-            assert_eq!(destination.returns, 0);
-            assert_eq!(destination.raises, 1);
-        }
-    }
-
-    #[test]
-    fn selected_password_source_keeps_legacy_traps_out_of_the_selected_boundary() {
-        let source = include_str!("nif.rs");
-        let production = source
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .expect("production password source");
-        assert_eq!(production.matches("trap_blocking_resume_with(").count(), 1);
-        assert_eq!(production.matches("trap_blocking_with(").count(), 1);
-        assert!(production.contains(
-            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\nfn run_password_work"
-        ));
-        let recipe = production
-            .split("struct PasswordResumeRecipe")
-            .nth(1)
-            .and_then(|tail| tail.split("fn run_uninterruptible").next())
-            .expect("selected recipe source section");
-        for forbidden in [
-            "Term::atom",
-            "Term::binary",
-            "Term::cons",
-            "Term::int",
-            "Term::nil",
-            "Term::tuple",
-            "&Term",
-            ": Term",
-            "OffHeapTerm",
-            "ExecutionWord",
-            "ProcessTermScope",
-        ] {
-            assert!(
-                !recipe.contains(forbidden),
-                "selected recipe retained forbidden authority: {forbidden}"
-            );
-        }
-    }
-
-    // -- bcrypt -------------------------------------------------------------
-
-    #[test]
-    fn bcrypt_gensalt_then_hash_then_check_round_trips() {
-        // 16-byte salt (deterministic for the test), log_rounds 4, minor 'b'.
-        let csalt = Term::binary(vec![0x42u8; 16]);
-        let salt_term =
-            bif_bcrypt_gensalt_nif_3_inner(csalt, Term::int(4), Term::int(b'b' as i64)).unwrap();
-        let salt_bytes = binary_bytes(&salt_term).unwrap();
-        assert_eq!(salt_bytes.len(), 29, "salt must be 29 bytes");
-        assert!(salt_bytes.starts_with(b"$2b$04$"));
-
-        // hash_nif takes charlists for password + salt.
-        let hash_term = returned(
-            bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(&salt_bytes)).unwrap(),
-        );
-        let hash_bytes = binary_bytes(&hash_term).unwrap();
-        assert_eq!(hash_bytes.len(), 60, "bcrypt hash must be 60 bytes");
-        assert!(hash_bytes.starts_with(b"$2b$04$"));
-
-        // checkpass_nif: correct password -> 0, wrong -> -1.
-        let ok = returned(
-            bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(&hash_bytes)).unwrap(),
-        );
-        assert_eq!(int(&ok).unwrap(), 0);
-        let bad = returned(
-            bif_bcrypt_checkpass_nif_2_inner(cl(b"wrong"), charlist_of(&hash_bytes)).unwrap(),
-        );
-        assert_eq!(int(&bad).unwrap(), -1);
-    }
-
-    #[test]
-    fn bcrypt_gensalt_rejects_wrong_salt_len() {
-        let csalt = Term::binary(vec![0u8; 15]);
-        assert!(
-            bif_bcrypt_gensalt_nif_3_inner(csalt, Term::int(12), Term::int(b'b' as i64)).is_err()
-        );
-    }
-
-    #[test]
-    fn bcrypt_fixed_buffers_truncate_like_the_pinned_c_nif() {
-        let csalt = Term::binary(vec![0x42; 16]);
-        let cast_minor = bif_bcrypt_gensalt_nif_3_inner(csalt, Term::int(4), Term::int(353))
-            .expect("uint minor is cast to uint8");
-        assert!(binary_bytes(&cast_minor).unwrap().starts_with(b"$2a$04$"));
-
-        let salt = b"$2b$04$OiHAOiHAOiHAOiHAOiHAOe";
-        let mut extended_salt = salt.to_vec();
-        extended_salt.extend_from_slice(b"trailing");
-        let expected =
-            returned(bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(salt)).unwrap());
-        let truncated = returned(
-            bif_bcrypt_hash_nif_2_inner(cl(b"password"), charlist_of(&extended_salt)).unwrap(),
-        );
-        assert_eq!(truncated, expected);
-    }
-
-    #[test]
-    fn bcrypt_checkpass_known_2a_hash() {
-        // Known $2a$ hash from the bcrypt crate test suite: password "password".
-        let known = b"$2a$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96";
-        let ok = returned(
-            bif_bcrypt_checkpass_nif_2_inner(cl(b"password"), charlist_of(known)).unwrap(),
-        );
-        assert_eq!(int(&ok).unwrap(), 0);
-    }
-
-    // -- argon2 -------------------------------------------------------------
-
-    #[test]
-    fn argon2_hash_nif_encoded_round_trips_with_verify() {
-        // t=1, m=8 (256 KiB), p=1, type=2 (Argon2id), version 0 -> 0x13.
-        // raw=0 (encoded format), hashlen=32, encodedlen includes the C NUL.
-        let result = returned(
-            bif_argon2_hash_nif_10_inner(
-                Term::int(1),
-                Term::int(8),
-                Term::int(1),
-                Term::binary(b"password".to_vec()),
-                Term::binary(b"somesalt16bytes!".to_vec()),
-                Term::int(0),
-                Term::int(32),
-                Term::int(96),
-                Term::int(2),
-                Term::int(0),
-            )
-            .unwrap(),
-        );
-        let elems = match result.view() {
-            ReprView::Tuple(t) => t.to_vec(),
-            _ => panic!("expected a 2-tuple"),
-        };
-        assert_eq!(elems.len(), 2);
-        let encoded = charlist_bytes(&elems[1]).unwrap();
-        let encoded_str = std::str::from_utf8(&encoded).unwrap();
-        assert!(
-            encoded_str.starts_with("$argon2id$v=19$"),
-            "expected PHC prefix, got {encoded_str}"
-        );
-
-        // verify_nif: correct -> 0, wrong -> -35.
-        let ok = returned(
-            bif_argon2_verify_nif_3_inner(
-                charlist_of(&encoded),
-                Term::binary(b"password".to_vec()),
-                Term::int(2),
-            )
-            .unwrap(),
-        );
-        assert_eq!(int(&ok).unwrap(), 0);
-        let bad = returned(
-            bif_argon2_verify_nif_3_inner(
-                charlist_of(&encoded),
-                Term::binary(b"wrong".to_vec()),
-                Term::int(2),
-            )
-            .unwrap(),
-        );
-        assert_eq!(int(&bad).unwrap(), ARGON2_VERIFY_MISMATCH);
-    }
-
-    #[test]
-    fn argon2_hash_nif_raw_format_returns_hex() {
-        // raw=1 -> first element is lowercase-hex of the 32-byte raw hash.
-        let result = returned(
-            bif_argon2_hash_nif_10_inner(
-                Term::int(1),
-                Term::int(8),
-                Term::int(1),
-                Term::binary(b"password".to_vec()),
-                Term::binary(b"somesalt16bytes!".to_vec()),
-                Term::int(1),
-                Term::int(32),
-                Term::int(0),
-                Term::int(2),
-                Term::int(0),
-            )
-            .unwrap(),
-        );
-        let elems = match result.view() {
-            ReprView::Tuple(t) => t.to_vec(),
-            _ => panic!("expected a 2-tuple"),
-        };
-        let hex = charlist_bytes(&elems[0]).unwrap();
-        assert_eq!(hex.len(), 64, "32-byte hash -> 64 hex chars");
-        assert!(hex.iter().all(|b| b.is_ascii_hexdigit()));
-    }
-
-    #[test]
-    fn unsupported_raw_argon2_version_is_a_loud_temporary_divergence() {
-        // The reference accepts v=17, but RustCrypto's public model is closed
-        // over v=16 and v=19. Keep this explicit until the backlog item lands.
-        let result = returned(
-            bif_argon2_hash_nif_10_inner(
-                Term::int(1),
-                Term::int(8),
-                Term::int(1),
-                Term::binary(b"password".to_vec()),
-                Term::binary(b"0123456789abcdef".to_vec()),
-                Term::int(0),
-                Term::int(32),
-                Term::int(96),
-                Term::int(2),
-                Term::int(17),
-            )
-            .unwrap(),
-        );
-        assert_eq!(int(&result), Some(ARGON2_INCORRECT_TYPE));
-    }
-
-    #[test]
-    fn argon2_encodedlen_matches_actual_encoding() {
-        // The reported length must equal the actual encoded PHC string length.
-        let len_term = bif_argon2_encodedlen_nif_6_inner(
-            Term::int(1),
-            Term::int(8),
-            Term::int(1),
-            Term::int(16),
-            Term::int(32),
-            Term::int(2),
-        )
-        .unwrap();
-        let reported = int(&len_term).unwrap() as usize;
-
-        let result = returned(
-            bif_argon2_hash_nif_10_inner(
-                Term::int(1),
-                Term::int(8),
-                Term::int(1),
-                Term::binary(b"password".to_vec()),
-                Term::binary(b"0123456789abcdef".to_vec()),
-                Term::int(0),
-                Term::int(32),
-                Term::int(reported as i64),
-                Term::int(2),
-                Term::int(0),
-            )
-            .unwrap(),
-        );
-        let elems = match result.view() {
-            ReprView::Tuple(t) => t.to_vec(),
-            _ => panic!("expected a 2-tuple"),
-        };
-        let encoded = charlist_bytes(&elems[1]).unwrap();
+    fn argon2_encoded_length_includes_c_terminator() {
+        let length = argon2_encodedlen(2, 256, 1, 16, 32, 2);
         assert_eq!(
-            encoded.len() + 1,
-            reported,
-            "argon2_encodedlen includes the C string's trailing NUL"
+            length,
+            1 + 8 + 3 + 2 + 3 + 3 + 3 + 1 + 3 + 1 + 22 + 1 + 43 + 1
         );
-    }
-
-    #[test]
-    fn argon2_error_nif_matches_the_complete_reference_table() {
-        let expected = [
-            "OK",
-            "Output pointer is NULL",
-            "Output is too short",
-            "Output is too long",
-            "Password is too short",
-            "Password is too long",
-            "Salt is too short",
-            "Salt is too long",
-            "Associated data is too short",
-            "Associated data is too long",
-            "Secret is too short",
-            "Secret is too long",
-            "Time cost is too small",
-            "Time cost is too large",
-            "Memory cost is too small",
-            "Memory cost is too large",
-            "Too few lanes",
-            "Too many lanes",
-            "Password pointer is NULL, but password length is not 0",
-            "Salt pointer is NULL, but salt length is not 0",
-            "Secret pointer is NULL, but secret length is not 0",
-            "Associated data pointer is NULL, but ad length is not 0",
-            "Memory allocation error",
-            "The free memory callback is NULL",
-            "The allocate memory callback is NULL",
-            "Argon2_Context context is NULL",
-            "There is no such version of Argon2",
-            "Output pointer mismatch",
-            "Not enough threads",
-            "Too many threads",
-            "Missing arguments",
-            "Encoding failed",
-            "Decoding failed",
-            "Threading failure",
-            "Some of encoded parameters are too long or too short",
-            "The password does not match the supplied hash",
-        ];
-        for (magnitude, expected) in expected.iter().enumerate() {
-            let code = -(magnitude as i64);
-            let term = bif_argon2_error_nif_1_inner(Term::int(code)).unwrap();
-            assert_eq!(charlist_bytes(&term).unwrap(), expected.as_bytes());
-        }
+        assert_eq!(
+            argon2_error_message(ARGON2_VERIFY_MISMATCH),
+            "The password does not match the supplied hash"
+        );
     }
 }

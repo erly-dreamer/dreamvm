@@ -8,7 +8,7 @@ OTP reference: the version pinned in `mise.toml`
 
 ## Scope
 
-This crate provides the native Linux readers and term-shaping logic behind
+This crate provides the native Linux readers and ETF value-shaping logic behind
 DREAM's `os_mon` support. It reads `/proc` and uses `statvfs(2)` so an embedded
 DREAM runtime does not need OTP's private `cpu_sup` and `memsup` port programs
 or a host `df` command.
@@ -39,8 +39,8 @@ does not depend on Tokio or a scheduler.
 
 It depends downward on:
 
-- `dreamvm-term` for DREAM terms;
-- `dreamvm-error` for BIF results and exceptions;
+- `dreamvm-term` for the selected BIF build rejection type;
+- `erly-etf` for the worker-facing portable values;
 - `dreamvm-bif-traits` and `dreamvm-bif-macro` for the two application
   callbacks;
 - `dreamvm-resources` for the current VM's monitoring configuration and the
@@ -89,7 +89,8 @@ workers:
 - disk data uses OTP's string, KiB, and integer-percentage shapes; and
 - configuration parsing preserves OTP units and validation.
 
-Every one of these is a plain helper the native workers call. The crate exposes
+The metric helpers return ETF values to the native workers. Every one of these
+is a plain helper the workers call. The crate exposes
 no metric entry point named as if it were a BIF: `cpu_sup`, `memsup`, and
 `disksup` reach the workers through OTP bytecode and `os_mon:call/3`, so a
 `bif_`-prefixed metric function here would be unreachable by construction.
@@ -121,13 +122,12 @@ ordinary BIF table for those callbacks. Public metric MFAs are intentionally
 absent: they fall through to OTP bytecode and reach the workers through the
 normal client/server path.
 
-The static `BIF_REGISTRY` is a default-composition integration surface. Under
-`term-heap-kernel-migration`, the provider forwards the complete selected term
-boundary and excludes the owning `BifFn` table and generated `[Term]` shims.
-Selected stateless registration comes only from lexical
-`dreamvm-bif-traits` inventory; converting these stateful callback bodies to
-that authority is separate work. `OS_MON_MODULES` remains available in both
-compositions because it is an interpreter routing scope, not a callback ABI.
+Both callbacks register through lexical `dreamvm-bif-traits` inventory.
+`init/1` validates its lexical nil argument before building the supervisor
+result under one destination-scoped return; `stop/1` stages `ok` before
+clearing the VM-local configuration. No owning-term BIF table or generated
+`[Term]` shim remains. `OS_MON_MODULES` is the interpreter's setup scope, not
+a callback ABI.
 
 ## Service ownership
 
@@ -175,7 +175,7 @@ values remain available. These are explicit fallbacks, not fabricated metrics.
 The focused coverage is split by ownership:
 
 - unit tests in this crate feed fixed `/proc` and mount snapshots through the
-  parsers and term builders, exercise cancellation between mount syscalls, and
+  parsers and ETF shapers, exercise cancellation between mount syscalls, and
   verify a real local `statvfs` read;
 - `dreamvm-sched/tests/vm_os_mon_isolation.rs` checks that mutable monitoring
   configuration remains VM-owned; and

@@ -58,7 +58,7 @@
 //! - `dreamvm-host-runtime` owns the registered `cpu_sup`, `memsup`, and
 //!   `disksup` gen_servers, including per-caller state, periodic timers,
 //!   and `alarm_handler` integration.
-//! - `dreamvm-term` for the term type these readers shape values into.
+//! - `erly-etf` for the portable values these readers shape for native workers.
 //! - `dreamvm-resources` for the per-VM monitoring configuration
 //!   (`OsMonitorConfig`, `OsMonitorState`) the application callbacks
 //!   install and the CPU-snapshot fallback used by direct callers.
@@ -91,8 +91,6 @@ pub use disksup::{
     parse_mounts, statvfs_usage, usage_from_statvfs,
 };
 pub use dispatch::OS_MON_MODULES;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn};
 pub use nif::{
     OsMonitorEnv, config_from_env, cpu_sup_util_for_process, disksup_disk_data,
     disksup_disk_data_from, disksup_disk_info, disksup_disk_info_from, disksup_disk_info_path,
@@ -108,3 +106,14 @@ pub use util::{
     sample_snapshot_with_previous as sample_util_snapshot_with_previous,
     sample_with_previous as sample_util_with_previous, util_rel,
 };
+
+/// Retain the selected `os_mon` application callbacks in the final binary.
+#[doc(hidden)]
+#[must_use]
+pub fn selected_stateless_bif_link_anchor() -> usize {
+    let providers = [
+        nif::bif_os_mon_init_1_shim as *const (),
+        nif::bif_os_mon_stop_1_shim as *const (),
+    ];
+    core::hint::black_box(providers).len()
+}
