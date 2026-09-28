@@ -1617,6 +1617,21 @@ fn parse_dollar_var(name: &str) -> Result<Option<u32>, SelectedTraceMatchCompile
     Ok(Some(variable as u32))
 }
 
+/// OTP checks only the map key itself for match-variable syntax before
+/// copying the complete key as a literal. Do not apply the selected variable
+/// slot bound to a nested atom inside that literal key.
+fn otp_map_key_is_variable(name: &str) -> bool {
+    let Some(digits) = name.strip_prefix('$') else {
+        return false;
+    };
+    let bytes = digits.as_bytes();
+    match bytes {
+        [b'0'] => true,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
 fn selected_trace_call_opcode(
     operator: &str,
     argument_count: usize,
@@ -2125,15 +2140,21 @@ fn validation_expansion(
             let source = builder
                 .node(node)
                 .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+            if ground_map_key {
+                // `erl_db_util.c` emits one `matchKey` literal for the whole
+                // source key. Only a top-level variable or underscore is
+                // rejected; descendants are data, not pattern syntax.
+                return match &source.kind {
+                    SourceNodeKind::Atom(atom) if atom.as_str() == "_" => {
+                        Err(invalid("underscore found in map key"))
+                    }
+                    SourceNodeKind::Atom(atom) if otp_map_key_is_variable(atom.as_str()) => {
+                        Err(invalid("variable found in map key"))
+                    }
+                    _ => Ok(none),
+                };
+            }
             match &source.kind {
-                SourceNodeKind::Atom(atom) if atom.as_str() == "_" && ground_map_key => {
-                    Err(invalid("underscore found in map key"))
-                }
-                SourceNodeKind::Atom(atom)
-                    if parse_dollar_var(atom.as_str())?.is_some() && ground_map_key =>
-                {
-                    Err(invalid("variable found in map key"))
-                }
                 SourceNodeKind::Tuple { arity } => Ok([
                     Some(ValidationTask::PatternChildren {
                         next: source.first_child,
@@ -4529,7 +4550,7 @@ mod tests {
             ])
         ));
 
-        let compound_key = tuple(vec![vec![atom("key")], small(1)]);
+        let compound_key = tuple(vec![vec![atom("key")], vec![atom("$256")]]);
         let pattern = tuple(vec![
             vec![atom("nested")],
             map(vec![(compound_key.clone(), vec![atom("$1")])]),

@@ -272,14 +272,14 @@ ets_probes() ->
     ets:insert(PatternTab, [{repeat_key, red, red},
                             {repeat_key, red, blue},
                             {nested_key,
-                             #{{key, 1} => #{x => 1, y => 9}, extra => 0},
+                             #{{key, '$256'} => #{x => 1, y => 9}, extra => 0},
                              1},
-                            {nested_key, #{{key, 1} => #{x => 2}}, 3}]),
+                            {nested_key, #{{key, '$256'} => #{x => 2}}, 3}]),
     Repeated = ets:match_object(PatternTab,
                                 {repeat_key, '$1', '$1'}),
     Nested = ets:match_object(PatternTab,
                               {nested_key,
-                               #{{key, 1} => #{x => '$1'}}, '$1'}),
+                               #{{key, '$256'} => #{x => '$1'}}, '$1'}),
     ets:delete(PatternTab),
     [{t1_iteration_agrees_with_sort, sigs(Keys) =:= sorted_corpus()},
      {t2_first, sig(First)},
@@ -288,7 +288,7 @@ ets_probes() ->
      {t5_match_repeated_variable, Repeated =:= [{repeat_key, red, red}]},
      {t6_match_nested_map_subset,
       Nested =:= [{nested_key,
-                  #{{key, 1} => #{x => 1, y => 9}, extra => 0},
+                  #{{key, '$256'} => #{x => 1, y => 9}, extra => 0},
                   1}]}].
 
 %% --- large maps take the hash-array representation ------------------------
