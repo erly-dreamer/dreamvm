@@ -304,6 +304,8 @@ enum ResidentEtsBinaryInfoSource {
 pub struct ResidentEtsRawKeyCursor {
     source: ResidentEtsBinaryInfoSource,
     keypos: usize,
+    // A failed key projection must not consume this object on retry.
+    pending: Option<OwnedTerm>,
 }
 
 /// Why one selected key traversal could not advance.
@@ -318,38 +320,44 @@ pub enum ResidentEtsRawKeyRejection {
 impl ResidentEtsRawKeyCursor {
     /// Advance by at most one table object and return its independently owned key.
     pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
-        let object = match &mut self.source {
-            ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
-                Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                Ok(ResidentEtsHashSnapshotStep::End) => None,
-                Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
-                    return Err(ResidentEtsRawKeyRejection::Allocation);
-                }
-                Err(_) => return Err(ResidentEtsRawKeyRejection::Projection),
+        let path = OwnedTermRolePath::root()
+            .tuple_field(self.keypos - 1)
+            .map_err(|_| ResidentEtsRawKeyRejection::Allocation)?;
+        let object = match self.pending.take() {
+            Some(object) => Some(object),
+            None => match &mut self.source {
+                ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
+                    Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
+                    Ok(ResidentEtsHashSnapshotStep::End) => None,
+                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                        return Err(ResidentEtsRawKeyRejection::Allocation);
+                    }
+                    Err(_) => return Err(ResidentEtsRawKeyRejection::Projection),
+                },
+                ResidentEtsBinaryInfoSource::Ordered(rows) => rows.next().map_err(|reason| {
+                    if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                        ResidentEtsRawKeyRejection::Allocation
+                    } else {
+                        ResidentEtsRawKeyRejection::Projection
+                    }
+                })?,
             },
-            ResidentEtsBinaryInfoSource::Ordered(rows) => rows.next().map_err(|reason| {
-                if reason == crate::ResidentEtsOrderedRejection::Allocation {
-                    ResidentEtsRawKeyRejection::Allocation
-                } else {
-                    ResidentEtsRawKeyRejection::Projection
-                }
-            })?,
         };
         let Some(object) = object else {
             return Ok(None);
         };
-        let path = OwnedTermRolePath::root()
-            .tuple_field(self.keypos - 1)
-            .map_err(|_| ResidentEtsRawKeyRejection::Projection)?;
-        let roles = object
-            .select_same_backing_roles(Box::new([path]))
-            .map_err(|failure| match failure.rejection {
-                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
-                    ResidentEtsRawKeyRejection::Allocation
-                }
-                _ => ResidentEtsRawKeyRejection::Projection,
-            })?
-            .into_roles();
+        let roles = match object.select_same_backing_roles(Box::new([path])) {
+            Ok(selection) => selection.into_roles(),
+            Err(failure) => {
+                self.pending = Some(failure.source);
+                return Err(match failure.rejection {
+                    dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                        ResidentEtsRawKeyRejection::Allocation
+                    }
+                    _ => ResidentEtsRawKeyRejection::Projection,
+                });
+            }
+        };
         roles
             .into_iter()
             .next()
@@ -1411,6 +1419,7 @@ impl ResidentEtsTable {
         Ok(ResidentEtsRawKeyCursor {
             source,
             keypos: self.options.keypos,
+            pending: None,
         })
     }
 
