@@ -7044,6 +7044,16 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let word = roots
             .word(role)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
+        // A Hybrid map is already an exact published descriptor object. The
+        // generic semantic projection below rebuilds the cold directory to
+        // discover that same object on every snapshot or candidate step.
+        if let Some((reference, descriptor)) = owner.map_update_hamt_descriptor_with_reference(word)
+            && matches!(&descriptor.semantic, HamtSemanticAuthority::Hybrid { .. })
+        {
+            return Ok(Some(LiveSemanticObject::Resident(
+                LiveResidentSemanticObject::Descriptor(reference),
+            )));
+        }
         let source =
             LiveRegionSemanticSource::new(owner, word).map_err(map_map_update_plan_rejection)?;
         source
@@ -27756,7 +27766,20 @@ impl RegionSetOwner {
         need: &PreparedMapUpdateResidentSemanticRootNeed,
         placeholder: &mut ExecutionWord,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
-        self.shallow_validate_root_word(identity, source)
+        // The HAMT branches qualify their exact boxed source below. Check
+        // the publication identity through an immediate here, so resolving
+        // each overlay key does not rebuild the entire cold directory.
+        let validation_word = if matches!(
+            &need.locus,
+            PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate { .. }
+                | PreparedMapUpdateResidentSemanticRootLocus::HybridEntry { .. }
+                | PreparedMapUpdateResidentSemanticRootLocus::SnapshotEntry { .. }
+        ) {
+            ExecutionWord::nil()
+        } else {
+            source
+        };
+        self.shallow_validate_root_word(identity, validation_word)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let word = match &need.locus {
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
@@ -28006,15 +28029,24 @@ impl RegionSetOwner {
     }
 
     fn map_update_hamt_descriptor(&self, source: ExecutionWord) -> Option<&HamtDescriptor> {
+        self.map_update_hamt_descriptor_with_reference(source)
+            .map(|(_, descriptor)| descriptor)
+    }
+
+    fn map_update_hamt_descriptor_with_reference(
+        &self,
+        source: ExecutionWord,
+    ) -> Option<(DescriptorReference, &HamtDescriptor)> {
         let DecodedExecutionWord::External(reference) = source.decode().ok()? else {
             return None;
         };
         if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
             return None;
         }
-        let index = usize::try_from(reference.owner_slot().checked_sub(1)?).ok()?;
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
+        let index = usize::try_from(one_based_slot.get() - 1).ok()?;
         let published = LiveB5Source::open_region_set_detach(self).ok()?;
-        let (_, plan, record) = published.record_pointer(index).ok()?;
+        let (slot, plan, record) = published.record_pointer(index).ok()?;
         if plan.kind != DescriptorRecordKind::HamtMap {
             return None;
         }
@@ -28024,7 +28056,17 @@ impl RegionSetOwner {
         // cannot outlive the shared borrow of the owner.
         let descriptor = unsafe { &*record.cast::<HamtDescriptor>().as_ptr() };
         descriptor.validate_vm(published.marker()).ok()?;
-        Some(descriptor)
+        let (owner_generation, scope_epoch) = self.owner_identity().ok()?;
+        Some((
+            DescriptorReference {
+                one_based_slot,
+                owner_generation,
+                scope_epoch,
+                generation: slot.generation,
+                kind: plan.kind,
+            },
+            descriptor,
+        ))
     }
 
     fn map_update_flat_descriptor(
@@ -28037,14 +28079,25 @@ impl RegionSetOwner {
         if reference.kind() != ExternalKind::Boxed || reference.word_offset() != 0 {
             return None;
         }
-        let descriptor = self
-            .descriptor_reference(NonZeroU32::new(reference.owner_slot())?)
-            .ok()?;
-        if descriptor.kind != DescriptorRecordKind::ResidentFlatMap {
+        let one_based_slot = NonZeroU32::new(reference.owner_slot())?;
+        let index = usize::try_from(one_based_slot.get() - 1).ok()?;
+        let published = LiveB5Source::open_region_set_detach(self).ok()?;
+        let (slot, plan, record) = published.record_pointer(index).ok()?;
+        if plan.kind != DescriptorRecordKind::ResidentFlatMap {
             return None;
         }
-        let ResidentDescriptorView::FlatMap(map) = self.project_descriptor(descriptor).ok()? else {
-            return None;
+        // SAFETY: this published owner retains the exact initialized slot;
+        // the targeted projection checks its kind, offset, and extent before
+        // the typed borrow. The payload check matches project_descriptor.
+        let map = unsafe { &*record.cast::<ResidentFlatMapDescriptor>().as_ptr() };
+        map.validate().ok()?;
+        let (owner_generation, scope_epoch) = self.owner_identity().ok()?;
+        let descriptor = DescriptorReference {
+            one_based_slot,
+            owner_generation,
+            scope_epoch,
+            generation: slot.generation,
+            kind: plan.kind,
         };
         Some((descriptor, map))
     }
