@@ -21,6 +21,18 @@ use dreamvm_term::Term;
 use dreamvm_term::{OffHeapTerm, Pid};
 use erly_symbols::Atom;
 
+/// Bytes retained by a normalized `code:load_binary/3` request.
+///
+/// The selected service carries host bytes after copying them from the
+/// caller's process heap. The old composition retains its detached term.
+#[doc(hidden)]
+#[cfg(feature = "term-heap-kernel-migration")]
+pub type CodeServiceBinary = Vec<u8>;
+/// Bytes retained by a normalized `code:load_binary/3` request.
+#[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub type CodeServiceBinary = OffHeapTerm;
+
 /// Private result tag for an off-thread release-registry check.
 #[doc(hidden)]
 pub const RELEASE_INSTALL_CHECK_MARKER: &str = "$dreamvm_release_install_check";
@@ -577,8 +589,8 @@ pub enum CodeServiceOperation {
         module: Atom,
         /// Advisory filename reported by `code:which/1` after publication.
         filename: LoadedFilename,
-        /// Container bytes, held off-heap so the load does not copy them.
-        binary: OffHeapTerm,
+        /// Host-owned container bytes in the selected authority.
+        binary: CodeServiceBinary,
     },
     /// `code:atomic_load/1`: prepare and commit a set of modules as one unit.
     AtomicLoad(Vec<AtomicLoadInput>),
@@ -678,7 +690,7 @@ pub trait CodeService: Send + Sync {
         caller: Pid,
         module: Atom,
         filename: LoadedFilename,
-        binary: OffHeapTerm,
+        binary: CodeServiceBinary,
     ) -> (LoadBinaryPurgeClient, TrapFuture);
 }
 

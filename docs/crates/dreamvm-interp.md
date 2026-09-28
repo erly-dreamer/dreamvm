@@ -787,6 +787,11 @@ recipe. The interpreter stores that recipe unchanged until the exact parked
 resident builds the return or exception, including nested native-import and
 module-list results. No `Term` or `OffHeapTerm` conversion crosses the selected
 reply boundary.
+For a valid `code:load_binary/3` call, the selected interpreter projects the
+module and advisory filename from the caller's exact resident roots, copies
+the binary into host-owned bytes, and submits that typed request to the
+serialized code service. The private purge handshake remains process-owned;
+no detached owning term survives the submission boundary.
 
 A retained `load_binary` hard purge is also an exit-signal barrier. The process
 keeps the exact purge trap and queued signals through its caller-owned scan and

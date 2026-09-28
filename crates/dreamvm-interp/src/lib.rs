@@ -275,8 +275,9 @@ pub use dispatch::runtime_system_info::compiled_emulator_type;
 
 #[doc(hidden)]
 pub use code_service::{
-    AtomicLoadInput, CodeService, CodeServiceHandle, CodeServiceOperation, ModuleStatusRequest,
-    RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
+    AtomicLoadInput, CodeService, CodeServiceBinary, CodeServiceHandle, CodeServiceOperation,
+    ModuleStatusRequest, RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE,
+    RELEASE_INSTALL_MISMATCH,
 };
 #[doc(hidden)]
 pub use code_service::{
@@ -58503,6 +58504,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_load_file_operation = None;
         let selected_load_file = selected_load_file_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_load_binary_operation = if module_name == "code"
+            && func_name == "load_binary"
+            && arity == 3
+        {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            })
+            .ok()?;
+            let filename_atom =
+                with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                    value.as_atom().map_err(|_| ())
+                })
+                .ok()?;
+            let filename = match filename_atom {
+                Some(atom) => dreamvm_code_server::LoadedFilename::Atom(atom.as_str().to_owned()),
+                None => dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(
+                    decode_selected_charlist(terms, self.process.x_regs[1]).ok()?,
+                )),
+            };
+            let binary = with_selected_resident_term(terms, self.process.x_regs[2], |value| {
+                value.as_binary_bytes().map_err(|_| ())?.ok_or(())
+            })
+            .ok()?;
+            Some(CodeServiceOperation::LoadBinary {
+                module,
+                filename,
+                binary,
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_load_binary_operation = None;
+        let selected_load_binary = selected_load_binary_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
         let selected_stick_dir_operation = if module_name == "code"
             && matches!(func_name, "stick_dir" | "unstick_dir")
             && arity == 1
@@ -58697,6 +58734,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_ensure_modules_loaded_operation
         } else if selected_load_file {
             selected_load_file_operation
+        } else if selected_load_binary {
+            selected_load_binary_operation
         } else if selected_stick_dir {
             selected_stick_dir_operation
         } else if selected_stick_module {
@@ -58822,6 +58861,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_load_file {
             // Keep an unavailable selected load in interpreted `code.beam`;
             // the synchronous raw-term operation is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_load_binary {
+            // The private purge handshake requires the scheduler code
+            // service; no owning-term compatibility dispatcher may answer it.
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -108467,7 +108512,7 @@ mod tests {
                 _caller: Pid,
                 _module: erly_symbols::Atom,
                 _filename: dreamvm_code_server::LoadedFilename,
-                _binary: dreamvm_term::OffHeapTerm,
+                _binary: CodeServiceBinary,
             ) -> (LoadBinaryPurgeClient, dreamvm_process::TrapFuture) {
                 panic!("add_patha/2 cannot enter the load-binary service path")
             }

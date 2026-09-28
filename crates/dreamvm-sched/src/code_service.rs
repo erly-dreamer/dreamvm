@@ -24,7 +24,7 @@ use dreamvm_interp::code_service_observation::{
     CodeServiceObservation, CodeServiceObservationTicket, CodeServiceTerminal,
 };
 use dreamvm_interp::{
-    AtomicLoadInput, CodeService, CodeServiceOperation, ModuleStatusRequest,
+    AtomicLoadInput, CodeService, CodeServiceBinary, CodeServiceOperation, ModuleStatusRequest,
     RELEASE_INSTALL_CHECK_MARKER, RELEASE_INSTALL_CONTINUE, RELEASE_INSTALL_MISMATCH,
 };
 use dreamvm_ir::DreamModule;
@@ -411,7 +411,7 @@ impl CodeService for SchedulerCodeService {
         caller: DreamPid,
         module: Atom,
         filename: LoadedFilename,
-        binary: OffHeapTerm,
+        binary: CodeServiceBinary,
     ) -> (dreamvm_interp::LoadBinaryPurgeClient, TrapFuture) {
         let (client, service) = dreamvm_interp::load_binary_purge_control(module.clone());
         let future = self.submit_inner(
@@ -1783,9 +1783,12 @@ fn prepare_operation(
             binary,
         } => {
             reductions = reductions.saturating_add(1);
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             let bytes = binary
                 .as_binary()
                 .expect("validated code-service binary changed representation");
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let bytes = binary.as_slice();
             match prepare_candidate(module, filename, bytes, &atom_table, &bif_table) {
                 Ok(candidate) => Ok(PreparedCodeOperation::Single {
                     kind: SingleLoadKind::LoadBinaryAutoPurge,
