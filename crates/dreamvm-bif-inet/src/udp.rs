@@ -62,8 +62,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRefWalkControl,
-    TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
+    TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1075,6 +1075,33 @@ impl ResumeRecipe for SelectedUdpReplyResume {
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_udp_reply_resume(reply: UdpTrapReply) -> Box<dyn ResumeRecipe + Send> {
     Box::new(SelectedUdpReplyResume(reply))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedUdpRecvResume {
+    io: Result<ReceivedDatagram, std::io::Error>,
+    binary_mode: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedUdpRecvResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_udp_recv_io(self.io, self.binary_mode, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_recv_resume(
+    io: Result<ReceivedDatagram, std::io::Error>,
+    binary_mode: bool,
+) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedUdpRecvResume { io, binary_mode })
 }
 
 fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
@@ -3579,6 +3606,7 @@ fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exceptio
 /// (UDP datagrams are not framed; the OS delivers the whole datagram).
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:recv/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
 pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -3629,6 +3657,114 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutc
         #[cfg(feature = "term-heap-kernel-migration")]
         move |io, builder| build_udp_recv_io(io, binary_mode, builder),
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedUdpRecvLength {
+    Valid,
+    Invalid,
+    NotInteger,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_recv_length(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<SelectedUdpRecvLength, SelectedUdpOpenParseFailure> {
+    match selected_udp_projection(value.class())? {
+        dreamvm_term::LexicalTermClass::Integer => match value.as_small() {
+            Some(length) if (0..=i64::from(u32::MAX)).contains(&length) => {
+                Ok(SelectedUdpRecvLength::Valid)
+            }
+            _ => Ok(SelectedUdpRecvLength::Invalid),
+        },
+        _ => Ok(SelectedUdpRecvLength::NotInteger),
+    }
+}
+
+/// Selected passive receive leaves datagram bytes off the process heap until
+/// the destination resumes. The host operation preserves the existing close,
+/// reconnect, active-reader handoff, and cancellation behavior.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
+pub fn bif_udp_recv_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::FunctionClause),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    match args.with_term_ref(1, selected_udp_recv_length) {
+        Ok(Ok(SelectedUdpRecvLength::Valid)) => {}
+        Ok(Ok(SelectedUdpRecvLength::Invalid)) => {
+            return selected_udp_error_terminal(call, args, atom_einval());
+        }
+        Ok(Ok(SelectedUdpRecvLength::NotInteger)) => {
+            return selected_udp_close_raise(call, ExceptionSpec::FunctionClause);
+        }
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+    let Some(socket) = lookup_udp(&resource) else {
+        return if crate::tcp::is_closed_handle_pub(&resource) {
+            selected_udp_error_terminal(call, args, atom_closed())
+        } else {
+            selected_udp_close_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    if udp_is_active(&socket) {
+        return selected_udp_error_terminal(call, args, atom_einval());
+    }
+    let (inner, binary_mode) =
+        match socket.with_value(|socket| (socket.clone_inner(), socket.binary_mode())) {
+            Ok(state) => state,
+            Err(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        };
+    // The generic host trap detaches a Tokio producer when its owner drops the
+    // pending trap. A receive must stop reading after its caller exits, or it
+    // could consume another process's later datagram. Dropping the sender
+    // wakes this host branch and drops its pending receive.
+    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
+    match trap_io_build(
+        async move {
+            tokio::select! {
+                biased;
+                _ = cancel_receiver => Err(socket_closed_error()),
+                received = udp_recv(&inner, None) => received,
+            }
+        },
+        || Err(socket_closed_error()),
+        move |io| selected_udp_recv_resume(io, binary_mode),
+        move || selected_udp_recv_resume(Err(socket_closed_error()), binary_mode),
+    ) {
+        Ok(InetTrapAdmission::Immediate(io)) => {
+            match call.return_built(args, &[], move |builder| {
+                build_udp_recv_native(io, binary_mode, builder)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    selected_udp_close_raise(call, selected_udp_install_exception(failure))
+                }
+            }
+        }
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let _cancel_on_drop = cancel_sender;
+                future.await
+            }))
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
 }
 
 /// Build the udp recv `{ok, {IP, Port, Data}}` / `{error, _}` term from the raw
@@ -3704,6 +3840,106 @@ fn build_udp_recv_io(
         }
     };
     builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_udp_recv_native_ip<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    address: IpAddr,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    match address {
+        IpAddr::V4(address) => {
+            for octet in address.octets() {
+                fields.push(builder.small(i64::from(octet))?);
+            }
+        }
+        IpAddr::V6(address) => {
+            for segment in address.segments() {
+                fields.push(builder.small(i64::from(segment))?);
+            }
+        }
+    }
+    builder.tuple(&fields)
+}
+
+/// Off-slot completion uses the same output shape as the destination resume
+/// recipe. It builds directly into the selected caller instead of creating an
+/// owning `Term` or returning process storage from the worker.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_udp_recv_native(
+    io: Result<ReceivedDatagram, std::io::Error>,
+    binary_mode: bool,
+    builder: &mut NativeBuild<'_, '_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let result = match io {
+        Ok((from, ancillary, data)) => {
+            let (address, port) = match from {
+                Endpoint::Inet(from) => (
+                    build_udp_recv_native_ip(builder, from.ip())?,
+                    builder.small(i64::from(from.port()))?,
+                ),
+                Endpoint::Unix(path) => {
+                    let family = builder.atom(erly_symbols::Atom::known(if path.is_empty() {
+                        "unspec"
+                    } else {
+                        "local"
+                    }))?;
+                    let path = builder.binary(path)?;
+                    (builder.tuple(&[family, path])?, builder.small(0)?)
+                }
+            };
+            let payload = if binary_mode {
+                builder.binary(data)?
+            } else {
+                let mut tail = builder.nil()?;
+                for byte in data.into_iter().rev() {
+                    let head = builder.small(i64::from(byte))?;
+                    tail = builder.cons(head, tail)?;
+                }
+                tail
+            };
+            let inner = if ancillary.is_empty() {
+                builder.tuple(&[address, port, payload])?
+            } else {
+                let mut items = Vec::new();
+                items
+                    .try_reserve_exact(ancillary.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                for item in ancillary {
+                    let (name, value) = match item {
+                        DatagramAncillary::Ttl(value) => ("ttl", value),
+                        DatagramAncillary::Tos(value) => ("tos", value),
+                        DatagramAncillary::TClass(value) => ("tclass", value),
+                    };
+                    let name = builder.atom(erly_symbols::Atom::known(name))?;
+                    let value = builder.small(i64::from(value))?;
+                    items.push(builder.tuple(&[name, value])?);
+                }
+                let mut list = builder.nil()?;
+                for item in items.into_iter().rev() {
+                    list = builder.cons(item, list)?;
+                }
+                builder.tuple(&[address, port, list, payload])?
+            };
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.tuple(&[ok, inner])?
+        }
+        Err(error) => {
+            let reason = if error.kind() == std::io::ErrorKind::TimedOut {
+                atom_timeout()
+            } else {
+                io_error_atom(&error)
+            };
+            let error = builder.atom(erly_symbols::Atom::known("error"))?;
+            let reason = builder.atom(reason)?;
+            builder.tuple(&[error, reason])?
+        }
+    };
+    builder.select(result)
 }
 
 /// Return `true` if the UDP socket is currently in an active mode (`once`,
