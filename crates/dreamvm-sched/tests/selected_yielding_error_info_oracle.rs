@@ -141,8 +141,18 @@ fn run_dream() -> EtfTerm {
         .expect("prepare exact empty-list argument");
     let pid = scheduler.spawn_activated_module(owner, entry, SpawnOpts::default());
 
-    for _ in 0..DRIVE_BUDGET {
-        match scheduler.run_one() {
+    for slot in 0..DRIVE_BUDGET {
+        let result = scheduler.run_one();
+        if slot == 0 {
+            // OTP erl_bif_binary.c::start_longest_common rejects [] before
+            // entering the trapping loop, so the holder handoff cannot add a
+            // scheduler turn before this exception.
+            assert!(
+                matches!(&result, RunResult::Exception(exited, _) if exited == &pid),
+                "an immediate selected yielding BIF error must finish in its invoking slot: {result:?}",
+            );
+        }
+        match result {
             RunResult::Exception(
                 exited,
                 dreamvm_interp::InterpError::OwnedUncaughtException(exception),

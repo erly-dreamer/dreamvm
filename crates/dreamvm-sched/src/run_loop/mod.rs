@@ -7549,6 +7549,18 @@ impl Scheduler {
                         }
                         continue;
                     }
+                    Err(InterpError::ResidentYieldingBifReady) => {
+                        slot.restore_default_message_wakes(iteration_wakeups);
+                        slot.restore_default_signal_wakes(iteration_signal_wakeups);
+                        *slot.deleted_modules_scratch = iteration_deleted_modules;
+                        if let Some(elapsed) = iteration_elapsed {
+                            operand_materialization_elapsed += elapsed;
+                        }
+                        // The holder has transferred every argument root to the
+                        // continuation. Resume it under this withdrawn slot;
+                        // only its own Yielded step surrenders the scheduler.
+                        continue;
+                    }
                     other => {
                         break (
                             other,

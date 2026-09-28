@@ -3357,6 +3357,14 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
+    /// A selected yielding BIF owns its continuation and is ready to execute
+    /// in the current withdrawn scheduler slot. This handoff is not a yield;
+    /// only the continuation can decide to surrender the slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[error("resident yielding BIF is ready to resume")]
+    ResidentYieldingBifReady,
+
     /// A module operand requires scheduler-owned resident materialization.
     ///
     /// The instruction has performed no semantic side effect and must be
@@ -15138,6 +15146,11 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         }
         InterpError::Yielded { .. } => {
             #[cfg(feature = "term-heap-kernel-migration")]
+            process.contain_inline_yielding_state();
+            suspended()
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        InterpError::ResidentYieldingBifReady => {
             process.contain_inline_yielding_state();
             suspended()
         }
@@ -71531,9 +71544,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 self.save_dispatch_module();
-                Err(InterpError::Yielded {
-                    resume_ip: self.process.ip,
-                })
+                Err(InterpError::ResidentYieldingBifReady)
             }
         }
     }

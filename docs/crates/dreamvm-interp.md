@@ -894,9 +894,11 @@ and resume without losing the fold, map, or sort state. The remaining nested
 bound requires a full trampoline rather than loosening the probe.
 
 Bulk native CPU work uses `NativeOutcome::Yielding`. The interpreter owns the
-continuation in `ProcessImpl`, resumes one slice at slot entry, and charges only
-the reductions that slice reports as completed. An unfinished slice returns the
-ordinary runnable `Yielded` handoff. A final value resumes the original call;
+continuation in `ProcessImpl` and charges only the reductions that its resume
+reports as completed. The first resume runs in the invoking scheduler slot
+after the holder transfers its complete argument roots. Later resumes run at
+slot entry. An unfinished slice returns the ordinary runnable `Yielded`
+handoff. A final value resumes the original call;
 a final exception enters normal catch and unwind handling. Retained terms are
 part of the scheduler's GC root set. The scheduler temporarily pins a task while
 this non-`Send` state is installed. Tail calls and top-level spawned BIFs use the
