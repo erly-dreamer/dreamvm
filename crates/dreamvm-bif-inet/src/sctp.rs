@@ -2900,8 +2900,7 @@ fn selected_sctp_service(term: TermRef<'_>) -> Result<u16, ExceptionSpec> {
         return u16::try_from(number).map_err(|_| ExceptionSpec::Badarg);
     }
     let name = selected_atom(term)?;
-    crate::net_nif::selected_named_service_port(name.as_str(), "sctp")
-        .ok_or(ExceptionSpec::Badarg)
+    crate::net_nif::selected_named_service_port(name.as_str(), "sctp").ok_or(ExceptionSpec::Badarg)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3055,7 +3054,7 @@ fn selected_sctp_sockaddr_target(
 enum SelectedSctpConnectOption {
     Sctp(crate::sctp_opts::SelectedOpenOption),
     Kernel(OpenOpts),
-    Active(ActiveMode, bool),
+    Active(crate::tcp::ParsedActiveOpt),
     Binary(bool),
     Buffer(u32),
     SoftOnly,
@@ -3085,10 +3084,15 @@ fn selected_sctp_connect_option(
     let mut parsed = OpenOpts::default();
     selected_open_option(option, &mut parsed)?;
     match name.as_str() {
-        "active" => Ok(SelectedSctpConnectOption::Active(
-            parsed.active,
-            parsed.active_notify_passive,
-        )),
+        "active" => selected_field(option, 1, |value| {
+            let update = match value.as_small() {
+                Some(delta) => crate::tcp::ParsedActiveOpt::Delta(
+                    i16::try_from(delta).map_err(|_| ExceptionSpec::Badarg)?,
+                ),
+                None => crate::tcp::ParsedActiveOpt::Mode(parsed.active),
+            };
+            Ok(SelectedSctpConnectOption::Active(update))
+        }),
         "mode" => Ok(SelectedSctpConnectOption::Binary(parsed.binary_mode)),
         "buffer" => Ok(SelectedSctpConnectOption::Buffer(
             parsed.buffer.ok_or(ExceptionSpec::Badarg)?,
@@ -3162,8 +3166,13 @@ fn apply_selected_sctp_connect_option(
                     .map_err(|_| erly_symbols::Atom::known("closed"))?;
             }
         }
-        SelectedSctpConnectOption::Active(mode, notify_passive) => {
+        SelectedSctpConnectOption::Active(update) => {
             let owner = owner.ok_or(erly_symbols::Atom::known("einval"))?;
+            let current = delivery_id
+                .and_then(|id| registry.active_mode(id))
+                .unwrap_or(ActiveMode::Passive);
+            let (mode, notify_passive) = crate::tcp::transition_active_mode(current, update)
+                .map_err(|()| erly_symbols::Atom::known("einval"))?;
             if let Some(id) = delivery_id {
                 if !registry.arm(id, mode, owner.clone(), None) {
                     return Err(erly_symbols::Atom::known("closed"));

@@ -5357,6 +5357,117 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
     Ok(Some(Term::atom(atom_ok())))
 }
 
+/// Apply one already validated, detached classic inet option to this UDP
+/// resource. The caller owns the reversed OTP option walk and stops on the
+/// first reported driver error. This method never reads a process-local term.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn apply_selected_udp_setopt(
+    resource: &dreamvm_term::ResourceRef,
+    option: &crate::tcp::SelectedInetSetOpt,
+) -> Result<(), erly_symbols::Atom> {
+    let socket = lookup_udp(resource).ok_or(atom_einval())?;
+    let inner = socket
+        .with_value(|state| state.clone_inner())
+        .map_err(|_| atom_einval())?;
+    match option {
+        crate::tcp::SelectedInetSetOpt::Sctp(option) => {
+            return crate::sctp::with_sctp_socket(resource, |descriptor| {
+                crate::sctp_opts::apply_selected_open_option(descriptor, option)
+            })
+            .ok_or(atom_einval())?
+            .map_err(|_| atom_einval());
+        }
+        crate::tcp::SelectedInetSetOpt::Kernel(kernel, soft) => {
+            kernel
+                .apply(&*inner.sock_handle)
+                .map_err(|_| atom_einval())?;
+            if let Some(soft) = soft {
+                socket
+                    .with_value(|state| {
+                        state.update_soft_opts(|opts| crate::tcp::apply_soft_opt(opts, soft))
+                    })
+                    .map_err(|_| atom_einval())?;
+            }
+        }
+        crate::tcp::SelectedInetSetOpt::Action(action) => match action {
+            crate::tcp::SetoptsEntry::Soft(soft) => {
+                socket
+                    .with_value(|state| {
+                        state.update_soft_opts(|opts| crate::tcp::apply_soft_opt(opts, soft))
+                    })
+                    .map_err(|_| atom_einval())?;
+            }
+            crate::tcp::SetoptsEntry::SendTimeout(timeout) => {
+                socket
+                    .with_value(|state| {
+                        state.update_soft_opts(|opts| opts.send_timeout_ms = *timeout)
+                    })
+                    .map_err(|_| atom_einval())?;
+            }
+            crate::tcp::SetoptsEntry::SendTimeoutClose(close) => {
+                socket
+                    .with_value(|state| {
+                        state.update_soft_opts(|opts| opts.send_timeout_close = *close)
+                    })
+                    .map_err(|_| atom_einval())?;
+            }
+            crate::tcp::SetoptsEntry::ExitOnClose(exit) => {
+                socket
+                    .with_value(|state| state.update_soft_opts(|opts| opts.exit_on_close = *exit))
+                    .map_err(|_| atom_einval())?;
+            }
+            crate::tcp::SetoptsEntry::Active(update) => {
+                // The SCTP reader owns a different publication protocol. Its
+                // typed active transition is the remaining selected seam.
+                if crate::sctp::is_live_sctp_socket(resource) {
+                    return Err(atom_einval());
+                }
+                let (owner, delivery) = socket
+                    .with_value(|state| (state.owner(), state.delivery_id()))
+                    .map_err(|_| atom_einval())?;
+                let current = delivery
+                    .and_then(socket_delivery::active_mode)
+                    .unwrap_or(ActiveMode::Passive);
+                let (mode, notify_passive) = crate::tcp::transition_active_mode(current, *update)
+                    .map_err(|_| atom_einval())?;
+                if let Some(owner) = owner {
+                    if let Some(delivery) = delivery {
+                        if !socket_delivery::arm(delivery, mode, owner.clone(), None) {
+                            return Err(atom_einval());
+                        }
+                        inner.arm_budget(mode);
+                    } else if mode.is_active() {
+                        let handle =
+                            tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
+                        let delivery = socket_delivery::register(
+                            owner.clone(),
+                            resource.clone(),
+                            SocketKind::Udp,
+                        )
+                        .ok_or(atom_einval())?;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        if !socket_delivery::arm(delivery, mode, owner.clone(), Some(rx)) {
+                            socket_delivery::deregister(delivery);
+                            return Err(atom_einval());
+                        }
+                        inner.arm_budget(mode);
+                        socket
+                            .with_value(|state| state.set_delivery_id(delivery))
+                            .map_err(|_| atom_einval())?;
+                        spawn_udp_reader(inner, tx, socket_delivery::waker(), &handle);
+                    }
+                    if notify_passive {
+                        socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Udp);
+                    }
+                }
+            }
+            crate::tcp::SetoptsEntry::Other => {}
+            _ => return Err(atom_einval()),
+        },
+    }
+    Ok(())
+}
+
 /// Parse a `{mode, binary | list}` tuple or a bare `binary` / `list` atom from
 /// a setopts entry, returning `Some(true)` for binary, `Some(false)` for list,
 /// `None` for any other option. Used by `try_udp_setopts` to switch the live

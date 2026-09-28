@@ -784,7 +784,7 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
 /// The caller's `Term` cannot cross into the off-thread connect trap. This
 /// compact plan preserves source order while carrying only host-owned values.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum ConnectKernelOpt {
+pub(crate) enum ConnectKernelOpt {
     NoDelay(bool),
     KeepAlive(bool),
     RecvBuffer(usize),
@@ -869,7 +869,7 @@ impl ConnectKernelOpt {
         })
     }
 
-    fn apply(&self, fd: impl std::os::fd::AsFd) -> Result<(), std::io::Error> {
+    pub(crate) fn apply(&self, fd: impl std::os::fd::AsFd) -> Result<(), std::io::Error> {
         match self {
             Self::NoDelay(value) => socket_set_nodelay(fd, *value),
             Self::KeepAlive(value) => socket_set_keepalive(fd, *value),
@@ -6176,6 +6176,479 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     Ok(Term::atom(atom_ok()))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedInetSetOpt {
+    Action(SetoptsEntry),
+    Kernel(ConnectKernelOpt, Option<SoftOptSet>),
+    Sctp(crate::sctp_opts::SelectedOpenOption),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_setopt(
+    option: TermRef<'_>,
+    is_sctp: bool,
+) -> Result<SelectedInetSetOpt, ExceptionSpec> {
+    use SelectedInetSetOpt as Opt;
+    if let Some(atom) = selected_tcp_atom(option)? {
+        return match atom.as_str() {
+            "binary" => Ok(Opt::Action(SetoptsEntry::Soft(SoftOptSet::BinaryMode(
+                true,
+            )))),
+            "list" => Ok(Opt::Action(SetoptsEntry::Soft(SoftOptSet::BinaryMode(
+                false,
+            )))),
+            _ => Err(ExceptionSpec::ExitBadarg),
+        };
+    }
+    let arity = selected_tcp_projection(option.tuple_arity())?.ok_or(ExceptionSpec::ExitBadarg)?;
+    if arity == 4 {
+        let name = selected_tcp_field(option, 0, |value| {
+            selected_tcp_atom(value)?.ok_or(ExceptionSpec::ExitBadarg)
+        })?;
+        if name.as_str() != "raw" {
+            return Err(ExceptionSpec::ExitBadarg);
+        }
+        let level = selected_tcp_field(option, 1, |value| {
+            i32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                .map_err(|_| ExceptionSpec::ExitBadarg)
+        })?;
+        let optname = selected_tcp_field(option, 2, |value| {
+            i32::try_from(value.as_small().ok_or(ExceptionSpec::ExitBadarg)?)
+                .map_err(|_| ExceptionSpec::ExitBadarg)
+        })?;
+        let value = selected_tcp_field(option, 3, |value| {
+            selected_tcp_projection(value.as_binary_bytes())?.ok_or(ExceptionSpec::ExitBadarg)
+        })?;
+        return Ok(Opt::Kernel(
+            ConnectKernelOpt::Raw {
+                level,
+                optname,
+                value,
+            },
+            None,
+        ));
+    }
+    if arity != 2 {
+        return Err(ExceptionSpec::ExitBadarg);
+    }
+    let name = selected_tcp_field(option, 0, |value| {
+        selected_tcp_atom(value)?.ok_or(ExceptionSpec::ExitBadarg)
+    })?;
+    selected_tcp_field(option, 1, |value| {
+        let atom = selected_tcp_atom(value)?;
+        let atom_name = atom.as_ref().map(|atom| atom.as_str());
+        let number = value.as_small();
+        let bool_value = match atom_name {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        };
+        let uint = || number.and_then(|number| u32::try_from(number).ok());
+        let boolean = || bool_value.ok_or(ExceptionSpec::ExitBadarg);
+        let unsigned = || uint().ok_or(ExceptionSpec::ExitBadarg);
+        let soft = |value| Ok(Opt::Action(SetoptsEntry::Soft(value)));
+        let kernel = |value, soft| Ok(Opt::Kernel(value, soft));
+        match name.as_str() {
+            "active" => match atom_name {
+                Some("false") => Ok(Opt::Action(SetoptsEntry::Active(ParsedActiveOpt::Mode(
+                    ActiveMode::Passive,
+                )))),
+                Some("true") => Ok(Opt::Action(SetoptsEntry::Active(ParsedActiveOpt::Mode(
+                    ActiveMode::True,
+                )))),
+                Some("once") => Ok(Opt::Action(SetoptsEntry::Active(ParsedActiveOpt::Mode(
+                    ActiveMode::Once,
+                )))),
+                _ => match number {
+                    Some(number @ -32768..=32767) => Ok(Opt::Action(SetoptsEntry::Active(
+                        ParsedActiveOpt::Delta(number as i16),
+                    ))),
+                    _ => Err(ExceptionSpec::ExitBadarg),
+                },
+            },
+            "mode" => soft(SoftOptSet::BinaryMode(match atom_name {
+                Some("binary") => true,
+                Some("list") => false,
+                _ => return Err(ExceptionSpec::ExitBadarg),
+            })),
+            "packet" => {
+                let packet = match (number, atom_name) {
+                    (Some(size @ (0 | 1 | 2 | 4)), _) => PacketMode::Size(size as u8),
+                    (_, Some(name))
+                        if matches!(
+                            name,
+                            "raw"
+                                | "sunrm"
+                                | "asn1"
+                                | "cdr"
+                                | "fcgi"
+                                | "line"
+                                | "tpkt"
+                                | "http"
+                                | "httph"
+                                | "http_bin"
+                                | "httph_bin"
+                                | "ssl"
+                                | "ssl_tls"
+                        ) =>
+                    {
+                        let mut owned = String::new();
+                        owned
+                            .try_reserve(name.len())
+                            .map_err(|_| ExceptionSpec::SystemLimit)?;
+                        owned.push_str(name);
+                        PacketMode::Named(owned)
+                    }
+                    _ => return Err(ExceptionSpec::ExitBadarg),
+                };
+                soft(SoftOptSet::Packet(packet))
+            }
+            "send_timeout" => Ok(Opt::Action(SetoptsEntry::SendTimeout(match number {
+                Some(ms) if ms >= 0 => Some(ms as u64),
+                None if atom_name == Some("infinity") => None,
+                _ => return Err(ExceptionSpec::ExitBadarg),
+            }))),
+            "send_timeout_close" => Ok(Opt::Action(SetoptsEntry::SendTimeoutClose(boolean()?))),
+            "exit_on_close" => Ok(Opt::Action(SetoptsEntry::ExitOnClose(boolean()?))),
+            "buffer" => soft(SoftOptSet::Buffer(unsigned()?)),
+            "packet_size" => soft(SoftOptSet::PacketSize(unsigned()?)),
+            "header" => soft(SoftOptSet::Header(unsigned()?)),
+            "line_delimiter" => soft(SoftOptSet::LineDelimiter(
+                u8::try_from(number.ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?,
+            )),
+            "deliver" => soft(SoftOptSet::Deliver(match atom_name {
+                Some("term") => true,
+                Some("port") => false,
+                _ => return Err(ExceptionSpec::ExitBadarg),
+            })),
+            "high_watermark" => soft(SoftOptSet::HighWatermark(unsigned()?)),
+            "low_watermark" => soft(SoftOptSet::LowWatermark(unsigned()?)),
+            "high_msgq_watermark" => soft(SoftOptSet::HighMsgqWatermark(unsigned()?)),
+            "low_msgq_watermark" => soft(SoftOptSet::LowMsgqWatermark(unsigned()?)),
+            "read_packets" => soft(SoftOptSet::ReadPackets(unsigned()?)),
+            "show_econnreset" => soft(SoftOptSet::ShowEconnreset(boolean()?)),
+            "read_ahead" => soft(SoftOptSet::ReadAhead(boolean()?)),
+            "debug" => soft(SoftOptSet::Debug(boolean()?)),
+            "delay_send" => soft(SoftOptSet::DelaySend(boolean()?)),
+            "non_block_send" => {
+                boolean()?;
+                Ok(Opt::Action(SetoptsEntry::Other))
+            }
+            "recbuf" => {
+                let bytes = unsigned()?;
+                kernel(
+                    ConnectKernelOpt::RecvBuffer(bytes as usize),
+                    Some(SoftOptSet::RecbufHint(bytes)),
+                )
+            }
+            "sndbuf" => kernel(ConnectKernelOpt::SendBuffer(unsigned()? as usize), None),
+            "priority" => {
+                let priority = i32::try_from(number.ok_or(ExceptionSpec::ExitBadarg)?)
+                    .map_err(|_| ExceptionSpec::ExitBadarg)?;
+                kernel(
+                    ConnectKernelOpt::Priority(priority),
+                    Some(SoftOptSet::Priority(priority)),
+                )
+            }
+            "user_timeout" => {
+                let value = unsigned()?;
+                kernel(
+                    ConnectKernelOpt::UserTimeout(value),
+                    Some(SoftOptSet::UserTimeout(value)),
+                )
+            }
+            "nopush" => {
+                let value = boolean()?;
+                kernel(
+                    ConnectKernelOpt::NoPush(value),
+                    Some(SoftOptSet::Nopush(value)),
+                )
+            }
+            "nodelay" => kernel(ConnectKernelOpt::NoDelay(boolean()?), None),
+            "keepalive" => kernel(ConnectKernelOpt::KeepAlive(boolean()?), None),
+            "reuseaddr" => kernel(ConnectKernelOpt::ReuseAddr(boolean()?), None),
+            "reuseport" => kernel(ConnectKernelOpt::ReusePort(boolean()?), None),
+            "dontroute" => kernel(ConnectKernelOpt::DontRoute(boolean()?), None),
+            "broadcast" => kernel(ConnectKernelOpt::Broadcast(boolean()?), None),
+            "ipv6_v6only" => kernel(ConnectKernelOpt::Ipv6Only(boolean()?), None),
+            "recvtos" => kernel(ConnectKernelOpt::RecvTos(boolean()?), None),
+            "recvtclass" => kernel(ConnectKernelOpt::RecvTclass(boolean()?), None),
+            "recvttl" => kernel(ConnectKernelOpt::RecvTtl(boolean()?), None),
+            "tos" => kernel(ConnectKernelOpt::Tos(unsigned()?), None),
+            "tclass" => kernel(ConnectKernelOpt::Tclass(unsigned()?), None),
+            "ttl" => kernel(ConnectKernelOpt::Ttl(unsigned()?), None),
+            "keepcnt" => kernel(ConnectKernelOpt::KeepCount(unsigned()?), None),
+            "keepidle" => kernel(ConnectKernelOpt::KeepIdle(unsigned()?), None),
+            "keepintvl" => kernel(ConnectKernelOpt::KeepInterval(unsigned()?), None),
+            "linger" => {
+                if selected_tcp_projection(value.tuple_arity())? != Some(2) {
+                    return Err(ExceptionSpec::ExitBadarg);
+                }
+                let on = selected_tcp_field(value, 0, selected_tcp_bool)?;
+                let seconds = selected_tcp_field(value, 1, selected_tcp_u32)?;
+                kernel(ConnectKernelOpt::Linger(on, seconds), None)
+            }
+            name if name.starts_with("sctp_") && is_sctp => {
+                crate::sctp_opts::selected_open_option(name, value)
+                    .map(Opt::Sctp)
+                    .map_err(|error| match error {
+                        ExceptionSpec::Badarg | ExceptionSpec::ExitBadarg => {
+                            ExceptionSpec::ExitBadarg
+                        }
+                        error => error,
+                    })
+            }
+            // The remaining OTP option families need descriptor-specific
+            // selected effects; this checkpoint rejects them visibly.
+            _ => Err(ExceptionSpec::ExitBadarg),
+        }
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_setopts_list(
+    value: TermRef<'_>,
+    is_sctp: bool,
+) -> Result<Vec<SelectedInetSetOpt>, ExceptionSpec> {
+    let mut entries = Vec::new();
+    let mut failure = None;
+    let end = selected_tcp_projection(value.visit_list(usize::MAX, |item| {
+        match item {
+            TermRefListItem::Element(option) => match selected_inet_setopt(option, is_sctp) {
+                Ok(entry) => {
+                    if entries.try_reserve(1).is_err() {
+                        failure = Some(ExceptionSpec::SystemLimit);
+                    } else {
+                        entries.push(entry);
+                    }
+                }
+                Err(error) => failure = Some(error),
+            },
+            TermRefListItem::ImproperTail(_) => failure = Some(ExceptionSpec::FunctionClause),
+        }
+        failure.is_none()
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    if matches!(end, TermRefListVisit::Proper { .. }) {
+        Ok(entries)
+    } else {
+        Err(ExceptionSpec::FunctionClause)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_setopt_active(
+    resource: &dreamvm_term::ResourceRef,
+    update: ParsedActiveOpt,
+) -> Result<(), erly_symbols::Atom> {
+    if let Some(socket) = lookup_socket(resource) {
+        let (owner, delivery, inner) = socket
+            .with_value(|state| (state.owner(), state.delivery_id(), state.clone_inner()))
+            .map_err(|_| atom_einval())?;
+        let current = delivery
+            .and_then(socket_delivery::active_mode)
+            .unwrap_or(ActiveMode::Passive);
+        let (mode, notify_passive) =
+            transition_active_mode(current, update).map_err(|_| atom_einval())?;
+        if let Some(owner) = owner {
+            if let Some(delivery) = delivery {
+                if !socket_delivery::arm(delivery, mode, owner.clone(), None) {
+                    return Err(atom_einval());
+                }
+                inner.arm_budget(mode);
+            } else if mode.is_active() {
+                let handle =
+                    tokio::runtime::Handle::try_current().map_err(|_| atom_no_runtime())?;
+                let delivery =
+                    socket_delivery::register(owner.clone(), resource.clone(), SocketKind::Tcp)
+                        .ok_or(atom_einval())?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                if !socket_delivery::arm(delivery, mode, owner.clone(), Some(rx)) {
+                    socket_delivery::deregister(delivery);
+                    return Err(atom_einval());
+                }
+                inner.arm_budget(mode);
+                socket
+                    .with_value(|state| state.set_delivery_id(delivery))
+                    .map_err(|_| atom_einval())?;
+                spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
+            }
+            if notify_passive {
+                socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Tcp);
+            }
+        }
+        return Ok(());
+    }
+    let listener = lookup_listener(resource).ok_or(atom_einval())?;
+    let (current, owner) = listener
+        .with_value(|state| (state.listen_active(), state.owner()))
+        .map_err(|_| atom_einval())?;
+    let (mode, notify_passive) =
+        transition_active_mode(current, update).map_err(|_| atom_einval())?;
+    listener
+        .with_value(|state| state.set_listen_active(mode))
+        .map_err(|_| atom_einval())?;
+    if notify_passive && let Some(owner) = owner {
+        socket_delivery::notify_passive(owner, resource.clone(), SocketKind::Tcp);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_setopt_apply(
+    resource: &dreamvm_term::ResourceRef,
+    option: &SelectedInetSetOpt,
+) -> Result<(), erly_symbols::Atom> {
+    match option {
+        SelectedInetSetOpt::Sctp(_) => return Err(atom_einval()),
+        SelectedInetSetOpt::Kernel(kernel, soft) => {
+            if let Some(socket) = lookup_socket(resource) {
+                let fd = socket
+                    .with_value(|state| state.clone_inner().socket_fd.clone())
+                    .map_err(|_| atom_einval())?;
+                kernel.apply(fd.as_ref()).map_err(|_| atom_einval())?;
+                if let Some(soft) = soft {
+                    socket
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            } else {
+                let listener = lookup_listener(resource).ok_or(atom_einval())?;
+                let cell = listener
+                    .with_value(|state| state.clone_inner())
+                    .map_err(|_| atom_einval())?;
+                let fd = cell.kind().ok_or(atom_einval())?;
+                kernel.apply(&fd).map_err(|_| atom_einval())?;
+                if let Some(soft) = soft {
+                    listener
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            }
+        }
+        SelectedInetSetOpt::Action(action) => match action {
+            SetoptsEntry::Active(update) => selected_tcp_setopt_active(resource, *update)?,
+            SetoptsEntry::Soft(soft) => {
+                if let Some(socket) = lookup_socket(resource) {
+                    socket
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
+                        })
+                        .map_err(|_| atom_einval())?;
+                } else {
+                    lookup_listener(resource)
+                        .ok_or(atom_einval())?
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| apply_soft_opt(opts, soft))
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            }
+            SetoptsEntry::SendTimeout(timeout) => {
+                if let Some(socket) = lookup_socket(resource) {
+                    socket
+                        .with_value(|state| {
+                            state.set_send_timeout_ms(*timeout);
+                            state.update_soft_opts(|opts| opts.send_timeout_ms = *timeout);
+                        })
+                        .map_err(|_| atom_einval())?;
+                } else {
+                    lookup_listener(resource)
+                        .ok_or(atom_einval())?
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| opts.send_timeout_ms = *timeout)
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            }
+            SetoptsEntry::SendTimeoutClose(close) => {
+                if let Some(socket) = lookup_socket(resource) {
+                    socket
+                        .with_value(|state| {
+                            state.set_send_timeout_close(*close);
+                            state.update_soft_opts(|opts| opts.send_timeout_close = *close);
+                        })
+                        .map_err(|_| atom_einval())?;
+                } else {
+                    lookup_listener(resource)
+                        .ok_or(atom_einval())?
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| opts.send_timeout_close = *close)
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            }
+            SetoptsEntry::ExitOnClose(exit) => {
+                if let Some(socket) = lookup_socket(resource) {
+                    socket
+                        .with_value(|state| {
+                            state.set_exit_on_close(*exit);
+                            state.update_soft_opts(|opts| opts.exit_on_close = *exit);
+                        })
+                        .map_err(|_| atom_einval())?;
+                } else {
+                    lookup_listener(resource)
+                        .ok_or(atom_einval())?
+                        .with_value(|state| {
+                            state.update_soft_opts(|opts| opts.exit_on_close = *exit)
+                        })
+                        .map_err(|_| atom_einval())?;
+                }
+            }
+            SetoptsEntry::Other => {}
+            _ => return Err(atom_einval()),
+        },
+    }
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "setopts", arity = 2, cost = 5)]
+pub fn bif_setopts_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
+        Ok(Err(error)) => return selected_tcp_raise(call, error),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let tcp = lookup_socket(&resource).is_some() || lookup_listener(&resource).is_some();
+    let udp = !tcp && crate::udp::is_live_udp_socket(&resource);
+    if !tcp && !udp {
+        return selected_tcp_error(call, args, atom_einval());
+    }
+    let is_sctp = udp && crate::sctp::is_live_sctp_socket(&resource);
+    let options = match args.with_term_ref(1, |value| selected_inet_setopts_list(value, is_sctp)) {
+        Ok(Ok(options)) => options,
+        Ok(Err(ExceptionSpec::ExitBadarg)) => return selected_tcp_error(call, args, atom_einval()),
+        Ok(Err(error)) => return selected_tcp_raise(call, error),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    // prim_inet encodes the complete list before touching the driver. Its
+    // reversed buffer makes the first source entry the final applied value.
+    for option in options.iter().rev() {
+        let applied = if udp {
+            crate::udp::apply_selected_udp_setopt(&resource, option)
+        } else {
+            selected_tcp_setopt_apply(&resource, option)
+        };
+        if let Err(reason) = applied {
+            return selected_tcp_error(call, args, reason);
+        }
+    }
+    call.return_atom(args, atom_ok())
+        .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
+}
+
 /// Apply one kernel socket option from an `inet:setopts` entry.
 ///
 /// Only options that map to `setsockopt` calls are handled; all others pass
@@ -6353,7 +6826,6 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), (
 
 /// The parsed active option value for `setopts`.
 #[derive(Clone, Copy)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum ParsedActiveOpt {
     /// Direct mode switch from a non-integer value: `false` | `true` | `once`.
     /// (Integer `{active, N}` is always [`Self::Delta`] -- OTP accumulates it.)
@@ -6369,7 +6841,6 @@ pub(crate) enum ParsedActiveOpt {
 /// `false`, `true`, and `once` reset the driver's count to zero. A numeric
 /// update that lands at zero requests an immediate passive notification.
 /// Aggregate overflow is `einval`, even though each encoded delta fits `i16`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn transition_active_mode(
     current: ActiveMode,
     update: ParsedActiveOpt,
@@ -6395,7 +6866,6 @@ pub(crate) fn transition_active_mode(
 }
 
 /// The outcome of parsing one `setopts` list entry.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum SetoptsEntry {
     /// `{active, _}` carried a value OTP rejects (`enc_opt_val` -> einval).
     BadActive,
@@ -6441,7 +6911,6 @@ pub(crate) enum SetoptsEntry {
 /// Each variant carries the new value for one `INET_LOPT_*` field. Applied to
 /// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
 /// for the per-field OTP citations and modeled behavior.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum SoftOptSet {
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
@@ -6505,7 +6974,6 @@ pub(crate) enum SoftOptSet {
 /// `buffer` auto-tracking (`{recbuf, N}` bumping an unset `buffer`) and the
 /// `buffer_explicit` pin behave identically on both paths -- matching the inet
 /// driver, where the same `inet_set_opts` code runs at open and at setopts.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSet) {
     match set {
         SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
@@ -6848,7 +7316,6 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
 /// `buffer`, `recbuf`, `priority`, `nodelay`, `linger`, the watermarks, ...) are
 /// intentionally also listed for completeness; the catch-all only consults this
 /// for names that fell through the explicit arms.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn otp_known_set_opt(name: &str) -> bool {
     matches!(
         name,

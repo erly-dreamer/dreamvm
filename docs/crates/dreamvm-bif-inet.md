@@ -201,6 +201,12 @@ The selected `shutdown/2` and `inet:peername/1`, `sockname/1`,
 descriptor and build their classic result shapes under the destination owner.
 Selected `inet:close/1` installs `ok` before retiring a TCP listener, TCP
 stream, or UDP resource; a repeated close remains successful.
+Selected `inet:setopts/2` detaches the full option list before host effects
+and applies entries in the order produced by OTP's `prim_inet` option encoder.
+For repeated settings, the first source-list entry wins. The TCP and UDP
+paths share typed kernel, soft, active, and timeout setters; SCTP option
+values use the selected SCTP socket helper. Some descriptor-specific options
+still need typed effects before this route is complete.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
@@ -506,6 +512,8 @@ record is built under the destination owner.
 Its sockaddr projection applies OTP's inet and inet6 defaults, validates
 visible host names, and checks timeout and address family before host work.
 Service-name lookup uses the host resolver with the SCTP protocol key.
+Connect options carrying `{active,N}` apply the signed delta to the current
+delivery mode, including zero's passive notification.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
