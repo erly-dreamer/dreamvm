@@ -24,7 +24,6 @@ use crate::ops::{
     bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
     bif_prim_file_read_file_info_2_shim, bif_prim_file_read_handle_info_1_shim,
     bif_prim_file_read_handle_info_2_shim, bif_prim_file_read_line_1_shim,
-    bif_prim_file_read_link_1_shim, bif_prim_file_read_link_all_1_shim,
     bif_prim_file_read_link_info_1_shim, bif_prim_file_read_link_info_2_shim,
     bif_prim_file_sendfile_8_shim, bif_prim_file_sync_1_shim, bif_prim_file_truncate_1_shim,
     bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
@@ -147,20 +146,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 5,
         func: bif_prim_file_write_file_info_3_shim,
-    },
-    BifEntry {
-        module: "prim_file",
-        function: "read_link",
-        arity: 1,
-        cost: 5,
-        func: bif_prim_file_read_link_1_shim,
-    },
-    BifEntry {
-        module: "prim_file",
-        function: "read_link_all",
-        arity: 1,
-        cost: 5,
-        func: bif_prim_file_read_link_all_1_shim,
     },
     BifEntry {
         module: "prim_file",

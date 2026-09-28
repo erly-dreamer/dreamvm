@@ -386,6 +386,7 @@ enum OnePathKind {
     MakeDir,
     DelDir,
     Altname,
+    ReadLink { accept_raw_names: bool },
 }
 
 struct OnePathSeed {
@@ -415,6 +416,7 @@ impl YieldingBifSeed for OnePathSeed {
         }
         Ok(Box::new(OnePathContinuation {
             kind: self.kind,
+            encoding: self.encoding,
             path: PathCollector::for_mutation(*path, self.encoding),
         }))
     }
@@ -422,6 +424,7 @@ impl YieldingBifSeed for OnePathSeed {
 
 struct OnePathContinuation {
     kind: OnePathKind,
+    encoding: crate::NativeNameEncoding,
     path: PathCollector,
 }
 
@@ -441,20 +444,34 @@ impl YieldingBifContinuation for OnePathContinuation {
             PathCollection::Complete(path) => path,
         };
         let kind = self.kind;
+        let encoding = self.encoding;
         match trap_blocking_resume_future_with(
             move |_token| {
-                let result = match kind {
-                    OnePathKind::Delete => erly_file_host_core::fs_ops::delete(&path),
-                    OnePathKind::MakeDir => erly_file_host_core::fs_ops::make_dir(&path),
-                    OnePathKind::DelDir => erly_file_host_core::fs_ops::del_dir(&path),
+                let reply = match kind {
+                    OnePathKind::Delete => {
+                        selected_unit_reply(erly_file_host_core::fs_ops::delete(&path))
+                    }
+                    OnePathKind::MakeDir => {
+                        selected_unit_reply(erly_file_host_core::fs_ops::make_dir(&path))
+                    }
+                    OnePathKind::DelDir => {
+                        selected_unit_reply(erly_file_host_core::fs_ops::del_dir(&path))
+                    }
                     // Pinned OTP's Unix efile_altname ignores the validated
                     // path and returns ENOTSUP without a filesystem query.
-                    OnePathKind::Altname => Err(erly_file::PosixError::Enotsup),
+                    OnePathKind::Altname => FileReply::error_named("enotsup"),
+                    OnePathKind::ReadLink { accept_raw_names } => {
+                        match erly_file_host_core::fs_ops::read_link(&path) {
+                            Ok(bytes) => crate::reply::selected_read_link_reply(
+                                bytes,
+                                accept_raw_names,
+                                encoding,
+                            ),
+                            Err(error) => crate::reply::selected_error_posix(error),
+                        }
+                    }
                 };
-                FileTrapTerminal::Return(match result {
-                    Ok(()) => FileReply::ok(),
-                    Err(error) => crate::reply::selected_error_posix(error),
-                })
+                FileTrapTerminal::Return(reply)
             },
             file_resume_recipe,
             || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
@@ -468,6 +485,13 @@ impl YieldingBifContinuation for OnePathContinuation {
                 Ok(YieldingBifStep::Complete { reductions: 1 })
             }
         }
+    }
+}
+
+fn selected_unit_reply(result: Result<(), erly_file::PosixError>) -> FileReply {
+    match result {
+        Ok(()) => FileReply::ok(),
+        Err(error) => crate::reply::selected_error_posix(error),
     }
 }
 
@@ -1403,6 +1427,40 @@ pub fn prim_file_altname_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::Altname)
+}
+
+/// Read a symlink target, reporting an undecodable native name as `einval`.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_link",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_link_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::ReadLink {
+        accept_raw_names: false,
+    })
+}
+
+/// Read a symlink target, retaining an undecodable name as a raw binary.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_link_all",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_link_all_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::ReadLink {
+        accept_raw_names: true,
+    })
 }
 
 fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {

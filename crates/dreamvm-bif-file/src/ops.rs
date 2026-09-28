@@ -53,8 +53,8 @@ use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
     InvalidName, VirtualFileInfo, error_atom, error_named_reason, error_posix,
-    list_dir_invalid_name, ok_atom, ok_binary, ok_charlist, ok_dir_names,
-    ok_dir_names_with_warning, ok_file_info, ok_virtual_file_info,
+    list_dir_invalid_name, ok_atom, ok_binary, ok_dir_names, ok_dir_names_with_warning,
+    ok_file_info, ok_virtual_file_info,
 };
 
 fn atom_term(name: &str) -> Term {
@@ -1146,82 +1146,6 @@ where
             move |_token| operation(),
             |result| match result {
                 Ok(()) => crate::reply::selected_ok_atom(),
-                Err(posix) => crate::reply::selected_error_posix(posix),
-            },
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_link(Path) -> {ok, Charlist} | {error, Posix}`.
-///
-/// Read the target of a symbolic link. Returns `{error, einval}` when `Path`
-/// is not a symlink (consistent with OTP's `translate_raw_name` path when
-/// `AcceptRawNames=false`).
-///
-/// OTP reference: `prim_file:read_link/1` (`read_link_1(Name, false)`).
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_1(path: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(p) = extract_path(&path) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    read_link_trapped(p, false)
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link_all/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_link_all(Path) -> {ok, Charlist | Binary} | {error, Posix}`.
-///
-/// Like `read_link/1` but accepts raw (non-UTF-8) names without converting to
-/// `{error, einval}`. OTP reference: `prim_file:read_link_all/1`
-/// (`read_link_1(Name, true)`).
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_all", arity = 1, cost = 5)]
-pub fn bif_prim_file_read_link_all_1(path: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(p) = extract_path(&path) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    read_link_trapped(p, true)
-}
-
-fn read_link_trapped(
-    path: std::path::PathBuf,
-    accept_raw_names: bool,
-) -> Result<NativeOutcome, Exception> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_link(&path),
-            move |result| match result {
-                Ok(bytes) if accept_raw_names => {
-                    if std::str::from_utf8(&bytes).is_ok() {
-                        ok_charlist(&bytes)
-                    } else {
-                        ok_binary(bytes)
-                    }
-                }
-                Ok(bytes) => ok_charlist(&bytes),
-                Err(posix) => error_posix(posix),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_link(&path),
-            move |result| match result {
-                Ok(bytes) if accept_raw_names => {
-                    if std::str::from_utf8(&bytes).is_ok() {
-                        crate::reply::selected_ok_charlist(&bytes)
-                    } else {
-                        crate::reply::selected_ok_binary(bytes)
-                    }
-                }
-                Ok(bytes) => crate::reply::selected_ok_charlist(&bytes),
                 Err(posix) => crate::reply::selected_error_posix(posix),
             },
         )

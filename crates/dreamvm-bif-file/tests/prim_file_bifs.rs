@@ -703,8 +703,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     assert_eq!(call_list_dir(bad()), want);
 
     for (module, function, arity, args) in [
-        ("prim_file", "read_link", 1, vec![bad()]),
-        ("prim_file", "read_link_all", 1, vec![bad()]),
         ("prim_file", "read_link_info", 1, vec![bad()]),
         (
             "prim_file",
@@ -1565,49 +1563,6 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
     ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_link_round_trip() {
-    let dir = TempDir::new().unwrap();
-    let target = write_fixture(&dir, "real.txt", b"content");
-    let link = dir.path().join("link.txt");
-
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    assert!(link.exists());
-
-    // Read the symlink target.
-    let read_bif = lookup("prim_file", "read_link", 1);
-    let read_reply = expect_term((read_bif.func)(&[binary_term(
-        link.to_str().unwrap().as_bytes(),
-    )]));
-
-    let ReprView::Tuple(outer) = read_reply.view() else {
-        panic!("expected tuple, got {read_reply:?}");
-    };
-    assert_eq!(outer[0], atom_term("ok"));
-    // The target charlist decodes back to the target path.
-    let got = charlist_to_string(&outer[1]);
-    assert_eq!(got, target.to_str().unwrap());
-}
-
-#[test]
-fn prim_file_read_link_on_non_symlink_is_einval() {
-    let dir = TempDir::new().unwrap();
-    let regular = write_fixture(&dir, "regular.txt", b"x");
-
-    let bif = lookup("prim_file", "read_link", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        regular.to_str().unwrap().as_bytes(),
-    )]));
-
-    // prim_file:read_link returns {error, einval} for non-symlinks
-    // (OTP: `translate_raw_name` with AcceptRawNames=false -> einval).
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("einval")]));
 }
 
 // ---------------------------------------------------------------------------

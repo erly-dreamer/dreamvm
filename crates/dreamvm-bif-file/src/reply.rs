@@ -92,11 +92,6 @@ pub(crate) fn ok_u64(value: u64) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), u64_term(value)])
 }
 
-/// `{ok, Charlist}` for a successful path / cwd return.
-pub(crate) fn ok_charlist(bytes: &[u8]) -> Term {
-    Term::tuple(vec![term_atom(atom_ok()), bytes_to_charlist(bytes)])
-}
-
 /// `ok`: success for verbs returning the bare atom (`set_cwd`).
 pub(crate) fn ok_atom() -> Term {
     term_atom(atom_ok())
@@ -331,6 +326,23 @@ fn selected_decode_native_name(
             .collect(),
     };
     Some(FileReply::list(values))
+}
+
+/// Decode one native symlink target under the boot-resolved filename encoding.
+///
+/// OTP's `read_link_1/2` maps a failed `internal_native2name/1` decode to
+/// `einval` for `read_link/1`, while `read_link_all/1` returns the raw binary.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_read_link_reply(
+    bytes: Vec<u8>,
+    accept_raw_names: bool,
+    encoding: crate::encoding::NativeNameEncoding,
+) -> FileReply {
+    match selected_decode_native_name(&bytes, encoding) {
+        Some(name) => FileReply::ok_value(name),
+        None if accept_raw_names => selected_ok_binary(bytes),
+        None => FileReply::error_named("einval"),
+    }
 }
 
 /// `{error, {no_translation, RawName}}`: the `+fnue` `list_dir` failure for a
@@ -767,6 +779,45 @@ mod tests {
         assert_eq!(
             error.reply.into_term(),
             error_no_translation(b"bad_b_\xfe".to_vec())
+        );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_link_target_decode_follows_filename_encoding_and_raw_policy() {
+        use crate::encoding::NativeNameEncoding;
+
+        let raw = vec![0xff];
+        let FileReply::Tuple(error) =
+            selected_read_link_reply(raw.clone(), false, NativeNameEncoding::Utf8)
+        else {
+            panic!("invalid UTF-8 must return an error tuple");
+        };
+        assert!(
+            matches!(error.as_slice(), [FileReply::Atom(tag), FileReply::Atom(reason)]
+            if tag.as_str() == "error" && reason.as_str() == "einval")
+        );
+
+        let FileReply::Tuple(ok_raw) =
+            selected_read_link_reply(raw.clone(), true, NativeNameEncoding::Utf8)
+        else {
+            panic!("read_link_all must return an ok tuple");
+        };
+        assert!(
+            matches!(ok_raw.as_slice(), [FileReply::Atom(tag), FileReply::Binary(bytes)]
+            if tag.as_str() == "ok" && bytes.as_slice() == raw.as_slice())
+        );
+
+        let FileReply::Tuple(ok_decoded) =
+            selected_read_link_reply(raw, false, NativeNameEncoding::Latin1)
+        else {
+            panic!("Latin-1 target must return an ok tuple");
+        };
+        assert!(
+            matches!(ok_decoded.as_slice(), [FileReply::Atom(tag), FileReply::List(chars)]
+            if tag.as_str() == "ok"
+                && matches!(chars.as_slice(), [FileReply::Integer(value)]
+                    if value == &num_bigint::BigInt::from(255)))
         );
     }
 

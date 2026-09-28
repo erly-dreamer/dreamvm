@@ -97,8 +97,6 @@ fn registered_metadata_and_path_reads_trap_after_term_validation() {
             "read_link_info",
             vec![link_term.clone(), posix_opts.clone()],
         ),
-        ("read_link", vec![link_term.clone()]),
-        ("read_link_all", vec![link_term.clone()]),
         ("get_cwd", vec![]),
     ] {
         let reply = expect_trap(call_attributed(
@@ -109,12 +107,7 @@ fn registered_metadata_and_path_reads_trap_after_term_validation() {
     }
 
     let invalid_path = Term::tuple(vec![atom("not"), atom("a_path")]);
-    for (function, arity) in [
-        ("read_file_info", 1),
-        ("read_link_info", 1),
-        ("read_link", 1),
-        ("read_link_all", 1),
-    ] {
+    for (function, arity) in [("read_file_info", 1), ("read_link_info", 1)] {
         let outcome = call_attributed(lookup(function, arity), std::slice::from_ref(&invalid_path));
         let NativeOutcome::Return(reply) = outcome else {
             panic!("malformed path must return before worker admission");

@@ -91,6 +91,14 @@ first. A valid path takes the dirty-I/O terminal and returns `{error, enotsup}`
 without querying the filesystem. The former owning-term callback returned
 `enotsup` before validating the name and has been removed.
 
+`prim_file:read_link/1` and `read_link_all/1` also use the rooted one-path
+collector. The worker reads a symlink target as raw host bytes and the resumed
+process builds the result under the boot-resolved filename encoding. A target
+that cannot be decoded returns `{error, einval}` from `read_link/1`; the
+`read_link_all/1` form retains those bytes as `{ok, Binary}`. Under Latin-1,
+each byte decodes to one list element. Their owning-term callbacks and static
+rows are gone.
+
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a
 boxed bignum, rejects values outside C `int` and non-integers with `badarg`,
