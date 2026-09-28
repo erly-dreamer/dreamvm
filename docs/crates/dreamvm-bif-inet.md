@@ -628,6 +628,11 @@ the same protocol, option, flag, and ioctl tables as the host operations.
 They inspect lexical atoms and option pairs through resident term references
 and construct capability lists and booleans under one selected destination
 owner, without retaining an old `Term` result.
+The private selected `prim_socket:nif_supports/1` entry also serves the five
+raw tables consumed by OTP's `prim_socket:init/0` during boot. It returns
+numeric request, flag, protocol, message-flag, and option values under the
+calling process's destination owner. `prim_socket.erl` folds those lists into
+its `persistent_term` tables; the selected host does not store a second copy.
 
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection

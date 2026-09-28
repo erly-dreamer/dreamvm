@@ -5,16 +5,16 @@
 //! IPv4 and IPv6 stream/datagram operations and Unix-domain streams directly
 //! in Rust.
 //!
-//! ## Why intercept the `prim_socket` *public* API, not `nif_*`
+//! ## Public wrappers and private NIF entries
 //!
 //! `socket.erl` calls the `prim_socket` public functions (`prim_socket:open/4`,
 //! `bind/2`, `connect/3`, `accept/2`, `send/4`, `recv/4`, ...) **cross-module**
 //! (`call_ext`), which DREAM's merged BIF table dispatches. The
-//! public functions then locally call `nif_*`, and a *local* call bypasses BIF
-//! dispatch. Intercepting the public functions is therefore what fires and
-//! lets DREAM skip `prim_socket.erl`'s
-//! `persistent_term`-backed encode tables (`enc_protocol`, `enc_sockopt`,
-//! `enc_sockaddr`) entirely: we parse the raw Erlang arguments directly.
+//! selected interpreter also intercepts local calls into declared `-nifs`
+//! entries. Most socket operations still use public entry points, whose
+//! parsers operate directly on the Erlang arguments. The private
+//! `nif_supports/1` entry serves OTP's `prim_socket:init/0` at boot, so its
+//! `persistent_term` encode tables reflect this host's numeric capabilities.
 //!
 //! ## Async stance (resilience: no `block_on` on a scheduler thread)
 //!
@@ -6980,6 +6980,149 @@ fn selected_capability_terminal<'call>(
                 }
             }
             SelectedCapabilityQuery::Empty => {}
+        }
+        builder.select(list)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+/// The raw `nif_supports/1` answers are consumed by `prim_socket:init/0`
+/// before the boot script. Unlike public `supports/1`, these values contain
+/// the host numbers that `prim_socket.erl` stores in `persistent_term`.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_nif_support_pair<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    name: &'static str,
+    number: i64,
+    tail: NativeBuilt<'build>,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let name = builder.atom(Atom::known(name))?;
+    let number = builder.signed_integer(number)?;
+    let pair = builder.tuple(&[name, number])?;
+    builder.cons(pair, tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
+    if let Some(option) = find_plain_option(level, name) {
+        return Some(option.sys_opt);
+    }
+    // These are the structured options hosted outside PLAIN_*_OPTIONS.
+    // The numbers are the same kernel options used by their set/get arms.
+    #[cfg(target_os = "linux")]
+    {
+        match (level, name) {
+            ("socket", "domain") => Some(libc::SO_DOMAIN),
+            ("socket", "linger") => Some(libc::SO_LINGER),
+            ("socket", "protocol") => Some(libc::SO_PROTOCOL),
+            ("socket", "type") => Some(libc::SO_TYPE),
+            ("ip", "add_membership") => Some(libc::IP_ADD_MEMBERSHIP),
+            ("ip", "add_source_membership") => Some(libc::IP_ADD_SOURCE_MEMBERSHIP),
+            ("ip", "block_source") => Some(libc::IP_BLOCK_SOURCE),
+            ("ip", "drop_membership") => Some(libc::IP_DROP_MEMBERSHIP),
+            ("ip", "drop_source_membership") => Some(libc::IP_DROP_SOURCE_MEMBERSHIP),
+            ("ip", "msfilter") => Some(libc::IP_MSFILTER),
+            ("ip", "mtu_discover") => Some(libc::IP_MTU_DISCOVER),
+            ("ip", "multicast_if") => Some(libc::IP_MULTICAST_IF),
+            ("ip", "pktoptions") => Some(libc::IP_PKTOPTIONS),
+            ("ip", "tos") => Some(libc::IP_TOS),
+            ("ip", "unblock_source") => Some(libc::IP_UNBLOCK_SOURCE),
+            ("ipv6", "add_membership") => Some(libc::IPV6_ADD_MEMBERSHIP),
+            ("ipv6", "addrform") => Some(libc::IPV6_ADDRFORM),
+            ("ipv6", "drop_membership") => Some(libc::IPV6_DROP_MEMBERSHIP),
+            ("ipv6", "mtu_discover") => Some(libc::IPV6_MTU_DISCOVER),
+            ("ipv6", "multicast_hops") => Some(libc::IPV6_MULTICAST_HOPS),
+            ("ipv6", "unicast_hops") => Some(libc::IPV6_UNICAST_HOPS),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// `prim_socket:init/0` calls this private NIF for each of its five tables.
+/// This is a live boot producer: the returned lists are folded by OTP's
+/// `protocols_table`, `options_table`, and `merge_values` without a second
+/// DREAM-owned copy of the tables.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_supports", arity = 1, cost = 3)]
+pub fn bif_ps_nif_supports_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_socket_atom_arg(args, 0) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let key = key.as_ref().map(Atom::as_str);
+    call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        match key {
+            Some("ioctl_requests") => {
+                for (name, code, _) in socket_ioctl::IOCTL_REQUESTS.iter().rev() {
+                    list = selected_nif_support_pair(builder, name, *code as i64, list)?;
+                }
+            }
+            Some("ioctl_flags") => {
+                for (name, bit) in socket_ioctl::IOCTL_FLAGS.iter().rev() {
+                    list = selected_nif_support_pair(builder, name, i64::from(*bit), list)?;
+                }
+            }
+            Some("msg_flags") => {
+                for (name, bit) in MSG_FLAG_TABLE.iter().rev() {
+                    list = selected_nif_support_pair(builder, name, i64::from(*bit), list)?;
+                }
+            }
+            Some("protocols") => {
+                let protocols = [
+                    ("ip", libc::IPPROTO_IP),
+                    ("ipv6", libc::IPPROTO_IPV6),
+                    ("tcp", libc::IPPROTO_TCP),
+                    ("udp", libc::IPPROTO_UDP),
+                    ("sctp", IPPROTO_SCTP),
+                ];
+                for (name, number) in protocols.into_iter().rev() {
+                    if name == "sctp" && !host_supports_sctp() {
+                        continue;
+                    }
+                    let name = builder.atom(Atom::known(name))?;
+                    let nil = builder.nil()?;
+                    let names = builder.cons(name, nil)?;
+                    let number = builder.signed_integer(i64::from(number))?;
+                    let pair = builder.tuple(&[names, number])?;
+                    list = builder.cons(pair, list)?;
+                }
+            }
+            Some("options") => {
+                for (level, _) in OPTION_LEVELS.iter().rev() {
+                    let mut options = builder.nil()?;
+                    for name in supported_option_names(level).into_iter().rev() {
+                        let name_word = builder.atom(Atom::known(name))?;
+                        let option = if let Some(number) = selected_nif_option_number(level, name) {
+                            let number = builder.signed_integer(i64::from(number))?;
+                            builder.tuple(&[name_word, number])?
+                        } else {
+                            name_word
+                        };
+                        options = builder.cons(option, options)?;
+                    }
+                    let level_number = match *level {
+                        "socket" => libc::SOL_SOCKET,
+                        "ip" => libc::IPPROTO_IP,
+                        "ipv6" => libc::IPPROTO_IPV6,
+                        "tcp" => libc::IPPROTO_TCP,
+                        "udp" => libc::IPPROTO_UDP,
+                        _ => unreachable!("only hosted option levels are iterated"),
+                    };
+                    let level = builder.atom(Atom::known(level))?;
+                    let number = builder.signed_integer(i64::from(level_number))?;
+                    let entry = builder.tuple(&[level, number, options])?;
+                    list = builder.cons(entry, list)?;
+                }
+            }
+            _ => {}
         }
         builder.select(list)
     })
