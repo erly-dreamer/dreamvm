@@ -7402,12 +7402,12 @@ pub fn bif_ps_ioctl_4(
 fn selected_ioctl_request(
     args: BifArgs<'_>,
     shapes: &[IoctlShape],
-) -> Result<Option<(String, libc::c_ulong)>, ExceptionSpec> {
+) -> Result<Option<(Atom, libc::c_ulong)>, ExceptionSpec> {
     let Some(name) = selected_socket_atom_arg(args, 1)? else {
         return Ok(None);
     };
     Ok(match socket_ioctl::ioctl_request(name.as_str()) {
-        Some((code, shape)) if shapes.contains(&shape) => Some((name.as_str().to_owned(), code)),
+        Some((code, shape)) if shapes.contains(&shape) => Some((name, code)),
         _ => None,
     })
 }
@@ -7543,7 +7543,7 @@ pub fn bif_ps_ioctl_2_selected<'call>(
         Err(exception) => return selected_socket_raise(call, exception),
     };
     let result = selected_ioctl_fd(&slot, |fd| {
-        socket_ioctl::selected_ioctl_nullary(fd, &name, code)
+        socket_ioctl::selected_ioctl_nullary(fd, name.as_str(), code)
     });
     selected_ioctl_read_terminal(call, args, result)
 }
@@ -7564,7 +7564,7 @@ pub fn bif_ps_ioctl_3_selected<'call>(
         Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
         Err(exception) => return selected_socket_raise(call, exception),
     };
-    let result = if name == "gifname" {
+    let result = if name.as_str() == "gifname" {
         let index = match args.with_term_ref(2, |value| value.as_small()) {
             Ok(Some(value)) => match i32::try_from(value) {
                 Ok(value) => value,
@@ -7583,7 +7583,7 @@ pub fn bif_ps_ioctl_3_selected<'call>(
             Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
         };
         selected_ioctl_fd(&slot, |fd| {
-            socket_ioctl::selected_ioctl_by_name(fd, &name, code, &interface)
+            socket_ioctl::selected_ioctl_by_name(fd, name.as_str(), code, &interface)
         })
     };
     selected_ioctl_read_terminal(call, args, result)

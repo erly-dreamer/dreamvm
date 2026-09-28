@@ -5,7 +5,8 @@
 //! not socket options, so neither `socket2` nor `rustix` wraps them, and `nix`
 //! only offers macros that expand to `unsafe fn`s of their own. This module
 //! therefore issues `ioctl(2)` directly and owns the `struct ifreq` and
-//! `struct ifconf` layouts, exposing a safe `AsFd` in / `Term` out surface.
+//! `struct ifconf` layouts. Selected reads return detached host data for the
+//! caller's destination build.
 //!
 //! The `#[allow(unsafe_code)]` attribute below covers only this module. The
 //! crate's other necessary-FFI seams are isolated independently in
@@ -17,6 +18,7 @@
 #![allow(unsafe_code)]
 
 use std::io;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd};
 
@@ -24,6 +26,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use dreamvm_bif_traits::{NativeBuild, NativeBuilt};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermBuildRejection;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_symbols::Atom;
@@ -724,7 +727,7 @@ pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
 
 /// `ARPHRD_*` values OTP names in `esock_encode_hwsockaddr`. Anything else is
 /// reported as the bare integer.
-#[cfg(target_os = "linux")]
+#[cfg(all(not(feature = "term-heap-kernel-migration"), target_os = "linux"))]
 fn hwaddr_family(family: u16) -> Term {
     match family {
         libc::ARPHRD_NETROM => atom("netrom"),
@@ -743,7 +746,7 @@ fn hwaddr_family(family: u16) -> Term {
 
 /// No named hardware families on a host whose `ARPHRD_*` set DREAM has not
 /// enumerated; OTP's own fallback is the bare integer.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(not(feature = "term-heap-kernel-migration"), not(target_os = "linux")))]
 fn hwaddr_family(family: u16) -> Term {
     Term::from(i64::from(family))
 }
@@ -752,17 +755,20 @@ fn hwaddr_family(family: u16) -> Term {
 // Term encoding
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::socket_nif::{
     SocketEndpoint, atom, endpoint_term, err_invalid, io_err, ok_tuple, term_list,
 };
 
 /// An interface name as OTP's `esock_decode_string` produces it: a charlist.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn charlist(bytes: &[u8]) -> Term {
     term_list(bytes.iter().map(|byte| Term::from(i64::from(*byte))))
 }
 
 /// Decode a `struct sockaddr` prefix into OTP's `sockaddr()` map, as
 /// `encode_ioctl_ifraddr` does through `esock_encode_sockaddr`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_map(raw: &[u8; 16]) -> Term {
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
     let port = u16::from_be_bytes([raw[2], raw[3]]);
@@ -795,6 +801,7 @@ fn sockaddr_map(raw: &[u8; 16]) -> Term {
 
 /// Decode `ifr_hwaddr` into OTP's hardware `#{family, addr}` map: the family
 /// atom plus the 14 raw `sa_data` bytes.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn hwaddr_map(raw: &[u8; 16]) -> Term {
     let family = u16::from_ne_bytes([raw[0], raw[1]]);
     Term::map_from_pairs(vec![
@@ -805,6 +812,7 @@ fn hwaddr_map(raw: &[u8; 16]) -> Term {
 
 /// Decode `ifr_flags` into OTP's flag-atom list, in `esock_ioctl_flags` order,
 /// with any bits the table does not name appended as a trailing integer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn flags_list(flags: i16) -> Term {
     let mut remaining = i32::from(flags) & 0xffff;
     if remaining == 0 {
@@ -824,6 +832,7 @@ fn flags_list(flags: i16) -> Term {
 }
 
 /// Decode `ifr_map` into OTP's `ioctl_device_map()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn device_map(data: &[u8; IF_REQ_UNION_SIZE]) -> Term {
     let word = |at: usize| {
         let mut buf = [0u8; 8];
@@ -843,11 +852,13 @@ fn device_map(data: &[u8; IF_REQ_UNION_SIZE]) -> Term {
 
 /// `{error, {invalid, {ioctl_flag, Flag}}}` -- `prim_socket.erl`'s
 /// `invalid_ioctl_flag`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_ioctl_flag(flag: Term) -> Term {
     err_invalid(Term::tuple(vec![atom("ioctl_flag"), flag]))
 }
 
 /// `ioctl/2`: a request taking no argument.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ioctl_nullary(fd: impl AsFd, name: &str, request: libc::c_ulong) -> Term {
     if name == "gifconf" {
         return match ioctl_ifconf(fd) {
@@ -870,6 +881,7 @@ pub(crate) fn ioctl_nullary(fd: impl AsFd, name: &str, request: libc::c_ulong) -
 }
 
 /// `ioctl/3` with an interface index: `gifname`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ioctl_by_index(fd: impl AsFd, request: libc::c_ulong, index: i32) -> Term {
     let mut req = IfReq::indexed(index);
     match ioctl_ifreq(fd, request, &mut req) {
@@ -879,6 +891,7 @@ pub(crate) fn ioctl_by_index(fd: impl AsFd, request: libc::c_ulong, index: i32) 
 }
 
 /// `ioctl/3` with an interface name: every remaining get request.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ioctl_by_name(
     fd: impl AsFd,
     name: &str,
@@ -900,6 +913,7 @@ pub(crate) fn ioctl_by_name(
 
 /// `ioctl/4`: the set requests. `value` is the already-decoded argument
 /// `socket.erl` passed through (a flag map, a `sockaddr()` map, or an integer).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ioctl_set(
     fd: impl AsFd,
     name: &str,
@@ -964,6 +978,7 @@ pub(crate) fn ioctl_set(
 }
 
 /// Read a plain `int` argument from an Erlang term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_i32(value: &Term) -> Option<i32> {
     use dreamvm_term::ReprView;
     match value.view() {
