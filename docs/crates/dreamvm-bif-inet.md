@@ -326,7 +326,9 @@ sockets. A datagram with control values uses OTP's
 `{IP, Port, Ancillary, Data}` passive result or
 `{udp, Socket, IP, Port, Ancillary, Data}` active message. `gen_udp:send/5`
 applies `tos`, `ttl`, and `tclass` through `sendmsg` without changing the
-socket defaults. The pinned-OTP differential covers IPv4 passive and active
+socket defaults. In the selected path its proper ancillary list and iodata
+are validated under lexical roots before the worker retains plain host values.
+The pinned-OTP differential covers IPv4 passive and active
 delivery, live option changes, IPv6 traffic class, and validation errors.
 Other targets reject enabled ancillary receive options and non-empty
 `gen_udp:send/5` control lists with `{error, einval}`; they do not accept an
