@@ -52,12 +52,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -113,13 +111,13 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. The driver runs an AC app boot +
 /// gen_server/supervisor start handshakes, so processes park in receive-wait;
 /// tolerate transient `Drained` until a long consecutive run signals a deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     let mut parked_ms = 0u32;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -152,8 +150,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// Decode the driver's `{placement, Running, SupRegistered, StartRes}` result.
 /// Returns `(running, sup_registered)`; the `StartRes` tail is asserted to be
 /// `ok` (a failed callback would surface as `{error, _}`).
-fn decode_placement(value: &Term) -> (bool, bool) {
-    let ReprView::Tuple(t) = value.view() else {
+fn decode_placement(value: &EtfTerm) -> (bool, bool) {
+    let EtfTerm::Tuple(t) = value else {
         panic!(
             "driver must return a {{placement, Running, SupRegistered, StartRes}} \
              4-tuple; got {value:?}"
@@ -164,21 +162,21 @@ fn decode_placement(value: &Term) -> (bool, bool) {
         4,
         "placement result must be a 4-tuple; got {value:?}"
     );
-    match t[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "placement" => {}
+    match &t[0] {
+        EtfTerm::Atom(a) if a.as_str() == "placement" => {}
         other => panic!("placement result tag must be `placement`; got {other:?}"),
     }
     // StartRes must be `ok`: application:start returns ok both when the app is
     // started locally (primary) and when it is left loaded-not-running (standby,
     // dist_ac replied not_started -> AC marks it started, OTP :1109). An
     // `{error, _}` here means the callback crashed, not a placement decision.
-    match t[3].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &t[3] {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("application:start must return ok; got {other:?}"),
     }
-    let as_bool = |term: &Term, what: &str| match term.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "true" => true,
-        ReprView::Atom(a) if a.atom().as_str() == "false" => false,
+    let as_bool = |term: &EtfTerm, what: &str| match term {
+        EtfTerm::Atom(a) if a.as_str() == "true" => true,
+        EtfTerm::Atom(a) if a.as_str() == "false" => false,
         other => panic!("{what} must be a boolean atom; got {other:?}"),
     };
     (as_bool(&t[1], "Running"), as_bool(&t[2], "SupRegistered"))
@@ -187,7 +185,7 @@ fn decode_placement(value: &Term) -> (bool, bool) {
 /// Boot the real AC + kernel, preload the R5 app + driver, and run the driver
 /// in `mode` (`primary` or `standby`). Returns `(running, sup_registered)`.
 fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
-    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<EtfTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name(format!("r5-placement-{mode}"))
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -221,25 +219,17 @@ fn run_placement(otp_ebins: &[PathBuf], mode: &str) -> (bool, bool) {
                 }
 
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let mode_atom =
-                    Term::atom_indexed(sched.atom_table().intern(mode).expect("intern mode"));
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![mode_atom],
-                    },
-                    SpawnOpts::default(),
-                );
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &[EtfTerm::Atom(atom(mode))])
+                    .expect("prepare selected placement mode");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
                 drive_to_exit(&mut sched, &entry)
-                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn r5-placement probe thread")
             .join()
             .expect("r5-placement probe thread panicked")
     });
-    let result = result.map(|term| term.into_term());
-
     let value = result.unwrap_or_else(|e| {
         panic!(
             "r5_dist_app_placement_probe ({mode}): the driver did not return cleanly.\n\

@@ -58,9 +58,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
+use dreamvm_term::OwnedTerm;
 use dreamvm_test_toolchain::OtpInstallation;
 
 /// Load a module from raw bytes and register it with the scheduler.
@@ -84,11 +83,11 @@ fn preload_bytes(
 /// the `receive ... after` timers backing the call-timeout / suspend legs
 /// actually advance, and bail after sustained no-progress to turn a hang into a
 /// failure rather than a wedge.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -152,25 +151,21 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
                     );
                 }
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![],
-                    },
-                    SpawnOpts::default(),
-                );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &[])
+                    .expect("prepare selected driver entry");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn gss-composed-stress probe thread")
             .join()
             .expect("gss-composed-stress probe thread panicked")
     });
 
-    let value = result
-        .unwrap_or_else(|e| {
-            panic!(
-                "gss_composed_stress_probe: the driver did not return cleanly.\n\
+    let value = result.unwrap_or_else(|e| {
+        panic!(
+            "gss_composed_stress_probe: the driver did not return cleanly.\n\
              The driver crashes with a descriptive {{Leg, Got}} reason on ANY \
              divergence from OTP 29.0.5: a wrong callback order, a dropped or \
              mis-routed reply, a premature/missing monitor DOWN around \
@@ -178,13 +173,12 @@ fn gss_composed_gen_server_sys_proc_lib_stress() {
              shape, or a format_status override that did not fire.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-            )
-        })
-        .into_term();
+        )
+    });
 
     // The driver returns the bare atom `pass` on a full match.
-    match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match value.as_portable_atom().map(erly_symbols::Atom::as_str) {
+        Some("pass") => {}
         other => panic!(
             "driver must return `pass` (every composed leg matched OTP 29.0.5); \
              got {other:?}"

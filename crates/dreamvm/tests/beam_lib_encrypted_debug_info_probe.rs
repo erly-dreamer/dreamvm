@@ -44,12 +44,11 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -134,11 +133,11 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. The budget covers the full compiler
 /// pass pipeline (encrypting the debug_info) plus the beam_lib decrypt path and
 /// the `beam_lib__crypto_key_server` gen_server round-trips.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<OwnedTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..3_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -240,20 +239,16 @@ fn beam_lib_encrypted_debug_info_round_trips() {
         .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[])
+        .expect("prepare selected encrypted-debug-info entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let result = drive_to_exit(&mut sched, &entry)
         .expect("the encrypted-debug-info round trip must complete on DREAM");
 
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match result.as_portable_atom().map(Atom::as_str) {
+        Some("ok") => {}
         other => panic!(
             "encrypted-debug-info round trip must return ok; got {other:?}. \
              A `compile_failed` tuple means compile:forms could not encrypt \

@@ -59,10 +59,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_config::{ReleaseEntry, ReleaseStatus, Releases};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -95,12 +94,12 @@ fn preload_bytes(
 /// Drive the scheduler until `entry` exits, returning its result value or
 /// exception. None of this probe's fixture functions block on a receive or
 /// spawn helper processes, so a handful of slots is generous headroom.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut idle_parks = 0;
     for _ in 0..1_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -148,23 +147,19 @@ fn run_fixture(
     sched: &mut Scheduler,
     module: &Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
-) -> Result<Term, String> {
+) -> Result<EtfTerm, String> {
     let fn_atom = sched.atom_table().intern(function).expect("intern fn name");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: fn_atom,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(fn_atom, &[])
+        .expect("prepare selected release intercept entry");
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
 /// Run `function` on a scoped thread with the interpreter stack size (same
 /// posture as the R3 probe): the driver never recurses deeply, but the
 /// scheduler's slot loop is written assuming this stack budget.
-fn run_fixture_scoped(root: &Path, function: &'static str) -> Result<Term, String> {
+fn run_fixture_scoped(root: &Path, function: &'static str) -> Result<EtfTerm, String> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("release-restart-intercept-probe".into())
@@ -172,33 +167,31 @@ fn run_fixture_scoped(root: &Path, function: &'static str) -> Result<Term, Strin
             .spawn_scoped(s, || {
                 let (mut sched, module) = scheduler_with_root(root);
                 run_fixture(&mut sched, &module, function)
-                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn probe thread")
             .join()
             .expect("probe thread panicked")
     })
-    .map(|term| term.into_term())
 }
 
-fn assert_error_tuple(term: &Term, expected_reason: &str) {
-    let ReprView::Tuple(t) = term.view() else {
+fn assert_error_tuple(term: &EtfTerm, expected_reason: &str) {
+    let EtfTerm::Tuple(t) = term else {
         panic!("expected {{error, {expected_reason}}}; got {term:?}");
     };
     assert_eq!(t.len(), 2, "expected a 2-tuple; got {term:?}");
-    match t[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "error" => {}
+    match &t[0] {
+        EtfTerm::Atom(a) if a.as_str() == "error" => {}
         other => panic!("expected tag `error`; got {other:?}"),
     }
-    match t[1].view() {
-        ReprView::Atom(a) if a.atom().as_str() == expected_reason => {}
+    match &t[1] {
+        EtfTerm::Atom(a) if a.as_str() == expected_reason => {}
         other => panic!("expected reason `{expected_reason}`; got {other:?}"),
     }
 }
 
-fn assert_atom(term: &Term, expected: &str) {
-    match term.view() {
-        ReprView::Atom(a) if a.atom().as_str() == expected => {}
+fn assert_atom(term: &EtfTerm, expected: &str) {
+    match term {
+        EtfTerm::Atom(a) if a.as_str() == expected => {}
         other => panic!("expected atom `{expected}`; got {other:?}"),
     }
 }
@@ -318,13 +311,13 @@ fn heart_get_cmd_returns_ok_empty_string() {
     let work = unique_tmpdir("relup-restart-heart-get-cmd");
     let result =
         run_fixture_scoped(&work, "heart_get_cmd").expect("heart:get_cmd/0 must not raise");
-    let ReprView::Tuple(t) = result.view() else {
+    let EtfTerm::Tuple(t) = &result else {
         panic!("expected {{ok, Cmd}}; got {result:?}");
     };
     assert_eq!(t.len(), 2);
     assert_atom(&t[0], "ok");
     assert!(
-        matches!(t[1].view(), ReprView::Nil),
+        matches!(&t[1], EtfTerm::Nil),
         "cleared heart cmd must be the empty charlist; got {:?}",
         t[1]
     );

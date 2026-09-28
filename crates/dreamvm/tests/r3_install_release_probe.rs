@@ -74,12 +74,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_release::ReleaseStatus;
@@ -152,12 +150,12 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// whole suspend/change_code/resume sys-chain (each a gen:call monitor +
 /// selective receive) so processes park in receive-wait; tolerate transient
 /// `Drained` until a long consecutive run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -183,43 +181,35 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 
 /// Build a charlist term (list of integer codepoints) from a Rust string, to
 /// pass the relup + lib-dir paths to the Erlang driver as Erlang strings.
-fn charlist_from_str(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for ch in s.chars().rev() {
-        acc = Term::cons(Term::from(ch as i64), acc);
+fn charlist_from_str(s: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: s.chars().map(|ch| EtfTerm::Integer(ch as i32)).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 /// Collect a proper Erlang list into a Vec, or None if improper.
-fn collect_list(term: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = term.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(head, tail) => {
-                out.push(head.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
-        }
+fn collect_list(term: &EtfTerm) -> Option<&[EtfTerm]> {
+    match term {
+        EtfTerm::Nil => Some(&[]),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => Some(elements),
+        _ => None,
     }
 }
 
 /// Assert a term is the tuple `{Count, v1}` (the PreState shape).
-fn assert_pre_state(term: &Term) {
-    let ReprView::Tuple(t) = term.view() else {
+fn assert_pre_state(term: &EtfTerm) {
+    let EtfTerm::Tuple(t) = term else {
         panic!("PreState must be a 2-tuple {{Count, v1}}; got {term:?}");
     };
     assert_eq!(t.len(), 2, "PreState must be a 2-tuple; got {term:?}");
     assert!(
-        matches!(t[0].view(), ReprView::Int(2)),
+        matches!(&t[0], EtfTerm::SmallInteger(2) | EtfTerm::Integer(2)),
         "PreState count must be 2; got {:?}",
         t[0]
     );
-    match t[1].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "v1" => {}
+    match &t[1] {
+        EtfTerm::Atom(a) if a.as_str() == "v1" => {}
         other => panic!("PreState tag must be `v1`; got {other:?}"),
     }
 }
@@ -227,8 +217,8 @@ fn assert_pre_state(term: &Term) {
 /// Assert a term is `{Count, v2, {OldVsn, Extra}}` with Count=2, OldVsn="1",
 /// Extra={extra, r3} -- the C BEAM golden PostState. This is the R3 gate: the
 /// gen_server's state after the upgrade is structurally identical to C BEAM's.
-fn assert_post_state(term: &Term) {
-    let ReprView::Tuple(t) = term.view() else {
+fn assert_post_state(term: &EtfTerm) {
+    let EtfTerm::Tuple(t) = term else {
         panic!("PostState must be a 3-tuple {{Count, v2, {{OldVsn, Extra}}}}; got {term:?}");
     };
     assert_eq!(
@@ -237,16 +227,16 @@ fn assert_post_state(term: &Term) {
         "PostState must be a 3-tuple (the v2 code_change/3 shape); got {term:?}"
     );
     assert!(
-        matches!(t[0].view(), ReprView::Int(2)),
+        matches!(&t[0], EtfTerm::SmallInteger(2) | EtfTerm::Integer(2)),
         "PostState count must be carried over as 2; got {:?}",
         t[0]
     );
-    match t[1].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "v2" => {}
+    match &t[1] {
+        EtfTerm::Atom(a) if a.as_str() == "v2" => {}
         other => panic!("PostState tag must be flipped to `v2` by the upgrade; got {other:?}"),
     }
     // {OldVsn, Extra} -- proves code_change/3 fired with the relup's args.
-    let ReprView::Tuple(cc) = t[2].view() else {
+    let EtfTerm::Tuple(cc) = &t[2] else {
         panic!(
             "PostState code_change record must be a 2-tuple {{OldVsn, Extra}}; got {:?}",
             t[2]
@@ -262,8 +252,9 @@ fn assert_post_state(term: &Term) {
     let old_vsn = collect_list(&cc[0]).expect("OldVsn must be a charlist string");
     let old_vsn_bytes: Vec<i64> = old_vsn
         .iter()
-        .map(|c| match c.view() {
-            ReprView::Int(i) => i,
+        .map(|c| match c {
+            EtfTerm::SmallInteger(i) => i64::from(*i),
+            EtfTerm::Integer(i) => i64::from(*i),
             other => panic!("OldVsn charlist element must be an int; got {other:?}"),
         })
         .collect();
@@ -273,7 +264,7 @@ fn assert_post_state(term: &Term) {
         "code_change OldVsn must be the v1 module's -vsn(\"1\") (charlist [49]); got {old_vsn_bytes:?}"
     );
     // Extra = {extra, r3} -- the relup's code_change Extra term.
-    let ReprView::Tuple(extra) = cc[1].view() else {
+    let EtfTerm::Tuple(extra) = &cc[1] else {
         panic!("Extra must be the tuple {{extra, r3}}; got {:?}", cc[1]);
     };
     assert_eq!(
@@ -282,9 +273,9 @@ fn assert_post_state(term: &Term) {
         "Extra must be a 2-tuple {{extra, r3}}; got {:?}",
         cc[1]
     );
-    match (extra[0].view(), extra[1].view()) {
-        (ReprView::Atom(a0), ReprView::Atom(a1))
-            if a0.atom().as_str() == "extra" && a1.atom().as_str() == "r3" => {}
+    match (&extra[0], &extra[1]) {
+        (EtfTerm::Atom(a0), EtfTerm::Atom(a1)) if a0.as_str() == "extra" && a1.as_str() == "r3" => {
+        }
         other => panic!("Extra must be {{extra, r3}}; got {other:?}"),
     }
 }
@@ -355,12 +346,10 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
     )
     .expect("write v1 app beam");
 
-    let relup_arg = OffHeapTerm::detach(&charlist_from_str(
-        relup_path.to_str().expect("relup path utf8"),
-    ));
-    let lib_arg = OffHeapTerm::detach(&charlist_from_str(v2_lib.to_str().expect("lib path utf8")));
+    let relup_arg = charlist_from_str(relup_path.to_str().expect("relup path utf8"));
+    let lib_arg = charlist_from_str(v2_lib.to_str().expect("lib path utf8"));
 
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<EtfTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("r3-install-release-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -390,26 +379,22 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
                 // registering these modules would truthfully classify them as
                 // source-less preloads and erase that release metadata.
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![relup_arg.as_term().clone(), lib_arg.as_term().clone()],
-                    },
-                    SpawnOpts::default(),
-                );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &[relup_arg.clone(), lib_arg.clone()])
+                    .expect("prepare selected relup and library paths");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn r3-install-release probe thread")
             .join()
             .expect("r3-install-release probe thread panicked")
     });
 
-    let value = result
-        .unwrap_or_else(|e| {
-            let _ = std::fs::remove_dir_all(&work);
-            panic!(
-                "r3_install_release_probe: the driver did not return cleanly.\n\
+    let value = result.unwrap_or_else(|e| {
+        let _ = std::fs::remove_dir_all(&work);
+        panic!(
+            "r3_install_release_probe: the driver did not return cleanly.\n\
              The driver crashes with a badmatch on ANY relup divergence: a suspend \
              that found no supervised procs (get_supervised_procs returned []), a \
              load that did not demote v1 to old, a code_change that did not fire \
@@ -417,13 +402,12 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
              server that stopped answering after resume.\n\
              First failure:\n  {e}\n\n\
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
-            )
-        })
-        .into_term();
+        )
+    });
 
     // ---- Assert the differential gate -------------------------------------
     // Driver returns {pass, PreState, PostState, {ok, Unpurged}}.
-    let ReprView::Tuple(top) = value.view() else {
+    let EtfTerm::Tuple(top) = &value else {
         let _ = std::fs::remove_dir_all(&work);
         panic!("driver must return a {{pass, Pre, Post, Eval}} 4-tuple; got {value:?}");
     };
@@ -432,8 +416,8 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
         4,
         "driver result must be a 4-tuple; got {value:?}"
     );
-    match top[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match &top[0] {
+        EtfTerm::Atom(a) if a.as_str() == "pass" => {}
         other => panic!(
             "driver result tag must be `pass` (any relup divergence crashes the \
              driver instead); got {other:?}"
@@ -443,7 +427,7 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
     assert_pre_state(&top[1]);
     assert_post_state(&top[2]);
     // EvalResult == {ok, Unpurged} (clean eval_script/5 result).
-    let ReprView::Tuple(eval) = top[3].view() else {
+    let EtfTerm::Tuple(eval) = &top[3] else {
         let _ = std::fs::remove_dir_all(&work);
         panic!(
             "EvalResult must be the tuple {{ok, Unpurged}}; got {:?}",
@@ -456,8 +440,8 @@ fn r3_install_release_gen_server_state_matches_c_beam() {
         "EvalResult must be a 2-tuple; got {:?}",
         top[3]
     );
-    match eval[0].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &eval[0] {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("EvalResult tag must be `ok`; got {other:?}"),
     }
     assert!(

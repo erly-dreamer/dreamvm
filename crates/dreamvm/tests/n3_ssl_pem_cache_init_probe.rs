@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
+use dreamvm_term::OwnedTerm;
 
 fn otp_root() -> Option<PathBuf> {
     support::otp_root(file!())
@@ -65,7 +65,7 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation failed for {name}");
 }
 
-fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> OwnedTerm {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
@@ -108,20 +108,16 @@ fn run_probe(name: &str, src: &str) -> String {
         .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[])
+        .expect("prepare selected probe entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let result = drive_entry(&mut sched, &entry, 2_000_000);
-    let out = match result.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        other => format!("{other:?}"),
-    };
+    let out = result
+        .as_portable_atom()
+        .map(|atom| atom.as_str().to_string())
+        .unwrap_or_else(|| format!("{result:?}"));
     let _ = std::fs::remove_dir_all(&dir);
     out
 }

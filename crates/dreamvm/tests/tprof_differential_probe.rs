@@ -119,12 +119,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BEAM_INTERP_STACK_SIZE, BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts,
+    BEAM_INTERP_STACK_SIZE, BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
     kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -148,12 +146,12 @@ fn preload_bytes(
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -178,45 +176,39 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 // Term-decoding helpers
 // ---------------------------------------------------------------------------
 
-fn atom_text(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+fn atom_text(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_string()),
         _ => None,
     }
 }
 
-fn list_to_vec(t: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(head, tail) => {
-                out.push(head.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
-        }
-    }
-}
-
-fn small_int(t: &Term) -> Option<i64> {
-    match t.view() {
-        ReprView::Int(n) => Some(n),
+fn list_to_vec(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Nil => Some(&[]),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => Some(elements),
         _ => None,
     }
 }
 
-fn tuple_to_vec(t: &Term) -> Option<Vec<Term>> {
-    match t.view() {
-        ReprView::Tuple(elems) => Some(elems.to_vec()),
+fn small_int(t: &EtfTerm) -> Option<i64> {
+    match t {
+        EtfTerm::SmallInteger(n) => Some(i64::from(*n)),
+        EtfTerm::Integer(n) => Some(i64::from(*n)),
+        _ => None,
+    }
+}
+
+fn tuple_to_vec(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Tuple(elems) => Some(elems),
         _ => None,
     }
 }
 
 /// Decode a `{TypeAtom, [{Fun, Arity, Count}]}` sub-result into a sorted set of
 /// `(Fun, Arity, Count)` triples, asserting the type atom matches `expect_type`.
-fn decode_summary(t: &Term, expect_type: &str) -> Vec<(String, i64, i64)> {
+fn decode_summary(t: &EtfTerm, expect_type: &str) -> Vec<(String, i64, i64)> {
     let pair = tuple_to_vec(t)
         .unwrap_or_else(|| panic!("{expect_type} sub-result must be a 2-tuple; got {t:?}"));
     assert_eq!(
@@ -280,7 +272,7 @@ fn tprof_profile_all_types_match_otp() {
 
     let ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let result: Result<dreamvm_term::OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<EtfTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("tprof-differential-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -326,23 +318,17 @@ fn tprof_profile_all_types_match_otp() {
                     dreamvm_test_fixtures::fixture_bytes("tprof_driver"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![],
-                    },
-                    SpawnOpts::default(),
-                );
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &[])
+                    .expect("prepare selected tprof entry");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
                 drive_to_exit(&mut sched, &entry)
-                    .map(|term| dreamvm_term::OffHeapTerm::detach(&term))
             })
             .expect("spawn tprof probe thread")
             .join()
             .expect("tprof probe thread panicked")
     });
-    let result = result.map(|term| term.into_term());
-
     let profile = result.unwrap_or_else(|e| {
         panic!(
             "tprof_driver:run/0 failed on DREAM (tprof relies on \

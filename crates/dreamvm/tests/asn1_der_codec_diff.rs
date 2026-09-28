@@ -49,12 +49,11 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -179,12 +178,12 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<OwnedTerm, String> {
     let mut consecutive_drains = 0;
     let mut parked_ms = 0u32;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return Ok(value);
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
@@ -218,21 +217,15 @@ fn encode(
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let sel_atom = sched
-        .atom_table()
-        .intern(selector)
-        .expect("intern selector");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![Term::atom_indexed(sel_atom)],
-        },
-        SpawnOpts::default(),
-    );
+    let sel_atom = atom(selector);
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[EtfTerm::Atom(sel_atom)])
+        .expect("prepare selected ASN.1 selector");
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
-    match result.view() {
-        ReprView::Binary(bytes) => Ok(bytes.to_vec()),
+    let result = dreamvm_etf::owned_to_etf(result).map_err(|error| error.to_string())?;
+    match &result {
+        EtfTerm::Binary(bytes) => Ok(bytes.clone()),
         other => Err(format!(
             "run({selector}) must return a binary; got {other:?}"
         )),
