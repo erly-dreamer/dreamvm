@@ -517,17 +517,16 @@ first, and then rebuild DREAM against the result.
 
 ### Correctness and parity work
 
-- **Complete the C1 default cutover and delete the legacy settlement
-  authorities.** Selected `prim_file:list_dir/1`,
-  `dreamvm_native:get_state/1,2`, and BEAM send already prove their
-  destination-owned warning, mailbox-await, and send transactions. The
-  ordinary profile still owns raw `TrapResumeSend` warning terms, the
-  `FnOnce(Message(Term))` mailbox callback and owning result event, and legacy
-  send staging with known dead-pid and `[noconnect]` divergences. Move each
-  complete live producer and consumer boundary to C1 during the default switch,
-  preserve its pinned-OTP behavioral regression, and delete the callback,
-  carrier, and fallback it replaces. Do not turn each proven selected vertical
-  into another standalone migration arc.
+- **Complete the C1 authority deletion.** The ordinary `dreamvm` and
+  `dreamvm-sched` profiles now select the C1 term path. Selected
+  `prim_file:list_dir/1`, `dreamvm_native:get_state/1,2`, and BEAM send use
+  destination-owned warning, mailbox-await, and send transactions. Their old
+  warning carrier and mailbox callback are gone; the old owning send, mailbox,
+  collector, and detached-term paths remain available through inverse-gated
+  crate compositions. Remove those selectable authorities with the complete
+  C1 holder and default-collector switch, preserving the existing real-BEAM
+  and pinned-OTP behavioral evidence. Do not turn each proven selected
+  vertical into another standalone migration arc.
 - **Retain outer selected dynamic-apply inputs across source-detaching
   settlements.** Module, stateless, callable-purge, call-trace, trace-semantic,
   and runtime-debugger services can replay `apply/2,3` from source-free state or
