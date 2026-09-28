@@ -51,7 +51,9 @@ mix execution-word callbacks with default lower authorities.
 the selected authority. Its process-owned continuation retains the caller
 identity and projects the path before dirty-I/O admission;
 the scheduler supplies the later group-leader, logger, and term-building
-authority. Together the native entries include:
+authority. `prim_file:list_dir_all/1` shares that rooted path and terminal,
+but keeps undecodable filenames as binaries independently of the warning
+policy. Together the native entries include:
 
 - whole-file and path operations: read, write, delete, rename, directory
   listing, directory creation and removal, links, current directory, Unix

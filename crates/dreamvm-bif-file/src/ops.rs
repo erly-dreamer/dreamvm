@@ -394,54 +394,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:list_dir_all/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:list_dir_all(Dirname) -> {ok, [Charlist | Binary]} | {error, Posix}`.
-///
-/// Like `list_dir/1` but `SkipInvalid=false`: OTP's `prim_file:list_dir_all/1`
-/// calls `list_dir_1(Name, false)` and returns every entry, falling back to
-/// the raw `binary()` name for entries that cannot be decoded (the
-/// `SkipInvalid =:= false` clause of `list_dir_convert/3`).
-///
-/// [`ok_dir_names`] with [`InvalidName::KeepAsBinary`] renders each entry
-/// through the boot-installed filename encoding: a valid name is a charlist
-/// (code points under `+fnu`, per-byte under `+fnl`) and an undecodable name
-/// under `+fnu` comes back as a raw `binary()`, byte-identical to `list_dir/1`
-/// on the UTF-8 common case, differing only on the rare undecodable name (raw
-/// binary here, dropped there).
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir_all", arity = 1, cost = 5)]
-pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&dirname) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::KeepAsBinary),
-                BlockingIo::Posix(posix) => error_posix(posix),
-                BlockingIo::Closed => error_named_reason("closed"),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(names) => {
-                    crate::reply::selected_ok_dir_names(names, InvalidName::KeepAsBinary)
-                }
-                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
-                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
-            },
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:get_cwd/0
 // ---------------------------------------------------------------------------
 

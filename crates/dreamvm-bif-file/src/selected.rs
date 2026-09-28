@@ -853,6 +853,37 @@ pub fn list_dir_selected<'call>(
     }))
 }
 
+/// Selected lexical `prim_file:list_dir_all/1` provider.
+///
+/// OTP retains undecodable names as binaries for this form, independent of
+/// the filename warning policy. It shares the rooted path collector and
+/// process-owned terminal with `list_dir/1`.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "list_dir_all",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn list_dir_all_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+            .expect("a mismatched selected file caller leaves the exception terminal available");
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListDirSeed {
+        caller: caller.clone(),
+        invalid_name: crate::reply::InvalidName::KeepAsBinary,
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
+}
+
 #[dreamvm_bif_macro::bif(
     module = "prim_file",
     name = "pread",
