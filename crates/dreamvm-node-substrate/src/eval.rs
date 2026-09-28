@@ -27,10 +27,11 @@ use dreamvm_messaging::ReplyScope;
 use dreamvm_nif::SelectedEncodeSource;
 use dreamvm_process::CompletionSender;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::TermTransferError;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{OffHeapTerm, Term as DreamTerm, transfer_off_heap_term_to_vm};
 use dreamvm_term::{
-    Pid, Ref, TermTransferError, VmIdentityDomain, VmIdentityError, next_ref_counter,
-    ref_counter_words,
+    Pid, Ref, VmIdentityDomain, VmIdentityError, next_ref_counter, ref_counter_words,
 };
 use erly_symbols::{Atom, NodeName};
 
@@ -125,6 +126,7 @@ pub enum EvalDispatchError {
     /// Async operations wait for capacity instead of returning this.
     Full,
     /// A term carried an identity that cannot enter this VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     Transfer(TermTransferError),
 }
 
@@ -133,6 +135,7 @@ impl std::fmt::Display for EvalDispatchError {
         match self {
             Self::SchedulerGone => write!(f, "eval scheduler ingress channel closed"),
             Self::Full => write!(f, "eval external-ingress lane is full"),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             Self::Transfer(error) => write!(f, "term transfer into eval VM failed: {error}"),
         }
     }
@@ -140,6 +143,7 @@ impl std::fmt::Display for EvalDispatchError {
 
 impl std::error::Error for EvalDispatchError {}
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl From<TermTransferError> for EvalDispatchError {
     fn from(error: TermTransferError) -> Self {
         Self::Transfer(error)

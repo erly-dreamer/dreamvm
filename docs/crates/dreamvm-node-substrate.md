@@ -218,8 +218,10 @@ methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
 In the selected composition, `HostOp::Eval` carries one
 `SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
 Rust value; the scheduler creates a destination recipe only after the FIFO
-admits the request. Default eval retains detached `OffHeapTerm` arguments.
-Default off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
+admits the request.
+The inverse composition retains detached `OffHeapTerm` arguments and its
+term-transfer error variant; selected dispatch has no owning-term transfer.
+Inverse off-VM message sends remain a separate `HostOp::OffVmSend` boundary.
 The selected sibling is `HostOp::OffVmSendSource`. Its single
 `SelectedHostSendSource` can retain either an ordinary typed message or the
 complete scoped tag and value of a detached reply. Both remain semantic while

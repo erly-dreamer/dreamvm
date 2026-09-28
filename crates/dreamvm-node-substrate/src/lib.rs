@@ -227,6 +227,7 @@ pub enum SubstrateError {
     TermConversion(String),
 
     /// A DREAM term originated in another VM and could not be transferred.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[error("term transfer into the substrate VM failed: {0}")]
     TermTransfer(#[from] dreamvm_term::TermTransferError),
 
