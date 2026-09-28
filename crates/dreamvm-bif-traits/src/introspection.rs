@@ -1,7 +1,7 @@
 //! Typed process and memory snapshots for Rust callers.
 //!
-//! [`Env::process_summary`](crate::Env::process_summary) and
-//! [`Env::memory`](crate::Env::memory) read them from a running process.
+//! Runtime query and resident process projections read them from the owning
+//! scheduler or process state.
 //! Off-VM handles expose the same values through a scheduler round trip. The
 //! memory totals cover VM-managed process state; they do not include Rust heap
 //! allocations.

@@ -2,11 +2,12 @@
 
 use core::{any::Any, cmp::Ordering, marker::PhantomData};
 
-use dreamvm_error::{
-    BifCostMetadata, BifCostPole, BifVisibility, DeclaredBifCostProvenance, EmbeddedBifCostOverlay,
-    NativeAuthoringSurface, ReductionChargeOwner, ResolvedBifCostProvenance, TrapFuture,
-    YieldingBifStart,
+use crate::cost::{
+    BifCostMetadata, BifCostPole, BifSchedule, BifVisibility, DeclaredBifCostProvenance,
+    EmbeddedBifCostOverlay, NativeAuthoringSurface, ReductionChargeOwner,
+    ResolvedBifCostProvenance,
 };
+use dreamvm_error::{TrapFuture, YieldingBifStart};
 use dreamvm_term::{
     BuiltTerm, LexicalFunctionArityArgument, MagicPayload, OwnedBinaryBytes, Pid, Port,
     PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
@@ -2160,34 +2161,16 @@ pub fn resolve_bif_cost_for_pole(
     source_model: BifCostModel,
     metadata: BifCostMetadata,
 ) -> ResolvedBifCost {
-    if metadata.declared_provenance == DeclaredBifCostProvenance::Explicit {
-        return ResolvedBifCost {
-            model: source_model,
-            provenance: ResolvedBifCostProvenance::SourceExplicit,
-        };
-    }
-    let eligible = metadata.authoring_surface == NativeAuthoringSurface::DreamBif
-        && metadata.schedule == dreamvm_error::BifSchedule::Normal
-        && metadata.charge_owner == ReductionChargeOwner::DispatchDescriptor;
-    if eligible
-        && let Some(row) = overlay.entries().iter().find(|row| {
-            row.pole == pole
-                && row.module == module
-                && row.function == function
-                && row.arity == arity
-                && row.native_impl == native_impl
-                && row.origin == origin
-        })
-    {
-        return ResolvedBifCost {
-            model: BifCostModel::Constant(row.cost),
-            provenance: ResolvedBifCostProvenance::EmbeddedOverlay,
-        };
-    }
-    ResolvedBifCost {
-        model: source_model,
-        provenance: ResolvedBifCostProvenance::SourceDefault,
-    }
+    overlay.resolve(
+        pole,
+        module,
+        function,
+        arity,
+        native_impl,
+        origin,
+        source_model,
+        metadata,
+    )
 }
 
 /// Selected stateless BIF registration.
@@ -2370,7 +2353,7 @@ mod tests {
             }
             self.owner
                 .with_term_ref(&self.lease, self.word, |value| {
-                    value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT)
+                    value.bounded_structural_len(crate::cost::BIF_COST_LIST_CELL_LIMIT)
                 })
                 .map_err(BifArgAccessRejection::Resident)?
                 .map_err(|_| BifArgAccessRejection::BackendInvariant)
@@ -2997,9 +2980,9 @@ mod tests {
         let metadata = BifCostMetadata::declared(
             DeclaredBifCostProvenance::Explicit,
             ReductionChargeOwner::DispatchDescriptor,
-            dreamvm_error::BifSchedule::Normal,
+            BifSchedule::Normal,
             NativeAuthoringSurface::DreamBif,
-            dreamvm_error::DeclaredBifCostKind::Literal,
+            crate::cost::DeclaredBifCostKind::Literal,
             Some("7"),
         );
         let resolved = resolve_bif_cost(

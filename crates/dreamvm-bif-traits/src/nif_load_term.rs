@@ -1,7 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
 use dreamvm_term::{NativeResourceBinaryLease, Pid, Port, Ref};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -14,7 +13,6 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 enum OpenFrameKind {
     Compound {
@@ -32,7 +30,6 @@ enum OpenFrameKind {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct OpenFrame {
     node: NifLoadTermNodeId,
@@ -41,7 +38,6 @@ struct OpenFrame {
     scalar_start: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Default)]
 struct NifLoadTermDocumentBuilder {
     nodes: Vec<NifLoadTermNode>,
@@ -53,7 +49,6 @@ struct NifLoadTermDocumentBuilder {
 }
 
 /// Structural failure while consuming one bounded semantic event stream.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum NifLoadTermDocumentRejection {
@@ -69,7 +64,6 @@ pub enum NifLoadTermDocumentRejection {
     Storage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl NifLoadTermDocumentBuilder {
     fn reserve_for_budget(
         &mut self,
@@ -174,7 +168,6 @@ impl NifLoadTermDocumentBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
     type Error = NifLoadTermDocumentRejection;
 
@@ -1492,7 +1485,6 @@ impl NifLoadTermDocument {
 }
 
 /// Structural or source-projection failure from a bounded document session.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum NifLoadTermDocumentSessionRejection {
@@ -1515,7 +1507,6 @@ pub enum NifLoadTermDocumentSessionRejection {
 }
 
 /// Capacity required before a bounded document session can continue.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum NifLoadTermDocumentCapacityRequest {
@@ -1526,7 +1517,6 @@ pub enum NifLoadTermDocumentCapacityRequest {
 }
 
 /// Progress from one bounded source-free semantic document build.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[must_use = "a semantic document build must be resumed or settled"]
 #[doc(hidden)]
 pub enum NifLoadTermDocumentProgress {
@@ -1567,7 +1557,6 @@ pub enum NifLoadTermDocumentProgress {
 }
 
 /// Move-only bounded construction of the canonical source-free document.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[must_use = "a semantic document session must resume, finish, or recover its source"]
 #[doc(hidden)]
 pub struct NifLoadTermDocumentSession {
@@ -1575,7 +1564,6 @@ pub struct NifLoadTermDocumentSession {
     document: NifLoadTermDocumentBuilder,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl NifLoadTermDocumentSession {
     /// Retain `source` without reading it or allocating traversal storage.
     #[must_use]
@@ -1690,7 +1678,6 @@ impl NifLoadTermDocumentSession {
 }
 
 /// Failed capacity growth retaining the exact document session.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct NifLoadTermDocumentCapacityFailure {
     /// Move-only continuation.
