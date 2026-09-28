@@ -195,7 +195,10 @@ pub mod __private {
     pub use dreamvm_error as error;
     pub use dreamvm_messaging as messaging;
     pub use dreamvm_nif as nif;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::__private::resources;
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_resources as resources;
     pub use dreamvm_process as process;
     pub use dreamvm_term as term;
     pub use erly_symbols as symbols;
@@ -259,11 +262,18 @@ pub mod codec {
     //! [`Inspect`] (`#[derive(Inspect)]`) renders typed service state as a map
     //! for `sys:get_state/1`, with `#[inspect(redact)]` fields hidden behind
     //! `'$redacted'`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::traits::{Decode, DecodeRef, Encode, Inspect};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif::{Decode, Encode};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::{
         BeamException, BigInt, ByteList, Bytes, ConvError, ConvErrorKind, ConvErrorPathSegment,
         ExceptionClass, IoData, OwnedTerm, TermBuilder, TermRef,
     };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,
         NativeInspect as Inspect,
@@ -385,6 +395,7 @@ pub mod bif {
     pub use dreamvm_bif_macro::{bif, bif_module};
     pub use dreamvm_code_server::register_nif_interception;
     pub use dreamvm_error::Exception;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
     pub use dreamvm_term::{ReprView, Term};
@@ -836,6 +847,7 @@ pub mod imports {
     //! is checked when it loads, and the generated wrapper reports
     //! [`ImportError`] if the target is unavailable when called. Strict mode
     //! additionally rejects a reload that would remove an imported export.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_messaging::EnvImportHost;
     pub use dreamvm_nif::ImportError;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
@@ -967,7 +979,9 @@ pub mod introspection {
 /// Stability: each item keeps its home module's tier (`candidate` or
 /// `experimental`); both may change before 1.0.
 pub mod prelude {
-    pub use crate::codec::{ByteList, Bytes, Decode, DecodeRef, Encode, OwnedTerm, TermRef};
+    pub use crate::codec::{Bytes, Decode, Encode, OwnedTerm};
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    pub use crate::codec::{ByteList, DecodeRef, TermRef};
     #[cfg(feature = "beam")]
     pub use crate::embed::DistributedSpawnCleanupLimit;
     // `VmConfigNodeExt` carries `named_node`, which the embedding docs tell

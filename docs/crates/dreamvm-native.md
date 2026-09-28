@@ -37,7 +37,7 @@ The crate exposes two additive capability levels:
 
 | Feature selection | Available API |
 | --- | --- |
-| Default `beam` feature | Complete native process API plus BEAM execution, checked scheduler topology, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
+| Default `beam` and `term-heap-kernel-migration` features | Complete native process API plus BEAM execution on the selected C1 heap and term authority, checked scheduler topology, code loading, BIF authoring, typed imports, application configuration, named-node and local-cluster distribution, NIF interception, and runtime bundles |
 | `default-features = false, features = ["native-processes"]` | Local pids, mailboxes, links, monitors, supervision, embedding, introspection, and async, thread, and fiber process homes |
 
 `beam` implies `native-processes`, so Cargo feature unification can add the

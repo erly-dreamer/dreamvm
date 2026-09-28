@@ -7,7 +7,7 @@ license.workspace = true
 description = "DREAM's Rust SDK for terms, messaging, native processes, supervision, and embedding"
 
 [features]
-default = ["beam"]
+default = ["beam", "term-heap-kernel-migration"]
 native-processes = [
     "dreamvm-host-runtime/native-processes",
 ]
