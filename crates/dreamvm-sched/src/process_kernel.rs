@@ -11695,6 +11695,14 @@ enum NativeFiberPark {
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     GenCallAdmission(PendingNativeGenCallAdmission),
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    GenCallCleanup {
+        server: DreamPid,
+        reply_ref: DreamRef,
+        resume: Resume,
+        flush: bool,
+        delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+    },
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     GenCallMatched {
         reply_ref: DreamRef,
         server: DreamPid,
@@ -11923,6 +11931,20 @@ impl NativeFiberPark {
                 let _: &DreamRef = &pending.reply_ref;
                 let _: &Option<u64> = &pending.deadline;
                 let _: &PendingNativeGenCallSource = &pending.source;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::GenCallCleanup {
+                server,
+                reply_ref,
+                resume,
+                flush,
+                delivery,
+            } => {
+                let _: &DreamPid = server;
+                let _: &DreamRef = reply_ref;
+                let _: &Resume = resume;
+                let _: &bool = flush;
+                let _: &Option<dreamvm_process::PreparedResidentSignalDelivery> = delivery;
             }
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
             Self::GenCallMatched {
@@ -55302,25 +55324,69 @@ impl ProcessKernel {
     }
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-    fn commit_selected_native_gen_call_demonitor(
+    fn finish_selected_native_gen_call_cleanup(
         &mut self,
         observer: &DreamPid,
-        server: &DreamPid,
-        reply_ref: &DreamRef,
+        server: DreamPid,
+        reply_ref: DreamRef,
+        resume: Resume,
         flush: bool,
-    ) {
+        mut delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        let retry = |this: &mut Self, resume, progressed: &mut bool| {
+            *progressed = true;
+            this.restore_fiber_park(observer, NativeFiberPark::GenCallCleanup {
+                server: server.clone(),
+                reply_ref: reply_ref.clone(),
+                resume,
+                flush,
+                delivery: None,
+            });
+            None
+        };
+        let active = self.with_resident_mut(observer, |process| {
+            process.rare_opt().is_some_and(|rare| rare.monitors_out.contains_key(&reply_ref))
+        }).unwrap_or(false);
+        let co_resident = self.with_resident_mut(&server, |_| ()).is_some();
+        if active && !co_resident && delivery.is_none() {
+            let route = match self.state.prepare_resident_delivery_route(&server) {
+                Ok(route) => route,
+                Err(()) => return retry(self, resume, progressed),
+            };
+            delivery = match route {
+                Some(route) => match route.prepare_process_demonitor(reply_ref.clone()) {
+                    Ok(delivery) => Some(delivery),
+                    Err(()) => return retry(self, resume, progressed),
+                },
+                None => None,
+            };
+        }
         let mut context = ResidentCallbackContext {
             state: &mut self.state,
             residents: ResidentAccess::Unleased(&mut self.residents),
             current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
         };
+        if let Some(delivery) = delivery
+            && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                &mut context, delivery,
+            )
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+            drop(context);
+            self.terminate_process(observer, ExitReason::SystemLimit);
+            return None;
+        }
         let _ = ResidentCallbackContext::commit_selected_process_demonitor(
             &mut context,
             observer,
-            Some(server),
-            reply_ref,
+            co_resident.then_some(&server),
+            &reply_ref,
             flush,
         );
+        drop(context);
+        let _ = self.with_resident_mut(observer, |process| process.take_fiber_wake_timer());
+        Some(Some(resume))
     }
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
@@ -55335,13 +55401,11 @@ impl ProcessKernel {
     ) -> Option<Option<Resume>> {
         match selected_native_gen_call_outcome(message, kind) {
             Ok(resume) => {
-                self.commit_selected_native_gen_call_demonitor(
-                    pid,
-                    &server,
-                    &reply_ref,
+                self.finish_selected_native_gen_call_cleanup(
+                    pid, server, reply_ref, resume,
                     kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
-                );
-                Some(Some(resume))
+                    None, progressed,
+                )
             }
             Err(message) => {
                 *progressed = true;
@@ -55504,6 +55568,16 @@ impl ProcessKernel {
                 self.advance_selected_native_gen_call_admission(pid, pending, progressed)
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::GenCallCleanup {
+                server,
+                reply_ref,
+                resume,
+                flush,
+                delivery,
+            } => self.finish_selected_native_gen_call_cleanup(
+                pid, server, reply_ref, resume, flush, delivery, progressed,
+            ),
+            #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::GenCall {
                 reply_ref,
                 server,
@@ -55519,10 +55593,9 @@ impl ProcessKernel {
                     ),
                     Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
                         self.clear_selected_native_fiber_ref_scan(pid);
-                        self.commit_selected_native_gen_call_demonitor(
-                            pid, &server, &reply_ref, true,
-                        );
-                        Some(Some(Resume::TimedOut))
+                        self.finish_selected_native_gen_call_cleanup(
+                            pid, server, reply_ref, Resume::TimedOut, true, None, progressed,
+                        )
                     }
                     Ok(None) => {
                         self.restore_fiber_park(
@@ -55790,6 +55863,14 @@ impl ProcessKernel {
         use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
         use dreamvm_nif::SelectedEncodeRejection;
 
+        if pending.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) {
+            if let Some(incident) = retire_selected_send_values(pending) {
+                crate::host_attachment::retire_panic_contained(incident);
+                self.terminate_process(caller, ExitReason::SystemLimit);
+                return None;
+            }
+            return Some(Some(Resume::TimedOut));
+        }
         loop {
             let source = std::mem::replace(&mut pending.source, PendingNativeGenCallSource::Empty);
             let next = match source {
@@ -56040,7 +56121,11 @@ impl ProcessKernel {
                 let route = match self.state.prepare_resident_delivery_route(&server) {
                     Ok(Some(route)) => route,
                     Ok(None) => {
-                        drop(delivery);
+                        if let Some(incident) = retire_selected_send_values(delivery) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
                         return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
                             erly_symbols::Atom::known("noproc"),
                         ))));
@@ -56053,6 +56138,17 @@ impl ProcessKernel {
                 }
             }
         };
+        if let Some(deadline) = deadline
+            && self
+                .with_resident_owner(|owner| owner.arm_fiber_wake(caller, deadline))
+                .is_none()
+        {
+            if let Some(incident) = retire_selected_send_values((routed_monitor, delivery)) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.terminate_process(caller, ExitReason::SystemLimit);
+            return None;
+        }
         if routed_monitor.is_some() {
             self.with_resident_mut(caller, |process| {
                 process.commit_selected_process_monitor_origin(reply_ref.clone(), server.clone());
@@ -56084,7 +56180,12 @@ impl ProcessKernel {
             let _ = self.with_resident_mut(caller, |process| {
                 process.take_selected_process_monitor_origin(&reply_ref)
             });
-            drop(delivery);
+            let _ = self.with_resident_mut(caller, |process| process.take_fiber_wake_timer());
+            if let Some(incident) = retire_selected_send_values(delivery) {
+                crate::host_attachment::retire_panic_contained(incident);
+                self.terminate_process(caller, ExitReason::SystemLimit);
+                return None;
+            }
             return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
                 erly_symbols::Atom::known("noproc"),
             ))));
@@ -56096,12 +56197,11 @@ impl ProcessKernel {
         match publication {
             Ok(true) => {}
             Ok(false) => {
-                self.commit_selected_native_gen_call_demonitor(
-                    caller, &server, &reply_ref, true,
+                return self.finish_selected_native_gen_call_cleanup(
+                    caller, server, reply_ref,
+                    Resume::CallFailed(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"))),
+                    true, None, progressed,
                 );
-                return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
-                    erly_symbols::Atom::known("noproc"),
-                ))));
             }
             Err(incident) => {
                 crate::host_attachment::retire_panic_contained(incident);

@@ -699,8 +699,11 @@ after the selected role is ready. A failed owned-role allocation keeps the
 whole matched message in the fiber park for retry; timeout clears the scan and
 monitor. The request park retains one reply reference, deadline, and selected
 encoding source across request, envelope, staged message, and route refusals.
-It prepares the destination-owned message before publishing the local monitor
-and send in order, then enters the reply park. The native-only graph has no
+It prepares the destination-owned message and arms a finite wake before
+publishing the local monitor and send in order, then enters the reply park.
+Reply, DOWN, timeout, and dead-target cleanup prepare a sibling-home demonitor
+before retiring the caller origin, retaining the outcome across route retries.
+The native-only graph has no
 BEAM trace provider: an unexpectedly active sequential trace token fails
 visibly before its clock or monitor changes.
 
