@@ -577,7 +577,7 @@ pub(crate) fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
 ///
 /// OTP source: `inet_tcp:getserv/1`; `inet:getservbyname/2` (delegates to the
 /// OS).
-fn service_name_to_port(name: &str) -> Option<u16> {
+pub(crate) fn service_name_to_port(name: &str) -> Option<u16> {
     services_table().get(&name.to_ascii_lowercase()).copied()
 }
 

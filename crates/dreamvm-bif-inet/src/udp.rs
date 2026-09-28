@@ -1057,10 +1057,10 @@ enum UdpTrapReply {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct SelectedUdpSendResume(UdpTrapReply);
+struct SelectedUdpReplyResume(UdpTrapReply);
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl ResumeRecipe for SelectedUdpSendResume {
+impl ResumeRecipe for SelectedUdpReplyResume {
     fn resume(
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
@@ -1073,8 +1073,8 @@ impl ResumeRecipe for SelectedUdpSendResume {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_udp_send_resume(reply: UdpTrapReply) -> Box<dyn ResumeRecipe + Send> {
-    Box::new(SelectedUdpSendResume(reply))
+fn selected_udp_reply_resume(reply: UdpTrapReply) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedUdpReplyResume(reply))
 }
 
 fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
@@ -4022,6 +4022,7 @@ pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
 /// accepts an integer or a service-name atom.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:connect/3` -> `inet_udp:connect/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "connect", arity = 3, cost = 15)]
 pub fn bif_udp_connect_3(
     socket_term: Term,
@@ -4060,6 +4061,133 @@ pub fn bif_udp_connect_3(
         #[cfg(feature = "term-heap-kernel-migration")]
         build_udp_trap_reply,
     )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_connect_port(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<u16, SelectedUdpOpenParseFailure> {
+    if let Some(port) = value.as_small() {
+        return u16::try_from(port).map_err(|_| SelectedUdpOpenParseFailure::Badarg);
+    }
+    let name =
+        selected_udp_projection(value.as_atom())?.ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+    crate::tcp::service_name_to_port(name.as_str()).ok_or(SelectedUdpOpenParseFailure::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_connect_host(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<crate::tcp::ConnectHost, SelectedUdpOpenParseFailure> {
+    if let Some(arity) = selected_udp_projection(value.tuple_arity())? {
+        if arity == 2 {
+            let family = selected_udp_projection(
+                selected_udp_projection(value.with_tuple_element(0, |part| part.as_atom()))?
+                    .ok_or(SelectedUdpOpenParseFailure::Badarg)?,
+            )?;
+            if family.as_ref().is_some_and(|atom| atom.as_str() == "local") {
+                let path =
+                    selected_udp_projection(value.with_tuple_element(1, selected_udp_bytes))?
+                        .ok_or(SelectedUdpOpenParseFailure::Badarg)??;
+                return Ok(crate::tcp::ConnectHost::Unix(path));
+            }
+        }
+        return selected_udp_ip(value).map(crate::tcp::ConnectHost::Ip);
+    }
+    let text = if let Some(atom) = selected_udp_projection(value.as_atom())? {
+        match atom.as_str() {
+            "any" => {
+                return Ok(crate::tcp::ConnectHost::Ip(IpAddr::V4(
+                    Ipv4Addr::UNSPECIFIED,
+                )));
+            }
+            "loopback" => {
+                return Ok(crate::tcp::ConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            }
+            name => {
+                let mut text = String::new();
+                text.try_reserve(name.len())
+                    .map_err(|_| SelectedUdpOpenParseFailure::SystemLimit)?;
+                text.push_str(name);
+                text
+            }
+        }
+    } else {
+        String::from_utf8(selected_udp_bytes(value)?)
+            .map_err(|_| SelectedUdpOpenParseFailure::Badarg)?
+    };
+    Ok(match text.parse::<IpAddr>() {
+        Ok(address) => crate::tcp::ConnectHost::Ip(address),
+        Err(_) => crate::tcp::ConnectHost::Name(text),
+    })
+}
+
+/// Selected UDP connect resolves only host data on the worker. The existing
+/// reconnect transaction publishes one peer snapshot after the descriptor
+/// operation commits, and the terminal is built under the caller's owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "connect", arity = 3, cost = 15)]
+pub fn bif_udp_connect_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let port = match args.with_term_ref(2, selected_udp_connect_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let host = match args.with_term_ref(1, selected_udp_connect_host) {
+        Ok(Ok(host)) => host,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_udp(&resource) else {
+        return if crate::tcp::is_closed_handle_pub(&resource) {
+            selected_udp_error_terminal(call, args, atom_closed())
+        } else {
+            selected_udp_close_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let inner = match socket.with_value(|socket| socket.clone_inner()) {
+        Ok(inner) => inner,
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+    };
+    let host = async move {
+        let destinations = match resolve_send_dest(host, port).await {
+            Ok(destinations) => destinations,
+            Err(reason) => return UdpTrapReply::Error(reason),
+        };
+        if inner.is_closed() {
+            return UdpTrapReply::Error(atom_closed());
+        }
+        udp_reconnect_resolved(&inner, destinations).await
+    };
+    match trap_io(
+        host,
+        || UdpTrapReply::Error(atom_closed()),
+        selected_udp_reply_resume,
+        || selected_udp_reply_resume(UdpTrapReply::Error(atom_closed())),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_udp_reply_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
 }
 
 /// Replace a datagram socket's kernel peer and publish its terminal snapshot.
@@ -4276,7 +4404,7 @@ fn selected_udp_send_iodata(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_udp_send_terminal<'call>(
+fn selected_udp_reply_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     reply: UdpTrapReply,
@@ -4334,10 +4462,10 @@ pub fn bif_udp_send_2_selected<'call>(
     match trap_io(
         host,
         || UdpTrapReply::Error(atom_closed()),
-        selected_udp_send_resume,
-        || selected_udp_send_resume(UdpTrapReply::Error(atom_closed())),
+        selected_udp_reply_resume,
+        || selected_udp_reply_resume(UdpTrapReply::Error(atom_closed())),
     ) {
-        Ok(InetTrapAdmission::Immediate(reply)) => selected_udp_send_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_udp_reply_terminal(call, args, reply),
         Ok(InetTrapAdmission::Trap(future)) => {
             dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
         }

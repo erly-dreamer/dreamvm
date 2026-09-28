@@ -85,7 +85,9 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Selected connected UDP send flattens full iodata under the caller's lexical
   root with an iterative owner walk. The host future retains only bytes and a
   socket handle; its `ok` or `{error, Reason}` terminal is built after the
-  caller resumes. A closed handle is classified before trapping.
+  caller resumes. A closed handle is classified before trapping. Selected UDP
+  connect parses the address and service port while rooted, then reuses the
+  serialized descriptor reconnect transaction to publish the new peer.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,
