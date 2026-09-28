@@ -14459,30 +14459,16 @@ impl Scheduler {
                 continue;
             };
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            let Some(Some((poll_result, resume_sends, result_residency))) = polled else {
+            let Some(Some((poll_result, result_residency))) = polled else {
                 continue;
             };
             match poll_result {
                 std::task::Poll::Pending => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    for send in resume_sends {
-                        let _ = self.kernel.with_resident_ops(|residents| {
-                            residents.deliver_send(&send.from, &send.to, &send.message, true)
-                        });
-                    }
                     self.kernel
                         .with_resident_ops(|residents| residents.publish_pending_trap(&pid));
                     continue;
                 }
                 std::task::Poll::Ready(outcome) => {
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    {
-                        for send in resume_sends {
-                            let _ = self.kernel.with_resident_ops(|residents| {
-                                residents.deliver_send(&send.from, &send.to, &send.message, true)
-                            });
-                        }
-                    }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     {
                         // A Ready future is removed before any destination
@@ -17051,13 +17037,7 @@ impl Scheduler {
         #[cfg(feature = "term-heap-kernel-migration")]
         let poll_result = polled;
         #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (poll_result, resume_sends, result_residency) = polled;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        for send in resume_sends {
-            let _ = self.kernel.with_resident_ops(|residents| {
-                residents.deliver_send(&send.from, &send.to, &send.message, true)
-            });
-        }
+        let (poll_result, result_residency) = polled;
 
         if let std::task::Poll::Ready(outcome) = poll_result {
             tracing::trace!(

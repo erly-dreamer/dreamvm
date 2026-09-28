@@ -72,23 +72,6 @@ pub enum SelectedTrapAdmissionError {
     Storage,
 }
 
-/// A process-attributed send staged while a trap builds its completion.
-///
-/// The scheduler drains these sends immediately after polling the trap, while
-/// it owns ProcessState and the resident Store. This keeps resume-only effects such as
-/// `prim_file:list_dir/1` filename warnings out of blocking workers without
-/// widening a trap future's public result protocol.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct TrapResumeSend {
-    /// Original process which owns the trapped call.
-    pub from: dreamvm_term::Pid,
-    /// Ordinary BEAM send destination.
-    pub to: Term,
-    /// Message built in the resuming process's arena.
-    pub message: Term,
-}
-
 /// Provenance of a completed trap result relative to the process being resumed.
 ///
 /// Generic traps default to [`NeedsHomeCopy`](Self::NeedsHomeCopy). Only a trap
@@ -107,44 +90,35 @@ pub enum TrapResultResidency {
     BuiltInResumingYoung,
 }
 
-#[derive(Default)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct TrapResumeEffects {
-    sends: Vec<TrapResumeSend>,
-    result_residency: TrapResultResidency,
-}
-
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 thread_local! {
-    static TRAP_RESUME_EFFECTS: RefCell<Option<TrapResumeEffects>> =
+    static TRAP_RESULT_RESIDENCY: RefCell<Option<TrapResultResidency>> =
         const { RefCell::new(None) };
 }
 
-/// Poll one trap while collecting process effects and result provenance staged
-/// by its completion builder.
+/// Poll one trap while collecting result provenance staged by its completion
+/// builder.
 ///
 /// The scheduler is the sole production caller. Keeping collection scoped to
 /// the poll means a worker cannot acquire resident authority, and a
-/// pending trap cannot leak effects into a later process's resume.
+/// pending trap cannot leak provenance into a later process's resume.
 #[doc(hidden)]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn collect_resume_effects<R>(
-    poll: impl FnOnce() -> R,
-) -> (R, Vec<TrapResumeSend>, TrapResultResidency) {
-    TRAP_RESUME_EFFECTS.with(|slot| {
+pub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> (R, TrapResultResidency) {
+    TRAP_RESULT_RESIDENCY.with(|slot| {
         assert!(
             slot.borrow().is_none(),
-            "trap resume effect collector installed recursively"
+            "trap result residency collector installed recursively"
         );
-        *slot.borrow_mut() = Some(TrapResumeEffects::default());
+        *slot.borrow_mut() = Some(TrapResultResidency::default());
     });
     let result = poll();
-    let effects = TRAP_RESUME_EFFECTS.with(|slot| {
+    let residency = TRAP_RESULT_RESIDENCY.with(|slot| {
         slot.borrow_mut()
             .take()
-            .expect("trap resume effect collector disappeared")
+            .expect("trap result residency collector disappeared")
     });
-    (result, effects.sends, effects.result_residency)
+    (result, residency)
 }
 
 /// Poll one selected destination-scoped trap.
@@ -158,24 +132,6 @@ pub fn collect_resume_effects<R>(poll: impl FnOnce() -> R) -> R {
     poll()
 }
 
-/// Stage an ordinary process send from a trap completion builder.
-///
-/// Returns `false` outside a scheduler-owned trap poll. Direct off-slot BIF
-/// adapters can then perform their effect synchronously through their existing
-/// process environment.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bool {
-    TRAP_RESUME_EFFECTS.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let Some(effects) = slot.as_mut() else {
-            return false;
-        };
-        effects.sends.push(TrapResumeSend { from, to, message });
-        true
-    })
-}
-
 /// Certify that the current ready trap result was built in the resuming
 /// process's installed young arena.
 ///
@@ -184,9 +140,9 @@ pub fn stage_resume_send(from: dreamvm_term::Pid, to: Term, message: Term) -> bo
 /// to the process-local builder constructor below.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn certify_result_built_in_resuming_young() {
-    TRAP_RESUME_EFFECTS.with(|slot| {
-        if let Some(effects) = slot.borrow_mut().as_mut() {
-            effects.result_residency = TrapResultResidency::BuiltInResumingYoung;
+    TRAP_RESULT_RESIDENCY.with(|slot| {
+        if let Some(residency) = slot.borrow_mut().as_mut() {
+            *residency = TrapResultResidency::BuiltInResumingYoung;
         }
     });
 }
@@ -995,8 +951,7 @@ mod tests {
         loop {
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
-            let (poll, sends, residency) = collect_resume_effects(|| trap.as_mut().poll(&mut cx));
-            assert!(sends.is_empty(), "test trap does not stage sends");
+            let (poll, residency) = collect_resume_effects(|| trap.as_mut().poll(&mut cx));
             match poll {
                 Poll::Ready(result) => return (result, residency),
                 Poll::Pending if Instant::now() < deadline => {

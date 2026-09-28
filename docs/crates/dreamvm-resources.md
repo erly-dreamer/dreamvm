@@ -688,8 +688,9 @@ Neither the ready nor dead-worker recipe can carry `Term`, `OffHeapTerm`,
 consumed later under an explicit `ResumeContext` and `TermBuilder`, which owns
 result or exception installation. Ordinary rootless destination builds use the
 shared `dreamvm-error` completion adapter; the resources tests exercise that
-same consumer instead of defining a second recipe. The default build keeps its
-existing public ABI and completion protocol.
+same consumer instead of defining a second recipe. The default-only trap
+builder still reports result residency to its caller, but no longer stages
+process sends during trap polling.
 
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing
