@@ -1,6 +1,6 @@
-//! Phoenix development reload through an assembled DREAM executable.
+//! Phoenix development reload through the DREAM executable.
 //!
-//! The test starts `mix phx.server` through the application-specific binary,
+//! The test starts `mix phx.server` through the release DREAM binary,
 //! changes an Elixir module on disk, and sends another HTTP request. The
 //! response can contain the second revision only if `Phoenix.CodeReloader`
 //! notices the change, runs Mix inside DREAM, and loads the new module before
@@ -220,9 +220,9 @@ fn wait_for_generation(server: &mut Server, port: u16, generation: &str) {
 }
 
 #[test]
-fn assembled_mix_server_reloads_changed_elixir_on_request() {
+fn mix_server_reloads_changed_elixir_on_request() {
     let Some(binary) = harness::dream_cli_bin() else {
-        unavailable("the assembled Tokenboard development binary was not found");
+        unavailable("the release DREAM binary was not found");
         return;
     };
     if Command::new("mise").arg("--version").output().is_err() {

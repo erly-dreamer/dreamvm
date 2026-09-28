@@ -37,25 +37,6 @@ defmodule DreamAcceptanceWeb.Router do
     pipe_through(:browser)
 
     live("/", PageLive, :index)
-
-    # See docs/reference/rust-sdk/acceptance.md for the Tokenboard walkthrough.
-    live("/tokenboard", TokenboardLive, :index)
-  end
-
-  # The Rust counter LiveView (dreamvm-tokenboard-liveview). One generic
-  # DREAM-shipped adapter module serves every registered Rust view; the route
-  # selects its view through the live_session session map (`live/4` itself
-  # accepts no :session option). The adapter `.beam` ships inside the DREAM
-  # runtime and is loaded at application start (see
-  # DreamAcceptance.Application), so it is deliberately not compiled into
-  # this app. This scope has no alias: the adapter module name must not be
-  # scoped under DreamAcceptanceWeb.
-  scope "/" do
-    pipe_through(:browser)
-
-    live_session :dreamvm_counter, session: %{"dreamvm_view" => "counter"} do
-      live("/counter", DreamVM.LiveView.Adapter)
-    end
   end
 
   # The OS-data page reads the CPU, memory, and disk metrics supplied by

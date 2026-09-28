@@ -752,86 +752,9 @@ pub const SINGLE_NODE_NAME: &str = "single@127.0.0.1";
 /// runs.
 pub const NO_DIST_LABEL: &str = "no-dist";
 
-/// Select where Tokenboard's BEAM application code comes from.
-///
-/// Release acceptance sets `DREAM_ACCEPTANCE_APP_SOURCE=bundle`. A direct
-/// Cargo run defaults to the filesystem fixture so contributors can still run
-/// a source-backed test after `just acceptance-fixtures`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TokenboardAppSource {
-    Bundle,
-    Filesystem,
-}
-
-fn tokenboard_app_source() -> Option<(TokenboardAppSource, Vec<PathBuf>)> {
-    match std::env::var("DREAM_ACCEPTANCE_APP_SOURCE").as_deref() {
-        Ok("bundle") => Some((TokenboardAppSource::Bundle, Vec::new())),
-        Ok("filesystem") | Err(std::env::VarError::NotPresent) => {
-            let Some(ebins) = acceptance_ebins() else {
-                unavailable(
-                    "acceptance ebins are not built; run `just acceptance-fixtures` or select the assembled Tokenboard binary with DREAM_ACCEPTANCE_APP_SOURCE=bundle",
-                );
-                return None;
-            };
-            Some((TokenboardAppSource::Filesystem, ebins))
-        }
-        Ok(value) => {
-            panic!("DREAM_ACCEPTANCE_APP_SOURCE must be `bundle` or `filesystem`, got {value:?}")
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            panic!("DREAM_ACCEPTANCE_APP_SOURCE is not valid UTF-8")
-        }
-    }
-}
-
-fn tokenboard_executable(
-    source: TokenboardAppSource,
-    executable: PathBuf,
-    runtime_dir: &Path,
-) -> PathBuf {
-    if source == TokenboardAppSource::Filesystem {
-        return executable;
-    }
-
-    let name = executable
-        .file_name()
-        .expect("Tokenboard executable path has a file name");
-    let isolated = runtime_dir.join(name);
-    std::fs::copy(&executable, &isolated).unwrap_or_else(|error| {
-        panic!(
-            "copy assembled Tokenboard executable {} to source-isolated runtime {}: {error}",
-            executable.display(),
-            isolated.display()
-        )
-    });
-    isolated
-}
-
-/// Spawn a single dist-less daemon serving Tokenboard.
-///
-/// In release acceptance, the daemon runs a copied assembled executable from
-/// the generated runtime directory and receives no filesystem code paths. The
-/// explicit development recipe instead supplies the production Mix ebins.
-///
-/// Compare this with the distribution-enabled single-daemon variant to
-/// distinguish endpoint failures from interference by distribution processes.
-pub fn start_tokenboard_daemon() -> Option<SingleDaemon> {
-    let (app_source, ebins) = tokenboard_app_source()?;
-    let source_bin = match dream_cli_bin() {
-        Some(b) => b,
-        None => {
-            unavailable("the Tokenboard executable was not found; run `just acceptance-test TEST`");
-            return None;
-        }
-    };
-
-    start_no_dist_acceptance_daemon(app_source, source_bin, ebins)
-}
-
 /// Spawn a source-backed dist-less daemon serving the Phoenix fixture.
 ///
-/// VM-focused acceptance tests use this path for their short edit loop. The
-/// Tokenboard release scenarios use [`start_tokenboard_daemon`] instead.
+/// VM-focused acceptance tests use this path for their short edit loop.
 pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon> {
     let ebins = match acceptance_ebins() {
         Some(ebins) => ebins,
@@ -852,17 +775,12 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         }
     };
 
-    start_no_dist_acceptance_daemon(TokenboardAppSource::Filesystem, bin, ebins)
+    start_no_dist_acceptance_daemon(bin, ebins)
 }
 
-fn start_no_dist_acceptance_daemon(
-    app_source: TokenboardAppSource,
-    source_bin: PathBuf,
-    ebins: Vec<PathBuf>,
-) -> Option<SingleDaemon> {
+fn start_no_dist_acceptance_daemon(bin: PathBuf, ebins: Vec<PathBuf>) -> Option<SingleDaemon> {
     let pki = ClusterPki::generate(NO_DIST_LABEL, 1);
     let dir = TempDir::new(NO_DIST_LABEL);
-    let bin = tokenboard_executable(app_source, source_bin, dir.path());
 
     let toml = write_no_dist_node_toml(dir.path(), &ebins, &["dream_acceptance"]);
     let https_port = free_port();
@@ -1169,50 +1087,6 @@ pub fn start_cluster_with_acceptance_app() -> Option<Cluster> {
         }
     };
     start_cluster_inner(Some(ebins))
-}
-
-/// Spawn three Tokenboard nodes from the assembled executable selected by the
-/// release acceptance recipe.
-///
-/// No filesystem code paths are supplied: the Phoenix application and native
-/// Rust component must both come from the copied release artifact.
-pub fn start_tokenboard_cluster() -> Option<Cluster> {
-    let (source, code_paths) = tokenboard_app_source()?;
-    if source != TokenboardAppSource::Bundle {
-        unavailable(
-            "the Tokenboard rollout requires assembled application artifacts; set DREAM_ACCEPTANCE_APP_SOURCE=bundle",
-        );
-        return None;
-    }
-    let executable = match dream_cli_bin() {
-        Some(executable) => executable,
-        None => {
-            unavailable("the assembled Tokenboard executable was not found");
-            return None;
-        }
-    };
-    start_cluster_with_binary(Some(code_paths), executable)
-}
-
-/// Locate the updated Tokenboard artifact used for a rolling replacement.
-pub fn updated_tokenboard_bin() -> Option<PathBuf> {
-    let path = match std::env::var_os("DREAM_ACCEPTANCE_UPDATED_BIN") {
-        Some(path) => PathBuf::from(path),
-        None => {
-            unavailable(
-                "DREAM_ACCEPTANCE_UPDATED_BIN does not name the assembled Tokenboard update",
-            );
-            return None;
-        }
-    };
-    if !path.is_file() {
-        unavailable(format!(
-            "the updated Tokenboard executable does not exist at {}",
-            path.display()
-        ));
-        return None;
-    }
-    Some(path)
 }
 
 fn start_cluster_inner(code_paths: Option<Vec<PathBuf>>) -> Option<Cluster> {

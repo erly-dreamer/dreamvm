@@ -5,11 +5,11 @@ defmodule DreamAcceptance.MixProject do
   # clustered integration tests.
   #
   # Release acceptance compiles this project through `dreamvm build` and packs
-  # its complete application graph into Tokenboard. `just acceptance-fixtures`
-  # also produces gitignored `_build/.../lib/*/ebin` trees for the explicit
-  # source-backed development loop and older VM-focused tests.
+  # its complete BEAM application graph. `just acceptance-fixtures` also
+  # produces gitignored `_build/.../lib/*/ebin` trees for the explicit
+  # source-backed development loop and VM-focused tests.
   #
-  # Versions track `mise.toml` (OTP 29.0.1, Elixir 1.20.2-otp-29).
+  # Versions track `mise.toml` (OTP 29.0.5, Elixir 1.20.3-otp-29).
   # Update `mix.lock` and rebuild the fixture when either toolchain changes.
 
   def project do
