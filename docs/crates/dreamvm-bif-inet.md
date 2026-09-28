@@ -597,7 +597,15 @@ through `sendto` / `recvfrom` / `sendmsg` / `recvmsg`. A `raw` socket is
 likewise passed through, so an unprivileged open returns the host's `eperm`.
 `socket:supports(sctp)` follows a one-time kernel probe rather than a
 compile-time decision, so every protocol the capability queries name has a
-working open behind it. Unix-domain pathname addresses accept
+working open behind it.
+
+The selected `prim_socket:supports/0,1,2` and `is_supported/1,2` entries read
+the same protocol, option, flag, and ioctl tables as the host operations.
+They inspect lexical atoms and option pairs through resident term references
+and construct capability lists and booleans under one selected destination
+owner, without retaining an old `Term` result.
+
+Unix-domain pathname addresses accept
 raw binary paths or proper chardata lists and endpoint queries return binary
 paths. Lists are capped at 255 top-level elements before native-name encoding,
 encoded iteratively so deep nesting cannot exhaust the Rust stack.

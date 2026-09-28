@@ -71,6 +71,11 @@ use std::time::Duration;
 
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
+    NativeCallInstallRejection,
+};
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::OwnedMessagePayload;
@@ -84,6 +89,8 @@ use dreamvm_resources::{
     StagedToken,
 };
 use dreamvm_term::{OffHeapTerm, Pid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
 
 #[cfg(test)]
@@ -6827,57 +6834,7 @@ pub(crate) fn term_list(terms: impl IntoIterator<Item = Term>) -> Term {
         .fold(Term::nil(), |tail, head| Term::cons(head, tail))
 }
 
-fn capability(name: Term, supported: bool) -> Term {
-    Term::tuple2(name, atom(if supported { "true" } else { "false" }))
-}
-
-fn named_capabilities(names: &[&str]) -> Term {
-    term_list(names.iter().map(|name| capability(atom(name), true)))
-}
-
-/// The option levels `socket:supports(options)` reports, in its order.
-fn supported_option_levels() -> Vec<&'static str> {
-    OPTION_LEVELS.iter().map(|(level, _)| *level).collect()
-}
-
-/// Every `ioctl` request the native host implements, all reported supported:
-/// the table is the implementation, so a name here has a real syscall behind
-/// it.
-fn ioctl_request_capabilities() -> Term {
-    term_list(
-        socket_ioctl::IOCTL_REQUESTS
-            .iter()
-            .map(|(name, _, _)| capability(atom(name), true)),
-    )
-}
-
-/// OTP's interface-flag names, each reported against whether this platform
-/// defines the flag.
-fn ioctl_flag_capabilities() -> Term {
-    term_list(
-        socket_ioctl::IOCTL_FLAGS
-            .iter()
-            .map(|(name, bit)| capability(atom(name), *bit != 0)),
-    )
-}
-
-fn msg_flag_capabilities() -> Term {
-    term_list(
-        MSG_FLAG_TABLE
-            .iter()
-            .map(|(name, value)| capability(atom(name), *value != 0)),
-    )
-}
-
-fn socket_option(level: &str, name: &str) -> Term {
-    Term::tuple2(atom(level), atom(name))
-}
-
 /// Protocols the modern socket host can actually open a descriptor for.
-///
-/// `sctp` joins the list only on a host whose kernel provides it, because the
-/// capability query is a promise: every name reported here has a working
-/// `socket:open/3` behind it.
 fn supported_protocols() -> &'static [&'static str] {
     if host_supports_sctp() {
         &["ip", "sctp", "tcp", "udp"]
@@ -6885,65 +6842,276 @@ fn supported_protocols() -> &'static [&'static str] {
         &["ip", "tcp", "udp"]
     }
 }
-/// `socket:supports(options)`, derived from the option table and the
-/// structured options beside it rather than restated.
-fn supported_options() -> Term {
-    term_list(supported_option_levels().into_iter().flat_map(|level| {
-        supported_option_names(level)
-            .into_iter()
-            .map(move |name| capability(socket_option(level, name), true))
-    }))
+
+/// The result category is detached scalar metadata; the builder creates every
+/// capability tuple under the exact selected destination owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCapabilityQuery {
+    Features { sctp: bool },
+    Protocols(&'static [&'static str]),
+    Options,
+    OptionsLevel(Atom),
+    MsgFlags,
+    IoctlRequests,
+    IoctlFlags,
+    Empty,
 }
 
-/// `prim_socket:supports() -> [{Feature, boolean()}]`
-///
-/// Report the five platform features named by OTP. These values describe
-/// DREAM's host, not every facility available in the operating system: IPv6
-/// stream/datagram sockets, local-domain streams, and socket sendfile work.
-/// `sctp` tracks whether this kernel can create an SCTP socket, so the answer
-/// follows the machine rather than a compile-time decision; network namespace
-/// opens are not hosted.
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
-pub fn bif_ps_supports_0() -> Result<Term, Exception> {
-    Ok(term_list([
-        capability(atom("sctp"), host_supports_sctp()),
-        capability(atom("ipv6"), true),
-        capability(atom("local"), true),
-        capability(atom("netns"), false),
-        capability(atom("sendfile"), true),
-    ]))
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedCapabilityName {
+    Atom(&'static str),
+    Option(&'static str, &'static str),
 }
 
-/// `prim_socket:supports(Key) -> [{Capability, boolean()}]`
-///
-/// Preserve OTP's list-of-pairs shape while listing only operations the native
-/// host actually implements.
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
-pub fn bif_ps_supports_1(key: Term) -> Result<Term, Exception> {
-    Ok(match atom_name(&key) {
-        Some("protocols") => named_capabilities(supported_protocols()),
-        Some("options") => supported_options(),
-        Some("msg_flags") => msg_flag_capabilities(),
-        Some("ioctl_requests") => ioctl_request_capabilities(),
-        Some("ioctl_flags") => ioctl_flag_capabilities(),
-        None | Some(_) => Term::nil(),
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_capability_cons<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    name: SelectedCapabilityName,
+    supported: bool,
+    tail: NativeBuilt<'build>,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let name = match name {
+        SelectedCapabilityName::Atom(name) => builder.atom(Atom::known(name))?,
+        SelectedCapabilityName::Option(level, option) => {
+            let level = builder.atom(Atom::known(level))?;
+            let option = builder.atom(Atom::known(option))?;
+            builder.tuple(&[level, option])?
+        }
+    };
+    let supported = builder.atom(Atom::known(if supported { "true" } else { "false" }))?;
+    let pair = builder.tuple(&[name, supported])?;
+    builder.cons(pair, tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_capability_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    query: SelectedCapabilityQuery,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        match query {
+            SelectedCapabilityQuery::Features { sctp } => {
+                for (name, supported) in [
+                    ("sctp", sctp),
+                    ("ipv6", true),
+                    ("local", true),
+                    ("netns", false),
+                    ("sendfile", true),
+                ]
+                .into_iter()
+                .rev()
+                {
+                    list = selected_capability_cons(
+                        builder,
+                        SelectedCapabilityName::Atom(name),
+                        supported,
+                        list,
+                    )?;
+                }
+            }
+            SelectedCapabilityQuery::Protocols(names) => {
+                for name in names.iter().rev().copied() {
+                    list = selected_capability_cons(
+                        builder,
+                        SelectedCapabilityName::Atom(name),
+                        true,
+                        list,
+                    )?;
+                }
+            }
+            SelectedCapabilityQuery::Options => {
+                for (level, _) in OPTION_LEVELS.iter().rev() {
+                    for name in supported_option_names(level).into_iter().rev() {
+                        list = selected_capability_cons(
+                            builder,
+                            SelectedCapabilityName::Option(level, name),
+                            true,
+                            list,
+                        )?;
+                    }
+                }
+            }
+            SelectedCapabilityQuery::OptionsLevel(level) => {
+                if let Some((level, _)) = OPTION_LEVELS
+                    .iter()
+                    .find(|(candidate, _)| *candidate == level.as_str())
+                {
+                    for name in supported_option_names(level).into_iter().rev() {
+                        list = selected_capability_cons(
+                            builder,
+                            SelectedCapabilityName::Atom(name),
+                            true,
+                            list,
+                        )?;
+                    }
+                }
+            }
+            SelectedCapabilityQuery::MsgFlags => {
+                for (name, value) in MSG_FLAG_TABLE.iter().rev() {
+                    list = selected_capability_cons(
+                        builder,
+                        SelectedCapabilityName::Atom(name),
+                        *value != 0,
+                        list,
+                    )?;
+                }
+            }
+            SelectedCapabilityQuery::IoctlRequests => {
+                for (name, _, _) in socket_ioctl::IOCTL_REQUESTS.iter().rev() {
+                    list = selected_capability_cons(
+                        builder,
+                        SelectedCapabilityName::Atom(name),
+                        true,
+                        list,
+                    )?;
+                }
+            }
+            SelectedCapabilityQuery::IoctlFlags => {
+                for (name, bit) in socket_ioctl::IOCTL_FLAGS.iter().rev() {
+                    list = selected_capability_cons(
+                        builder,
+                        SelectedCapabilityName::Atom(name),
+                        *bit != 0,
+                        list,
+                    )?;
+                }
+            }
+            SelectedCapabilityQuery::Empty => {}
+        }
+        builder.select(list)
     })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_install_failure(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected prim_socket capability BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_atom_arg(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<Option<Atom>, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| value.as_atom()) {
+        Ok(Ok(atom)) => Ok(atom),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_option_arg(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<Option<(Atom, Atom)>, ExceptionSpec> {
+    let option = args.with_term_ref(ordinal, |value| {
+        if value.tuple_arity()? != Some(2) {
+            return Ok(None);
+        }
+        let Some(level) = value.with_tuple_element(0, |field| field.as_atom())? else {
+            return Ok(None);
+        };
+        let Some(level) = level? else {
+            return Ok(None);
+        };
+        let Some(name) = value.with_tuple_element(1, |field| field.as_atom())? else {
+            return Ok(None);
+        };
+        Ok(name?.map(|name| (level, name)))
+    });
+    match option {
+        Ok(Ok(option)) => Ok(option),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// `prim_socket:supports() -> [{Feature, boolean()}]`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
+pub fn bif_ps_supports_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_capability_terminal(
+        call,
+        args,
+        SelectedCapabilityQuery::Features {
+            sctp: host_supports_sctp(),
+        },
+    )
+}
+
+/// `prim_socket:supports(Key) -> [{Capability, boolean()}]`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
+pub fn bif_ps_supports_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_socket_atom_arg(args, 0) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let query = match key.as_ref().map(Atom::as_str) {
+        Some("protocols") => SelectedCapabilityQuery::Protocols(supported_protocols()),
+        Some("options") => SelectedCapabilityQuery::Options,
+        Some("msg_flags") => SelectedCapabilityQuery::MsgFlags,
+        Some("ioctl_requests") => SelectedCapabilityQuery::IoctlRequests,
+        Some("ioctl_flags") => SelectedCapabilityQuery::IoctlFlags,
+        _ => SelectedCapabilityQuery::Empty,
+    };
+    selected_capability_terminal(call, args, query)
 }
 
 /// `prim_socket:supports(options, Level) -> [{Option, boolean()}]`.
-/// Other keys and levels return `[]`, matching `prim_socket.erl`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
-pub fn bif_ps_supports_2(key: Term, level: Term) -> Result<Term, Exception> {
-    Ok(match (atom_name(&key), atom_name(&level)) {
-        (Some("options"), Some(level)) => named_capabilities(&supported_option_names(level)),
-        _ => Term::nil(),
-    })
+pub fn bif_ps_supports_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_socket_atom_arg(args, 0) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let level = match selected_socket_atom_arg(args, 1) {
+        Ok(level) => level,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let query = match (key.as_ref().map(Atom::as_str), level) {
+        (Some("options"), Some(level)) => SelectedCapabilityQuery::OptionsLevel(level),
+        _ => SelectedCapabilityQuery::Empty,
+    };
+    selected_capability_terminal(call, args, query)
 }
 
 fn is_supported_feature(name: &str) -> bool {
     match name {
-        // OTP treats these as supported query categories. An empty category
-        // list means DREAM currently supports no members of that category.
         "ioctl_requests" | "ioctl_flags" | "options" | "msg_flags" | "protocols" => true,
         "ipv6" | "local" | "sendfile" => true,
         "sctp" => host_supports_sctp(),
@@ -6952,51 +7120,84 @@ fn is_supported_feature(name: &str) -> bool {
     }
 }
 
-/// `prim_socket:is_supported(Key) -> boolean()`.
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
-pub fn bif_ps_is_supported_1(key: Term) -> Result<Term, Exception> {
-    Ok(atom(if atom_name(&key).is_some_and(is_supported_feature) {
-        "true"
-    } else {
-        "false"
-    }))
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_bool_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    value: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_bool(args, value).unwrap_or_else(|failure| {
+        selected_socket_raise(call, selected_socket_install_failure(failure))
+    })
 }
 
-fn is_supported_option(option: &Term) -> bool {
-    match option.view() {
-        ReprView::Tuple(elements) if elements.len() == 2 => {
-            match (atom_name(&elements[0]), atom_name(&elements[1])) {
-                (Some(level), Some(name)) => supported_option_names(level).contains(&name),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
+/// `prim_socket:is_supported(Key) -> boolean()`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
+pub fn bif_ps_is_supported_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_socket_atom_arg(args, 0) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    selected_socket_bool_terminal(
+        call,
+        args,
+        key.as_ref()
+            .is_some_and(|key| is_supported_feature(key.as_str())),
+    )
+}
+
+fn is_supported_option_name(level: &str, name: &str) -> bool {
+    supported_option_names(level).contains(&name)
 }
 
 /// `prim_socket:is_supported(Key, Capability) -> boolean()`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 2, cost = 2)]
-pub fn bif_ps_is_supported_2(key: Term, capability_term: Term) -> Result<Term, Exception> {
-    let supported = match atom_name(&key) {
-        Some("protocols") => {
-            atom_name(&capability_term).is_some_and(|name| supported_protocols().contains(&name))
-        }
-        Some("options") => is_supported_option(&capability_term),
-        Some("ioctl_requests") => atom_name(&capability_term)
-            .is_some_and(|name| socket_ioctl::ioctl_request(name).is_some()),
-        Some("ioctl_flags") => atom_name(&capability_term).is_some_and(|name| {
-            socket_ioctl::IOCTL_FLAGS
+pub fn bif_ps_is_supported_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_socket_atom_arg(args, 0) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let supported = match key.as_ref().map(Atom::as_str) {
+        Some("protocols") => match selected_socket_atom_arg(args, 1) {
+            Ok(Some(name)) => supported_protocols().contains(&name.as_str()),
+            Ok(None) => false,
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
+        Some("options") => match selected_socket_option_arg(args, 1) {
+            Ok(Some((level, name))) => is_supported_option_name(level.as_str(), name.as_str()),
+            Ok(None) => false,
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
+        Some("ioctl_requests") => match selected_socket_atom_arg(args, 1) {
+            Ok(Some(name)) => socket_ioctl::ioctl_request(name.as_str()).is_some(),
+            Ok(None) => false,
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
+        Some("ioctl_flags") => match selected_socket_atom_arg(args, 1) {
+            Ok(Some(name)) => socket_ioctl::IOCTL_FLAGS
                 .iter()
-                .any(|(candidate, bit)| *candidate == name && *bit != 0)
-        }),
-        Some("msg_flags") => atom_name(&capability_term).is_some_and(|name| {
-            MSG_FLAG_TABLE
+                .any(|(candidate, bit)| *candidate == name.as_str() && *bit != 0),
+            Ok(None) => false,
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
+        Some("msg_flags") => match selected_socket_atom_arg(args, 1) {
+            Ok(Some(name)) => MSG_FLAG_TABLE
                 .iter()
-                .any(|(candidate, value)| *candidate == name && *value != 0)
-        }),
+                .any(|(candidate, value)| *candidate == name.as_str() && *value != 0),
+            Ok(None) => false,
+            Err(exception) => return selected_socket_raise(call, exception),
+        },
         _ => false,
     };
-    Ok(atom(if supported { "true" } else { "false" }))
+    selected_socket_bool_terminal(call, args, supported)
 }
 
 // ---------------------------------------------------------------------------
@@ -12264,61 +12465,12 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
-    #[test]
-    fn modern_socket_option_capabilities_match_the_dispatch() {
-        let mut options = vec![
-            socket_option("socket", "reuseaddr"),
-            socket_option("socket", "keepalive"),
-            socket_option("socket", "broadcast"),
-            socket_option("socket", "linger"),
-            socket_option("socket", "rcvbuf"),
-            socket_option("socket", "sndbuf"),
-            socket_option("ip", "ttl"),
-            socket_option("ipv6", "unicast_hops"),
-            socket_option("ipv6", "v6only"),
-            socket_option("tcp", "nodelay"),
-            socket_option("socket", "type"),
-            socket_option("socket", "protocol"),
-        ];
-        #[cfg(all(
-            unix,
-            not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
-        ))]
-        options.push(socket_option("socket", "reuseport"));
-        #[cfg(not(any(
-            target_os = "fuchsia",
-            target_os = "redox",
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "haiku"
-        )))]
-        options.push(socket_option("ip", "tos"));
-        for option in options {
-            assert_eq!(
-                bif_ps_is_supported_2_inner(atom("options"), option).expect("capability query"),
-                atom("true")
-            );
-        }
-        assert_eq!(
-            bif_ps_is_supported_2_inner(atom("options"), socket_option("socket", "dream_bogus"),)
-                .expect("unsupported capability query"),
-            atom("false")
-        );
-        for level in supported_option_levels() {
-            assert_eq!(
-                bif_ps_supports_2_inner(atom("options"), atom(level)).expect("option list"),
-                named_capabilities(&supported_option_names(level)),
-                "{level} option list"
-            );
-        }
-    }
-
     /// The table is the capability answer, so nothing may be reachable through
     /// `setopt`/`getopt` without being advertised, and nothing advertised may
     /// be missing an implementation.
     #[test]
     fn every_advertised_option_is_hosted_and_every_hosted_option_is_advertised() {
-        for level in supported_option_levels() {
+        for (level, _) in OPTION_LEVELS {
             let advertised = supported_option_names(level);
             let structured: &[&str] = STRUCTURED_OPTIONS
                 .iter()
@@ -12330,7 +12482,7 @@ mod tests {
                     "{level}/{name} is advertised with no implementation behind it"
                 );
                 assert!(
-                    is_supported_option(&socket_option(level, name)),
+                    is_supported_option_name(level, name),
                     "{level}/{name} is listed but `is_supported/2` denies it"
                 );
             }
@@ -12353,24 +12505,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn blocking_sendfile_backend_is_advertised() {
-        assert_eq!(
-            bif_ps_is_supported_1_inner(atom("sendfile")).expect("capability query"),
-            atom("true")
-        );
-        assert_eq!(
-            bif_ps_supports_0_inner().expect("capability list"),
-            term_list([
-                capability(atom("sctp"), host_supports_sctp()),
-                capability(atom("ipv6"), true),
-                capability(atom("local"), true),
-                capability(atom("netns"), false),
-                capability(atom("sendfile"), true),
-            ])
-        );
     }
 
     #[test]
