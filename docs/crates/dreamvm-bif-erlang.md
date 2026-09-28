@@ -269,6 +269,9 @@ Selected `erlang:now/0` and `timestamp/0` use the same source-free microsecond
 clock and destination-owned triple. `now/0` shares the process-wide monotonic
 emission state with the inverse callback, while `timestamp/0` returns the
 unmodified wall-clock sample.
+Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
+tuple through lexical child views, validates its fields, and installs only
+the resulting seconds in the destination region.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return

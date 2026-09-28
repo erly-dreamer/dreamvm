@@ -44,8 +44,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -693,6 +695,7 @@ fn zone_offsets_for_year(year: i32) -> (i32, i32) {
 /// as [`civil_to_days`]. Verified against OTP:
 /// `erlang:universaltime_to_posixtime({{1970,1,1},{0,0,0}}) = 0`,
 /// `erlang:universaltime_to_posixtime({{2023,11,14},{22,13,20}}) = 1700000000`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "universaltime_to_posixtime",
@@ -707,6 +710,115 @@ pub fn bif_erlang_universaltime_to_posixtime_1(utc_dt: Term) -> Result<Term, Exc
         return Err(Exception::badarg_no_interner());
     }
     Ok(Term::int(calendar_to_posix(y, mo, d, h, mi, s)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "universaltime_to_posixtime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_universaltime_to_posixtime_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let fields = match args.with_term_ref(0, selected_datetime_fields) {
+        Ok(Ok(Some(fields))) => fields,
+        Ok(Ok(None)) => return selected_calendar_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    let (year, month, day, hour, minute, second) = fields;
+    if !(1600..=i64::from(i32::MAX - 1)).contains(&year) {
+        return selected_calendar_exception(call, ExceptionSpec::Badarg);
+    }
+    let seconds = calendar_to_posix(year, month, day, hour, minute, second);
+    match call.return_small(args, seconds) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_calendar_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_calendar_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("rejected calendar result leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_datetime_fields(
+    datetime: TermRef<'_>,
+) -> Result<Option<(i64, u32, u32, u32, u32, u32)>, RegionSetTermProjectionRejection> {
+    if datetime.tuple_arity()? != Some(2) {
+        return Ok(None);
+    }
+    let Some(date) = datetime.with_tuple_element(0, |date| {
+        selected_calendar_triplet(date, [i64::MIN, 1, 1], [i64::MAX, 12, 31])
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some((year, month, day)) = date? else {
+        return Ok(None);
+    };
+    let Some(time) = datetime.with_tuple_element(1, |time| {
+        selected_calendar_triplet(time, [0, 0, 0], [23, 59, 59])
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some((hour, minute, second)) = time? else {
+        return Ok(None);
+    };
+    if day < 1 || day > i64::from(last_day_of_month(year, month as u32)) {
+        return Ok(None);
+    }
+    Ok(Some((
+        year,
+        month as u32,
+        day as u32,
+        hour as u32,
+        minute as u32,
+        second as u32,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_calendar_triplet(
+    tuple: TermRef<'_>,
+    min: [i64; 3],
+    max: [i64; 3],
+) -> Result<Option<(i64, i64, i64)>, RegionSetTermProjectionRejection> {
+    if tuple.tuple_arity()? != Some(3) {
+        return Ok(None);
+    }
+    let mut fields = [0; 3];
+    for index in 0..3 {
+        let Some(Some(value)) = tuple.with_tuple_element(index, |field| field.as_small())? else {
+            return Ok(None);
+        };
+        if value < min[index] || value > max[index] {
+            return Ok(None);
+        }
+        fields[index] = value;
+    }
+    Ok(Some((fields[0], fields[1], fields[2])))
 }
 
 /// Convert POSIX seconds to a `{{Y,M,D},{H,Mi,S}}` UTC tuple.
