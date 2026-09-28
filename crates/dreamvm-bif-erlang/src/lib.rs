@@ -435,6 +435,7 @@ pub use vm_registries::{
 // lets native code use BEAM's portable hash; the encoding surface exposes the
 // same external-term options as `term_to_binary`.
 pub use dreamvm_etf::MinorVersion;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use phash2::{phash2, phash2_range};
 /// Rustler `Env::binary_to_term` compatibility plumbing.
 ///

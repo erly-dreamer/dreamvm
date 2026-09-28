@@ -17,6 +17,7 @@ use dreamvm_error::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{Term, portable_hash};
 
 /// Term nodes visited per extra reduction charged by `phash2`.
@@ -105,6 +106,7 @@ pub fn bif_phash2_2(term: Term, range: Term) -> Result<Term, Exception> {
 ///
 /// Panics when `term` is an internal sentinel or the legacy DREAM-only
 /// `ResourceRef` representation, neither of which has an OTP portable hash.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn phash2(term: &Term) -> u32 {
     portable_hash::phash2(term).expect("portable phash2 requires an ordinary BEAM term")
 }
@@ -116,6 +118,7 @@ pub fn phash2(term: &Term) -> u32 {
 /// # Panics
 ///
 /// Panics for the non-BEAM term families documented by [`phash2`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn phash2_range(term: &Term, range: u64) -> Option<u32> {
     portable_hash::phash2_range(term, range)
         .expect("portable phash2 requires an ordinary BEAM term")
@@ -353,7 +356,7 @@ pub fn bif_phash_2_selected<'call>(
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::any::Any;
     use std::sync::Arc;
