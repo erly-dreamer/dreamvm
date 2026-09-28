@@ -3157,41 +3157,6 @@ fn close_owned_udp_for_owner_with_retained_reason(
 /// Send a datagram to the given `{IP, Port}` destination.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:send/3`
-#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 3, cost = 15)]
-pub fn bif_udp_send_3(
-    socket_term: Term,
-    dest_term: Term,
-    data_term: Term,
-) -> Result<NativeOutcome, Exception> {
-    let rref = match socket_term.view() {
-        ReprView::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
-    };
-
-    // Destination is a `{Host, Port}` tuple. OTP's send/3 resolves Host via
-    // getaddr/1 and Port via getserv/1 just like send/4, so accept hostnames
-    // and service-name port atoms here too.
-    let (host, dest_port) = parse_dest_tuple(&dest_term)?;
-
-    let data = crate::tcp::extract_iodata_pub(&data_term)?;
-
-    let res = match lookup_udp(&rref) {
-        Some(res) => res,
-        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
-    };
-    let inner = res
-        .with_value(|us| us.clone_inner())
-        .map_err(|_| badarg())?;
-
-    trap_io(
-        async move { udp_send_resolved(&inner, host, dest_port, data).await },
-        #[cfg(feature = "term-heap-kernel-migration")]
-        udp_trap_reply_to_term,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        build_udp_trap_reply,
-    )
-}
-
 // ---------------------------------------------------------------------------
 // gen_udp:send/4 -- (Socket, IP, Port, Data)
 // ---------------------------------------------------------------------------
@@ -3206,41 +3171,129 @@ pub fn bif_udp_send_3(
 /// `Mod:getaddr/1` and `Port` with `Mod:getserv/1` before the driver call.
 ///
 /// OTP: `gen_udp:send/4`.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_send_destination(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<(crate::tcp::ConnectHost, u16), SelectedUdpOpenParseFailure> {
+    if selected_udp_projection(value.tuple_arity())? != Some(2) {
+        return Err(SelectedUdpOpenParseFailure::Badarg);
+    }
+    let first = selected_udp_projection(value.with_tuple_element(0, |first| first.as_atom()))?
+        .ok_or(SelectedUdpOpenParseFailure::Corrupt)?;
+    if selected_udp_projection(first)?.is_some_and(|atom| atom.as_str() == "local") {
+        let path = selected_udp_projection(value.with_tuple_element(1, selected_udp_bytes))?
+            .ok_or(SelectedUdpOpenParseFailure::Corrupt)??;
+        return Ok((crate::tcp::ConnectHost::Unix(path), 0));
+    }
+    let host = selected_udp_projection(value.with_tuple_element(0, selected_udp_connect_host))?
+        .ok_or(SelectedUdpOpenParseFailure::Corrupt)??;
+    let port = selected_udp_projection(value.with_tuple_element(1, selected_udp_connect_port))?
+        .ok_or(SelectedUdpOpenParseFailure::Corrupt)??;
+    Ok((host, port))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_send_resolved_admit<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    resource: dreamvm_term::ResourceRef,
+    host: crate::tcp::ConnectHost,
+    port: u16,
+    data: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(socket) = lookup_udp(&resource) else {
+        return if crate::tcp::is_closed_handle_pub(&resource) {
+            selected_udp_error_terminal(call, args, atom_closed())
+        } else {
+            selected_udp_close_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let inner = match socket.with_value(|socket| socket.clone_inner()) {
+        Ok(inner) => inner,
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+    };
+    match trap_io(
+        async move { udp_send_resolved(&inner, host, port, data).await },
+        || UdpTrapReply::Error(atom_closed()),
+        selected_udp_reply_resume,
+        || selected_udp_reply_resume(UdpTrapReply::Error(atom_closed())),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_udp_reply_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+/// Selected destination send resolves a `{Host, Port}` or `{local, Path}`
+/// while rooted, then gives the host worker only detached address and bytes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 3, cost = 15)]
+pub fn bif_udp_send_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let (host, port) = match args.with_term_ref(1, selected_udp_send_destination) {
+        Ok(Ok(destination)) => destination,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(2, selected_udp_send_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_udp_send_resolved_admit(call, args, resource, host, port, data)
+}
+
+/// Selected host and port send retains the same lexical order as the classic
+/// producer: port service, host address, then iodata before socket admission.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 4, cost = 15)]
-pub fn bif_udp_send_4(
-    socket_term: Term,
-    host_term: Term,
-    port_term: Term,
-    data_term: Term,
-) -> Result<NativeOutcome, Exception> {
-    let rref = match socket_term.view() {
-        ReprView::Resource(r) => r.clone(),
-        _ => return Err(badarg()),
+pub fn bif_udp_send_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
-
-    // Resolve the port (integer or service-name atom) and validate the host
-    // shape synchronously, matching OTP's argument validation. DNS resolution
-    // for a hostname is deferred into the trap future (it may block).
-    let dest_port = crate::tcp::resolve_port(&port_term)?;
-    let host = crate::tcp::parse_connect_host(&host_term)?;
-
-    let data = crate::tcp::extract_iodata_pub(&data_term)?;
-
-    let res = match lookup_udp(&rref) {
-        Some(res) => res,
-        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
+    let port = match args.with_term_ref(2, selected_udp_connect_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
-    let inner = res
-        .with_value(|us| us.clone_inner())
-        .map_err(|_| badarg())?;
-
-    trap_io(
-        async move { udp_send_resolved(&inner, host, dest_port, data).await },
-        #[cfg(feature = "term-heap-kernel-migration")]
-        udp_trap_reply_to_term,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        build_udp_trap_reply,
-    )
+    let host = match args.with_term_ref(1, selected_udp_connect_host) {
+        Ok(Ok(host)) => host,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(3, selected_udp_send_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_udp_send_resolved_admit(call, args, resource, host, port, data)
 }
 
 /// Resolve a `(Host, Port)` send destination to candidate `SocketAddr`s.
@@ -3568,31 +3621,6 @@ async fn udp_send(inner: &UdpInner, dest: &Endpoint, data: Vec<u8>) -> Result<()
             std::io::ErrorKind::NotConnected,
             "udp socket closed",
         )),
-    }
-}
-
-/// Parse a `{Host, Port}` destination tuple into `(ConnectHost, u16)`.
-///
-/// `Host` accepts the full `gen_tcp:connect/3` address space (IP literals and
-/// DNS hostnames); `Port` accepts an integer or service-name atom. Matches
-/// OTP's `gen_udp:send/3`, which forwards to `send/4`'s `getaddr`/`getserv`
-/// resolution.
-fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exception> {
-    match t.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            // `{local, Path}` is itself the complete destination, not a
-            // `{Host, Port}` pair -- OTP's `gen_udp:send/3` forwards it to the
-            // `send(S, {local,_} = Addr, [], Data)` clause. Recognise it before
-            // the `{Host, Port}` grammar, or `local` would be read as a
-            // hostname and the path as a port.
-            if let Some(path) = crate::tcp::local_addr_path(elems) {
-                return Ok((crate::tcp::ConnectHost::Unix(path), 0));
-            }
-            let host = crate::tcp::parse_connect_host(&elems[0])?;
-            let port = crate::tcp::resolve_port(&elems[1])?;
-            Ok((host, port))
-        }
-        _ => Err(badarg()),
     }
 }
 
