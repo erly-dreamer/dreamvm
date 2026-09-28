@@ -58100,6 +58100,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_load_file_operation = None;
         let selected_load_file = selected_load_file_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_stick_dir_operation = if module_name == "code"
+            && matches!(func_name, "stick_dir" | "unstick_dir")
+            && arity == 1
+        {
+            // OTP code.erl admits lists. Leave malformed paths in code.beam
+            // for its exact error path; the code service owns the sticky store
+            // and the directory result for a decoded charlist.
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let path = decode_selected_charlist(terms, self.process.x_regs[0]).ok()?;
+            Some(CodeServiceOperation::StickDir {
+                path: std::path::PathBuf::from(path),
+                stick: func_name == "stick_dir",
+            })
+        } else {
+            None
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_stick_dir_operation = None;
+        let selected_stick_dir = selected_stick_dir_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
         let selected_stick_module_operation = if module_name == "code"
             && matches!(func_name, "stick_mod" | "unstick_mod")
             && arity == 1
@@ -58187,6 +58207,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_ensure_modules_loaded_operation
         } else if selected_load_file {
             selected_load_file_operation
+        } else if selected_stick_dir {
+            selected_stick_dir_operation
         } else if selected_stick_module {
             selected_stick_module_operation
         } else if selected_delete {
@@ -58304,6 +58326,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_load_file {
             // Keep an unavailable selected load in interpreted `code.beam`;
             // the synchronous raw-term operation is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_stick_dir {
+            // Keep an unavailable selected sticky mutation in interpreted
+            // code.beam; the raw-term compatibility dispatcher is withdrawn.
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
