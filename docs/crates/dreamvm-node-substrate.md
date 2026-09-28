@@ -215,7 +215,7 @@ not depend on wider resident or process-state reads.
 
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
-In the selected composition, `HostOp::Eval` carries one
+In the ordinary selected composition, `HostOp::Eval` carries one
 `SelectedEncodeSource` per argument. Each source is `Send` and owns its exact
 Rust value; the scheduler creates a destination recipe only after the FIFO
 admits the request.
