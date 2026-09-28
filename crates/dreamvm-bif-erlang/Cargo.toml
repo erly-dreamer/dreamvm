@@ -120,13 +120,11 @@ harness = false
 name = "nif1_b1_fast_entry"
 harness = false
 
-# The workspace default is `unsafe_code = "forbid"`. This crate needs a small
-# unsafe FFI block in `zlib_deflate_ffi.rs` for `zlib:deflateParams/3` mid-stream
-# continuity (a live libz-sys `z_stream`; no safe wrapper exists -- see the
-# libz-sys dep comment above and ADR 0021). `forbid` cannot be overridden by a
-# module `#[allow]`, so -- exactly like `dreamvm-bif-inet` and `dreamvm-gc` --
+# The workspace default is `unsafe_code = "forbid"`. This crate needs narrow
+# necessary-FFI blocks for live zlib state, host wcwidth, and host math erf/erfc
+# parity (ADR 0021). `forbid` cannot be overridden by a module `#[allow]`, so
 # inline the workspace lint set with `unsafe_code = "deny"`, then open it for the
-# two audited modules (`zlib_deflate_ffi`, `wcwidth_ffi`) with
+# audited modules (`zlib_deflate_ffi`, `wcwidth_ffi`, `math_libm_ffi`) with
 # `#[allow(unsafe_code)]`. Keep in sync with
 # `[workspace.lints.rust]` in the root Cargo.toml.
 [lints.rust]

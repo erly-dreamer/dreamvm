@@ -915,6 +915,27 @@ expected_exception = "error"
 expected_reason = "badarg"
 
 [[entries]]
+name = "float_math_erf_bits"
+fixture = "float_arith"
+function = "math_erf_bits"
+args = ["1"]
+expected_value = "4605765593499502731"
+
+[[entries]]
+name = "float_math_erfc_tail_bits_3"
+fixture = "float_arith"
+function = "math_erfc_bits"
+args = ["3"]
+expected_value = "4537141189048222250"
+
+[[entries]]
+name = "float_math_erfc_tail_bits_5"
+fixture = "float_arith"
+function = "math_erfc_bits"
+args = ["5"]
+expected_value = "4430147966231082809"
+
+[[entries]]
 name = "float_fsub_ok"
 fixture = "float_arith"
 function = "fsub_ok"

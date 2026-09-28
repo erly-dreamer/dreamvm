@@ -110,8 +110,9 @@ The selected `math` NIF family projects numeric arguments from execution
 words, performs the operation on detached `f64` values, and builds the float
 result in the destination transaction. Big integers outside the finite double
 range and nonfinite results raise `badarith`; other nonnumeric arguments raise
-`badarg`, following OTP's `erl_math.c`. The existing host libm rounding gap for
-`erfc` remains a parity issue to resolve before accepting the C1 default.
+`badarg`, following OTP's `erl_math.c`. On Unix, selected `erf` and `erfc` call
+the same host libm functions as C BEAM through one audited necessary-FFI
+module. This closes the observed deep-tail `erfc` ULP gap on the pinned host.
 
 The selected `dreamvm:blocking_pool_info/0` process row reads the same
 VM-local blocking-pool accounting as the ordinary row and constructs its
@@ -144,7 +145,8 @@ preserving the values used by OTP's `erlang.erl` time conversions.
 
 The selected `math:pi/0` and `tau/0` providers build OTP's literal floating
 constants in the destination heap. Their old owning-term callbacks are gone;
-the remaining native `math` functions still need the same conversion.
+the native `math` NIF family now has lexical providers in the selected
+composition.
 Selected `erts_internal:no_aux_work_threads/0`, `get_dflags/0`, and
 `get_creation/0` similarly return the runtime's fixed worker count,
 distribution flags, and current node creation through lexical terminals.

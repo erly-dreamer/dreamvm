@@ -40,6 +40,8 @@
     math_pow_2_8/2,
     math_sqrt_domain/1,
     math_sin_badarg/1,
+    math_erf_bits/1,
+    math_erfc_bits/1,
     ftrunc/0,
     ftrunc_neg/0,
     fround_half_even_2/0,
@@ -87,6 +89,12 @@ math_sin_zero(X) -> math:sin(X) =:= 0.0.
 math_pow_2_8(X, Y) -> math:pow(X, Y) =:= 256.0.
 math_sqrt_domain(X) -> math:sqrt(X).
 math_sin_badarg(X) -> math:sin(X).
+math_erf_bits(X) ->
+    <<Bits:64/unsigned>> = <<(math:erf(float(X))):64/float>>,
+    Bits.
+math_erfc_bits(X) ->
+    <<Bits:64/unsigned>> = <<(math:erfc(float(X))):64/float>>,
+    Bits.
 
 %% trunc/1 on a float returns an integer.
 ftrunc() -> trunc(3.7).

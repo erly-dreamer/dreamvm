@@ -10,7 +10,8 @@
 //! `socket2`, and `rustix` have nothing for it. So this is narrowly scoped,
 //! audited FFI isolated to this module behind `#[allow(unsafe_code)]`. The
 //! rest of the crate stays safe under `unsafe_code = "deny"` (see
-//! `Cargo.toml`); `zlib_deflate_ffi` is the only other module that opens it.
+//! `Cargo.toml`); `zlib_deflate_ffi` and the selected `math_libm_ffi` are the
+//! other modules that open it.
 //!
 //! ## Locale
 //!

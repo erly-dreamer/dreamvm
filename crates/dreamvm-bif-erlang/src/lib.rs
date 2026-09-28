@@ -65,11 +65,12 @@
 //!
 //! ## Runtime stance and limitations
 //!
-//! Safe Rust is the default; the crate uses `unsafe_code = "deny"`. Two modules
+//! Safe Rust is the default; the crate uses `unsafe_code = "deny"`. Three modules
 //! open narrowly scoped, audited FFI blocks: `zlib_deflate_ffi` holds a live
 //! `libz-sys` stream so `zlib:deflateParams/3` can change a stream mid-flight
 //! without breaking byte identity with OTP, and `wcwidth_ffi` calls the host
-//! libc `wcwidth(3)` used by OTP's terminal code. The optional `c-pcre2`
+//! libc `wcwidth(3)` used by OTP's terminal code. `math_libm_ffi` calls the host
+//! `erf` and `erfc` functions that OTP uses. The optional `c-pcre2`
 //! feature selects PCRE2 (via its safe Rust wrapper) for regex constructs the
 //! default backend cannot represent.
 //!
@@ -171,6 +172,8 @@ pub mod lifecycle;
 mod magic_ref;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod math_constants_selected;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod math_libm_ffi;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod math_mod;
 #[cfg(feature = "term-heap-kernel-migration")]
