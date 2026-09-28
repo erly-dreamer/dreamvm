@@ -1151,6 +1151,8 @@ pub enum ExceptionSpec {
     FunctionClause,
     /// System resource limit with the current call arguments.
     SystemLimit,
+    /// No async runtime is available to drive this native operation.
+    NoRuntime,
     /// A Rust panic isolated at the stateless dispatch boundary.
     RustPanic,
     /// Case-clause failure carrying one lexical resident value.

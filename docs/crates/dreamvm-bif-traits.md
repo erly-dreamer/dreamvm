@@ -26,6 +26,8 @@ a named process or runtime operation with its own holder and terminal.
 - `NativeBuild`, `NativePinned`, and the typed build and exception outcomes
   prepare destination-owned results. Prepared roots remain tied to the call
   until installation or a contained failure terminal.
+- The fixed `NoRuntime` exception preserves the catchable `error:no_runtime`
+  result of a native I/O call made without an async runtime.
 - `BifRegistration` is the link-time inventory record for a higher-ranked
   stateless callback. Cost metadata and executable-embedded overlays resolve
   once during table construction; dispatch uses the completed model.

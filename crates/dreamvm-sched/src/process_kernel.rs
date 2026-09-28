@@ -27167,6 +27167,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
                                 ("system_limit", 15, false)
                             }
+                            dreamvm_bif_traits::ExceptionSpec::NoRuntime => {
+                                ("no_runtime", 0, false)
+                            }
                             dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                 ("rust_panic", 0, false)
                             }
@@ -28179,6 +28182,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::SystemLimit => {
                                     ("system_limit", 15, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::NoRuntime => {
+                                    ("no_runtime", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                     ("rust_panic", 0, false)
