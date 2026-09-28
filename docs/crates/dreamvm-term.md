@@ -27,6 +27,9 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
 - A bounded map-pair projection visits Flat and Hybrid maps under one owner
   borrow. It returns only copied atom, integer, small-tuple, and short binary
   fields for lexical consumers; neither resident words nor Store roots escape.
+- The fixed atom-tuple exact-hash helper serves only the isolated `ac_tab`
+  seed. It shares the atom and tuple framing of the resident lexical hash;
+  arbitrary keys still use the owner's bounded semantic workspace.
 - `AtomIndex`, `Pid`, `Port`, `Ref`, and `NodeName` wrap or re-export the
   canonical identities from `erly-symbols`. `VmIdentityDomain` validates
   local authority and node incarnation; compact indices never replace the

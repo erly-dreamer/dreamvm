@@ -18,6 +18,7 @@ use core::mem::{align_of, size_of, size_of_val};
 use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
 
+use erly_symbols::Atom;
 use smallvec::SmallVec;
 
 #[cfg(test)]
@@ -135,6 +136,38 @@ impl MapKeyHasher64 {
         value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
     }
+}
+
+/// Begin the exact lexical atom digest used by map and selected ETS keys.
+pub(crate) fn lexical_atom_hasher() -> MapKeyHasher64 {
+    let mut hasher = MapKeyHasher64::new();
+    3_u8.hash(&mut hasher);
+    hasher
+}
+
+/// Begin the exact lexical tuple digest before folding its child digests.
+pub(crate) fn lexical_tuple_hasher(arity: usize) -> MapKeyHasher64 {
+    let mut hasher = MapKeyHasher64::new();
+    5_u8.hash(&mut hasher);
+    arity.hash(&mut hasher);
+    hasher
+}
+
+/// Hash a fixed atom triple with the selected ETS exact-key semantic stream.
+///
+/// This uses the same atom and tuple framing as the bounded resident lexical
+/// hash. It is limited to the scheduler's fixed `ac_tab` environment keys;
+/// general resident keys continue through the term owner's lexical workspace.
+#[doc(hidden)]
+#[must_use]
+pub fn exact_hash_atom_tuple3(atoms: [&Atom; 3]) -> u64 {
+    let mut tuple = lexical_tuple_hasher(3);
+    for atom in atoms {
+        let mut scalar = lexical_atom_hasher();
+        atom.as_str().hash(&mut scalar);
+        scalar.finish().hash(&mut tuple);
+    }
+    tuple.finish()
 }
 
 impl Default for MapKeyHasher64 {

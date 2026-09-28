@@ -198,6 +198,8 @@ pub use native_resource::{
     WeakNativeResourceAllocationLease,
 };
 pub use otp_hamt::MapKeyHasher64;
+#[doc(hidden)]
+pub use otp_hamt::exact_hash_atom_tuple3;
 pub use resource::{ErasedResource, ResourceRef};
 #[doc(hidden)]
 pub use vm_identity::{

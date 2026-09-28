@@ -12,7 +12,7 @@ use dreamvm_term::{
     BinaryRefcInfo, MagicPayload, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
     OwnedTermRolePath, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid, Ref, ResidentEtsHashSnapshot,
-    ResidentEtsHashSnapshotStep, VmIdentityDomain, VmIdentityError,
+    ResidentEtsHashSnapshotStep, VmIdentityDomain, VmIdentityError, exact_hash_atom_tuple3,
 };
 use erly_symbols::Atom;
 
@@ -1621,6 +1621,113 @@ impl ResidentEtsRegistry {
         tables.insert(id, Arc::clone(&table));
         *generation = next_generation;
         Ok(table)
+    }
+
+    /// Publish the isolated-boot `ac_tab` only after both fixed environment
+    /// rows have entered an unpublished selected table.
+    ///
+    /// Each `(key, row)` pair is already detached from a private term build.
+    /// The scheduler constructs the exact `{env, kernel, Key}` keys and
+    /// `{{env, kernel, Key}, true}` rows in this fixed argument order. The
+    /// owner computes their routes with the same lexical hash as selected ETS
+    /// lookups, and a failed preparation discards the entire unpublished
+    /// draft. OTP's application controller remains the owner when it has
+    /// already created `ac_tab`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed creation, storage, or checked publication rejection
+    /// before any incomplete table can become visible in the directory.
+    #[doc(hidden)]
+    pub fn publish_synthetic_ac_tab(
+        &self,
+        owner: Pid,
+        connect_all: (OwnedTerm, OwnedTerm),
+        prevent_overlapping_partitions: (OwnedTerm, OwnedTerm),
+    ) -> Result<bool, ResidentEtsCreateFailure> {
+        match self.resolve_name(&Atom::known("ac_tab")) {
+            ResidentEtsTableLookup::Live(_) => return Ok(false),
+            ResidentEtsTableLookup::Missing => {}
+            _ => return Err(ResidentEtsCreateFailure::Invariant),
+        }
+        let options = ResidentEtsCreateOptions {
+            table_type: TableType::Set,
+            access: AccessMode::Public,
+            named_table: true,
+            read_concurrency: true,
+            ..ResidentEtsCreateOptions::default()
+        };
+        let prepared = match self.prepare_create(ResidentEtsCreateRequest::new(
+            Atom::known("ac_tab"),
+            owner,
+            options,
+        )) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                return match failure.into_parts().1 {
+                    ResidentEtsCreateFailure::NameExists => Ok(false),
+                    reason => Err(reason),
+                };
+            }
+        };
+        let table = prepared
+            .table()
+            .hash()
+            .ok_or(ResidentEtsCreateFailure::Invariant)?;
+        for (name, (key, row)) in [
+            (Atom::known("connect_all"), connect_all),
+            (
+                Atom::known("prevent_overlapping_partitions"),
+                prevent_overlapping_partitions,
+            ),
+        ] {
+            let hash = exact_hash_atom_tuple3([&Atom::known("env"), &Atom::known("kernel"), &name]);
+            let route = table
+                .snapshot()
+                .query(hash)
+                .map_err(|reason| match reason {
+                    dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                        ResidentEtsCreateFailure::Allocation
+                    }
+                    dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+                        ResidentEtsCreateFailure::SystemLimit
+                    }
+                    _ => ResidentEtsCreateFailure::Invariant,
+                })?;
+            let collision_insertion = route.candidate_count();
+            let mut objects = Vec::new();
+            objects
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentEtsCreateFailure::Allocation)?;
+            objects.push(row);
+            let mutation = route
+                .prepare_missing_insert(key, objects, collision_insertion)
+                .map_err(|failure| match failure.rejection() {
+                    dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                        ResidentEtsCreateFailure::Allocation
+                    }
+                    dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+                        ResidentEtsCreateFailure::SystemLimit
+                    }
+                    _ => ResidentEtsCreateFailure::Invariant,
+                })?;
+            table.commit(mutation).map_err(|failure| {
+                let (_, reason) = failure.into_parts();
+                match reason {
+                    crate::ResidentEtsSetCommitRejection::SystemLimit => {
+                        ResidentEtsCreateFailure::SystemLimit
+                    }
+                    _ => ResidentEtsCreateFailure::Invariant,
+                }
+            })?;
+        }
+        match self.commit_create(prepared) {
+            Ok(_) => Ok(true),
+            Err(failure) => match failure.into_parts().1 {
+                ResidentEtsCreateFailure::NameExists => Ok(false),
+                reason => Err(reason),
+            },
+        }
     }
 
     /// Resolve one canonical named-table atom.

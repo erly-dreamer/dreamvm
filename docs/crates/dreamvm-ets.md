@@ -67,6 +67,14 @@ and read-access decision. It matches `{{application_master, _}, Pid}` through
 owned role projections, then yields one typed PID at a time. It visits every
 row without imposing a table-size cap or building a process result list.
 
+For isolated boot, the selected registry receives two independently owned
+`{{env, kernel, Key}, true}` rows. It routes the fixed atom-tuple keys with
+the term owner's exact lexical hash, inserts into an unpublished `set` draft,
+and exposes the named table only after both rows are ready. An already live
+`ac_tab` remains owned by OTP's application controller. The purpose-specific
+hash helper shares tuple and atom framing with resident ETS lookups; it is
+not an alternate hash policy for general keys.
+
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
 behind an `RwLock`:
 

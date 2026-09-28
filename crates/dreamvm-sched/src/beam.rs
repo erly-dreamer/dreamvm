@@ -5995,6 +5995,7 @@ impl Scheduler {
     /// short, hardcoded ASCII literal, so the only failure mode is
     /// [`dreamvm_atom_table::AtomTableError::CapExceeded`] -- this VM's atom
     /// table already at its configured cap when this boot-time call runs.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn init_otp_ac_tab_ets(&mut self) {
         use dreamvm_ets::{AccessMode, TableOptions, TableType};
         use dreamvm_term::Term;
@@ -6065,6 +6066,89 @@ impl Scheduler {
             let key_tuple = Term::tuple(vec![env.clone(), kernel.clone(), app_key]);
             let row = Term::tuple(vec![key_tuple, true_term.clone()]);
             let _ = ets.insert(&tid_term, &owner, row);
+        }
+    }
+
+    /// Publish the isolated-boot `ac_tab` through one unpublished resident
+    /// table draft. OTP's application controller creates its own table during
+    /// full boot, so an existing name is left untouched.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn init_otp_ac_tab_ets(&mut self) {
+        use dreamvm_ets::ResidentEtsTableLookup;
+        use dreamvm_term::{OwnedTermRolePath, PreparedTermBuildPlan};
+
+        let ac_tab = self
+            .env
+            .atom_table
+            .intern("ac_tab")
+            .expect("atom table cap");
+        if matches!(
+            self.env.resident_ets_registry.resolve_name(ac_tab.atom()),
+            ResidentEtsTableLookup::Live(_)
+        ) {
+            return;
+        }
+
+        let build_row = |setting: &'static str| -> Option<(OwnedTerm, OwnedTerm)> {
+            let atoms = &self.env.atom_table;
+            let env = atoms.intern("env").expect("atom table cap").atom().clone();
+            let kernel = atoms
+                .intern("kernel")
+                .expect("atom table cap")
+                .atom()
+                .clone();
+            let setting = atoms
+                .intern(setting)
+                .expect("atom table cap")
+                .atom()
+                .clone();
+            let truth = atoms.intern("true").expect("atom table cap").atom().clone();
+            let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+                let env = builder.atom(env)?;
+                let kernel = builder.atom(kernel)?;
+                let setting = builder.atom(setting)?;
+                let truth = builder.atom(truth)?;
+                let key = builder.tuple(&[env, kernel, setting])?;
+                let row = builder.tuple(&[key, truth])?;
+                builder.select_result(row)
+            })
+            .ok()?;
+            let (row, retirement_incident) = dreamvm_gc::ProcessHeap::build_off_vm_owned_plan(
+                self.kernel.state().term_domain_lease(),
+                plan,
+                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+            )
+            .ok()?;
+            if retirement_incident {
+                return None;
+            }
+            let key_path = OwnedTermRolePath::root().tuple_field(0).ok()?;
+            let mut selected = row
+                .clone()
+                .select_same_backing_roles(Box::new([key_path]))
+                .ok()?
+                .into_roles()
+                .into_iter();
+            let key = selected.next()?;
+            if selected.next().is_some() {
+                return None;
+            }
+            Some((key, row))
+        };
+
+        let (Some(connect_all), Some(prevent_overlapping_partitions)) = (
+            build_row("connect_all"),
+            build_row("prevent_overlapping_partitions"),
+        ) else {
+            tracing::warn!("the isolated ac_tab environment rows could not be built");
+            return;
+        };
+        if let Err(reason) = self.env.resident_ets_registry.publish_synthetic_ac_tab(
+            self.runtime_helper_pid.clone(),
+            connect_all,
+            prevent_overlapping_partitions,
+        ) {
+            tracing::warn!(?reason, "the isolated ac_tab table could not be published");
         }
     }
 

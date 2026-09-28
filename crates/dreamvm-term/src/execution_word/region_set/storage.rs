@@ -167,6 +167,7 @@ use crate::otp_hamt::{
     BulkKeySemantics, Entry as OtpHamtEntry, KeySemantics, MapKeyHash64, MapKeyHasher64,
     OtpHamtAllocationIdentity, OtpHamtConsumingVisitor, OtpHamtCursorCheckpoint, OtpHamtError,
     OtpHamtMap, OtpHamtPhysicalEvent, OtpHamtQueryRoute, OtpHamtTopologyRewriteMemo, PreplannedRow,
+    lexical_atom_hasher, lexical_tuple_hasher,
 };
 
 const B5_FORMAT_TAG: u64 = 0b001;
@@ -34852,16 +34853,15 @@ fn lexical_object_hash_state(
             unordered: 0,
             pending_key: None,
         },
+        PreparedLexicalSemanticHashHeader::Tuple => {
+            PreparedLexicalSemanticObjectHashState::Linear(lexical_tuple_hasher(arity).checkpoint())
+        }
         _ => {
             let mut hasher = MapKeyHasher64::new();
             match header {
                 PreparedLexicalSemanticHashHeader::Fun(metadata) => {
                     8_u8.hash(&mut hasher);
                     metadata.hash(&mut hasher);
-                }
-                PreparedLexicalSemanticHashHeader::Tuple => {
-                    5_u8.hash(&mut hasher);
-                    arity.hash(&mut hasher);
                 }
                 PreparedLexicalSemanticHashHeader::NativeRecord(metadata) => {
                     7_u8.hash(&mut hasher);
@@ -34872,7 +34872,8 @@ fn lexical_object_hash_state(
                     6_u8.hash(&mut hasher);
                     arity.hash(&mut hasher);
                 }
-                PreparedLexicalSemanticHashHeader::Map(_) => unreachable!(),
+                PreparedLexicalSemanticHashHeader::Map(_)
+                | PreparedLexicalSemanticHashHeader::Tuple => unreachable!(),
             }
             PreparedLexicalSemanticObjectHashState::Linear(hasher.checkpoint())
         }
@@ -36003,8 +36004,7 @@ impl RegionSetOwner {
                         {
                             SemanticValue::Scalar(scalar) => match scalar {
                                 SemanticScalar::Atom(_) => {
-                                    let mut hasher = MapKeyHasher64::new();
-                                    3_u8.hash(&mut hasher);
+                                    let hasher = lexical_atom_hasher();
                                     workspace.scalar_cursor =
                                         Some(PreparedLexicalSemanticScalarCursor::Hash {
                                             value,
@@ -75985,6 +75985,58 @@ mod tests {
             .unwrap();
         assert_eq!(workspace.hybrid_schedules[0].state, ready);
         assert_eq!(workspace.hybrid_schedules[0].entries.len(), 3);
+        owner.close();
+    }
+
+    #[test]
+    fn fixed_ac_tab_atom_key_hash_matches_activated_lexical_hash() {
+        let domain = Domain::new();
+        let names = [
+            Atom::known("env"),
+            Atom::known("kernel"),
+            Atom::known("connect_all"),
+        ];
+        let literal = EtfTerm::Tuple(names.iter().cloned().map(EtfTerm::Atom).collect());
+        let activated = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&literal)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let selected = activated.select_role(&activated.roles()[0]).unwrap();
+        let capability = activated.lexical_semantic_capability();
+        let owner = RegionSetOwner::new_empty(&domain.lease).unwrap();
+        let mut workspace = PreparedLexicalSemanticWorkspace::new();
+        let lexical = loop {
+            let progress = selected
+                .with_term_ref(|term| {
+                    owner.start_or_resume_lexical_semantic_hash(
+                        &mut workspace,
+                        &capability,
+                        PreparedLexicalSemanticOperandRef::Activated(&term),
+                        1,
+                    )
+                })
+                .unwrap()
+                .unwrap();
+            match progress {
+                PreparedLexicalSemanticWorkspaceProgress::Pending { .. } => {}
+                PreparedLexicalSemanticWorkspaceProgress::NeedCapacity { .. } => {
+                    workspace.try_reserve_pending_hash_capacity().unwrap();
+                }
+                PreparedLexicalSemanticWorkspaceProgress::Ready {
+                    result: PreparedLexicalSemanticResult::Hash(hash),
+                    ..
+                } => break hash,
+                other => panic!("activated exact hash returned {other:?}"),
+            }
+        };
+        assert_eq!(
+            lexical,
+            crate::exact_hash_atom_tuple3([&names[0], &names[1], &names[2]])
+        );
         owner.close();
     }
 

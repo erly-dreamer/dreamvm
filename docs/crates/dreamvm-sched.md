@@ -33,9 +33,11 @@ The selected scheduler constructor does not create the retired `EtsRegistry`
 or expose its direct accessor. `ResidentEtsRegistry` is the selected table
 directory. Application status and kernel shutdown environment point reads use
 a bounded immutable snapshot of the resident `ac_tab`, comparing exact atom
-tuple keys and returning independently owned values. Synthetic logger and
-`ac_tab` publication and crashdump helpers still require resident table
-boundaries before their old term-based paths can be removed. The direct
+tuple keys and returning independently owned values. Synthetic `ac_tab`
+publication builds its fixed rows through a private off-VM term owner and
+commits a complete resident table draft before the name is visible. Synthetic
+logger publication and crashdump helpers still require resident boundaries
+before their old term-based paths can be removed. The direct
 shutdown fallback scans application-master rows through the resident table
 owner and checks typed PIDs against the VM-wide live-pid set; observation
 failure keeps shutdown pending.
