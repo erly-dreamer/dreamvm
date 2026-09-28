@@ -14,6 +14,9 @@
 //! - `code:load_binary/3` with a non-binary byte argument raises
 //!   `function_clause`.
 //!
+//! - `code:load_binary/3` installs a valid in-memory module and permits an
+//!   immediate call to its exported function.
+//!
 //! - `code:load_file/1` reloads an already-loaded module and returns
 //!   `{module, M}`.
 //!
@@ -149,6 +152,76 @@ fn as_atom(term: &EtfTerm) -> Option<String> {
         EtfTerm::Atom(a) => Some(a.as_str().to_owned()),
         _ => None,
     }
+}
+
+fn decode_hex(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2), "OTP ETF hex has even length");
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("OTP ETF hex byte"))
+        .collect()
+}
+
+#[test]
+fn load_binary_installs_valid_module_like_pinned_otp() {
+    let Some((erlc, stdlib)) = code_loading_tools("load_binary_valid_module") else {
+        return;
+    };
+    let otp = OtpInstallation::discover().expect("pinned OTP installation");
+    otp.require_pinned_version().expect("workspace OTP pin");
+    otp.require_canonical_beam().expect("canonical C BEAM");
+    let erl = otp.executable("erl").expect("pinned erl executable");
+    let dir = unique_tmpdir("lb-valid");
+
+    compile(
+        &erlc,
+        &dir,
+        "clp_lb_target",
+        "-module(clp_lb_target).\n-export([val/0]).\nval() -> 73.\n",
+    );
+    let bytes = std::fs::read(dir.join("clp_lb_target.beam")).expect("read target BEAM");
+    let literal = bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "-module(clp_lb_valid).\n-export([f/1]).\n\
+         f(load) -> {{code:load_binary(clp_lb_target, \"memory.beam\", <<{literal}>>), \
+         clp_lb_target:val()}}.\n"
+    );
+    compile(&erlc, &dir, "clp_lb_valid", &source);
+    std::fs::remove_file(dir.join("clp_lb_target.beam"))
+        .expect("target must only be available through load_binary");
+
+    let eval = "Bin = term_to_binary(clp_lb_valid:f(load)), \
+                io:format(\"DREAM-CODE-ETF:~s~n\", [binary:encode_hex(Bin)]), halt().";
+    let output = Command::new(erl)
+        .arg("-noshell")
+        .arg("-boot")
+        .arg("no_dot_erlang")
+        .arg("-pz")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(eval)
+        .output()
+        .expect("run pinned OTP code oracle");
+    assert!(
+        output.status.success(),
+        "pinned OTP code oracle failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("OTP output is UTF-8");
+    let hex = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("DREAM-CODE-ETF:"))
+        .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
+    let expected = erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP result");
+
+    let actual = run_arm_result(&dir, &[stdlib], "clp_lb_valid", "load");
+    assert_eq!(actual, expected, "valid code:load_binary/3 diverged");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
