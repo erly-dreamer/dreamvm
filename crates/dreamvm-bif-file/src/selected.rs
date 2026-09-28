@@ -519,6 +519,190 @@ impl YieldingBifContinuation for OnePathContinuation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MetadataTime {
+    Local,
+    Universal,
+    Posix,
+    Badarg,
+}
+
+impl MetadataTime {
+    fn from_root(
+        context: &mut YieldingResumeContext<'_>,
+        value: YieldingRootId,
+    ) -> Result<Self, YieldingResumeFailure> {
+        let time = match context.atom_identity(value)? {
+            Some(atom) if atom.as_str() == "local" => Self::Local,
+            Some(atom) if atom.as_str() == "universal" => Self::Universal,
+            Some(atom) if atom.as_str() == "posix" => Self::Posix,
+            _ => Self::Badarg,
+        };
+        context.release_root(value)?;
+        Ok(time)
+    }
+
+    fn host_format(self) -> erly_file::FileTimeFormat {
+        match self {
+            Self::Local => erly_file::FileTimeFormat::Local,
+            Self::Universal => erly_file::FileTimeFormat::Universal,
+            Self::Posix | Self::Badarg => erly_file::FileTimeFormat::Posix,
+        }
+    }
+}
+
+struct MetadataSeed {
+    follow_links: bool,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for MetadataSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path, opts] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(MetadataContinuation {
+            follow_links: self.follow_links,
+            path: PathCollector::for_mutation(*path, self.encoding),
+            opts: Some(*opts),
+            time: None,
+        }))
+    }
+}
+
+struct MetadataContinuation {
+    follow_links: bool,
+    path: PathCollector,
+    opts: Option<YieldingRootId>,
+    time: Option<MetadataTime>,
+}
+
+impl MetadataContinuation {
+    fn parse_options(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<Option<YieldingBifStep>, YieldingResumeFailure> {
+        let opts = self.opts.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        for _ in 0..LIST_SLICE {
+            match context.pop_list_root(opts)? {
+                YieldingListCell::Nil => {
+                    context.release_root(opts)?;
+                    self.opts = None;
+                    self.time = Some(MetadataTime::Local);
+                    return Ok(None);
+                }
+                YieldingListCell::Improper => {
+                    context.release_root(opts)?;
+                    self.opts = None;
+                    context.release_root(self.path.root)?;
+                    return finish_function_clause(context).map(Some);
+                }
+                YieldingListCell::Cons { head } => {
+                    // prim_file.erl's proplist_get_value/3 stops at the first
+                    // matching bare key or {Key, Value} tuple. An improper
+                    // tail after that match is never examined.
+                    if context
+                        .atom_identity(head)?
+                        .is_some_and(|atom| atom.as_str() == "time")
+                    {
+                        context.release_root(head)?;
+                        context.release_root(opts)?;
+                        self.opts = None;
+                        self.time = Some(MetadataTime::Badarg);
+                        return Ok(None);
+                    }
+                    if context.tuple_arity(head)? == Some(2) {
+                        let key = context.retain_tuple_element(head, 0)?;
+                        let is_time = context
+                            .atom_identity(key)?
+                            .is_some_and(|atom| atom.as_str() == "time");
+                        context.release_root(key)?;
+                        if is_time {
+                            let value = context.retain_tuple_element(head, 1)?;
+                            let time = MetadataTime::from_root(context, value)?;
+                            context.release_root(head)?;
+                            context.release_root(opts)?;
+                            self.opts = None;
+                            self.time = Some(time);
+                            return Ok(None);
+                        }
+                    }
+                    context.release_root(head)?;
+                }
+            }
+        }
+        Ok(Some(YieldingBifStep::Yielded { reductions: 1 }))
+    }
+}
+
+impl YieldingBifContinuation for MetadataContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.time.is_none()
+            && let Some(step) = self.parse_options(context)?
+        {
+            return Ok(step);
+        }
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error_named("badarg"));
+            }
+            PathCollection::Untranslatable => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            PathCollection::Complete(path) => path,
+        };
+        let time = self.time.ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let fmt = time.host_format();
+        let badarg_on_success = matches!(time, MetadataTime::Badarg);
+        let follow_links = self.follow_links;
+        match trap_blocking_resume_future_with(
+            move |_token| {
+                let result = if follow_links {
+                    erly_file_host_core::fs_ops::read_file_info(&path, fmt)
+                } else {
+                    erly_file_host_core::fs_ops::read_link_info(&path, fmt)
+                };
+                let reply = match result {
+                    Ok(_) if badarg_on_success => FileReply::error_named("badarg"),
+                    Ok(info) => crate::reply::selected_ok_file_info(info),
+                    Err(error) => crate::reply::selected_error_posix(error),
+                };
+                FileTrapTerminal::Return(reply)
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
 fn selected_unit_reply(result: Result<(), erly_file::PosixError>) -> FileReply {
     match result {
         Ok(()) => FileReply::ok(),
@@ -1537,6 +1721,43 @@ pub fn prim_file_read_link_info1_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::ReadLinkInfo)
+}
+
+fn start_metadata_with_options<'call>(follow_links: bool) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(MetadataSeed {
+        follow_links,
+        encoding: crate::native_name_encoding(),
+    }))
+}
+
+/// Stat one path with OTP's first-match `{time, Value}` option rules.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_file_info",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_file_info2_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_metadata_with_options(true)
+}
+
+/// Lstat one path with OTP's first-match `{time, Value}` option rules.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_link_info",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_link_info2_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_metadata_with_options(false)
 }
 
 fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {

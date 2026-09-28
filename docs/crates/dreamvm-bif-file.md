@@ -108,14 +108,19 @@ owning-term callback and static row are gone. A top-level atom returns
 `file:read_file/1` route must reach OTP `file.beam` for atom names so its
 `file_name/1` conversion runs before this private provider.
 
-Selected `prim_file:read_file_info/1` and `read_link_info/1` use the same
-rooted path continuation and dirty-I/O terminal. The worker performs `stat`
-or `lstat` with OTP's default local-time format, and the resumed process
-builds `{ok, #file_info{}}` or `{error, Posix}`. Their owning-term callbacks
-and static rows are gone. The option-bearing `/2` callbacks remain a separate
-boundary. A bare atom returns `{error, badarg}` on these private paths. Public
-`file:read_file_info/1` and `file:read_link_info/1` atom calls must enter OTP
-`file.beam` so its `file_name/1` conversion runs first.
+Selected `prim_file:read_file_info/{1,2}` and `read_link_info/{1,2}` retain
+the path as a process root and build `{ok, #file_info{}}` or `{error, Posix}`
+from the dirty-I/O terminal. The `/1` forms use local-time `stat` or `lstat`.
+The `/2` forms also retain the options root while walking OTP's
+`proplist_get_value(time, Opts, local)` grammar. A malformed list raises
+`function_clause` before the path is inspected. The first `time` entry wins;
+`posix`, `local`, and `universal` select the corresponding timestamp shape.
+An unknown value reaches the filesystem first, so a missing file yields
+`{error, enoent}` and an existing file yields `{error, badarg}`. All four
+owning-term callbacks and static rows are gone. A bare atom path returns
+`{error, badarg}` on these private paths. Public `file:read_file_info` and
+`file:read_link_info` atom calls must enter OTP `file.beam` so its filename
+conversion runs first.
 
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a

@@ -184,240 +184,18 @@ fn prim_file_list_dir_on_regular_file_is_enotdir() {
 }
 
 #[test]
-fn prim_file_read_file_info_on_nonexistent_parent_is_enoent() {
-    // POSIX ENOENT: stat(2) of a path whose parent does not exist returns
-    // ENOENT (not ENOTDIR). OTP `enoent`.
-    let dir = TempDir::new().unwrap();
-    let nested = dir.path().join("no_such_subdir").join("file.txt");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(nested.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-#[test]
 fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
     // The bare-`error` collapse is taxonomy-blind: any prim_file posix
     // failure -- enoent, eisdir, eacces -- becomes the same `error` atom
     // at the erl_prim_loader BIF boundary. (Matches `check_file_result` in
     // erl_prim_loader.erl.) The eisdir branch exercises a different
-    // std::io::Error kind from the enoent test above.
+    // std::io::Error kind from a missing-file failure.
     let dir = TempDir::new().unwrap();
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
     let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, atom_term("error"));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_file_info/2 with default options
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_file_info_regular_file_shape() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "info.txt", b"12345");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
-
-    // {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}.
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected outer tuple, got {reply:?}");
-    };
-    assert_eq!(outer.len(), 2);
-    assert_eq!(outer[0], atom_term("ok"));
-
-    let ReprView::Tuple(info) = outer[1].view() else {
-        panic!("expected #file_info{{}} tuple, got {:?}", outer[1]);
-    };
-    assert_eq!(info.len(), 14, "#file_info{{}} has 14 fields");
-    assert_eq!(info[0], atom_term("file_info"));
-    assert_eq!(info[1], Term::from(5i64), "size in bytes");
-    assert_eq!(info[2], atom_term("regular"));
-    // info[3] (access) varies by umask; just assert it is an atom.
-    assert!(matches!(info[3].view(), ReprView::Atom(_)));
-    // info[4..7] (atime/mtime/ctime) under the local default are calendar
-    // tuples. Shape: `{{int,int,int},{int,int,int}}`.
-    for (i, field) in info.iter().enumerate().take(7).skip(4) {
-        let ReprView::Tuple(outer) = field.view() else {
-            panic!("time field {i} should be a calendar tuple, got {field:?}");
-        };
-        assert_eq!(outer.len(), 2, "calendar shape is {{Date, Time}}");
-        let ReprView::Tuple(date) = outer[0].view() else {
-            panic!("date side of time field {i} should be a tuple");
-        };
-        let ReprView::Tuple(time) = outer[1].view() else {
-            panic!("time side of time field {i} should be a tuple");
-        };
-        assert_eq!(date.len(), 3, "date is {{Y,M,D}}");
-        assert_eq!(time.len(), 3, "time is {{H,M,S}}");
-        for component in date.iter().chain(time.iter()) {
-            assert!(
-                matches!(component.view(), ReprView::Int(_)),
-                "calendar components must be integers, got {component:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn prim_file_read_file_info_2_time_posix_returns_seconds() {
-    // `{time, posix}` in Opts is the integer-seconds shape -- the same shape
-    // every `/1` returned pre-iter-17 and that `os:internal_init_cmd_shell`
-    // / other boot-path callers tolerate either way.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "info.txt", b"12345");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let opts = tuple([atom_term("time"), atom_term("posix")]);
-    let opts_list = list([opts]);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, opts_list]));
-
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected outer tuple, got {reply:?}");
-    };
-    assert_eq!(outer[0], atom_term("ok"));
-    let ReprView::Tuple(info) = outer[1].view() else {
-        panic!("expected #file_info{{}} tuple");
-    };
-    for (i, field) in info.iter().enumerate().take(7).skip(4) {
-        assert!(
-            matches!(field.view(), ReprView::Int(_)),
-            "time field {i} should be a posix-integer Int, got {field:?}"
-        );
-    }
-}
-
-#[test]
-fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "info.txt", b"12345");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let opts = tuple([atom_term("time"), atom_term("universal")]);
-    let opts_list = list([opts]);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, opts_list]));
-
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected outer tuple");
-    };
-    let ReprView::Tuple(info) = outer[1].view() else {
-        panic!("expected #file_info{{}} tuple");
-    };
-    // mtime in UTC: positive year, month/day/hour/min/sec in valid ranges.
-    let ReprView::Tuple(mtime) = info[5].view() else {
-        panic!("mtime must be a calendar tuple under {{time, universal}}");
-    };
-    let ReprView::Tuple(date) = mtime[0].view() else {
-        panic!("date side")
-    };
-    let ReprView::Int(year) = date[0].view() else {
-        panic!("year")
-    };
-    assert!(year >= 1970, "fresh file's mtime year cannot be pre-epoch");
-}
-
-#[test]
-fn prim_file_read_file_info_2_non_list_opts_is_function_clause() {
-    // OTP `read_file_info/2` evaluates `proplist_get_value(time, Opts, local)`
-    // as a call argument before the body's `try`/`catch`. `proplist_get_value/3`
-    // (`erts/preloaded/src/prim_file.erl:885-892`) is defined only over `[]` and
-    // cons cells, so a non-list `Opts` (here the bare atom `notalist`) matches
-    // no clause and raises `function_clause` -- NOT `{error, badarg}`. The path
-    // is valid, so the failure can only come from the Opts argument.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "fc.txt", b"x");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let exc = (bif.func)(&[arg, atom_term("notalist")])
-        .into_sync_result()
-        .expect_err("non-list Opts must raise, not return a tuple");
-    assert_eq!(
-        exc.value,
-        atom_term("function_clause"),
-        "non-list Opts must raise error:function_clause"
-    );
-}
-
-#[test]
-fn prim_file_read_link_info_2_non_list_opts_is_function_clause() {
-    // Same proplist_get_value/3 contract as read_file_info/2
-    // (`erts/preloaded/src/prim_file.erl:654-655`).
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "fc_link.txt", b"x");
-
-    let bif = lookup("prim_file", "read_link_info", 2);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let exc = (bif.func)(&[arg, atom_term("foo")])
-        .into_sync_result()
-        .expect_err("non-list Opts must raise, not return a tuple");
-    assert_eq!(exc.value, atom_term("function_clause"));
-}
-
-#[test]
-fn prim_file_read_file_info_2_unknown_proper_list_opts_defaults_local() {
-    // A proper list whose entries do not match `{time, _}` falls through to the
-    // `local` default in proplist_get_value/3 -- it must NOT raise.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "deflt.txt", b"x");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let opts = list([
-        atom_term("raw"),
-        tuple([atom_term("other"), atom_term("v")]),
-    ]);
-    let reply = expect_term((bif.func)(&[arg, opts]));
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected outer tuple");
-    };
-    assert_eq!(outer[0], atom_term("ok"), "valid file + proper Opts -> ok");
-}
-
-#[test]
-fn prim_file_read_file_info_2_default_time_is_local_calendar() {
-    // OTP `prim_file.erl:650` defaults to `{time, local}` when Opts omits
-    // the entry -- the empty opts list MUST yield calendar tuples, not
-    // posix seconds.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "info.txt", b"12345");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
-
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected outer tuple");
-    };
-    let ReprView::Tuple(info) = outer[1].view() else {
-        panic!("expected #file_info{{}} tuple");
-    };
-    // mtime must be a calendar tuple, not an Int.
-    assert!(
-        matches!(info[5].view(), ReprView::Tuple(_)),
-        "default mtime must be a calendar tuple, got {:?}",
-        info[5]
-    );
-}
-
-#[test]
-fn prim_file_read_file_info_missing_is_enoent() {
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("nope.txt");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +399,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     assert_eq!(call_list_dir(bad()), want);
 
     for (module, function, arity, args) in [
-        ("prim_file", "read_link_info", 2, vec![bad(), Term::nil()]),
         (
             "prim_file",
             "open",
@@ -659,47 +436,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
             "{module}:{function}/{arity} on a non-path arg must yield {{error, badarg}}"
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// Filename shapes around the atom question.
-//
-// OTP's `prim_file` refuses an atom filename outright, in the NIF entry point
-// rather than in `encode_path/1`'s Erlang wrapper:
-//
-//   /* Prim file explicitly does not allow atoms, although we could
-//      very well cope with it. ... */
-//   if (is_atom(BIF_ARG_1)) {
-//       BIF_ERROR(BIF_P,BADARG);
-//   }
-//
-// (`erts/emulator/beam/erl_unicode.c:2641-2646`, OTP-29.0.) Probed on OTP
-// 29.0.5: `prim_file:read_file(foo)` and `prim_file:read_file_info(foo)` are
-// both `{error, badarg}`, where DREAM reads (or stats) the file named "foo".
-//
-// DREAM knowingly diverges here, because the interpreter delegates
-// `file:read_file/1` and its siblings straight to these BIFs without running
-// `file.erl`'s `file_name_1/2` atom normalisation
-// (`lib/kernel/src/file.erl:2984-2995`). Rejecting atoms in this crate alone
-// would fix `prim_file:read_file(foo)` and break `file:read_file(foo)` in the
-// same stroke. See the `path` module docs.
-//
-// The neighbouring shapes below are settled and pinned so that a later fix to
-// the atom case cannot drift them.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_treats_empty_list_as_an_empty_path_not_an_atom() {
-    // `[]` is nil, not an atom, and OTP encodes it as the empty path -- the
-    // stat then fails with `enoent`. Whichever way the atom case is resolved,
-    // `ReprView::Nil` must stay accepted.
-    //
-    // Verified against OTP 29.0.5:
-    //   prim_file:read_file([])      -> {error,enoent}
-    //   prim_file:read_file_info([]) -> {error,enoent}
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let reply = expect_term((bif.func)(&[Term::nil(), Term::nil()]));
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
 
 // ---------------------------------------------------------------------------
@@ -761,204 +497,6 @@ fn erl_prim_loader_read_file_collapses_a_malformed_path_to_bare_error() {
         atom_term("error"),
         "a malformed filename must reach the loader's bare `error`, not raise"
     );
-}
-
-// ---------------------------------------------------------------------------
-// {time, bogus} badarg parity -- OTP differential tests
-//
-// OTP `prim_file:read_file_info/2` (and `read_link_info/2`) call
-// `adjust_times(FileInfo, TimeType)` which pattern-matches on the known time
-// types.  An unrecognised `TimeType` atom (anything other than `posix`,
-// `local`, `universal`) has no matching clause in `adjust_times`, raising
-// `function_clause` inside the body's `try`/`catch error:_ -> {error, badarg}`
-// (`erts/preloaded/src/prim_file.erl:657-664`).
-//
-// OTP further performs the *stat first, adjust times second* ordering:
-// a missing path with a bogus time option returns `{error, enoent}` (the stat
-// fires and fails before `adjust_times` runs), not `{error, badarg}`.
-//
-// Verified against OTP 29.0.5:
-//   erl -eval 'R = prim_file:read_file_info("/etc/hostname", [{time, bogus}]),
-//              io:format("~w~n", [R]), halt().'
-//   -> {error,badarg}
-//   erl -eval 'R = prim_file:read_file_info("/no/such", [{time, bogus}]),
-//              io:format("~w~n", [R]), halt().'
-//   -> {error,enoent}
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_file_info_2_bogus_time_on_existing_file_is_badarg() {
-    // RED: prior to fix, DREAM coerced `bogus` to `local` and returned `{ok, Info}`.
-    // OTP contract: `{error, badarg}` for any unrecognised time atom.
-    //
-    // OTP source: `prim_file.erl:657-664` `read_info_1/3` -> `adjust_times/2`;
-    // `adjust_times` has no clause for unknown `TimeType` -> `function_clause`
-    // -> caught by `catch error:_ -> {error, badarg}`.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "bogus_time.txt", b"x");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term((bif.func)(&[
-        binary_term(path.to_str().unwrap().as_bytes()),
-        opts,
-    ]));
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("badarg")]),
-        "bogus time atom on existing file: OTP returns {{error, badarg}}"
-    );
-}
-
-#[test]
-fn prim_file_read_file_info_2_bogus_time_on_missing_file_is_enoent() {
-    // OTP stat-first ordering: stat runs before `adjust_times`, so a missing
-    // path returns `{error, enoent}` even when the time option is bogus.
-    //
-    // OTP source: `prim_file.erl:657-664`:
-    //   read_info_1(Name, FollowLinks, TimeType) ->
-    //     try
-    //       case read_info_nif(encode_path(Name), FollowLinks) of
-    //         {error, Reason} -> {error, Reason};   <-- enoent fires here
-    //         FileInfo -> {ok, adjust_times(FileInfo, TimeType)}  <-- bogus atom here
-    //       end
-    //     catch
-    //       error:_ -> {error, badarg}
-    //
-    // Verified against OTP 29.0.5:
-    //   prim_file:read_file_info("/no/such", [{time, bogus}]) -> {error,enoent}
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("nope.txt");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term((bif.func)(&[
-        binary_term(missing.to_str().unwrap().as_bytes()),
-        opts,
-    ]));
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("enoent")]),
-        "missing path + bogus time: OTP returns {{error, enoent}} (stat-first ordering)"
-    );
-}
-
-#[test]
-fn prim_file_read_link_info_2_bogus_time_on_existing_file_is_badarg() {
-    // Same `adjust_times` path as `read_file_info/2`.
-    // OTP source: `prim_file.erl:653-655` `read_link_info/2` ->
-    // `read_info_1(Name, 0, proplist_get_value(time, Opts, local))`.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "bogus_link_time.txt", b"x");
-
-    let bif = lookup("prim_file", "read_link_info", 2);
-    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term((bif.func)(&[
-        binary_term(path.to_str().unwrap().as_bytes()),
-        opts,
-    ]));
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("badarg")]),
-        "bogus time atom on existing file: OTP returns {{error, badarg}}"
-    );
-}
-
-#[test]
-fn prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent() {
-    // Same stat-first ordering as `read_file_info/2`.
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("nope_link.txt");
-
-    let bif = lookup("prim_file", "read_link_info", 2);
-    let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term((bif.func)(&[
-        binary_term(missing.to_str().unwrap().as_bytes()),
-        opts,
-    ]));
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("enoent")]),
-        "missing path + bogus time: OTP returns {{error, enoent}} (stat-first ordering)"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// A bare `time` atom in the options list.
-//
-// `proplist_get_value/3` treats a bare key as the flag value `true`:
-//
-//   proplist_get_value(Key, [Key | _Rest], _Default) -> true;
-//
-// (`erts/preloaded/src/prim_file.erl:889-890`). So `[time]` resolves the time
-// type to `true`, which reaches `adjust_times/2` -> `from_posix_seconds/2`.
-// That function has clauses only for `universal` and `local`
-// (`prim_file.erl:909-912`), so `true` raises `function_clause`, caught as
-// `{error, badarg}`.
-//
-// This is the same destination as `{time, bogus}` but a different route in:
-// DREAM's options walk only matched the `{time, Value}` tuple, so a bare
-// `time` fell through to the "any other head" arm and silently defaulted to
-// `local` -- returning `{ok, #file_info{}}` where OTP returns an error.
-//
-// Verified against OTP 29.0.5:
-//   prim_file:read_file_info("/etc/hostname", [time]) -> {error,badarg}
-//   prim_file:read_file_info("/no/such/path", [time]) -> {error,enoent}
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_file_info_2_bare_time_atom_on_existing_file_is_badarg() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "bare_time.txt", b"x");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(path.to_str().unwrap().as_bytes()),
-        list([atom_term("time")]),
-    ]));
-
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("badarg")]),
-        "a bare `time` key resolves to `true`, which has no from_posix_seconds/2 clause"
-    );
-}
-
-#[test]
-fn prim_file_read_file_info_2_bare_time_atom_on_missing_file_is_enoent() {
-    // Load-bearing companion: it pins the stat-first ordering for the bare-atom
-    // route, matching the `{time, bogus}` pair above. The stat fires and fails
-    // before `adjust_times` ever sees the bogus time type.
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("no_such_bare_time.txt");
-
-    let bif = lookup("prim_file", "read_file_info", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(missing.to_str().unwrap().as_bytes()),
-        list([atom_term("time")]),
-    ]));
-
-    assert_eq!(
-        reply,
-        tuple([atom_term("error"), atom_term("enoent")]),
-        "missing path + bare `time`: stat runs first, so `enoent` wins"
-    );
-}
-
-#[test]
-fn prim_file_read_link_info_2_bare_time_atom_is_badarg() {
-    // `read_link_info/2` reads the option through the same
-    // `proplist_get_value(time, Opts, local)` call (`prim_file.erl:655`).
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "bare_time_link.txt", b"x");
-
-    let bif = lookup("prim_file", "read_link_info", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(path.to_str().unwrap().as_bytes()),
-        list([atom_term("time")]),
-    ]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
 #[test]
@@ -1442,35 +980,6 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
     ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link_info/2 with default options
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_link_info_follows_symlink_to_regular() {
-    // read_link_info uses lstat: reports the symlink itself, not the target.
-    let dir = TempDir::new().unwrap();
-    let target = write_fixture(&dir, "target.txt", b"data");
-    let link = dir.path().join("the_link");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-
-    let bif = lookup("prim_file", "read_link_info", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(link.to_str().unwrap().as_bytes()),
-        Term::nil(),
-    ]));
-
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected tuple");
-    };
-    assert_eq!(outer[0], atom_term("ok"));
-    let ReprView::Tuple(info) = outer[1].view() else {
-        panic!("expected #file_info{{}} tuple");
-    };
-    // lstat on a symlink reports `symlink` type, not `regular`.
-    assert_eq!(info[2], atom_term("symlink"));
 }
 
 // ---------------------------------------------------------------------------
@@ -2217,7 +1726,7 @@ fn prim_file_open_append_mode_appends() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
+fn prim_file_list_dir_rejects_an_embedded_nul_byte() {
     let want = tuple([atom_term("error"), atom_term("badarg")]);
 
     // Both accepted name shapes carry the NUL: a binary and a charlist.
@@ -2225,19 +1734,6 @@ fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
         binary_term(b"foo\0bar"),
         list("foo\0bar".bytes().map(|b| Term::from(b as i64))),
     ] {
-        for (module, function, arity) in [
-            ("prim_file", "read_file_info", 2),
-            ("prim_file", "read_link_info", 2),
-        ] {
-            let bif = lookup(module, function, arity);
-            let reply = expect_term((bif.func)(&[name.clone(), Term::nil()]));
-            assert_eq!(
-                reply, want,
-                "{module}:{function}/{arity} on a NUL-bearing name must yield \
-                 {{error, badarg}}"
-            );
-        }
-
         assert_eq!(
             call_list_dir(name.clone()),
             want,

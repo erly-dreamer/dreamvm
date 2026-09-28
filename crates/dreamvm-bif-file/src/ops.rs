@@ -1,38 +1,11 @@
-//! The `prim_file:*` + `erl_prim_loader:read_file/1` BIF bodies.
+//! Remaining owning-term file BIF bodies and virtual archive adapters.
 //!
-//! Each body extracts its path argument via [`crate::path::extract_path`],
-//! delegates the actual filesystem operation to `erly_file_host_core::fs_ops`,
-//! maps any `PosixError` through [`crate::reply::error_posix`] (or to the bare
-//! `error` atom for the `erl_prim_loader` form), and constructs the OTP-shaped
-//! reply term.
-//!
-//! OTP boundaries the bodies match:
-//!
-//! - `prim_file:read_file/1`: `{ok, Binary} | {error, Posix}`.
-//! - `prim_file:read_file_info/1`: `{ok, #file_info{}} | {error, Posix}`,
-//!   posix-integer times.
-//! - `prim_file:list_dir/1`: `{ok, [Charlist]} | {error, Posix}` with
-//!   `SkipInvalid=true` (the OTP `+fnuw` default).
-//! - `prim_file:get_cwd/0`: `{ok, Charlist} | {error, Posix}`, routed through
-//!   `fs_ops::cwd_raw()`.
-//! - `prim_file:get_device_cwd_nif/1`: `{error, enotsup}` on Unix for a drive
-//!   index that fits C `int`; malformed indices raise `badarg`.
-//! - `prim_file:set_cwd/1`: `ok | {error, Posix}`.
-//! - `erl_prim_loader:read_file/1`: `{ok, Bin} | error`. The `error` is the
-//!   bare-atom failure shape of the gen_server query API, not a posix tuple.
-//!
-//! Write side (each `ok | {error, Posix}` unless noted):
-//!
-//! - `prim_file:write_file/{2,3}`: whole-file write (`/3` honours `append` and
-//!   `exclusive` modes).
-//! - `prim_file:delete/1`, `rename/2`, `make_dir/1`, `del_dir/1`,
-//!   `make_link/2`, `make_symlink/2`.
-//! - `prim_file:read_link/1`: `{ok, Charlist} | {error, Posix}`.
-//! - `prim_file:read_link_info/{1,2}`: `{ok, #file_info{}} | {error, Posix}`
-//!   (lstat).
-//! - `prim_file:open/2`: `{ok, #file_descriptor{}} | {error, Posix}`.
-//! - `prim_file:write/2`, `close/1`: write to / close an open handle.
-//! - `prim_file:write_file_info/{2,3}`: `ok | {error, Posix | badarg}`.
+//! Selected path and metadata BIFs live in [`crate::selected`]. These bodies
+//! still serve raw handles, whole-file writes, loader reads, and file-info
+//! writes. Their path operations use [`crate::path::extract_path`], host work
+//! in `erly_file_host_core::fs_ops`, and OTP-shaped replies from
+//! [`crate::reply`]. The loader's read failure is the bare `error` atom;
+//! ordinary file failures return `{error, Posix}`.
 
 use std::env;
 use std::io::{ErrorKind, Read as _, Write as _};
@@ -109,86 +82,6 @@ pub fn bif_file_native_name_encoding_0_selected<'call>(
         call.raise(ExceptionSpec::SystemLimit)
             .expect("a rejected filename-encoding return leaves the exception terminal available")
     })
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_file_info/2
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_file_info(Filename, Opts) -> {ok, #file_info{}} | {error, Posix}`.
-///
-/// `Opts` carries `{time, posix | local | universal}` (default `local`). The
-/// `time` value selects the encoding of the `atime` / `mtime` / `ctime`
-/// fields; other `Opts` entries are inert. An unrecognised `{time, Atom}`
-/// yields `{error, badarg}` (stat runs first, consistent with OTP's
-/// `from_posix_seconds/2` raising `function_clause` for an unknown `TimeType`
-/// inside `read_info_1`'s `catch error:_ -> {error, badarg}` handler).
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file_info", arity = 2, cost = 5)]
-pub fn bif_prim_file_read_file_info_2(
-    filename: Term,
-    opts: Term,
-) -> Result<NativeOutcome, Exception> {
-    read_file_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
-}
-
-/// Stat an existing file and render the `#file_info{}` reply with the given
-/// `TimeOpt`.
-///
-/// OTP stat-first ordering:
-/// - The stat (`read_info_nif`) runs before `adjust_times`.
-/// - A missing path returns `{error, enoent}` regardless of `time` option.
-/// - `adjust_times(FileInfo, TimeType)` for any non-`posix` `TimeType` calls
-///   `from_posix_seconds/2`, which has clauses only for `local` / `universal`;
-///   an unrecognised `TimeType` raises `function_clause`, caught by
-///   `read_info_1` as `{error, badarg}`.
-///
-/// DREAM delegates time rendering to `erly_file_host_core::fs_ops::read_file_info`
-/// with the resolved `FileTimeFormat` rather than doing a chrono conversion
-/// post-stat. This matches erly's `localtime_r`-backed local-time rendering
-/// (chrono's `Local` may fall back to UTC on a missing `TZ`, diverging from
-/// OTP; erly's implementation uses `localtime_r` directly as C BEAM does).
-fn read_file_info_with_time_opt(
-    filename: &Term,
-    time_opt: TimeOpt,
-) -> Result<NativeOutcome, Exception> {
-    // OTP source: `prim_file_nif.c::read_info_nif` returns `{error, badarg}`
-    // for a non-path argument; callers that only pattern-match on `{error, _}`
-    // (e.g. `filelib:do_is_file`) must not see a raised exception here.
-    let Ok(path) = extract_path(filename) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-
-    // Stat first.  If the path does not exist, return `{error, enoent}` (or
-    // the appropriate posix code) regardless of `time_opt`.
-    let (fmt, badarg_on_success) = match time_opt {
-        TimeOpt::Known(f) => (f, false),
-        // Badarg: stat first, fail with badarg only if stat succeeds.
-        // Pass `FileTimeFormat::Posix` to minimise work when we'll discard the result.
-        TimeOpt::Badarg => (FileTimeFormat::Posix, true),
-    };
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_file_info(&path, fmt),
-            move |result| match result {
-                Ok(_) if badarg_on_success => error_named_reason("badarg"),
-                Ok(info) => ok_file_info(info),
-                Err(posix) => error_posix(posix),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_file_info(&path, fmt),
-            move |result| match result {
-                Ok(_) if badarg_on_success => crate::reply::selected_error_named_reason("badarg"),
-                Ok(info) => crate::reply::selected_ok_file_info(info),
-                Err(posix) => crate::reply::selected_error_posix(posix),
-            },
-        )
-    }
 }
 
 /// Render metadata for a path owned by an immutable virtual archive.
@@ -1099,64 +992,6 @@ where
             move |_token| operation(),
             |result| match result {
                 Ok(()) => crate::reply::selected_ok_atom(),
-                Err(posix) => crate::reply::selected_error_posix(posix),
-            },
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:read_link_info/2
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_link_info(Path, Opts) -> {ok, #file_info{}} | {error, Posix}`.
-///
-/// lstat with optional `{time, posix | local | universal}`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_link_info", arity = 2, cost = 5)]
-pub fn bif_prim_file_read_link_info_2(
-    filename: Term,
-    opts: Term,
-) -> Result<NativeOutcome, Exception> {
-    read_link_info_with_time_opt(&filename, time_opt_from_opts(&opts)?)
-}
-
-/// Lstat an existing path and render the `#file_info{}` reply with the given
-/// `TimeOpt`.
-///
-/// Same stat-first + badarg ordering as `read_file_info_with_time_opt`.
-/// OTP reference: `prim_file:read_link_info/1,2`
-/// (`read_info_1(Name, 0, ...)`, 0 = lstat, 1 = stat).
-fn read_link_info_with_time_opt(
-    filename: &Term,
-    time_opt: TimeOpt,
-) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(filename) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-
-    let (fmt, badarg_on_success) = match time_opt {
-        TimeOpt::Known(f) => (f, false),
-        TimeOpt::Badarg => (FileTimeFormat::Posix, true),
-    };
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_link_info(&path, fmt),
-            move |result| match result {
-                Ok(_) if badarg_on_success => error_named_reason("badarg"),
-                Ok(info) => ok_file_info(info),
-                Err(posix) => error_posix(posix),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_link_info(&path, fmt),
-            move |result| match result {
-                Ok(_) if badarg_on_success => crate::reply::selected_error_named_reason("badarg"),
-                Ok(info) => crate::reply::selected_ok_file_info(info),
                 Err(posix) => crate::reply::selected_error_posix(posix),
             },
         )

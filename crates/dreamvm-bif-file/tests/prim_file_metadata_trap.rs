@@ -1,4 +1,4 @@
-//! Scheduler behavior for registered metadata and path-read `prim_file` BIFs.
+//! Scheduler behavior for the retained registered cwd `prim_file` BIF.
 
 #![cfg(all(unix, not(feature = "term-heap-kernel-migration")))]
 
@@ -9,7 +9,6 @@ use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 
 fn lookup(function: &str, arity: u32) -> &'static BifEntry {
     BIF_REGISTRY
@@ -22,19 +21,6 @@ fn lookup(function: &str, arity: u32) -> &'static BifEntry {
 
 fn atom(name: &str) -> Term {
     Term::atom(Atom::from_utf8(name.as_bytes()).expect("test atom"))
-}
-
-fn binary(bytes: &[u8]) -> Term {
-    Term::binary(bytes.to_vec())
-}
-
-fn list(items: impl IntoIterator<Item = Term>) -> Term {
-    items
-        .into_iter()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
 }
 
 fn test_pid() -> Pid {
@@ -73,100 +59,9 @@ fn assert_tagged(reply: &Term, tag: &str) {
 }
 
 #[test]
-fn registered_metadata_and_path_reads_trap_after_term_validation() {
+fn registered_get_cwd_traps() {
     let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
     let _entered = runtime.enter();
-    let dir = TempDir::new().expect("temporary directory");
-    let target = dir.path().join("target.txt");
-    let link = dir.path().join("target-link");
-    std::fs::write(&target, b"metadata").expect("write target");
-    std::os::unix::fs::symlink(&target, &link).expect("create symlink");
-
-    let target_term = binary(target.as_os_str().as_encoded_bytes());
-    let link_term = binary(link.as_os_str().as_encoded_bytes());
-    let posix_opts = list([Term::tuple(vec![atom("time"), atom("posix")])]);
-
-    for (function, args) in [
-        (
-            "read_file_info",
-            vec![target_term.clone(), posix_opts.clone()],
-        ),
-        (
-            "read_link_info",
-            vec![link_term.clone(), posix_opts.clone()],
-        ),
-        ("get_cwd", vec![]),
-    ] {
-        let reply = expect_trap(call_attributed(
-            lookup(function, u32::try_from(args.len()).expect("test arity")),
-            &args,
-        ));
-        assert_tagged(&reply, "ok");
-    }
-
-    let invalid_path = Term::tuple(vec![atom("not"), atom("a_path")]);
-    for function in ["read_file_info", "read_link_info"] {
-        let outcome = call_attributed(lookup(function, 2), &[invalid_path.clone(), Term::nil()]);
-        let NativeOutcome::Return(reply) = outcome else {
-            panic!("malformed path must return before worker admission");
-        };
-        assert_eq!(
-            reply,
-            Term::tuple(vec![atom("error"), atom("badarg")]),
-            "{function}/2"
-        );
-    }
-
-    let malformed_opts = Term::int(0);
-    for function in ["read_file_info", "read_link_info"] {
-        assert!(
-            !matches!(
-                call_attributed(
-                    lookup(function, 2),
-                    &[target_term.clone(), malformed_opts.clone()]
-                ),
-                NativeOutcome::Trap(_)
-            ),
-            "{function}/2 must reject malformed options before worker admission"
-        );
-    }
-}
-
-#[test]
-fn unknown_time_keeps_stat_first_error_order_across_the_trap() {
-    let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
-    let _entered = runtime.enter();
-    let dir = TempDir::new().expect("temporary directory");
-    let existing = dir.path().join("existing.txt");
-    let missing = dir.path().join("missing.txt");
-    std::fs::write(&existing, b"x").expect("write target");
-    let unknown_opts = list([Term::tuple(vec![atom("time"), atom("unknown")])]);
-
-    for function in ["read_file_info", "read_link_info"] {
-        let existing_reply = expect_trap(call_attributed(
-            lookup(function, 2),
-            &[
-                binary(existing.as_os_str().as_encoded_bytes()),
-                unknown_opts.clone(),
-            ],
-        ));
-        assert_eq!(
-            existing_reply,
-            Term::tuple(vec![atom("error"), atom("badarg")]),
-            "{function}/2 existing path"
-        );
-
-        let missing_reply = expect_trap(call_attributed(
-            lookup(function, 2),
-            &[
-                binary(missing.as_os_str().as_encoded_bytes()),
-                unknown_opts.clone(),
-            ],
-        ));
-        assert_eq!(
-            missing_reply,
-            Term::tuple(vec![atom("error"), atom("enoent")]),
-            "{function}/2 missing path"
-        );
-    }
+    let reply = expect_trap(call_attributed(lookup("get_cwd", 0), &[]));
+    assert_tagged(&reply, "ok");
 }
