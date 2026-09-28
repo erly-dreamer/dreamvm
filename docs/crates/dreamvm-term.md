@@ -29,6 +29,9 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
   fields for lexical consumers; neither resident words nor Store roots escape.
 - Native-record metadata and one named child field can be read under the same
   lexical owner borrow; the child view cannot escape into a durable word.
+- Two owner-joined term views can answer physical tagged-word identity as one
+  boolean for `erts_debug:same/2`. The words and owner coordinates remain
+  private, and semantic equality remains a separate operation.
 - The fixed atom-tuple exact-hash helper serves only the isolated `ac_tab`
   seed. It shares the atom and tuple framing of the resident lexical hash;
   arbitrary keys still use the owner's bounded semantic workspace.

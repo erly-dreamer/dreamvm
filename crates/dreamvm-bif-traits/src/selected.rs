@@ -355,6 +355,20 @@ pub enum TermRefWalkVisit {
 }
 
 impl<'view> TermRef<'view> {
+    /// Compare two values' physical BEAM word identity within one lexical call.
+    ///
+    /// Equal heap terms with distinct cells return false. This exposes only a
+    /// boolean; neither execution word nor owner coordinate leaves the call.
+    pub fn same_tagged_word(
+        self,
+        other: TermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if !core::ptr::eq(self.brand, other.brand) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        self.joined.same_tagged_word(other.joined)
+    }
+
     /// Project the BEAM-visible family without exposing resident storage.
     pub fn class(self) -> Result<dreamvm_term::LexicalTermClass, RegionSetTermProjectionRejection> {
         self.joined.class()

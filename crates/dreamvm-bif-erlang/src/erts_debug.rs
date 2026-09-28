@@ -5,6 +5,8 @@
 //! OTP exports 20 BIFs from `erts_debug` (plus 6 Erlang-implemented helpers).
 //! DREAM implements the ones with real production callers here; the rest are
 //! `error:undef` stubs so callers that catch errors degrade gracefully.
+//! The selected build currently implements `same/2` at the lexical resident
+//! boundary. The other raw owning-term BIF bodies remain inverse-only.
 //!
 //! # Sizing approximation
 //!
@@ -21,6 +23,40 @@
 //! - Binary: 4 + ceil(bytes / 8) words (header + data).
 //! - BigInt: 3 + ceil(bits / 64) (rough; actual BEAM bignum layout).
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
+
+/// Compare exact resident word identity, as OTP's `BIF_ARG_1 == BIF_ARG_2`.
+///
+/// Both values remain borrowed under one process owner. Equal but separately
+/// allocated compounds return false, while aliases and equal immediates
+/// return true (`beam_debug.c::erts_debug_same_2`).
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erts_debug", name = "same", arity = 2, cost = 1)]
+pub fn bif_erts_debug_same_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let same = match args.with_term_ref_pair(0, 1, |left, right| left.same_tagged_word(right)) {
+        Ok(Ok(same)) => same,
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected word comparison leaves an exception terminal");
+        }
+    };
+    call.return_atom(args, Atom::known(if same { "true" } else { "false" }))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected boolean return leaves an exception terminal")
+        })
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[rustfmt::skip]
+mod legacy {
 use std::sync::OnceLock;
 
 use dreamvm_error::Exception;
@@ -841,4 +877,5 @@ mod tests {
         let err = bif_erts_debug_disassemble_1_inner(mfa).unwrap_err();
         assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
+}
 }

@@ -649,6 +649,11 @@ OTP's file layout exactly:
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.
+  Selected `erts_debug:same/2` compares the two resident tagged words while
+  both arguments are joined to one process owner. This preserves OTP's
+  physical sharing test; structural equality would give a different answer
+  for equal but separately allocated compound values. Other raw `erts_debug`
+  BIF bodies remain inverse-only pending selected lexical replacements.
   Selected `erl_debugger:supported/0` installs its boolean through the lexical
   destination. Its remaining raw owning-term BIF bodies are inverse-only;
   selected breakpoint and enumeration calls use interpreter-owned intercepts,

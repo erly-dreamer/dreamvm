@@ -10326,6 +10326,21 @@ pub enum RegionSetBoundedMapProjection {
 }
 
 impl RegionSetTermRef<'_> {
+    /// Compare two owner-joined values by their exact BEAM execution word.
+    ///
+    /// This is the physical identity predicate used by
+    /// `erts_debug:same/2`, not semantic term equality. The words remain
+    /// private and both views must belong to the same resident owner.
+    pub fn same_tagged_word(
+        &self,
+        other: &RegionSetTermRef<'_>,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        if !core::ptr::eq(self.owner, other.owner) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        Ok(self.word == other.word)
+    }
+
     /// Capture this value for one later terminal build in the same call.
     ///
     /// The returned pin is opaque and move-only. Rejoining it validates the
