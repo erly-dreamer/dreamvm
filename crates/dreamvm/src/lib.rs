@@ -7,26 +7,17 @@
 //! # Quick start
 //!
 //! ```rust,no_run
-//! use dreamvm::{Vm, Term};
-//! #[cfg(feature = "term-heap-kernel-migration")]
-//! use dreamvm::OwnedTerm;
+//! use dreamvm::{OwnedTerm, Vm};
 //!
 //! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
 //! // Synchronous, single-process execution.
-//! let _result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
+//! let _result = vm
+//!     .call("factorial", "fact", &[OwnedTerm::portable_small(20).unwrap()])
+//!     .unwrap();
 //!
 //! // Scheduled execution supports spawn, send, and receive.
 //! vm.load("ring.beam").unwrap();
-//! #[cfg(not(feature = "term-heap-kernel-migration"))]
-//! let _result = vm
-//!     .run_scheduled(
-//!         "ring",
-//!         "run",
-//!         &[Term::from(100i64), Term::from(1000i64)],
-//!     )
-//!     .unwrap();
-//! #[cfg(feature = "term-heap-kernel-migration")]
 //! let _result = vm
 //!     .run_scheduled(
 //!         "ring",
@@ -712,17 +703,22 @@ impl Vm {
     /// - [`VmError::UnknownFunction`]: module exists but exports no function
     ///   matching `(function, args.len())`.
     /// - [`VmError::CallError`]: uncaught exception or interpreter fault.
-    /// - [`VmError::SchedulerError`]: in the selected build, an argument could
-    ///   not be projected into portable ETF before process admission.
+    /// - [`VmError::DirectSpawn`]: an argument could not be imported into the
+    ///   unpublished entry process.
     ///
-    pub fn call(&self, module: &str, function: &str, args: &[Term]) -> Result<VmRunValue, VmError> {
+    pub fn call(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[OwnedTerm],
+    ) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) can resolve
         // `Handle::current()` and `block_on`. The interpreter runs on this
         // (non-worker) thread, so `block_on` is valid here. The guard is held
         // for the duration of the call.
         let _guard = self.runtime.handle().enter();
 
-        self.execute_entry(module, function, args)
+        self.execute_owned_entry(module, function, args)
     }
 
     /// Spawn an entry process and drive the scheduler until it exits.
@@ -749,8 +745,7 @@ impl Vm {
         &self,
         module: &str,
         function: &str,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] args: &[Term],
-        #[cfg(feature = "term-heap-kernel-migration")] args: &[OwnedTerm],
+        args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) invoked by
         // scheduled processes can resolve `Handle::current()` and `block_on`.
@@ -758,13 +753,9 @@ impl Vm {
         // thread, so `block_on` is valid. The guard is held for the run.
         let _guard = self.runtime.handle().enter();
 
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        return self.execute_entry(module, function, args);
-        #[cfg(feature = "term-heap-kernel-migration")]
         self.execute_owned_entry(module, function, args)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn execute_owned_entry(
         &self,
         module: &str,
@@ -818,35 +809,6 @@ impl Vm {
     /// this call. Portable modules remain only in the facade's source store;
     /// execution resolves the entry from the postpublication registry
     /// snapshot returned by the same batch transaction.
-    fn execute_entry(
-        &self,
-        module: &str,
-        function: &str,
-        args: &[Term],
-    ) -> Result<VmRunValue, VmError> {
-        self.execute_entry_with(module, function, args.len(), |scheduler, function| {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let _ = scheduler;
-                Ok(dreamvm_sched::EntryPoint {
-                    function,
-                    args: args.to_vec(),
-                })
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                let portable_args = args
-                    .iter()
-                    .map(dreamvm_etf::dream_to_etf)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| VmError::SchedulerError(error.to_string()))?;
-                scheduler
-                    .prepare_selected_direct_entry(function, &portable_args)
-                    .map_err(VmError::from)
-            }
-        })
-    }
-
     fn execute_entry_with(
         &self,
         module: &str,
@@ -1208,7 +1170,11 @@ mod tests {
         let vm = Vm::new();
         // No modules loaded; any call should return UnknownModule.
         let err = vm
-            .call("factorial", "fact", &[Term::from(0i64)])
+            .call(
+                "factorial",
+                "fact",
+                &[OwnedTerm::portable_small(0).unwrap()],
+            )
             .unwrap_err();
         assert!(
             matches!(err, VmError::UnknownModule(_)),
@@ -1673,7 +1639,11 @@ mod tests {
     fn vm_default_works() {
         let vm = Vm::default();
         let err = vm
-            .call("factorial", "fact", &[Term::from(0i64)])
+            .call(
+                "factorial",
+                "fact",
+                &[OwnedTerm::portable_small(0).unwrap()],
+            )
             .unwrap_err();
         assert!(matches!(err, VmError::UnknownModule(_)));
     }
@@ -1737,7 +1707,11 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("factorial"))
             .unwrap();
         let result = vm
-            .call("factorial", "fact", &[Term::from(0i64)])
+            .call(
+                "factorial",
+                "fact",
+                &[OwnedTerm::portable_small(0).unwrap()],
+            )
             .expect("fact(0) must not error");
         assert_eq!(run_value_small(&result), Some(1), "fact(0) must return 1");
     }
@@ -1748,11 +1722,15 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("factorial"))
             .unwrap();
         let result = vm
-            .call("factorial", "fact", &[Term::from(20i64)])
+            .call(
+                "factorial",
+                "fact",
+                &[OwnedTerm::portable_small(20).unwrap()],
+            )
             .expect("fact(20) must not error");
         assert_eq!(
-            run_value_etf(result),
-            dreamvm_etf::dream_to_etf(&Term::from(2_432_902_008_176_640_000i64)).unwrap(),
+            erly_etf::term_to_i64(&run_value_etf(result)),
+            Some(2_432_902_008_176_640_000),
             "fact(20) must return 2_432_902_008_176_640_000"
         );
     }
@@ -1777,7 +1755,11 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("factorial"))
             .unwrap();
         let err = vm
-            .call("factorial", "nonexistent_fn_xyz", &[Term::from(1i64)])
+            .call(
+                "factorial",
+                "nonexistent_fn_xyz",
+                &[OwnedTerm::portable_small(1).unwrap()],
+            )
             .unwrap_err();
         assert!(
             matches!(err, VmError::UnknownFunction { .. }),
@@ -1795,7 +1777,11 @@ mod tests {
             .call(
                 "factorial",
                 "fact",
-                &[Term::from(1i64), Term::from(2i64), Term::from(3i64)],
+                &[
+                    OwnedTerm::portable_small(1).unwrap(),
+                    OwnedTerm::portable_small(2).unwrap(),
+                    OwnedTerm::portable_small(3).unwrap(),
+                ],
             )
             .unwrap_err();
         assert!(
@@ -1814,7 +1800,14 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("arith"))
             .unwrap();
         let result = vm
-            .call("arith", "add", &[Term::from(3i64), Term::from(4i64)])
+            .call(
+                "arith",
+                "add",
+                &[
+                    OwnedTerm::portable_small(3).unwrap(),
+                    OwnedTerm::portable_small(4).unwrap(),
+                ],
+            )
             .expect("arith:add/2 must not error");
         assert_eq!(run_value_small(&result), Some(7), "add(3, 4) must return 7");
     }
@@ -1825,7 +1818,7 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("guards"))
             .unwrap();
         let result = vm
-            .call("guards", "is_int", &[Term::from(1i64)])
+            .call("guards", "is_int", &[OwnedTerm::portable_small(1).unwrap()])
             .expect("guards:is_int/1 must not error");
         // Result should be the atom `true`.
         assert!(
@@ -1840,7 +1833,11 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("exceptions"))
             .unwrap();
         let err = vm
-            .call("exceptions", "raise_error", &[Term::from(1i64)])
+            .call(
+                "exceptions",
+                "raise_error",
+                &[OwnedTerm::portable_small(1).unwrap()],
+            )
             .unwrap_err();
         assert!(
             matches!(err, VmError::CallError(_)),
@@ -1867,7 +1864,11 @@ mod tests {
         // Err(NameTooLong). Before the fix this `.expect()`'d and panicked.
         let overlong = "f".repeat(256);
         let err = vm
-            .call("factorial", &overlong, &[Term::from(1i64)])
+            .call(
+                "factorial",
+                &overlong,
+                &[OwnedTerm::portable_small(1).unwrap()],
+            )
             .unwrap_err();
         assert!(
             matches!(err, VmError::AtomTableError(_)),
@@ -1881,10 +1882,7 @@ mod tests {
         vm.load(dreamvm_test_fixtures::fixture_path("ring"))
             .unwrap();
         let overlong = "f".repeat(256);
-        #[cfg(feature = "term-heap-kernel-migration")]
         let args = [OwnedTerm::portable_small(1).unwrap()];
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let args = [Term::from(1i64)];
         let err = vm.run_scheduled("ring", &overlong, &args).unwrap_err();
         assert!(
             matches!(err, VmError::AtomTableError(_)),
@@ -1904,7 +1902,13 @@ mod tests {
         // Second load must not error.
         vm.load(&path).unwrap();
         // Calling must still work.
-        let result = vm.call("factorial", "fact", &[Term::from(5i64)]).unwrap();
+        let result = vm
+            .call(
+                "factorial",
+                "fact",
+                &[OwnedTerm::portable_small(5).unwrap()],
+            )
+            .unwrap();
         assert_eq!(
             run_value_small(&result),
             Some(120),
@@ -1917,13 +1921,13 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Build an atom term using the VM's own atom table.
-    fn atom_term(vm: &Vm, name: &str) -> Term {
+    fn atom_term(vm: &Vm, name: &str) -> OwnedTerm {
         let idx = vm
             .seed
             .atom_table
             .intern(name)
             .expect("atom table cap exceeded");
-        Term::atom_indexed(idx)
+        OwnedTerm::portable_atom(idx.atom().clone())
     }
 
     // -----------------------------------------------------------------------
@@ -1986,7 +1990,7 @@ mod tests {
             .unwrap();
 
         let result = vm
-            .call("g1_counter", "init", &[Term::nil()])
+            .call("g1_counter", "init", &[OwnedTerm::portable_nil()])
             .expect("g1_counter:init/1 must not error");
 
         // Expected: {ok, 0}
@@ -2014,8 +2018,8 @@ mod tests {
             .unwrap();
 
         let increment_atom = atom_term(&vm, "increment");
-        let dummy_pid = Term::nil(); // simplified; From is ignored by the callback.
-        let state = Term::from(5i64);
+        let dummy_pid = OwnedTerm::portable_nil(); // simplified; From is ignored by the callback.
+        let state = OwnedTerm::portable_small(5).unwrap();
 
         let result = vm
             .call(
@@ -2057,8 +2061,8 @@ mod tests {
             .unwrap();
 
         let get_count_atom = atom_term(&vm, "get_count");
-        let dummy_pid = Term::nil();
-        let state = Term::from(42i64);
+        let dummy_pid = OwnedTerm::portable_nil();
+        let state = OwnedTerm::portable_small(42).unwrap();
 
         let result = vm
             .call(
@@ -2101,7 +2105,7 @@ mod tests {
             .unwrap();
 
         let some_msg = atom_term(&vm, "some_message");
-        let state = Term::from(7i64);
+        let state = OwnedTerm::portable_small(7).unwrap();
 
         let result = vm
             .call("g1_counter", "handle_cast", &[some_msg, state])
@@ -2132,7 +2136,7 @@ mod tests {
             .unwrap();
 
         let normal = atom_term(&vm, "normal");
-        let state = Term::from(0i64);
+        let state = OwnedTerm::portable_small(0).unwrap();
 
         let result = vm
             .call("g1_counter", "terminate", &[normal, state])
@@ -2161,7 +2165,7 @@ mod tests {
             .unwrap();
 
         let result = vm
-            .call("g1_crasher", "init", &[Term::nil()])
+            .call("g1_crasher", "init", &[OwnedTerm::portable_nil()])
             .expect("g1_crasher:init/1 must not error");
 
         match &run_value_etf(result) {
@@ -2187,7 +2191,7 @@ mod tests {
             .unwrap();
 
         let ping = atom_term(&vm, "ping");
-        let dummy_from = Term::nil();
+        let dummy_from = OwnedTerm::portable_nil();
         let alive = atom_term(&vm, "alive");
 
         let result = vm
@@ -4476,10 +4480,7 @@ mod tests {
         let path = CodePath::from_sources(&sources);
         vm.configure_code_path(path);
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         let args = [OwnedTerm::portable_small(5).unwrap()];
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let args = [Term::from(5i64)];
         let result = vm.run_scheduled("ping_pong_bench", "run", &args).expect(
             "ping_pong_bench:run(5) must complete without undef; \
                  cross-module modules must be lazily resolved from the code path",

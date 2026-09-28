@@ -28,11 +28,12 @@ paths.
 - `Vm::load_bytes` loads a `.beam` image already held in memory.
 - `Vm::configure_code_path` supplies directories and embedded archives for
   lazy cross-module loading.
-- `Vm::call` activates the loaded portable cohort, admits one entry process,
-  and drives its private scheduler synchronously.
+- `Vm::call` accepts heap-independent `OwnedTerm` arguments, activates the
+  loaded portable cohort, admits one entry process, and drives its private
+  scheduler synchronously.
 - `Vm::run_scheduled` is the explicitly scheduled spelling of the same exact
-  activated-owner path. In the selected build it accepts and returns
-  heap-independent `OwnedTerm` values.
+  activated-owner path. It accepts and returns heap-independent `OwnedTerm`
+  values.
 - `Vm::run_scheduled_etf` accepts a portable ETF argument tree in the selected
   build and returns `OwnedTerm` through the same scheduler path.
 - `build_bif_table` assembles the BIF resolver used by both execution paths.
@@ -119,17 +120,14 @@ and `VmError::DirectSpawn`.
 private scheduler owns the sole activation and publication authority for that
 invocation, so no second facade registry can coexist with its exact owners.
 
-In the selected term-kernel build, `Vm::run_scheduled` accepts public
-`OwnedTerm` arguments directly and clones only their immutable owner
-capabilities into the selected `EntryPoint`. The scheduler imports the complete
-batch through the unpublished child's fresh heap scope. Invalid arguments
-fail before process publication. `Vm::run_scheduled_etf` uses the scheduler's
-portable ETF compiler to build the same independent owners
-for callers that already hold ETF trees. `Vm::call` still projects its `Term`
-arguments through portable ETF for its one-shot entry. All three paths share
-name resolution, exact activated-owner lookup, process admission, and result
-egress. A build without the selected feature keeps its existing `Term` entry
-path.
+`Vm::call` and `Vm::run_scheduled` accept public `OwnedTerm` arguments directly
+and clone only their immutable owner capabilities into the selected
+`EntryPoint`. The scheduler imports the complete batch through the
+unpublished child's fresh heap scope. Invalid arguments fail before process
+publication. `Vm::run_scheduled_etf` uses the scheduler's portable ETF
+compiler to build the same independent owners for callers that already hold
+ETF trees. All three paths share name resolution, exact activated-owner
+lookup, process admission, and result egress.
 
 ## BIF composition
 
