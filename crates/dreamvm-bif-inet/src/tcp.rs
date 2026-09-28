@@ -46,6 +46,8 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::OwnedMessagePayload;
@@ -3011,6 +3013,7 @@ pub fn bif_recv_3(
 /// was already closed.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:close/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "close", arity = 1, cost = 5)]
 pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3071,6 +3074,77 @@ pub fn bif_close_1(socket_term: Term) -> Result<Term, Exception> {
 
     // OTP always returns ok, even for unknown/already-closed handles.
     Ok(Term::atom(atom_ok()))
+}
+
+/// Selected `gen_tcp:close/1` terminal. The exact resource allocation stays
+/// retained until the synchronous close and registry retirement complete.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "close", arity = 1, cost = 5)]
+pub fn bif_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = args.with_term_ref(0, |socket| match socket.with_resource(|_| ()) {
+        Ok(Some(())) => socket.retain_resource(),
+        Ok(None) => Ok(None),
+        Err(failure) => Err(failure),
+    });
+    let resource = match resource {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        close_selected_tcp_resource(&resource);
+    }
+    outcome
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_close_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected inet BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {
+    let key = resource.as_ptr() as usize;
+    let registry = current_or_standalone_tcp_registry();
+    if let Some((inner, delivery_id)) = registry.socket(key).and_then(|socket| {
+        socket
+            .with_value(|state| (state.clone_inner(), state.delivery_id()))
+            .ok()
+    }) {
+        if let Some(delivery_id) = delivery_id {
+            socket_delivery::deregister(delivery_id);
+        }
+        socket_close(&inner);
+        registry.remove_socket(key);
+        mark_closed(resource);
+        notify_socket_down_atom(key, "normal");
+        return;
+    }
+    if let Some(cell) = registry
+        .listener(key)
+        .and_then(|listener| listener.with_value(|state| state.clone_inner()).ok())
+    {
+        listener_close(&cell);
+        registry.remove_listener(key);
+        mark_closed(resource);
+        notify_socket_down_atom(key, "normal");
+    }
 }
 
 // gen_tcp:shutdown/2

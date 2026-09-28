@@ -60,6 +60,8 @@ use std::os::fd::AsRawFd;
 use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
@@ -2043,6 +2045,7 @@ pub fn bif_inet_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
 /// Close a UDP socket. Always returns `ok` (matches OTP).
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:close/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "close", arity = 1, cost = 5)]
 pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -2069,6 +2072,67 @@ pub fn bif_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
     }
 
     Ok(Term::atom(atom_ok()))
+}
+
+/// Selected `gen_udp:close/1` keeps the exact resource allocation live until
+/// its descriptor, active delivery, and monitor terminal are retired.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "close", arity = 1, cost = 5)]
+pub fn bif_udp_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = args.with_term_ref(0, |socket| match socket.with_resource(|_| ()) {
+        Ok(Some(())) => socket.retain_resource(),
+        Ok(None) => Ok(None),
+        Err(failure) => Err(failure),
+    });
+    let resource = match resource {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        close_selected_udp_resource(&resource);
+    }
+    outcome
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_close_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected inet BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn close_selected_udp_resource(resource: &dreamvm_term::ResourceRef) {
+    let key = resource.as_ptr() as usize;
+    let registry = current_or_standalone_udp_registry();
+    if let Some((inner, delivery_id)) = registry.get(key).and_then(|socket| {
+        socket
+            .with_value(|state| (state.clone_inner(), state.delivery_id()))
+            .ok()
+    }) {
+        if let Some(delivery_id) = delivery_id {
+            socket_delivery::deregister(delivery_id);
+        }
+        udp_socket_close(&inner);
+        registry.remove(key);
+        crate::tcp::mark_closed(resource);
+        crate::tcp::notify_socket_down_atom(key, "normal");
+    }
 }
 
 /// End everything parked on this socket. Idempotent.

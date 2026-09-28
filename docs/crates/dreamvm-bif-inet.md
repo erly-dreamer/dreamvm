@@ -67,17 +67,14 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   `accept`, `connect`, `send`, `sendto`, `recv`, and `recvfrom` use nonblocking
   attempts plus OTP-compatible select notifications. Classic reverse lookup
   runs through the bounded blocking-trap pool.
-- Trap producers store their result before waking the scheduler. Term
-  construction that depends on a process region happens after resume, not on a
-  worker. `trap_io_build` certifies that complete resume-built result as already
-  resident in the caller's young arena, so the scheduler adopts it without a
-  redundant home copy. Generic trap results remain copy-by-default. The shared
-  blocking-trap producer uses Tokio's blocking pool when a runtime is present
-  and the VM's bounded standard-worker fallback when it is not. Both follow the
-  same slot, wake, cancellation, and dead-producer contract; fallback
-  saturation raises `error:system_limit`. Non-I/O peers may supply
-  operation-specific resume errors and dead-worker handling through the same
-  seam without inheriting socket `{error, closed}` semantics.
+- Trap producers store their host result before waking the scheduler. Term
+  construction happens after resume in the destination process through a
+  selected resume recipe. Off-slot completion returns host data directly. The
+  shared blocking producer uses the VM's bounded worker pool; admission
+  saturation raises `error:system_limit`. I/O and non-I/O callers supply their
+  own dead-producer result through the same completion contract.
+- Selected close terminals retain the exact socket resource allocation until
+  the descriptor, delivery registration, and monitor record are retired.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,
