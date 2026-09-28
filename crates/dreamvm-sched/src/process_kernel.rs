@@ -8739,7 +8739,7 @@ struct PendingWorkOverflowReason {
     limit: dreamvm_process::PendingWorkLimit,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn pending_work_overflow_plan(
     source: PendingWorkOverflowReason,
 ) -> Result<PreparedTermBuildPlan, ()> {
@@ -8884,7 +8884,7 @@ pub(crate) enum PendingSelectedOwnerExitDrive {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum PendingWorkOverflowReasonBuild {
     Absent,
     Ready { retirement_incident: bool },
@@ -11685,7 +11685,7 @@ where
 }
 
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
-fn build_native_selected_fiber_exit_reason<'roots, 'owner>(
+fn build_native_selected_process_exit_reason<'roots, 'owner>(
     process: &'roots mut dreamvm_process::Process,
     heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
     term_lease: &SchedulerTermLease,
@@ -11735,7 +11735,7 @@ fn build_native_selected_fiber_exit_reason<'roots, 'owner>(
         }
     };
     let retained_zero_roots =
-        retained_zero_roots.expect("a native fiber build admits the complete process inventory");
+        retained_zero_roots.expect("a native exit build admits the complete process inventory");
     let commit = prepared
         .build()
         .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
@@ -40349,7 +40349,7 @@ impl ProcessKernel {
 
     /// Select one queue-cap terminal and retain its rootless reason recipe
     /// until the exact process heap is available to build it.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn select_pending_work_overflow_exit(
         &mut self,
         pid: &DreamPid,
@@ -40701,9 +40701,13 @@ impl ProcessKernel {
             );
             return Ok(ResidentTerminalStart::Deferred);
         }
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+        #[cfg(feature = "term-heap-kernel-migration")]
         if let Some(pending_work_overflow) = pending_work_overflow {
-            if matches!(prepared.attachment, PreparedTerminalAttachment::Fiber(_)) {
+            let reproject = matches!(prepared.attachment, PreparedTerminalAttachment::Fiber(_));
+            #[cfg(not(feature = "beam"))]
+            let reproject =
+                reproject || lease.execution_kind() == ResidentExecutionKind::PendingSpawn;
+            if reproject {
                 prepared.reproject_selected_holder(&mut lease, host_attachments, fibers)?;
             }
             prepared.force_immediate = false;
@@ -42216,6 +42220,82 @@ impl ProcessKernel {
         }
     }
 
+    /// A pending native child cannot collect while its execution plan is
+    /// installed. The selected terminal first retires that plan, then this
+    /// retry builds the exact overflow reason under taskless roots.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn materialize_native_pending_work_overflow_reason(
+        state: &mut ProcessState,
+        hosts: &mut HostAttachmentStore,
+        fibers: &mut NativeFiberRegistry,
+        claim: &mut PendingSelectedOwnerExitClaim<'_>,
+    ) -> PendingWorkOverflowReasonBuild {
+        let (lease, work) = (&mut claim.lease, &mut claim.work);
+        let lease = lease
+            .as_mut()
+            .expect("a native overflow retry retains its withdrawn resident");
+        let ClaimedSelectedOwnerExitWork::Prepare {
+            selected: Some(selected),
+            pending_work_overflow,
+            ..
+        } = work
+            .as_mut()
+            .expect("a native overflow retry retains its pending purpose")
+        else {
+            return PendingWorkOverflowReasonBuild::Absent;
+        };
+        let Some(source) = *pending_work_overflow else {
+            return PendingWorkOverflowReasonBuild::Absent;
+        };
+        if lease.execution_kind() == ResidentExecutionKind::PendingSpawn
+            && selected
+                .prepared
+                .reproject_selected_holder(lease, hosts, fibers)
+                .is_err()
+        {
+            return PendingWorkOverflowReasonBuild::Retry;
+        }
+        let pid = selected.pid().clone();
+        let Some(holder) = native_selected_holder_root_authority(
+            lease.execution_kind(),
+            &pid,
+            lease.address().directory_generation(),
+            hosts,
+            fibers,
+        ) else {
+            return PendingWorkOverflowReasonBuild::Retry;
+        };
+        let Ok(plan) = pending_work_overflow_plan(source) else {
+            return PendingWorkOverflowReasonBuild::Retry;
+        };
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.arc_atom_table();
+        let state_roots = state.gc_root_authorities();
+        let built = lease.with_native_selected_action_gc_scope(
+            |process, mut heap_scope, store_roots, _action| {
+                build_native_selected_process_exit_reason(
+                    process,
+                    &mut heap_scope,
+                    term_lease,
+                    &atom_table,
+                    state_roots,
+                    store_roots,
+                    holder,
+                    Some(dreamvm_error::Class::Exit),
+                    plan,
+                )
+            },
+        );
+        let Ok(Ok((reason, retirement_incident))) = built else {
+            return PendingWorkOverflowReasonBuild::Retry;
+        };
+        selected.replace_reason(reason);
+        *pending_work_overflow = None;
+        PendingWorkOverflowReasonBuild::Ready {
+            retirement_incident,
+        }
+    }
+
     /// Coalesce one resident-service retry under exact Store authority.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn nominate_pending_resident_service(
@@ -42723,14 +42803,18 @@ impl ProcessKernel {
             }
         };
         let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
-        let prefix_containment = prefix_fatal.is_some();
+        let mut prefix_containment = prefix_fatal.is_some();
         if let Some((reason, incident)) = prefix_fatal {
             let selected = match claim.work.as_mut() {
                 Some(ClaimedSelectedOwnerExitWork::Prepare {
                     selected: Some(selected),
+                    pending_work_overflow,
                     ..
-                })
-                | Some(ClaimedSelectedOwnerExitWork::LivePanic {
+                }) => {
+                    *pending_work_overflow = None;
+                    selected
+                }
+                Some(ClaimedSelectedOwnerExitWork::LivePanic {
                     selected: Some(selected),
                     ..
                 }) => selected,
@@ -42750,19 +42834,29 @@ impl ProcessKernel {
                 PendingSelectedOwnerExitDrive::Prepared(prepared)
             });
         }
-        if let Some(ClaimedSelectedOwnerExitWork::Prepare {
-            pending_work_overflow: Some(_),
-            attempt,
-            ..
-        }) = claim.work.as_ref()
-        {
-            let next_attempt = attempt.saturating_add(1);
-            let retry_not_before_ms =
-                now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
-            claim.repark_selected(next_attempt, retry_not_before_ms);
-            return Some(PendingSelectedOwnerExitDrive::Reparked {
-                retry_not_before_ms,
-            });
+        match Self::materialize_native_pending_work_overflow_reason(
+            &mut self.state,
+            &mut self.host_attachments,
+            &mut self.fibers,
+            &mut claim,
+        ) {
+            PendingWorkOverflowReasonBuild::Absent => {}
+            PendingWorkOverflowReasonBuild::Ready {
+                retirement_incident,
+            } => prefix_containment |= retirement_incident,
+            PendingWorkOverflowReasonBuild::Retry => {
+                let attempt = match claim.work.as_ref() {
+                    Some(ClaimedSelectedOwnerExitWork::Prepare { attempt, .. }) => *attempt,
+                    _ => unreachable!("a retryable native overflow retains its purpose"),
+                };
+                let next_attempt = attempt.saturating_add(1);
+                let retry_not_before_ms =
+                    now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                claim.repark_selected(next_attempt, retry_not_before_ms);
+                return Some(PendingSelectedOwnerExitDrive::Reparked {
+                    retry_not_before_ms,
+                });
+            }
         }
         if let Some(ClaimedSelectedOwnerExitWork::LivePanic {
             payload: LivePanicOwnerExitPayload::Rootless(message),
@@ -46045,17 +46139,52 @@ impl ProcessKernel {
             Self::collect_queue_overloads(self, self.resident_pids().into_iter())
         };
         for (pid, kind, cap) in &overloaded {
-            let reason_atom = match kind {
-                dreamvm_process::PendingWorkKind::PendingSignals => "signal_queue_overflow",
-                dreamvm_process::PendingWorkKind::PendingMessages => "message_queue_overflow",
-            };
-            let reason = Term::tuple2(
-                Term::atom(erly_symbols::Atom::known(reason_atom)),
-                Term::int(i64::from(*cap)),
-            );
-            self.terminate_process(pid, ExitReason::Abnormal(reason));
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                self.terminate_native_selected_pending_overflow(
+                    pid,
+                    PendingWorkOverflowReason {
+                        kind: *kind,
+                        limit: *cap,
+                    },
+                );
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let reason_atom = match kind {
+                    dreamvm_process::PendingWorkKind::PendingSignals => "signal_queue_overflow",
+                    dreamvm_process::PendingWorkKind::PendingMessages => "message_queue_overflow",
+                };
+                let reason = Term::tuple2(
+                    Term::atom(erly_symbols::Atom::known(reason_atom)),
+                    Term::int(i64::from(*cap)),
+                );
+                self.terminate_process(pid, ExitReason::Abnormal(reason));
+            }
         }
         !overloaded.is_empty()
+    }
+
+    /// Retain the exact native queue-limit source until its selected owner
+    /// close can build under a complete process root inventory.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn terminate_native_selected_pending_overflow(
+        &mut self,
+        pid: &DreamPid,
+        source: PendingWorkOverflowReason,
+    ) {
+        match self
+            .select_pending_work_overflow_exit(pid, source.kind, source.limit)
+            .expect("a native overload retains its exact selected terminal")
+        {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected);
+            }
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared);
+            }
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+        }
     }
 
     #[cfg(not(all(feature = "beam", feature = "term-heap-kernel-migration")))]
@@ -46071,6 +46200,13 @@ impl ProcessKernel {
         pids.filter_map(|pid| {
             kernel
                 .with_resident(&pid, |process| {
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    if matches!(
+                        process.status,
+                        ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                    ) {
+                        return None;
+                    }
                     let limits = defaults.effective(process.pending_work_limits());
                     limits
                         .pending_signals()
@@ -54489,7 +54625,7 @@ impl ProcessKernel {
                 let dreamvm_error::TrapCompletion::Resume(recipe) = completion;
                 let mut destination = NativeFiberExitResumeDestination {
                     install: Some(|class, plan| {
-                        build_native_selected_fiber_exit_reason(
+                        build_native_selected_process_exit_reason(
                             process,
                             &mut heap_scope,
                             term_lease,
