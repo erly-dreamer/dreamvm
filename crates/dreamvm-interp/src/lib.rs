@@ -16824,6 +16824,8 @@ enum NetKernelResultAnswer {
 #[derive(Clone)]
 enum ResidentCompatibilityBuildAnswer {
     Atom(erly_symbols::Atom),
+    Charlist(String),
+    StringList(Arc<[String]>),
     Tuple2Atoms(erly_symbols::Atom, erly_symbols::Atom),
     TupleAtomNil(erly_symbols::Atom),
     OkStringList(Arc<[String]>),
@@ -17116,6 +17118,15 @@ impl ResidentCompatibilityBuildAnswer {
             }
             let answer = match self {
                 Self::Atom(atom) => builder.atom(atom.clone())?,
+                Self::Charlist(value) => build_compatibility_charlist(builder, value)?,
+                Self::StringList(values) => {
+                    let mut list = builder.nil()?;
+                    for value in values.iter().rev() {
+                        let value = build_compatibility_charlist(builder, value)?;
+                        list = builder.cons(value, list)?;
+                    }
+                    list
+                }
                 Self::Tuple2Atoms(first, second) => {
                     let first = builder.atom(first.clone())?;
                     let second = builder.atom(second.clone())?;
@@ -58085,6 +58096,69 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .expect("the process term context retains admitted boolean atoms");
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.finish_intercept_value(answer, is_tail));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "code"
+            && arity == 0
+            && matches!(func_name, "get_path" | "compiler_dir" | "objfile_extension")
+        {
+            // OTP code.erl serves these path queries from code_server. The
+            // selected code path is the same owner used by path mutations.
+            let ctx = self.proc_ctx.as_deref()?;
+            let _server = ctx.code_server.as_ref()?;
+            let code_path = ctx.code_path.as_ref()?.clone();
+            let resident_site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            if self.process.selected_compatibility_build_replay_ready(
+                resident_site,
+                is_tail,
+                &owner,
+            ) {
+                trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                return Some(
+                    self.process
+                        .replay_selected_compatibility_build(resident_site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            let answer = match func_name {
+                "get_path" => {
+                    let path = code_path.read().ok()?;
+                    let dirs = path
+                        .get_path()
+                        .iter()
+                        .map(|dir| dir.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>();
+                    ResidentCompatibilityBuildAnswer::StringList(Arc::<[String]>::from(dirs))
+                }
+                "compiler_dir" => {
+                    let path = code_path.read().ok()?;
+                    let compiler_dir = path.get_path().iter().find_map(|ebin| {
+                        if ebin.file_name().and_then(|name| name.to_str()) != Some("ebin") {
+                            return None;
+                        }
+                        let lib_dir = ebin.parent()?;
+                        let name = lib_dir.file_name()?.to_str()?;
+                        (name == "compiler" || name.starts_with("compiler-"))
+                            .then(|| lib_dir.to_string_lossy().into_owned())
+                    });
+                    ResidentCompatibilityBuildAnswer::Charlist(compiler_dir.unwrap_or_default())
+                }
+                "objfile_extension" => {
+                    ResidentCompatibilityBuildAnswer::Charlist(".beam".to_owned())
+                }
+                _ => unreachable!("the selected code path query is classified above"),
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(
+                self.process
+                    .prepare_selected_compatibility_build(resident_site, is_tail, owner, answer)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
         }
         // Raw `erlang:delete_module/1` shares the serialized delete operation;
         // every other operation here belongs to `code:*`.

@@ -771,6 +771,11 @@ sequential `on_load`, cancellation, and the caller's proportional reduction
 charge. Invalid arguments remain on the synchronous compatibility dispatcher so
 their exact OTP exception class is decided in one place.
 
+Selected `code:get_path/0`, `compiler_dir/0`, and `objfile_extension/0`
+construct their charlist results through the resident build and replay path.
+The code path and code server remain the read authority; replay completes the
+retained answer before another read can observe a changed path.
+
 Under `term-heap-kernel-migration`, both the ordinary reply channel and the
 retained `load_binary` purge handshake carry the same one-shot
 `TrapCompletion`. The scheduler captures only purpose-specific host data in its
