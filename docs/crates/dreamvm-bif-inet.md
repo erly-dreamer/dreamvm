@@ -707,6 +707,16 @@ until the rest of the modern socket provider is selected.
 The selected `nif_listen/2` applies the signed C backlog to the live host
 descriptor, preserves a retryable socket when the host refuses the call, and
 promotes a successful listener into reactor-owned typed state.
+The selected private `nif_accept/2` attempts one nonblocking accept from that
+listener. A would-block result retains the caller's select reference in the
+bounded listener FIFO and arms a non-consuming readiness notification. A
+successful accept keeps the new descriptor private until `{ok, Ref}` installs;
+only then does it publish the socket registry entry and add notification.
+Rejected terminal construction drops the accepted descriptor and retires the
+select admission before another caller advances. A second queued request from
+the same process raises OTP's `{invalid, state}` error. A hard host accept
+error aborts queued followers with that reason; a call without a process or
+select reference fails before it can install an unwakeable wait.
 The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
 and build IPv4, IPv6, or local sockaddr maps under the destination owner.
 The selected `nif_bind/2` projects the already encoded sockaddr map into a

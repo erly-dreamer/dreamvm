@@ -1663,6 +1663,14 @@ fn new_select_registration(handle: &Term, owner: Pid, active: bool) -> Arc<Selec
         ReprView::Ref(reference) => reference.clone(),
         _ => panic!("select registration handle must be a reference"),
     };
+    new_select_registration_ref(handle, owner, active)
+}
+
+fn new_select_registration_ref(
+    handle: dreamvm_term::Ref,
+    owner: Pid,
+    active: bool,
+) -> Arc<SelectRegistration> {
     Arc::new(SelectRegistration {
         handle,
         owner,
@@ -1798,6 +1806,19 @@ fn admit_operation(
     let Some(key) = ref_key(handle) else {
         return QueueAdmission::SystemLimit;
     };
+    let Some(handle) = socket_ref_identity(handle) else {
+        return QueueAdmission::SystemLimit;
+    };
+    admit_operation_ref(queue, pending, key, handle, owner)
+}
+
+fn admit_operation_ref(
+    queue: &Mutex<OperationQueue>,
+    pending: &Mutex<HashMap<RefKey, Arc<SelectRegistration>>>,
+    key: RefKey,
+    handle: dreamvm_term::Ref,
+    owner: Pid,
+) -> QueueAdmission {
     let mut queue = queue.lock().expect("operation queue poisoned");
     let mut pending = pending.lock().expect("pending select poisoned");
     if let Some(current) = queue.current {
@@ -1808,7 +1829,7 @@ fn admit_operation(
             if let Some(previous) = pending.remove(&current) {
                 cancel_select_registration(&previous);
             }
-            let registration = new_select_registration(handle, owner, true);
+            let registration = new_select_registration_ref(handle, owner, true);
             pending.insert(key, Arc::clone(&registration));
             queue.current = Some(key);
             QueueAdmission::Active(registration)
@@ -1834,13 +1855,13 @@ fn admit_operation(
             if queue.waiting.len() >= MAX_OPERATION_WAITERS {
                 return QueueAdmission::SystemLimit;
             }
-            let registration = new_select_registration(handle, owner, false);
+            let registration = new_select_registration_ref(handle, owner, false);
             pending.insert(key, Arc::clone(&registration));
             queue.waiting.push_back(key);
             QueueAdmission::Waiting(registration)
         }
     } else {
-        let registration = new_select_registration(handle, owner, true);
+        let registration = new_select_registration_ref(handle, owner, true);
         pending.insert(key, Arc::clone(&registration));
         queue.current = Some(key);
         QueueAdmission::Active(registration)
@@ -2035,6 +2056,15 @@ fn arm_queued_accept_ready(
     registration: Arc<SelectRegistration>,
     listener: Arc<ModernListener>,
 ) {
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
+    arm_queued_accept_ready_ref(socket_ref, registration, listener);
+}
+
+fn arm_queued_accept_ready_ref(
+    socket_ref: dreamvm_term::Ref,
+    registration: Arc<SelectRegistration>,
+    listener: Arc<ModernListener>,
+) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -2047,7 +2077,7 @@ fn arm_queued_accept_ready(
         Err(error) => {
             queue_select_notification(
                 &registration,
-                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                socket_ref.clone(),
                 select_abort_reason(&error),
             );
             return;
@@ -2058,14 +2088,13 @@ fn arm_queued_accept_ready(
         Err(error) => {
             queue_select_notification(
                 &registration,
-                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
+                socket_ref.clone(),
                 select_abort_reason(&error),
             );
             return;
         }
     };
 
-    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
         let notification = match readiness.readable().await {
@@ -7689,6 +7718,272 @@ pub fn bif_ps_nif_listen_2_selected<'call>(
                 selected_socket_raise(call, selected_socket_install_failure(failure))
             }),
         Err(reason) => selected_open_result(call, args, "error", reason),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_accept_handle(args: BifArgs<'_>) -> Result<Option<dreamvm_term::Ref>, ExceptionSpec> {
+    match args.with_term_ref(1, |value| value.with_ordinary_ref(Clone::clone)) {
+        Ok(Ok(handle)) => Ok(handle),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// A hard accept error ends the current request and aborts every queued
+/// follower with the same host reason. OTP drains the acceptor queue here;
+/// promoting another waiter would leave it parked on a failed listener state.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_abort_accept_queue(slot: &Slot, reason: &'static str) {
+    let (current, waiting, stale) = {
+        let mut queue = slot.accept_queue.lock().expect("accept queue poisoned");
+        let mut pending = slot.pending_accept.lock().expect("pending accept poisoned");
+        let current = queue.current.take().and_then(|key| pending.remove(&key));
+        let waiting = queue
+            .waiting
+            .drain(..)
+            .filter_map(|key| pending.remove(&key))
+            .collect::<Vec<_>>();
+        let stale = pending
+            .drain()
+            .map(|(_, registration)| registration)
+            .collect::<Vec<_>>();
+        (current, waiting, stale)
+    };
+    let reason = Atom::from_utf8(reason.as_bytes()).expect("host errno name is a valid atom");
+    if let Some(registration) = current {
+        cancel_select_registration(&registration);
+    }
+    for registration in waiting {
+        cancel_select_registration(&registration);
+        publish_select_notification(
+            &registration,
+            slot.registry.socket_ref.clone(),
+            SelectNotification::Abort(reason.clone()),
+        );
+    }
+    for registration in stale {
+        cancel_select_registration(&registration);
+    }
+}
+
+/// OTP permits one queued accept request per process. The active process may
+/// retry with a new handle, but a second queued request raises invalid state.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_accept_owner_already_waiting(slot: &Slot, owner: &Pid) -> bool {
+    let queue = slot.accept_queue.lock().expect("accept queue poisoned");
+    let pending = slot.pending_accept.lock().expect("pending accept poisoned");
+    queue.current.is_some_and(|current| {
+        pending
+            .get(&current)
+            .is_some_and(|registration| &registration.owner != owner)
+            && queue.waiting.iter().any(|key| {
+                pending
+                    .get(key)
+                    .is_some_and(|registration| &registration.owner == owner)
+            })
+    })
+}
+
+/// OTP's private accept leaf attempts one nonblocking accept. A pending
+/// listener retains the request in its FIFO and sends a typed select message
+/// when readable; the retry is the only operation that consumes the connection.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_accept",
+    arity = 2,
+    cost = 50,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_accept_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let listener = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Listener(listener) => Arc::clone(listener),
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            _ if slot.typ.is_message_oriented() => {
+                return selected_open_result(call, args, "error", "enotsup");
+            }
+            _ => return selected_open_result(call, args, "error", "einval"),
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let handle = match selected_accept_handle(args) {
+        Ok(handle) => handle,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    if owner.is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    if handle.is_none() {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let admission = if let (Some(owner), Some(handle)) = (owner.clone(), handle) {
+        let words = handle.ids();
+        if handle.local_parts(&registry.identity_domain).is_none() || words.len() < 3 {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        if selected_accept_owner_already_waiting(&slot, &owner) {
+            return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
+        }
+        let handle_key = [words[0], words[1], words[2]];
+        match admit_operation_ref(
+            &slot.accept_queue,
+            &slot.pending_accept,
+            handle_key,
+            handle,
+            owner.clone(),
+        ) {
+            QueueAdmission::Waiting(registration) => {
+                let outcome = match call.return_atom(args, Atom::known("select")) {
+                    Ok(outcome) => outcome,
+                    Err(failure) => {
+                        if let Some(registration) = take_owned_queued_select(
+                            &slot.accept_queue,
+                            &slot.pending_accept,
+                            &handle_key,
+                            Some(&owner),
+                        ) {
+                            cancel_select_registration(&registration);
+                        }
+                        return selected_socket_raise(
+                            call,
+                            selected_socket_install_failure(failure),
+                        );
+                    }
+                };
+                arm_queued_accept_ready_ref(
+                    slot.registry.socket_ref.clone(),
+                    registration,
+                    listener,
+                );
+                return outcome;
+            }
+            QueueAdmission::SystemLimit => {
+                return selected_open_result(call, args, "error", "system_limit");
+            }
+            QueueAdmission::Active(registration) => Some((handle_key, registration)),
+        }
+    } else {
+        None
+    };
+
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .acc_tries += 1;
+    let attempt = try_accept_now(&listener);
+    match attempt {
+        AcceptNow::Ready(stream) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .acc_success += 1;
+            let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
+            let reference = registry
+                .identity_domain
+                .mint_ref(words)
+                .expect("socket reference words satisfy OTP bounds");
+            let use_registry = slot.registry.use_registry.load(Ordering::Acquire);
+            let inbox = Arc::clone(&slot.registry.registry_inbox);
+            let accepted_owner = owner
+                .as_ref()
+                .filter(|pid| pid.local_parts(&registry.identity_domain).is_some())
+                .cloned();
+            let identity = SockIdentity::of(&slot);
+            let accepted = Arc::new(Slot::new(
+                SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
+                identity.domain,
+                identity.typ,
+                identity.protocol,
+                accepted_owner,
+                make_stream_state(stream),
+            ));
+            let returned = reference.clone();
+            let outcome = call.return_built(args, &[], move |builder| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                let reference = builder.reference(returned)?;
+                let result = builder.tuple(&[ok, reference])?;
+                builder.select(result)
+            });
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
+                    return selected_socket_raise(call, selected_socket_install_failure(failure));
+                }
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                registry.insert(words, accepted);
+                if use_registry {
+                    notify_socket_registry(&inbox, "add", &reference);
+                }
+            }
+            complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
+            outcome
+        }
+        AcceptNow::Error(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .acc_fails += 1;
+            selected_abort_accept_queue(&slot, io_reason(&error));
+            selected_open_result(call, args, "error", io_reason(&error))
+        }
+        AcceptNow::WouldBlock => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .acc_waits += 1;
+            let outcome = match call.return_atom(args, Atom::known("select")) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    if let Some((handle_key, _)) = &admission
+                        && let Some(registration) = take_owned_queued_select(
+                            &slot.accept_queue,
+                            &slot.pending_accept,
+                            handle_key,
+                            owner.as_ref(),
+                        )
+                    {
+                        cancel_select_registration(&registration);
+                    }
+                    return selected_socket_raise(call, selected_socket_install_failure(failure));
+                }
+            };
+            if let Some((_, registration)) = admission {
+                arm_queued_accept_ready_ref(
+                    slot.registry.socket_ref.clone(),
+                    registration,
+                    listener,
+                );
+            }
+            outcome
+        }
     }
 }
 
