@@ -7,6 +7,7 @@ license.workspace = true
 description = "Native jiffy-compatible JSON encoding and decoding for DREAM"
 
 [features]
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
 ]
@@ -17,18 +18,10 @@ dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-hashbrown = { workspace = true }
 inventory = { workspace = true }
-itoa = "1"
 num-bigint = { workspace = true }
-num-traits = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-
-[dev-dependencies]
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
-dreamvm-test-harness = { path = "../dreamvm-test-harness", default-features = false }
-toml = { workspace = true }
 
 [lints]
 workspace = true

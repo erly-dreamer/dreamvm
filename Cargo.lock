@@ -1443,21 +1443,15 @@ dependencies = [
 name = "dreamvm-bif-jiffy"
 version = "0.8.0-dev"
 dependencies = [
- "dreamvm-atom-table",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-term",
- "dreamvm-test-harness",
  "erly-symbols",
- "hashbrown 0.17.1",
  "inventory",
- "itoa",
  "num-bigint",
- "num-traits",
  "serde",
  "serde_json",
- "toml 0.8.23",
 ]
 
 [[package]]
