@@ -7,6 +7,7 @@ license.workspace = true
 description = "DER encoding and decoding for Erlang public_key and ASN.1 support"
 
 [features]
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
 ]
@@ -20,14 +21,8 @@ erly-symbols = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
-proptest = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
-
-[[bench]]
-name = "ber_encode"
-harness = false
 
 [lints]
 workspace = true

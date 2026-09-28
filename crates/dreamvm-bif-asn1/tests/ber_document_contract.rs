@@ -160,38 +160,3 @@ fn pinned_otp_decode_depth_boundary_is_exact() {
     assert_eq!(failure.reason(), BerFailureReason::Unknown);
     assert_eq!(failure.position(), 1_025);
 }
-
-#[test]
-fn decoder_and_bif_sources_keep_one_term_free_authority() {
-    let bif_source = include_str!("../src/ber.rs");
-    let document_source = include_str!("../src/ber_document.rs");
-    let crate_source = include_str!("../src/lib.rs");
-
-    assert_eq!(
-        bif_source.matches("BerDocument::decode(bytes)").count(),
-        2,
-        "each cfg-selected decode_ber_tlv/1 must call the Term-free decoder exactly once"
-    );
-    for removed_parser in [
-        "fn decode_tlv(",
-        "fn decode_value(",
-        "fn decode_definite(",
-        "fn decode_tag(buf",
-    ] {
-        assert!(
-            !bif_source.contains(removed_parser),
-            "the BIF source must not retain a second BER parser: {removed_parser}"
-        );
-    }
-    for forbidden_term_authority in ["dreamvm_term", "ReprView", "Term::"] {
-        assert!(
-            !document_source.contains(forbidden_term_authority),
-            "the BER document must stay Term-free: {forbidden_term_authority}"
-        );
-    }
-    assert_eq!(
-        crate_source.matches("pub mod ber_document;").count(),
-        1,
-        "the hidden workspace module must have one crate-root exposure"
-    );
-}

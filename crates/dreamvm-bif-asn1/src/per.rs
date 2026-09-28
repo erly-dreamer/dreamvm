@@ -41,15 +41,9 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::iolist::flatten_iolist;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 
@@ -62,48 +56,6 @@ use crate::iolist::{SelectedIolistFailure, flatten_iolist_ref};
 /// model, so the observable error code is always 49. The exported function is
 /// the NIF itself, so this is returned as a normal value rather than an exit.
 const PER_ASN1_ERROR_CODE: i64 = '1' as i64;
-
-/// BIF implementation of `asn1rt_nif:encode_per_complete/1`.
-///
-/// Takes an iolist in OTP's PER internal encoding and returns the completed,
-/// byte-aligned binary. A malformed instruction stream returns
-/// `{error, 49}` as a normal value rather than raising, because the exported
-/// function is the NIF itself.
-///
-/// # Errors
-///
-/// Returns [`Err`] only when the argument is not an `iolist()`/`binary()`,
-/// in which case it raises `badarg`. Malformed instruction streams are not
-/// errors: they produce `{error, 49}` as a value.
-#[dreamvm_bif_macro::bif(
-    module = "asn1rt_nif",
-    name = "encode_per_complete",
-    arity = 1,
-    cost = 10
-)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn encode_per_complete(input_term: Term) -> Result<Term, Exception> {
-    // OTP: enif_inspect_iolist_as_binary -- accepts binaries and iolists.
-    // Line 1208. Returns badarg only when the term cannot be flattened.
-    let bytes = match flatten_iolist(&input_term) {
-        Some(b) => b,
-        None => return Err(Exception::badarg_no_interner()),
-    };
-    if bytes.is_empty() {
-        // OTP line 1214-1215: empty input -> empty binary.
-        return Ok(Term::binary(Vec::new()));
-    }
-    match per_complete(&bytes) {
-        Ok(out) => Ok(Term::binary(out)),
-        Err(()) => {
-            // OTP lines 1220-1222: {error, '1'} = {error, 49} for ASN1_ERROR,
-            // returned as a normal value.
-            let error_atom = Term::atom("error".parse().expect("static atom"));
-            let tuple = Term::tuple(vec![error_atom, Term::int(PER_ASN1_ERROR_CODE)]);
-            Ok(tuple)
-        }
-    }
-}
 
 /// Selected lexical `asn1rt_nif:encode_per_complete/1` implementation.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -633,51 +585,4 @@ fn per_complete(input: &[u8]) -> Result<Vec<u8>, ()> {
     }
 
     Ok(w.finish())
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use dreamvm_term::ReprOwned;
-
-    /// Helper: run `encode_per_complete` over raw instruction bytes and return
-    /// the output bytes, asserting success.
-    fn complete(bytes: &[u8]) -> Vec<u8> {
-        let result = encode_per_complete_inner(Term::binary(bytes.to_vec()))
-            .expect("encode_per_complete must succeed");
-        match result.into_repr_owned() {
-            ReprOwned::Binary(b) => b,
-            other => panic!("expected Binary, got {other:?}"),
-        }
-    }
-
-    /// Empty input -> empty output. OTP line 1214-1215.
-    #[test]
-    fn empty_input() {
-        assert_eq!(complete(&[]), Vec::<u8>::new());
-    }
-
-    /// Single 1-bit -> 0x80. (Differential: OTP 29.0.5 `<<1>>` -> `<<128>>`.)
-    #[test]
-    fn single_one_bit() {
-        assert_eq!(complete(&[1]), vec![0x80]);
-    }
-
-    /// Eight 1-bits -> 0xFF.
-    #[test]
-    fn eight_ones() {
-        assert_eq!(complete(&[1, 1, 1, 1, 1, 1, 1, 1]), vec![0xFF]);
-    }
-
-    /// Align flushes a partial byte. (OTP 29.0.5 `<<1,1,2,1,1>>` -> `<<192,192>>`.)
-    #[test]
-    fn align_flushes() {
-        assert_eq!(complete(&[1, 1, 2, 1, 1]), vec![0xC0, 0xC0]);
-    }
-
-    /// Non-iolist input returns badarg.
-    #[test]
-    fn non_iolist_input_errors() {
-        assert!(encode_per_complete_inner(Term::int(5)).is_err());
-    }
 }

@@ -41,13 +41,12 @@ shape. Same-layer workspace consumers may use this hidden byte-tree boundary
 to share BER acceptance, but it exposes neither raw `Term` construction nor
 certificate-schema interpretation.
 
-Under `term-heap-kernel-migration`, the three `#[bif]` declarations register
-lexical `NativeCall` and `BifArgs` bodies directly in the canonical selected
-inventory. The legacy `BifTable` remains the default-only dispatch surface.
-Selected input walks retain the destination owner borrow, copy only binary
-bytes and scalar codec metadata, and build synchronous results through the
-destination transaction. No `Term`, `OffHeapTerm`, raw execution word, or
-owner handle crosses that boundary.
+The three `#[bif]` declarations register lexical `NativeCall` and `BifArgs`
+bodies directly in the canonical inventory. The retired owning-term dispatch
+table and codec are deleted. Input walks retain the destination owner borrow,
+copy only binary bytes and scalar codec metadata, and build synchronous
+results through the destination transaction. No `Term`, `OffHeapTerm`, raw
+execution word, or owner handle crosses that boundary.
 
 Selected iolists and BER encode terms use one allocation-fallible lexical
 DFS. Its heap-backed work stack has no semantic depth constant, and an
@@ -137,12 +136,7 @@ ASN.1 compiler-generated Erlang modules when encoding.
 
 ## Test strategy
 
-- Unit tests: BER encode/decode round-trips across UNIVERSAL PRIMITIVE and
-  CONSTRUCTED tags; iolist inputs; decode error positions; the
-  `encode_ber_tlv` `{error, -1}` return; property comparison against the
-  former recursive encoder; 20,000-level encode nesting on a 128 KiB Rust
-  stack; PER opcode smoke checks.
-- Selected boundary tests: typed synchronous return and exception outcomes,
+- Boundary tests: typed synchronous return and exception outcomes,
   the complete decoded term graph, exact `{error, -1}` and `{error, 49}`
   values, exact BER exit reason and position, improper-spine ordering, exact
   cycle detection, a 20,000-cell stackless lexical list walk, and 2,048-level
@@ -157,17 +151,16 @@ ASN.1 compiler-generated Erlang modules when encoding.
   (`{error, {asn1, {Reason, Pos}}}` reason atom + byte position), and direct
   `encode_ber_tlv/1` inputs (including the out-of-`u32`-tag and bad-value
   `{error, -1}` paths). No hand-edits; the provenance header carries the
-  regeneration command. Both default dispatch and the selected lexical
-  provider replay this pinned table. Per ADR 0008.
+  regeneration command. The lexical provider replays this pinned table.
+  Per ADR 0008.
 - No mocked inputs; real DER bytes from OTP's public_key test suite informed
   the BER vector selection.
 
 ## Definition of done
 
 - All three `asn1rt_nif` BIFs (`encode_per_complete/1`, `decode_ber_tlv/1`,
-  `encode_ber_tlv/1`) register via `#[bif]`. The default composition resolves
-  them through the crate's `BifTable`; the selected composition resolves the
-  same declarations through the canonical lexical inventory.
+  `encode_ber_tlv/1`) register via `#[bif]` through the canonical lexical
+  inventory. There is no owning-term dispatch table.
 - BER decode/encode produce byte-identical results to OTP's `asn1rt_nif` on
   the differential fixture table, including the constructed/primitive form
   distinction and long-form tag/length handling.
@@ -190,30 +183,21 @@ ASN.1 compiler-generated Erlang modules when encoding.
   scratch payload buffer, so encoded descendants are copied only into the
   final output rather than once per ancestor. Proper-list spines are validated
   before their children to retain the former malformed-input failure order.
-  The selected planner and iolist flattener use an allocation-fallible
+  The planner and iolist flattener use an allocation-fallible
   heap-backed DFS with exact active-path cycle detection rather than a
   provider depth cap.
-- Benchmark: `cargo bench -p dreamvm-bif-asn1 --bench ber_encode`. It compares
-  production dispatch with a benchmark-only reproduction of the former recursive
-  encoder on a 256-level tree with a 4 KiB leaf (the repeated-subtree-copy
-  stress case) and a 256-child shallow tree with 32-byte leaves (the
-  wide-tree counterweight). A committed DER leaf certificate supplies the
-  representative X.509 row. The former row reproduces the shim's owned
-  argument and returned binary around the removed body; the production row
-  uses ordinary BIF dispatch, so it also includes the registry dispatch
-  overhead.
 
 ## Runtime stance
 
 Sans-io. Pure data conversion with no I/O, executor, or tokio dependency.
-Selected malformed BER retains one ready scalar failure recipe so the exact
+Malformed BER retains one ready scalar failure recipe so the exact
 exception term is built only at its destination. Per ADR 0002.
 
 ## Dependencies
 
-- `dreamvm-term` (workspace dep). `Term`, `Repr`.
-- `dreamvm-error` (workspace dep). `Exception`.
+- `dreamvm-term` (workspace dep). Resident projection and destination build.
+- `dreamvm-error` (workspace dep). BER failure recipe.
 - `dreamvm-bif-traits` (workspace dep). `#[bif]` macro surface.
 - `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
-- `erly-symbols` (workspace dep). `Atom` for `BifResolver`.
+- `erly-symbols` (workspace dep). Canonical atom identity.
 - No external ASN.1 library. The codec is transcribed from OTP's C NIF.

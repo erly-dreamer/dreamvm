@@ -13,25 +13,12 @@
 //!
 //! ## Quick start
 //!
-//! The three BIFs are registered by module, function, and arity. The default
-//! runtime resolves them through its `BifTable`:
+//! BEAM code calls the OTP NIF entry points directly. For example,
+//! `asn1rt_nif:decode_ber_tlv(<<2, 1, 5>>)` returns
+//! `{{2, <<5>>}, <<>>}`.
 //!
-//! ```
-//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
-//! # {
-//! use dreamvm_bif_asn1::{BIF_REGISTRY, BifTable};
-//!
-//! let table = BifTable::new();
-//! assert_eq!(BIF_REGISTRY.len(), 3);
-//! assert!(table.lookup("asn1rt_nif", "decode_ber_tlv", 1).is_some());
-//! assert!(table.lookup("asn1rt_nif", "encode_ber_tlv", 1).is_some());
-//! assert!(table.lookup("asn1rt_nif", "encode_per_complete", 1).is_some());
-//! # }
-//! ```
-//!
-//! With `term-heap-kernel-migration`, each `#[bif]` contributes its lexical
-//! `NativeCall` and `BifArgs` body directly to the canonical selected
-//! inventory. The selected bodies project the caller's resident argument in
+//! Each `#[bif]` contributes its lexical `NativeCall` and `BifArgs` body
+//! to the canonical inventory. The bodies project the caller's resident argument in
 //! place, retain only owned bytes or scalar codec state, and build every
 //! synchronous result at the destination. Malformed BER retains only its
 //! Term-free failure value in a one-shot destination recipe.
@@ -60,15 +47,13 @@
 //!
 //! ## Main entry points
 //!
-//! - `BifTable` and `BIF_REGISTRY`: the default runtime dispatch surface.
-//! - `dreamvm_bif_traits::BifRegistration`: the selected inventory surface.
+//! - `dreamvm_bif_traits::BifRegistration`: the inventory surface.
 //! - The three `#[bif]` declarations: the shared OTP-visible MFA authority.
 //!
 //! ## Related crates
 //!
-//! - `dreamvm-term`: the `Term` values the BIFs consume and produce, and the
-//!   `BifResolver` trait `BifTable` implements.
-//! - `dreamvm-error`: the `Exception` type decode failures raise.
+//! - `dreamvm-term`: resident term projection and destination building.
+//! - `dreamvm-error`: destination recipes for BER decode failures.
 //! - `dreamvm-bif-erlang`: the sibling BIF family covering `erlang:*` and
 //!   related modules.
 //! - `dreamvm-bif-ssl`: consumes this codec for TLS certificate handling.
@@ -92,13 +77,8 @@ mod ber;
 /// Hidden Term-free BER tree authority for same-layer workspace consumers.
 #[doc(hidden)]
 pub mod ber_document;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-mod dispatch;
 mod iolist;
 mod per;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 
 /// Retain both selected ASN.1 lexical provider modules in the final binary.
 ///
@@ -731,6 +711,11 @@ mod selected_tests {
             NativeOutcome::TrapFuture(future) => ObservedOutcome::TrapFuture(future),
             NativeOutcome::YieldingBifStart(_) => {
                 panic!("ASN.1 stateless providers do not yield")
+            }
+            NativeOutcome::NotHandled
+            | NativeOutcome::MailboxAwaitStart(_)
+            | NativeOutcome::ExitBuild(_) => {
+                panic!("ASN.1 providers return only values or BER failures")
             }
         };
         (observed, backend)
