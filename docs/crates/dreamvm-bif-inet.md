@@ -78,7 +78,10 @@ discarded without permitting handle-key reuse after `2^32` allocations.
 - Selected UDP open prepares a descriptor and private passive delivery before
   building `{ok, Socket}` in the caller. A rejected build drops the descriptor
   and retracts the delivery. Successful publication inserts the resource in
-  the VM registry and only then arms the default active reader.
+  the VM registry and only then arms the requested active reader. The open
+  option fold borrows the resident list and retains only host values before
+  binding; the `inet_udp` boot probe maps its no-runtime failure to the OTP
+  fallback value.
 - Active-mode TCP and UDP messages go only to the current controlling process.
   In the default composition, one scheduler transaction quiesces the reader,
   stages its completion, drains any retained suffix, performs a fresh registry drain,

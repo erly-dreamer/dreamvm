@@ -61,12 +61,14 @@ use std::sync::Mutex as StdMutex;
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 use dreamvm_resources::socket_delivery::{DatagramAncillary, DatagramFrom};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::{Pid, ReprView, Term};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::Interest;
@@ -1006,6 +1008,41 @@ fn io_error_atom(e: &std::io::Error) -> erly_symbols::Atom {
     }
 }
 
+/// The exact static POSIX spelling used by a selected error exception.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn io_error_name(error: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL) | Some(libc::ENOPROTOOPT)
+    ) {
+        return "einval";
+    }
+    #[cfg(unix)]
+    if let Some(name) = error
+        .raw_os_error()
+        .and_then(crate::atoms::posix_errno_name)
+    {
+        return name;
+    }
+    match error.kind() {
+        ErrorKind::AddrInUse => "eaddrinuse",
+        ErrorKind::ConnectionRefused => "econnrefused",
+        ErrorKind::TimedOut => "etimedout",
+        ErrorKind::NotConnected => "enotconn",
+        ErrorKind::PermissionDenied => "eacces",
+        ErrorKind::Unsupported => "einval",
+        ErrorKind::UnexpectedEof => "closed",
+        _ => {
+            #[cfg(unix)]
+            if let Some(24) = error.raw_os_error() {
+                return "emfile";
+            }
+            "closed"
+        }
+    }
+}
+
 enum UdpTrapReply {
     Atom(erly_symbols::Atom),
     Error(erly_symbols::Atom),
@@ -1165,6 +1202,7 @@ enum UdpBindAddr {
 
 struct OpenOpts {
     bind: UdpBindAddr,
+    netns: Option<Vec<u8>>,
     /// The bare `local` family option (`gen_udp:open(0, [local, ...])`), which
     /// selects an `AF_UNIX` socket with no bound path unless an explicit
     /// `{ifaddr, {local, Path}}` also appears.
@@ -1199,6 +1237,7 @@ impl Default for OpenOpts {
     fn default() -> Self {
         Self {
             bind: UdpBindAddr::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            netns: None,
             local_family: false,
             inet6: false,
             reuseport: false,
@@ -1675,6 +1714,8 @@ struct PreparedSelectedUdpOpen {
     socket: dreamvm_term::ResourceRef,
     delivery: Option<u64>,
     owner: Option<Pid>,
+    active: Option<ActiveMode>,
+    notify_passive: bool,
     handle: tokio::runtime::Handle,
 }
 
@@ -1687,20 +1728,27 @@ impl PreparedSelectedUdpOpen {
             .take()
             .expect("one selected UDP open publishes its resource once");
         current_or_standalone_udp_registry().insert(key, resource.clone());
-        if let (Some(delivery), Some(owner)) = (self.delivery.take(), self.owner.take()) {
+        if let (Some(delivery), Some(owner), Some(mode)) =
+            (self.delivery.take(), self.owner.clone(), self.active)
+        {
             let inner = resource
                 .with_value(|state| state.clone_inner())
                 .expect("fresh selected UDP resource is open");
             let (tx, rx) = std::sync::mpsc::channel();
             assert!(
-                socket_delivery::arm(delivery, ActiveMode::True, owner, Some(rx)),
+                socket_delivery::arm(delivery, mode, owner, Some(rx)),
                 "a private selected UDP delivery remains registered through publication"
             );
-            inner.arm_budget(ActiveMode::True);
+            inner.arm_budget(mode);
             spawn_udp_reader(inner, tx, socket_delivery::waker(), &self.handle);
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected UDP resource is open");
+        }
+        if self.notify_passive
+            && let Some(owner) = self.owner.take()
+        {
+            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Udp);
         }
     }
 }
@@ -1722,33 +1770,60 @@ enum SelectedUdpOpenResult {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn prepare_selected_udp_open(port: u16) -> SelectedUdpOpenResult {
+enum SelectedUdpOpenBindFailure {
+    Reply(erly_symbols::Atom),
+    Raise(ExceptionSpec),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_selected_udp_open(port: u16, options: OpenOpts) -> SelectedUdpOpenResult {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(handle) => handle,
         Err(_) => return SelectedUdpOpenResult::Raise(ExceptionSpec::NoRuntime),
     };
-    let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-    let socket = match std::net::UdpSocket::bind(address) {
+    let socket = match bind_selected_udp_socket(port, &options) {
         Ok(socket) => socket,
-        Err(error) => return SelectedUdpOpenResult::Error(io_error_atom(&error)),
-    };
-    if let Err(error) = socket.set_nonblocking(true) {
-        return SelectedUdpOpenResult::Error(io_error_atom(&error));
-    }
-    let socket = match tokio::net::UdpSocket::from_std(socket) {
-        Ok(socket) => socket,
-        Err(error) => return SelectedUdpOpenResult::Error(io_error_atom(&error)),
+        Err(SelectedUdpOpenBindFailure::Reply(reason)) => {
+            return SelectedUdpOpenResult::Error(reason);
+        }
+        Err(SelectedUdpOpenBindFailure::Raise(exception)) => {
+            return SelectedUdpOpenResult::Raise(exception);
+        }
     };
     let owner = async_bif::owning_pid_attribution();
     let state = UdpSocketState::with_mode(
-        DatagramSocket::Inet(socket),
+        socket,
         owner.clone(),
-        false,
+        options.binary_mode,
         dreamvm_resources::io_accounting::current_or_standalone(),
     );
+    state.update_soft_opts(|soft| {
+        soft.deliver_term = options.deliver_term;
+        soft.header = options.header;
+        if let Some(priority) = options.priority {
+            soft.priority = priority;
+            soft.priority_explicit = true;
+        }
+    });
+    let mut receive_control = 0;
+    if options.recvtos == Some(true) {
+        receive_control |= RECV_CONTROL_TOS;
+    }
+    if options.recvttl == Some(true) {
+        receive_control |= RECV_CONTROL_TTL;
+    }
+    if options.recvtclass == Some(true) {
+        receive_control |= RECV_CONTROL_TCLASS;
+    }
+    state
+        .inner
+        .receive_control
+        .store(receive_control, std::sync::atomic::Ordering::Release);
     let resource = Resource::new_unregistered(state);
     let socket = resource.as_resource_ref();
-    let delivery = if let Some(owner) = owner.clone() {
+    let delivery = if let (Some(owner), Some(mode)) = (owner.clone(), options.active)
+        && mode.is_active()
+    {
         match socket_delivery::register(owner, socket.clone(), SocketKind::Udp) {
             Some(delivery) => Some(delivery),
             None => return SelectedUdpOpenResult::Raise(ExceptionSpec::Badarg),
@@ -1761,8 +1836,126 @@ fn prepare_selected_udp_open(port: u16) -> SelectedUdpOpenResult {
         socket,
         delivery,
         owner,
+        active: options.active,
+        notify_passive: options.active_notify_passive,
         handle,
     })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn bind_selected_udp_socket(
+    port: u16,
+    options: &OpenOpts,
+) -> Result<DatagramSocket, SelectedUdpOpenBindFailure> {
+    if matches!(&options.bind, UdpBindAddr::Unix(_)) || options.local_family {
+        if port != 0 {
+            return Err(SelectedUdpOpenBindFailure::Raise(
+                ExceptionSpec::FunctionClause,
+            ));
+        }
+        if options.inet6 {
+            return Err(SelectedUdpOpenBindFailure::Raise(ExceptionSpec::ExitBadarg));
+        }
+        let path = match &options.bind {
+            UdpBindAddr::Unix(path) => path.as_slice(),
+            UdpBindAddr::Ip(_) => &[],
+        };
+        let socket = crate::resource::bound_unix_socket(path, socket2::Type::DGRAM)
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+        let socket: std::os::unix::net::UnixDatagram = socket.into();
+        apply_selected_udp_common_open_opts(&socket, options)
+            .map_err(SelectedUdpOpenBindFailure::Reply)?;
+        if options.tos.is_some() {
+            return Err(SelectedUdpOpenBindFailure::Reply(atom_einval()));
+        }
+        apply_udp_receive_options(
+            &socket,
+            options.recvtos,
+            options.recvttl,
+            options.recvtclass,
+        )
+        .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+        return tokio::net::UnixDatagram::from_std(socket)
+            .map(DatagramSocket::Unix)
+            .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)));
+    }
+    let UdpBindAddr::Ip(requested_ip) = &options.bind else {
+        unreachable!("the Unix-domain UDP bind was handled first")
+    };
+    let bind_ip = if options.inet6 && *requested_ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    } else {
+        *requested_ip
+    };
+    let address = SocketAddr::new(bind_ip, port);
+    let socket = if let Some(path) = options.netns.as_deref() {
+        crate::resource::namespace_socket(
+            path,
+            socket2::Domain::for_address(address),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .and_then(|socket| {
+            if options.reuseport {
+                socket.set_reuse_port(true)?;
+            }
+            socket.bind(&address.into())?;
+            Ok(socket.into())
+        })
+    } else if options.reuseport {
+        crate::resource::reuseport_bound_udp_socket(address)
+    } else {
+        std::net::UdpSocket::bind(address)
+    }
+    .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+    apply_selected_udp_common_open_opts(&socket, options)
+        .map_err(SelectedUdpOpenBindFailure::Reply)?;
+    if let Some(tos) = options.tos {
+        crate::resource::socket_set_tos(&socket, tos);
+    }
+    apply_udp_receive_options(
+        &socket,
+        options.recvtos,
+        options.recvttl,
+        options.recvtclass,
+    )
+    .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+    socket
+        .set_nonblocking(true)
+        .map_err(|error| SelectedUdpOpenBindFailure::Reply(io_error_atom(&error)))?;
+    tokio::net::UdpSocket::from_std(socket)
+        .map(DatagramSocket::Inet)
+        .map_err(|error| {
+            SelectedUdpOpenBindFailure::Raise(ExceptionSpec::ErrorName(io_error_name(&error)))
+        })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn apply_selected_udp_common_open_opts(
+    socket: &impl std::os::fd::AsFd,
+    options: &OpenOpts,
+) -> Result<(), erly_symbols::Atom> {
+    let socket_ref = socket2::SockRef::from(socket);
+    if options.broadcast {
+        socket_ref
+            .set_broadcast(true)
+            .map_err(|error| io_error_atom(&error))?;
+    }
+    if let Some(recbuf) = options.recbuf {
+        let _ = socket_ref.set_recv_buffer_size(recbuf);
+    }
+    if let Some(sndbuf) = options.sndbuf {
+        let _ = socket_ref.set_send_buffer_size(sndbuf);
+    }
+    if let Some(priority) = options.priority
+        && crate::resource::socket_set_priority(socket, priority).is_err()
+    {
+        return Err(atom_einval());
+    }
+    Ok(())
 }
 
 /// Selected `gen_udp:open/1` publishes one resource after an exact owned
@@ -1773,21 +1966,53 @@ pub fn bif_udp_open_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let port = match args.with_term_ref(0, |value| value.as_small()) {
-        Ok(Some(-1)) => 0,
-        Ok(Some(port @ 0..=65535)) => port as u16,
-        Ok(_) => return selected_udp_close_raise(call, ExceptionSpec::Badarg),
+    let port = match args.with_term_ref(0, selected_udp_bind_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
         Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
     };
-    match prepare_selected_udp_open(port) {
-        SelectedUdpOpenResult::Error(reason) => call
-            .return_built(args, &[], move |builder| {
-                let error = builder.atom(erly_symbols::Atom::known("error"))?;
-                let reason = builder.atom(reason)?;
-                let result = builder.tuple(&[error, reason])?;
-                builder.select(result)
-            })
-            .unwrap_or_else(|_| selected_udp_close_raise(call, ExceptionSpec::SystemLimit)),
+    selected_udp_open_terminal(call, args, port, OpenOpts::default(), false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_bind_port(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<u16, SelectedUdpOpenParseFailure> {
+    match value.as_small() {
+        Some(-1) => Ok(0),
+        Some(port @ 0..=65535) => Ok(port as u16),
+        _ => Err(SelectedUdpOpenParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_parse_raise<'call>(
+    call: &mut NativeCall<'call>,
+    failure: SelectedUdpOpenParseFailure,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_udp_close_raise(
+        call,
+        match failure {
+            SelectedUdpOpenParseFailure::Badarg => ExceptionSpec::Badarg,
+            SelectedUdpOpenParseFailure::SystemLimit => ExceptionSpec::SystemLimit,
+            SelectedUdpOpenParseFailure::Corrupt => ExceptionSpec::RustPanic,
+        },
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_open_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    port: u16,
+    options: OpenOpts,
+    boot_probe: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match prepare_selected_udp_open(port, options) {
+        SelectedUdpOpenResult::Error(reason) => selected_udp_error_terminal(call, args, reason),
+        SelectedUdpOpenResult::Raise(_) if boot_probe => {
+            selected_udp_error_terminal(call, args, atom_eafnosupport())
+        }
         SelectedUdpOpenResult::Raise(exception) => selected_udp_close_raise(call, exception),
         SelectedUdpOpenResult::Ready(prepared) => {
             let socket = prepared.socket.clone();
@@ -1798,13 +2023,341 @@ pub fn bif_udp_open_1_selected<'call>(
                 builder.select(result)
             }) {
                 Ok(outcome) => outcome,
-                Err(_) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+                Err(failure) => {
+                    return selected_udp_close_raise(call, selected_udp_install_exception(failure));
+                }
             };
             if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
                 prepared.commit();
             }
             outcome
         }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_error_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reason: erly_symbols::Atom,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let error = builder.atom(erly_symbols::Atom::known("error"))?;
+        let reason = builder.atom(reason)?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_udp_close_raise(call, selected_udp_install_exception(failure))
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedUdpOpenParseFailure {
+    Badarg,
+    SystemLimit,
+    Corrupt,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_projection<T>(
+    value: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
+) -> Result<T, SelectedUdpOpenParseFailure> {
+    value.map_err(|failure| match failure {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            SelectedUdpOpenParseFailure::SystemLimit
+        }
+        _ => SelectedUdpOpenParseFailure::Corrupt,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_bytes(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Vec<u8>, SelectedUdpOpenParseFailure> {
+    if let Some(bytes) = selected_udp_projection(value.as_binary_bytes())? {
+        return Ok(bytes);
+    }
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let end = selected_udp_projection(value.visit_list(usize::MAX, |item| {
+        let dreamvm_bif_traits::TermRefListItem::Element(element) = item else {
+            failure = Some(SelectedUdpOpenParseFailure::Badarg);
+            return false;
+        };
+        match element.as_small() {
+            Some(byte @ 0..=255) if bytes.try_reserve(1).is_ok() => {
+                bytes.push(byte as u8);
+                true
+            }
+            Some(0..=255) => {
+                failure = Some(SelectedUdpOpenParseFailure::SystemLimit);
+                false
+            }
+            _ => {
+                failure = Some(SelectedUdpOpenParseFailure::Badarg);
+                false
+            }
+        }
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match end {
+        dreamvm_bif_traits::TermRefListVisit::Proper { .. } => Ok(bytes),
+        _ => Err(SelectedUdpOpenParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_ip(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<IpAddr, SelectedUdpOpenParseFailure> {
+    if let Some(atom) = selected_udp_projection(value.as_atom())? {
+        return match atom.as_str() {
+            "any" => Ok(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            "loopback" => Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            name => name
+                .parse()
+                .map_err(|_| SelectedUdpOpenParseFailure::Badarg),
+        };
+    }
+    match selected_udp_projection(value.tuple_arity())? {
+        Some(4) => {
+            let mut octets = [0u8; 4];
+            for (index, octet) in octets.iter_mut().enumerate() {
+                let number = selected_udp_projection(
+                    value.with_tuple_element(index, |part| part.as_small()),
+                )?
+                .flatten()
+                .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+                *octet = u8::try_from(number).map_err(|_| SelectedUdpOpenParseFailure::Badarg)?;
+            }
+            Ok(IpAddr::V4(Ipv4Addr::from(octets)))
+        }
+        Some(8) => {
+            let mut segments = [0u16; 8];
+            for (index, segment) in segments.iter_mut().enumerate() {
+                let number = selected_udp_projection(
+                    value.with_tuple_element(index, |part| part.as_small()),
+                )?
+                .flatten()
+                .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+                *segment =
+                    u16::try_from(number).map_err(|_| SelectedUdpOpenParseFailure::Badarg)?;
+            }
+            Ok(IpAddr::V6(Ipv6Addr::from(segments)))
+        }
+        Some(_) => Err(SelectedUdpOpenParseFailure::Badarg),
+        None => {
+            let bytes = selected_udp_bytes(value)?;
+            let address =
+                std::str::from_utf8(&bytes).map_err(|_| SelectedUdpOpenParseFailure::Badarg)?;
+            address
+                .parse()
+                .map_err(|_| SelectedUdpOpenParseFailure::Badarg)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_bind_address(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<UdpBindAddr, SelectedUdpOpenParseFailure> {
+    if selected_udp_projection(value.tuple_arity())? == Some(2) {
+        let tag = selected_udp_projection(value.with_tuple_element(0, |part| part.as_atom()))?
+            .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+        if selected_udp_projection(tag)?.is_some_and(|tag| tag.as_str() == "local") {
+            let path = selected_udp_projection(value.with_tuple_element(1, selected_udp_bytes))?
+                .ok_or(SelectedUdpOpenParseFailure::Badarg)??;
+            return Ok(UdpBindAddr::Unix(path));
+        }
+    }
+    selected_udp_ip(value).map(UdpBindAddr::Ip)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_bool(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<bool, SelectedUdpOpenParseFailure> {
+    match selected_udp_projection(value.as_atom())?
+        .as_ref()
+        .map(|atom| atom.as_str())
+    {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(SelectedUdpOpenParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_active(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<(ActiveMode, bool), SelectedUdpOpenParseFailure> {
+    if let Some(atom) = selected_udp_projection(value.as_atom())? {
+        return match atom.as_str() {
+            "true" => Ok((ActiveMode::True, false)),
+            "false" => Ok((ActiveMode::Passive, false)),
+            "once" => Ok((ActiveMode::Once, false)),
+            _ => Err(SelectedUdpOpenParseFailure::Badarg),
+        };
+    }
+    match value.as_small() {
+        Some(count @ -32768..=32767) if count <= 0 => Ok((ActiveMode::Passive, true)),
+        Some(count @ 1..=32767) => Ok((ActiveMode::Multi(count as u32), false)),
+        _ => Err(SelectedUdpOpenParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_open_option(
+    option: dreamvm_bif_traits::TermRef<'_>,
+    options: &mut OpenOpts,
+) -> Result<(), SelectedUdpOpenParseFailure> {
+    if let Some(atom) = selected_udp_projection(option.as_atom())? {
+        match atom.as_str() {
+            "inet6" => options.inet6 = true,
+            "local" => options.local_family = true,
+            "binary" => options.binary_mode = true,
+            "list" => options.binary_mode = false,
+            _ => {}
+        }
+        return Ok(());
+    }
+    if selected_udp_projection(option.tuple_arity())? != Some(2) {
+        return Err(SelectedUdpOpenParseFailure::Badarg);
+    }
+    let key = selected_udp_projection(option.with_tuple_element(0, |part| part.as_atom()))?
+        .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+    let key = selected_udp_projection(key)?.ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+    selected_udp_projection(option.with_tuple_element(1, |value| {
+        match key.as_str() {
+            "ip" | "ifaddr" => options.bind = selected_udp_bind_address(value)?,
+            "mode" => {
+                let atom = selected_udp_projection(value.as_atom())?
+                    .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+                options.binary_mode = match atom.as_str() {
+                    "binary" => true,
+                    "list" => false,
+                    _ => return Err(SelectedUdpOpenParseFailure::Badarg),
+                };
+            }
+            "deliver" => {
+                let atom = selected_udp_projection(value.as_atom())?
+                    .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+                options.deliver_term = match atom.as_str() {
+                    "term" => true,
+                    "port" => false,
+                    _ => return Err(SelectedUdpOpenParseFailure::Badarg),
+                };
+            }
+            "header" => {
+                options.header = u32::try_from(
+                    value
+                        .as_small()
+                        .ok_or(SelectedUdpOpenParseFailure::Badarg)?,
+                )
+                .map_err(|_| SelectedUdpOpenParseFailure::Badarg)?;
+            }
+            "recbuf" | "sndbuf" => {
+                let size = value
+                    .as_small()
+                    .filter(|size| *size > 0)
+                    .ok_or(SelectedUdpOpenParseFailure::Badarg)?;
+                let size =
+                    usize::try_from(size).map_err(|_| SelectedUdpOpenParseFailure::Badarg)?;
+                if key.as_str() == "recbuf" {
+                    options.recbuf = Some(size);
+                } else {
+                    options.sndbuf = Some(size);
+                }
+            }
+            "priority" => {
+                options.priority = Some(
+                    i32::try_from(
+                        value
+                            .as_small()
+                            .ok_or(SelectedUdpOpenParseFailure::Badarg)?,
+                    )
+                    .map_err(|_| SelectedUdpOpenParseFailure::Badarg)?,
+                );
+            }
+            "broadcast" => options.broadcast = selected_udp_bool(value)?,
+            "reuseport" => options.reuseport = selected_udp_bool(value)?,
+            "active" => {
+                let (active, notify_passive) = selected_udp_active(value)?;
+                options.active = Some(active);
+                options.active_notify_passive = notify_passive;
+            }
+            "tos" => {
+                options.tos = Some(
+                    u8::try_from(
+                        value
+                            .as_small()
+                            .ok_or(SelectedUdpOpenParseFailure::Badarg)?,
+                    )
+                    .map_err(|_| SelectedUdpOpenParseFailure::Badarg)? as u32,
+                );
+            }
+            "recvtos" => options.recvtos = Some(selected_udp_bool(value)?),
+            "recvttl" => options.recvttl = Some(selected_udp_bool(value)?),
+            "recvtclass" => options.recvtclass = Some(selected_udp_bool(value)?),
+            "packet_size" => return Err(SelectedUdpOpenParseFailure::Badarg),
+            "netns" => match selected_udp_bytes(value) {
+                Ok(path) => options.netns = Some(path),
+                Err(SelectedUdpOpenParseFailure::Badarg) => {}
+                Err(failure) => return Err(failure),
+            },
+            "port" => {}
+            _ => {}
+        }
+        Ok(())
+    }))?
+    .ok_or(SelectedUdpOpenParseFailure::Badarg)??;
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_udp_open_options(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<OpenOpts, SelectedUdpOpenParseFailure> {
+    let mut options = OpenOpts::default();
+    let mut failure = None;
+    let end = selected_udp_projection(value.visit_list(usize::MAX, |item| {
+        match item {
+            dreamvm_bif_traits::TermRefListItem::Element(option) => {
+                if let Err(error) = selected_udp_open_option(option, &mut options) {
+                    failure = Some(error);
+                }
+            }
+            dreamvm_bif_traits::TermRefListItem::ImproperTail(_) => {
+                failure = Some(SelectedUdpOpenParseFailure::Badarg);
+            }
+        }
+        failure.is_none()
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match end {
+        dreamvm_bif_traits::TermRefListVisit::Proper { .. } => Ok(options),
+        _ => Err(SelectedUdpOpenParseFailure::Badarg),
     }
 }
 
@@ -1820,10 +2373,34 @@ pub fn bif_udp_open_1_selected<'call>(
 /// `{recbuf, N}`, `{sndbuf, N}`, `{broadcast, Bool}`, `inet6`.
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:open/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 2, cost = 15)]
 pub fn bif_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     let port = parse_bind_port(&port_term)?;
     bif_udp_open_impl(port, opts)
+}
+
+/// Selected `gen_udp:open/2` folds the complete option list while the
+/// arguments remain rooted, then admits one prepared host descriptor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_udp", name = "open", arity = 2, cost = 15)]
+pub fn bif_udp_open_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let port = match args.with_term_ref(0, selected_udp_bind_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_udp_close_raise(call, ExceptionSpec::NoRuntime);
+    }
+    match args.with_term_ref(1, selected_udp_open_options) {
+        Ok(Ok(options)) => selected_udp_open_terminal(call, args, port, options, false),
+        Ok(Err(failure)) => selected_udp_parse_raise(call, failure),
+        Err(_) => selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
 }
 
 fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
@@ -2154,29 +2731,95 @@ fn boot_probe_udp_open(port: u16, opts: Term) -> Term {
 
 /// `inet_udp:open(Port) -> {ok, Socket} | {error, Reason}` -- boot-probe
 /// intercept routing to DREAM's native UDP open.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 1, cost = 15)]
 pub fn bif_inet_udp_open_1(port_term: Term) -> Result<Term, Exception> {
     let port = parse_bind_port(&port_term)?;
     Ok(boot_probe_udp_open(port, Term::nil()))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 1, cost = 15)]
+pub fn bif_inet_udp_open_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match args.with_term_ref(0, selected_udp_bind_port) {
+        Ok(Ok(port)) => selected_udp_open_terminal(call, args, port, OpenOpts::default(), true),
+        Ok(Err(failure)) => selected_udp_parse_raise(call, failure),
+        Err(_) => selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
 /// `inet_udp:open(Port, Opts) -> {ok, Socket} | {error, Reason}` -- boot-probe
 /// intercept routing to DREAM's native UDP open.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 2, cost = 15)]
 pub fn bif_inet_udp_open_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     let port = parse_bind_port(&port_term)?;
     Ok(boot_probe_udp_open(port, opts))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "open", arity = 2, cost = 15)]
+pub fn bif_inet_udp_open_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let port = match args.with_term_ref(0, selected_udp_bind_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(failure)) => return selected_udp_parse_raise(call, failure),
+        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_udp_error_terminal(call, args, atom_eafnosupport());
+    }
+    match args.with_term_ref(1, selected_udp_open_options) {
+        Ok(Ok(options)) => selected_udp_open_terminal(call, args, port, options, true),
+        Ok(Err(_)) => selected_udp_error_terminal(call, args, atom_eafnosupport()),
+        Err(_) => selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
 /// `inet_udp:close(Socket) -> ok` -- boot-probe intercept routing to DREAM's
 /// native UDP close (the OTP path `inet:udp_close/1` guards `is_port/1`, which
 /// a DREAM UDP resource is not).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet_udp", name = "close", arity = 1, cost = 5)]
 pub fn bif_inet_udp_close_1(socket_term: Term) -> Result<Term, Exception> {
     // Reuse the unified close walk; a non-UDP term is `ok` (OTP `udp_close` is
     // lenient -- it never raises on an already-gone socket).
     let _ = try_udp_close(&socket_term);
     Ok(Term::atom(atom_ok()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet_udp", name = "close", arity = 1, cost = 5)]
+pub fn bif_inet_udp_close_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = args.with_term_ref(0, |socket| socket.retain_resource());
+    let resource = match resource {
+        Ok(Ok(resource)) => resource,
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_udp_close_raise(call, selected_udp_install_exception(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
+        && let Some(resource) = resource
+    {
+        close_selected_udp_resource(&resource);
+    }
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -2242,7 +2885,9 @@ pub fn bif_udp_close_1_selected<'call>(
 
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
-        Err(_) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Err(failure) => {
+            return selected_udp_close_raise(call, selected_udp_install_exception(failure));
+        }
     };
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
         close_selected_udp_resource(&resource);
