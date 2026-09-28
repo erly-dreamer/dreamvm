@@ -20,6 +20,8 @@ use std::thread::ThreadId;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_process::PendingSpawnActivation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::PreparedResidentPostleaseReconcile;
 use dreamvm_process::{
@@ -4421,6 +4423,27 @@ impl ResidentStore {
         address: ResidentAddress,
         body: &ResidentBody,
     ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_extracted_local(address, body)?;
+        let pid = &body.process.pid;
+        if self.directory.directory_generation(pid) != Some(address.directory) {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        let route = match self.directory.resolve_route(pid) {
+            Ok(route) => Some(route),
+            Err(PidMigrationError::RoutesDisabled) => None,
+            Err(error) => return Err(ResidentSeatError::Route(error)),
+        };
+        if self.validate_route(pid, address.directory, route.as_ref())? != address.route {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    fn prevalidate_extracted_local(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+    ) -> Result<(), ResidentSeatError> {
         if self.index.get(&address.key) != Some(&address.slot) {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -4439,20 +4462,29 @@ impl ResidentStore {
         }
         let pid = &body.process.pid;
         if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
-            || self.directory.directory_generation(pid) != Some(address.directory)
-        {
-            return Err(ResidentSeatError::StaleDirectory);
-        }
-        let route = match self.directory.resolve_route(pid) {
-            Ok(route) => Some(route),
-            Err(PidMigrationError::RoutesDisabled) => None,
-            Err(error) => return Err(ResidentSeatError::Route(error)),
-        };
-        if self.validate_route(pid, address.directory, route.as_ref())? != address.route
             || !body
                 .execution
                 .attachments_match(&self.identity_domain, pid, address.directory)
         {
+            return Err(ResidentSeatError::StaleDirectory);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn prevalidate_extracted_pinned_activation(
+        &self,
+        address: ResidentAddress,
+        body: &ResidentBody,
+        activation: &PendingSpawnActivation<'_>,
+    ) -> Result<(), ResidentSeatError> {
+        self.prevalidate_extracted_local(address, body)?;
+        if !activation.validates_pending_route(
+            &body.process.pid,
+            address.directory,
+            address.route,
+            self.home,
+        ) {
             return Err(ResidentSeatError::StaleDirectory);
         }
         Ok(())
@@ -5005,6 +5037,20 @@ impl PendingBeamIntentClaim<'_, '_> {
             .expect("a pending-spawn claim installs the exact zero-task shape")
     }
 
+    pub(crate) fn with_heap_scope_pinned_activation<R>(
+        &mut self,
+        activation: &PendingSpawnActivation<'_>,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> R {
+        self.lease
+            .with_taskless_gc_scope_pinned_activation(activation, run)
+            .expect("a pinned pending-spawn claim installs the exact zero-task shape")
+    }
+
     pub(crate) fn commit(mut self, task: Task<crate::LatencyPolicy>) {
         assert!(
             self.intent.is_none(),
@@ -5355,7 +5401,15 @@ impl<'store> RunLease<'store> {
 
     #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     fn validate_gc_root_authority(&self) -> Result<(), ResidentRootAuthorityBlock> {
-        self.prevalidate();
+        self.validate_gc_root_authority_with(Self::prevalidate)
+    }
+
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn validate_gc_root_authority_with(
+        &self,
+        prevalidate: impl FnOnce(&Self),
+    ) -> Result<(), ResidentRootAuthorityBlock> {
+        prevalidate(self);
         match &self.body().execution {
             ResidentExecution::Active(ActiveExecution::Taskless)
             | ResidentExecution::Active(ActiveExecution::RustHost(_)) => {}
@@ -5679,6 +5733,41 @@ impl<'store> RunLease<'store> {
         if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
             eprintln!("taskless GC scope entering heap pid={:?}", body.process.pid);
         }
+        Ok(body.heap.with_term_scope(|heap_scope| {
+            run(
+                &mut body.process,
+                heap_scope,
+                TasklessResidentStoreRootAuthority {
+                    _scope: PhantomData,
+                },
+            )
+        }))
+    }
+
+    /// Mint the same complete taskless root scope while a move-only directory
+    /// activation already pins this exact child shard for publication.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn with_taskless_gc_scope_pinned_activation<R>(
+        &mut self,
+        activation: &PendingSpawnActivation<'_>,
+        run: impl for<'scope> FnOnce(
+            &'scope mut Process,
+            ProcessTermScope<'scope>,
+            TasklessResidentStoreRootAuthority<'scope>,
+        ) -> R,
+    ) -> Result<R, ResidentRootAuthorityBlock> {
+        self.validate_gc_root_authority_with(|lease| {
+            lease.prevalidate_pinned_activation(activation)
+        })?;
+        if self.body().execution.kind() != ResidentExecutionKind::Taskless {
+            return Err(ResidentRootAuthorityBlock::Execution(
+                self.body().execution.kind(),
+            ));
+        }
+        let body = self
+            .body
+            .as_deref_mut()
+            .expect("an armed lease owns its body");
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -6948,6 +7037,24 @@ impl<'store> RunLease<'store> {
         self.store()
             .prevalidate_extracted(self.address, self.body())
             .expect("an armed lease retains exact lifecycle authority");
+        let slot = &self.store().arena[self.address.slot.index()];
+        assert_eq!(slot.slot_generation, self.address.slot_generation);
+        assert_eq!(slot.resident_generation, self.address.resident);
+        assert_eq!(
+            slot.membership,
+            Membership::Leased {
+                lease: self.lease_generation,
+                origin: self.origin,
+            }
+        );
+        assert!(slot.body.is_none());
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    fn prevalidate_pinned_activation(&self, activation: &PendingSpawnActivation<'_>) {
+        self.store()
+            .prevalidate_extracted_pinned_activation(self.address, self.body(), activation)
+            .expect("a pinned pending-spawn lease retains exact lifecycle authority");
         let slot = &self.store().arena[self.address.slot.index()];
         assert_eq!(slot.slot_generation, self.address.slot_generation);
         assert_eq!(slot.resident_generation, self.address.resident);

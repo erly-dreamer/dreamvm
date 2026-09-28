@@ -1910,6 +1910,42 @@ impl PreparedRouteMigrationRestoration<'_> {
 }
 
 impl PreparedPendingSpawnActivation<'_> {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn validates_pending_route(
+        &self,
+        generation: DirectoryGeneration,
+        route_epoch: Option<RouteEpoch>,
+        home: usize,
+    ) -> bool {
+        let Some(current) = self
+            .guard
+            .entries
+            .get(&self.key)
+            .and_then(PublicationEntry::live)
+        else {
+            return false;
+        };
+        if !Arc::ptr_eq(current, &self.cell) || self.cell.generation != generation {
+            return false;
+        }
+        let state = self
+            .cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(decoded) = self.cell.decode(&state) else {
+            return false;
+        };
+        decoded.phase == ArrivalPhase::PendingSpawn
+            && match (route_epoch, decoded.home) {
+                (Some(epoch), Some(route_home)) => {
+                    decoded.epoch == epoch && usize::from(route_home) == home
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     pub(crate) fn publish(self) {
         let current = self
             .guard

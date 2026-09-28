@@ -485,7 +485,10 @@ impl PidDirectory {
     ) -> Result<PendingSpawnActivation<'_>, PidActivationError> {
         self.live_set
             .prepare_pending_spawn_activation(pid, generation)
-            .map(|inner| PendingSpawnActivation { inner })
+            .map(|inner| PendingSpawnActivation {
+                inner,
+                pid: pid.clone(),
+            })
             .map_err(Into::into)
     }
 }
@@ -1476,9 +1479,30 @@ impl From<PendingSpawnActivationError> for PidActivationError {
 #[must_use = "a pending-spawn activation must be published or abandoned"]
 pub struct PendingSpawnActivation<'a> {
     inner: PreparedPendingSpawnActivation<'a>,
+    pid: Pid,
 }
 
 impl PendingSpawnActivation<'_> {
+    /// Prove a Store resident is the pending route pinned by this token.
+    ///
+    /// The token already holds the exact PID shard for publication. Reading
+    /// that shard again would deadlock the owner thread during child heap
+    /// import, so the Store checks this pinned cell directly instead.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn validates_pending_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        route_epoch: Option<RouteEpoch>,
+        home: usize,
+    ) -> bool {
+        &self.pid == pid
+            && self
+                .inner
+                .validates_pending_route(generation, route_epoch, home)
+    }
+
     /// Publish the validated cell as active.
     #[doc(hidden)]
     pub fn publish(self) {

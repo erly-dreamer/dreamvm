@@ -51881,7 +51881,7 @@ impl ProcessKernel {
     /// seat its task, then publish the already-prepared external activation.
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn activate_selected_pending_beam(
+    pub(crate) fn activate_selected_pending_beam<'activation>(
         &mut self,
         pid: &DreamPid,
         expected_module: &AtomIndex,
@@ -51890,7 +51890,11 @@ impl ProcessKernel {
         module: Arc<dreamvm_code_server::ActivatedExecutionModule>,
         entry_ip: usize,
         plan: PreparedTermBuildPlan,
-        publish_external: impl FnOnce(&ProcessStatus),
+        activation: dreamvm_process::PendingSpawnActivation<'activation>,
+        publish_external: impl FnOnce(
+            dreamvm_process::PendingSpawnActivation<'activation>,
+            &ProcessStatus,
+        ),
     ) -> SelectedPendingBeamActivation {
         use dreamvm_gc::{
             ProcessRecoverableOwnedTermInstallFailure,
@@ -51974,7 +51978,7 @@ impl ProcessKernel {
         if trace_spawn {
             eprintln!("pending-spawn start import child={pid:?}");
         }
-        let build = claim.with_heap_scope(|process, mut heap_scope, store| {
+        let build = claim.with_heap_scope_pinned_activation(&activation, |process, mut heap_scope, store| {
             if trace_spawn {
                 eprintln!("pending-spawn heap scope child={pid:?}");
             }
@@ -52110,7 +52114,7 @@ impl ProcessKernel {
                 };
                 let task = Task::new(pid.clone(), interp, module);
                 claim.commit(task);
-                publish_external(&lease.process().status);
+                publish_external(activation, &lease.process().status);
                 if lease.process().status == ProcessStatus::Suspended {
                     lease.finish_parked();
                 } else {

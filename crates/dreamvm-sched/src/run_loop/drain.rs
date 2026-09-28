@@ -17485,7 +17485,8 @@ impl Scheduler {
                 module,
                 entry_ip,
                 plan,
-                |_status| {
+                directory_activation,
+                |directory_activation, _status| {
                     #[cfg(test)]
                     pending_spawn_activation_failpoint(
                         PendingSpawnActivationFailpoint::AfterPrivateSeat,
