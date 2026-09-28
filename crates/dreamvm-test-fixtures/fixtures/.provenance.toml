@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-28T08:50:16Z"
-git_commit       = "5285c257e9ebd7b98737946eec314384ef9fb601"
+generated_at     = "2026-09-28T10:12:29Z"
+git_commit       = "5162b8b6169b7ea258cce546d68985066cef5d24"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -96,6 +96,7 @@ erl_debugger_attach_test = "8b43d18f000146009386ea7d39c82fb8b5d2ecac6fc112892f7c
 erl_debugger_autohit_test = "d959a3f091fdeaa3ab3f269e46f06bb1ca9e2bd064cdd1157c7aa52f01956635"
 erl_debugger_breakpoints_test = "d959a3f091fdeaa3ab3f269e46f06bb1ca9e2bd064cdd1157c7aa52f01956635"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
+erts_internal_integer_oracle = "eae9be22af4d7ed0a4bda5d4ad42fcd4d882e0203d85a866bd015c30890fa731"
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 ets_foldl_deep_acc_test = "892992593f3fb20a56d6a1e200eb20e2c483f1f68fc217216cacdc785bbf45e2"
 ets_foldl_receive_park_test = "8c131af141d9b8db2238c4b3205f942c6b427a0e33294bb178b45eba09e4b325"

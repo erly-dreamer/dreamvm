@@ -30,6 +30,9 @@ use std::path::PathBuf;
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 // Pinned-OTP real-BEAM differential for selected erlang:ceil/1.
 static SELECTED_CEIL_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/selected_ceil_oracle.beam");
+// Internal integer-parser protocol through a real call_ext to the OTP BIF.
+static ERTS_INTERNAL_INTEGER_ORACLE_BEAM: &[u8] =
+    include_bytes!("../fixtures/erts_internal_integer_oracle.beam");
 static APPLICATION_GET_ENV_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/application_get_env_probe.beam");
 static NET_KERNEL_VALUE_PROBE_BEAM: &[u8] =
@@ -2621,6 +2624,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "selected_persistent_term_hybrid_detach" => SELECTED_PERSISTENT_TERM_HYBRID_DETACH_BEAM,
         "selected_self_gc_settlement" => SELECTED_SELF_GC_SETTLEMENT_BEAM,
         "selected_ceil_oracle" => SELECTED_CEIL_ORACLE_BEAM,
+        "erts_internal_integer_oracle" => ERTS_INTERNAL_INTEGER_ORACLE_BEAM,
         "selected_yield_settlement" => SELECTED_YIELD_SETTLEMENT_BEAM,
         "selected_receive_candidate_source_stability" => {
             SELECTED_RECEIVE_CANDIDATE_SOURCE_STABILITY_BEAM
@@ -3092,6 +3096,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "selected_call_trace",
         "selected_call_trace_peer",
         "selected_ceil_oracle",
+        "erts_internal_integer_oracle",
         "selected_counters_magic_ref",
         "selected_exception_trace",
         "selected_name_export_observation",
