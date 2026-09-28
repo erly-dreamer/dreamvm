@@ -57960,6 +57960,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(res);
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "code" && func_name == "is_sticky" && arity == 1 {
+            // OTP code.erl guards the argument with is_atom/1. An invalid
+            // argument stays in code.beam so its function_clause frame is
+            // preserved. The Rust code server remains the sole sticky store.
+            let ctx = self.proc_ctx.as_deref()?;
+            let terms = ctx.term_context?;
+            let module = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                value.as_atom().map_err(|_| ())?.ok_or(())
+            })
+            .ok()?;
+            let sticky = module_is_sticky(ctx, &module);
+            let answer = ctx
+                .atom_table
+                .existing(if sticky { "true" } else { "false" })
+                .expect("the VM atom table retains boolean atoms");
+            let answer = terms
+                .atom_word(&answer)
+                .expect("the process term context retains admitted boolean atoms");
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return Some(self.finish_intercept_value(answer, is_tail));
+        }
         // Raw `erlang:delete_module/1` shares the serialized delete operation;
         // every other operation here belongs to `code:*`.
         #[cfg(not(feature = "term-heap-kernel-migration"))]
