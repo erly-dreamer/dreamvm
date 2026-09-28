@@ -1,8 +1,8 @@
 //! Differential sweep of the `binary` and `unicode` module advanced surfaces
 //! vs OTP 29.0.5.
 //!
-//! Both modules are NIF-backed in OTP.  DREAM supplies native BIF implementations
-//! in `dreamvm-bif-erlang` (`binary_mod.rs` and `unicode.rs`).  This battery
+//! Both modules use NIF-backed primitives in OTP. DREAM supplies selected
+//! primitives in `dreamvm-bif-erlang` and runs OTP's pure BEAM wrappers. This battery
 //! drives an escript through `dreamvm escript` AND the pinned OTP `escript`, then
 //! asserts line-exact equality on every probe's printed value.
 //!
@@ -15,7 +15,7 @@
 //! - `match/2,3`: found, `nomatch`, `{scope,_}`.
 //! - `matches/2,3`: global, multi-pattern, `{scope,_}`.
 //! - `replace/3,4`: default, `[global]`, `{insert_replaced,Pos}`,
-//!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern.
+//!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern, fun replacement.
 //! - `part/2,3`: positive len, negative len (counts backwards), badarg.
 //! - `bin_to_list/1,2,3`: full, with `{Pos,Len}`, 3-arg, negative Len, badarg.
 //! - `copy/1,2`.
@@ -204,6 +204,7 @@ main(_) ->
     Pr("replace4_insert_list", binary:replace(<<"abc">>, <<"b">>, <<"123">>, [{insert_replaced, [1, 2]}])),
     Pr("replace4_global_insert", binary:replace(<<"aXbXc">>, <<"X">>, <<"-&-">>, [global, {insert_replaced, 1}])),
     Pr("replace4_scope",   binary:replace(<<"aabbcc">>, <<"b">>, <<"X">>, [{scope, {1, 4}}])),
+    Pr("replace4_fun",     binary:replace(<<"abcde">>, <<"b">>, fun(M) -> <<"[", M/binary, "]">> end)),
 
     %% --- binary:part/{2,3} ---
     Pr("part2",          binary:part(<<"hello world">>, {4, 5})),
