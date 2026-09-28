@@ -6,7 +6,7 @@
 %% Capture the normalized reason and top stack MFA so DREAM cannot collapse
 %% these distinctions to bare badarg/notsup while preserving the right class.
 %%
-%% OTP 29.0.1 sources:
+%% OTP 29.0.5 sources:
 %%   lib/crypto/src/crypto.erl
 %%   lib/crypto/c_src/{api_ng.c,aead.c,ec.c,evp.c,pkey.c,rand.c}
 -module(crypto_wrapper_taxonomy).
@@ -63,6 +63,10 @@ observations() ->
              fun() -> crypto:sign(rsa, wat_digest, <<>>, []) end),
      observe(verify_unknown_digest,
              fun() -> crypto:verify(rsa, wat_digest, <<>>, <<>>, []) end),
+     observe_prehashed_size(sign_prehashed_size,
+             fun() -> crypto:sign(rsa, sha256, {digest, <<0>>}, []) end),
+     observe_prehashed_size(verify_prehashed_size,
+             fun() -> crypto:verify(rsa, sha256, {digest, <<0>>}, <<>>, []) end),
 
      observe(public_encrypt_unknown_algorithm,
              fun() -> crypto:public_encrypt(wat_algorithm, <<>>, [], []) end),
@@ -98,7 +102,7 @@ expected_without_rand() ->
                 crypto_one_time, 5),
      {aead6_unknown, error, {badarg, "Not an AEAD cipher"},
       {crypto, aead_tag_len, 1}},
-     structured(aead7_unknown, badarg, "aead.c", 215,
+     structured(aead7_unknown, badarg, "aead.c", 218,
                 "Unknown cipher or invalid key size", crypto_one_time_aead, 7),
 
      function_clause(generate_unknown_wrapper, generate_key, 3),
@@ -121,6 +125,8 @@ expected_without_rand() ->
                 "Bad digest type", sign, 5),
      structured(verify_unknown_digest, badarg, "pkey.c", 278,
                 "Bad digest type", verify, 6),
+     structured_prehashed_size(sign_prehashed_size, sign, 5),
+     structured_prehashed_size(verify_prehashed_size, verify, 6),
 
      structured(public_encrypt_unknown_algorithm, badarg, "pkey.c", 244,
                 "Bad algorithm", pkey_crypt, 6),
@@ -138,6 +144,26 @@ expected_without_rand() ->
 
 structured(Label, Id, File, Line, Message, Function, Arity) ->
     {Label, error, {Id, {File, Line}, Message}, {crypto, Function, Arity}}.
+
+structured_prehashed_size(Label, Function, Arity) ->
+    {Label, error, {badarg, {"pkey.c", 338},
+                    "Bad binary size for the algorithm"},
+     {crypto, Function, Arity}, 3}.
+
+observe_prehashed_size(Label, Fun) ->
+    try Fun() of
+        Value -> {Label, value, Value}
+    catch
+        Class:Reason:Stack ->
+            [{Module, Function, ArgsOrArity, Location} | _] = Stack,
+            ErrorInfo = proplists:get_value(error_info, Location),
+            Arity = case ArgsOrArity of
+                        Value when is_integer(Value) -> Value;
+                        Values -> length(Values)
+                    end,
+            {Label, Class, Reason, {Module, Function, Arity},
+             maps:get(erl_function_arg_num, ErrorInfo)}
+    end.
 
 function_clause(Label, Function, Arity) ->
     {Label, error, function_clause, {crypto, Function, Arity}}.
