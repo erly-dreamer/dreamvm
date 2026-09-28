@@ -13932,6 +13932,11 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_dynamic_apply_outer: Vec<SelectedDynamicApplyOuter>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_dynamic_apply_replay: bool,
+    /// A ready source settlement publishes X0 before the outer apply inputs
+    /// can be restored for dispatch. Retain that result until the target's
+    /// same-IP terminal consumes it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_dynamic_apply_ready_result: Option<ProcessWord>,
     /// Exact direct runtime operation parked behind a module activation.
     pending_module_activation_retry: Option<PendingModuleActivationRetry>,
     /// Nested-`apply_fun` recursion depth.
@@ -15003,6 +15008,7 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
         // outer-input frames cannot remain armed for a later slot.
         process.pending_dynamic_apply_outer.clear();
         process.pending_dynamic_apply_replay = false;
+        process.pending_dynamic_apply_ready_result = None;
     }
     let suspended = || inline_apply_suspended_exception(module, function, arity);
     match error {
@@ -22896,6 +22902,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             #[cfg(feature = "term-heap-kernel-migration")]
                 pending_dynamic_apply_replay: _pending_dynamic_apply_replay,
             #[cfg(feature = "term-heap-kernel-migration")]
+                pending_dynamic_apply_ready_result: _pending_dynamic_apply_ready_result,
+            #[cfg(feature = "term-heap-kernel-migration")]
                 resident_ets: _resident_ets,
             #[cfg(feature = "term-heap-kernel-migration")]
                 parked_resident_ets_folds: _parked_resident_ets_folds,
@@ -23026,6 +23034,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let _: &Option<ProcessWord> = _pending_callable_admission_root;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Vec<SelectedDynamicApplyOuter> = _pending_dynamic_apply_outer;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ProcessWord> = _pending_dynamic_apply_ready_result;
         let _: &Option<PendingModuleActivationRetry> = _pending_module_activation_retry;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Option<ResidentReceiveCandidateHolder> = _resident_receive_candidate;
@@ -23307,6 +23317,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             pending_dynamic_apply_outer: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_dynamic_apply_replay: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_dynamic_apply_ready_result: None,
             pending_module_activation_retry: None,
             pdict: Vec::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -45819,6 +45831,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::PendingApply, slot);
                     }
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                if let Some(result) = self.pending_dynamic_apply_ready_result.as_mut() {
+                    visit(InterpreterExecutionRootRole::PendingApply, result);
+                }
                 if let Some(slot) = self
                     .pending_module_activation_retry
                     .as_mut()
@@ -45842,6 +45858,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.pending_dynamic_apply_outer.is_empty(),
                     "hibernate/3 root scope excludes dynamic apply inputs"
                 );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(self.pending_dynamic_apply_ready_result.is_none());
                 assert!(
                     self.pending_module_activation_retry.is_none(),
                     "hibernate/3 root scope excludes module-activation retry state"
@@ -46158,6 +46176,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         usize::from(self.pending_callable_admission_root.is_some()),
                         usize::checked_add,
                     )
+                    .and_then(|count| {
+                        count.checked_add(usize::from(
+                            self.pending_dynamic_apply_ready_result.is_some(),
+                        ))
+                    })
                     .expect("dynamic apply root count fits usize");
                 counts[InterpreterExecutionRootRole::PendingApply as usize] = pending;
                 counts[InterpreterExecutionRootRole::ModuleActivationRetry as usize] =
@@ -46178,6 +46201,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     self.pending_dynamic_apply_outer.is_empty(),
                     "hibernate/3 root scope excludes dynamic apply inputs"
                 );
+                #[cfg(feature = "term-heap-kernel-migration")]
+                assert!(self.pending_dynamic_apply_ready_result.is_none());
                 assert!(
                     self.pending_module_activation_retry.is_none(),
                     "hibernate/3 root scope excludes module-activation retry state"
@@ -46234,6 +46259,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         );
         self.pending_dynamic_apply_outer.clear();
         self.pending_dynamic_apply_replay = false;
+        self.pending_dynamic_apply_ready_result = None;
         self.exception = Some(exception);
     }
 
@@ -46250,6 +46276,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub fn finish_resident_transaction_failure(&mut self, exception: ResidentException) {
         self.pending_dynamic_apply_outer.clear();
         self.pending_dynamic_apply_replay = false;
+        self.pending_dynamic_apply_ready_result = None;
         self.pending_resident_exception_materialization = None;
         self.pending_resident_exception_unwind = None;
         if let Some(holder) = self.resident_map_update.take() {
@@ -50845,12 +50872,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.process.pending_dynamic_apply_replay {
+            self.process.pending_dynamic_apply_ready_result = None;
             let retry = self.process.pending_dynamic_apply_outer.first();
             if let Some(outer) = retry
                 && self.process.exception.is_none()
                 && outer.resume_ip == self.process.ip
                 && outer.owner.same_owner(self.cur_module.owner())
             {
+                // A source settlement may already have put its ready terminal
+                // in X0. The outer apply needs X0 to redispatch, but the
+                // target's terminal needs that exact result when it commits.
+                if matches!(
+                    self.process
+                        .resident_persistent_term
+                        .as_ref()
+                        .map(|holder| &holder.stage),
+                    Some(ResidentPersistentTermStage::Ready)
+                ) || matches!(
+                    self.process
+                        .resident_ets
+                        .as_ref()
+                        .map(|holder| &holder.stage),
+                    Some(ResidentEtsStage::Ready)
+                ) {
+                    self.process.pending_dynamic_apply_ready_result =
+                        self.process.x_regs.first().copied();
+                }
                 self.process.x_regs[..outer.arity].copy_from_slice(&outer.roots[..outer.arity]);
             }
             self.process.pending_dynamic_apply_outer.clear();
@@ -66816,6 +66863,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let owner = self.cur_module.owner().dispatch_borrow();
         match self.process.consume_ets_terminal(&owner, operation) {
             Ok(Some(ResidentEtsTerminal::Ready)) => {
+                if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                    self.process.x_regs[0] = result;
+                }
                 return Some(self.advance_after_intercept(is_tail));
             }
             Ok(Some(ResidentEtsTerminal::Badarg)) => {
@@ -67645,6 +67695,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(success) = terminal {
                 trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
                 return Some(if success {
+                    if let Some(result) = self.process.pending_dynamic_apply_ready_result.take() {
+                        self.process.x_regs[0] = result;
+                    }
                     self.advance_after_intercept(is_tail)
                 } else {
                     Err(self
@@ -67796,20 +67849,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.pending_dynamic_apply_outer.is_empty() {
             // A target may install its exception terminal before returning to
             // this dispatch site; that terminal already retired every frame.
+            self.process.pending_dynamic_apply_ready_result = None;
             return;
         }
         if selected_dynamic_apply_retains_outer(step) {
+            self.process.pending_dynamic_apply_ready_result = None;
             self.process.pending_dynamic_apply_replay = true;
         } else if self.process.pending_dynamic_apply_replay {
             // A nested source request was converted into a terminal by this
             // outer dispatch. The scheduler will not replay it.
             self.process.pending_dynamic_apply_outer.clear();
             self.process.pending_dynamic_apply_replay = false;
+            self.process.pending_dynamic_apply_ready_result = None;
         } else {
             self.process
                 .pending_dynamic_apply_outer
                 .pop()
                 .expect("dynamic apply returns with its outer input frame");
+            if self.process.pending_dynamic_apply_outer.is_empty() {
+                self.process.pending_dynamic_apply_ready_result = None;
+            }
         }
     }
 
@@ -92814,6 +92873,8 @@ mod tests {
             proof.small(13).unwrap(),
         ];
         let replacement = proof.small(42).unwrap();
+        let ready_result = proof.small(77).unwrap();
+        let ready_replacement = proof.small(88).unwrap();
         let mut process = make_process();
         process
             .pending_dynamic_apply_outer
@@ -92832,6 +92893,7 @@ mod tests {
                 arity: 2,
             });
         process.pending_dynamic_apply_replay = true;
+        process.pending_dynamic_apply_ready_result = Some(ready_result);
         let lifecycle = InterpreterExecutionRootLifecycle::Running {
             x_extent: 0,
             y_extent: 0,
@@ -92840,7 +92902,7 @@ mod tests {
             process
                 .execution_root_counts(lifecycle, true)
                 .get(InterpreterExecutionRootRole::PendingApply),
-            5,
+            6,
         );
         let mut visited = Vec::new();
         process.visit_execution_roots_mut(
@@ -92850,6 +92912,8 @@ mod tests {
                     visited.push(*slot);
                     if *slot == roots[1] {
                         *slot = replacement;
+                    } else if *slot == ready_result {
+                        *slot = ready_replacement;
                     }
                 }
             },
@@ -92861,20 +92925,106 @@ mod tests {
         );
         assert_eq!(
             visited,
-            vec![roots[0], roots[1], roots[2], roots[1], roots[0]]
+            vec![
+                roots[0],
+                roots[1],
+                roots[2],
+                roots[1],
+                roots[0],
+                ready_result
+            ]
         );
         assert_eq!(process.pending_dynamic_apply_outer[0].roots[1], replacement);
         assert_eq!(process.pending_dynamic_apply_outer[1].roots[0], replacement);
+        assert_eq!(
+            process.pending_dynamic_apply_ready_result,
+            Some(ready_replacement)
+        );
 
         let exception = inline_test_exception(&process);
         process.install_resident_exception(exception);
         assert!(process.pending_dynamic_apply_outer.is_empty());
         assert!(!process.pending_dynamic_apply_replay);
+        assert!(process.pending_dynamic_apply_ready_result.is_none());
         assert_eq!(
             process
                 .execution_root_counts(lifecycle, true)
                 .get(InterpreterExecutionRootRole::PendingApply),
             0,
+        );
+    }
+
+    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+    #[test]
+    fn dynamic_apply_ready_targets_restore_their_prepublished_x0_result() {
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::ProcessTable;
+
+        let proof = dreamvm_term::execution_word_proof();
+        let outer_input = proof.small(11).unwrap();
+        let ready_result = proof.small(42).unwrap();
+        let module = minimal_module(vec![Instruction::Return]);
+        let bif_table = BifTable::new();
+
+        let mut persistent = make_process();
+        let mut dispatcher = test_dispatcher(&mut persistent, &module, &bif_table, None);
+        let owner = dispatcher.cur_module.owner().dispatch_borrow();
+        let _ = dispatcher
+            .process
+            .request_persistent_term_settlement(owner, ResidentPersistentTermOperation::Get);
+        dispatcher
+            .process
+            .resident_persistent_term
+            .as_mut()
+            .expect("selected point holder")
+            .stage = ResidentPersistentTermStage::Ready;
+        dispatcher.process.x_regs[0] = outer_input;
+        dispatcher.process.pending_dynamic_apply_ready_result = Some(ready_result);
+        assert!(matches!(
+            dispatcher.try_intercept_persistent_term("persistent_term", "get", 1, 1, false),
+            Some(Ok(DispatchStep::Continue))
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], ready_result);
+        assert!(
+            dispatcher
+                .process
+                .pending_dynamic_apply_ready_result
+                .is_none()
+        );
+
+        let atoms = Arc::new(make_atom_table());
+        let process_bifs = ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atoms));
+        let mut context = ProcessBifCtx::for_test(&mut process_table, &process_bifs, &atoms);
+        let registry = Arc::new(ResidentEtsRegistry::new(
+            dreamvm_term::VmIdentityDomain::new(),
+        ));
+        context.resident_ets_registry = Some(Arc::clone(&registry));
+        let mut ets = make_process();
+        let mut dispatcher = test_dispatcher(&mut ets, &module, &bif_table, Some(&mut context));
+        let owner = dispatcher.cur_module.owner().dispatch_borrow();
+        dispatcher
+            .process
+            .begin_ets_settlement(owner, ResidentEtsOperation::All, registry)
+            .expect("selected ETS point holder");
+        dispatcher
+            .process
+            .resident_ets
+            .as_mut()
+            .expect("selected ETS point holder")
+            .stage = ResidentEtsStage::Ready;
+        dispatcher.process.x_regs[0] = outer_input;
+        dispatcher.process.pending_dynamic_apply_ready_result = Some(ready_result);
+        assert!(matches!(
+            dispatcher.try_intercept_selected_ets_point("all", 0, false),
+            Some(Ok(DispatchStep::Continue))
+        ));
+        assert_eq!(dispatcher.process.x_regs[0], ready_result);
+        assert!(
+            dispatcher
+                .process
+                .pending_dynamic_apply_ready_result
+                .is_none()
         );
     }
 

@@ -647,8 +647,11 @@ root, and service stages, and the initial trace-pattern source request, the
 interpreter keeps each enclosing `apply/2,3` input frame in process-owned
 `PendingApply` roots while the scheduler consumes expanded target registers.
 Collection rewrites those frames. A same-IP replay restores the outermost
-frame once after settlement; an exception terminal or inline abort retires
-the frames without replay.
+frame once after settlement. Persistent-term and ETS ready terminals retain
+their already published X0 result in a separate inventoried process root while
+that replay reconstructs the target call, then publish the result before its
+return path. An exception terminal or inline abort retires both the frames
+and any ready result without replay.
 
 Both compositions configure the process handler through the caller's real
 `process_flag(error_handler, Module)` call. In the selected composition that
