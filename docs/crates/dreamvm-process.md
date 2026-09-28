@@ -1415,8 +1415,11 @@ scan with no callback or protocol-specific result policy. Its rootless cursor
 skips unrelated messages without changing BEAM receive save pointers. A match
 detaches the payload and live trace label as one owned cohort before removing
 the exact inbox entry; timeout clears the cursor. The older raw
-`MailboxAwaitState` reference path remains only for native fiber `GenCall` and
-`MultiCall` while those consumers await the same selected owner cut.
+`MailboxAwaitState` reference path remains only for native fiber `MultiCall`
+while that consumer awaits the same selected owner cut. Native-only `GenCall`
+reuses the ref transaction and retains the reply or DOWN classification from
+the process owner through detach; its request-send admission is a separate
+remaining cut.
 
 This shape preserves scheduler ownership and makes cancellation, migration,
 timeouts, and garbage-collection roots explicit.

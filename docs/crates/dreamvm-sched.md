@@ -689,6 +689,13 @@ after the selected detach holder commits the exact inbox removal. An unrelated
 message remains in arrival order; a timeout retires the rootless scan cursor.
 The inverse-gated `MailboxAwait` path no longer serves this fiber wait.
 
+The native-only `GenCall` reply park uses the same process-owned ref scan. It
+retains the reply reference and absolute deadline, selects a bare reply or
+DOWN reason from the owned matched message, and removes the local monitor
+after the selected role is ready. A failed owned-role allocation keeps the
+whole matched message in the fiber park for retry; timeout clears the scan and
+monitor. The request-send admission remains a separate native-only cut.
+
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that
 capability into ProcessState; host runtime cannot acquire state or Store
