@@ -272,6 +272,12 @@ unmodified wall-clock sample.
 Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
 tuple through lexical child views, validates its fields, and installs only
 the resulting seconds in the destination region.
+Selected `erlang:posixtime_to_universaltime/1` accepts an integer exactly in
+the signed 64-bit range, including bignums that fit, then builds the UTC
+calendar in the destination region. It uses the shared civil-date helper for
+nonnegative seconds and OTP's signed-division calendar arithmetic for
+negative seconds, including its extreme BCE result. Other inputs raise
+`badarg`.
 Selected `erlang:localtime_to_universaltime/1,2` reads the same lexical
 calendar fields and builds the UTC calendar directly in the selected result
 destination. On Unix, the shared inverse and selected conversion uses a

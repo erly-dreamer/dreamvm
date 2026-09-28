@@ -4043,6 +4043,7 @@ pub fn bif_os_system_time_1(unit: Term) -> Result<Term, Exception> {
 /// `<chrono>` and SQLite's date funcs. Verified against OTP:
 /// `erlang:posixtime_to_universaltime(0) = {{1970,1,1},{0,0,0}}`,
 /// `erlang:posixtime_to_universaltime(1700000000) = {{2023,11,14},{22,13,20}}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "posixtime_to_universaltime",
@@ -4066,6 +4067,119 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
     let date = Term::tuple(vec![Term::int(y), Term::int(m as i64), Term::int(d as i64)]);
     let time = Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)]);
     Ok(Term::tuple(vec![date, time]))
+}
+
+/// Selected `erlang:posixtime_to_universaltime/1` accepts an exact signed
+/// 64-bit integer, including bignums in that range, and builds the calendar
+/// tuple directly in the destination region.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "posixtime_to_universaltime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_posixtime_to_universaltime_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let value = match args.with_term_ref(0, |seconds| seconds.integer_sign_magnitude()) {
+        Ok(Ok(value)) => value,
+        Ok(Err(rejection)) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    let Some(seconds) = selected_posix_seconds(value) else {
+        return selected_calendar_exception(call, ExceptionSpec::Badarg);
+    };
+    crate::time_calendar::selected_datetime_result(call, args, selected_posix_utc_fields(seconds))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_posix_seconds(value: TermIntegerSignMagnitude) -> Option<i64> {
+    match value {
+        TermIntegerSignMagnitude::Nonnegative(magnitude) => i64::try_from(magnitude).ok(),
+        TermIntegerSignMagnitude::Negative(magnitude) => i64::try_from(-i128::from(magnitude)).ok(),
+        TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow
+        | TermIntegerSignMagnitude::Float
+        | TermIntegerSignMagnitude::NotInteger => None,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_posix_utc_fields(seconds: i64) -> [i64; 6] {
+    let days = seconds.div_euclid(86_400);
+    let within_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = if seconds >= 0 {
+        let (year, month, day) = days_to_civil_pub(days);
+        (year, i64::from(month), i64::from(day))
+    } else {
+        otp_negative_days_to_civil(days)
+    };
+    [
+        year,
+        month,
+        day,
+        within_day / 3_600,
+        (within_day % 3_600) / 60,
+        within_day % 60,
+    ]
+}
+
+/// OTP's `seconds_to_univ` uses truncating signed divisions when the year is
+/// negative. The proleptic civil-date helper differs by one day at the signed
+/// 64-bit minimum, so preserve the emulator arithmetic for negative seconds.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn otp_negative_days_to_civil(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let mut year = (10_000 * days + 14_780) / 3_652_425;
+    let preceding_days = |year: i64| 365 * year + year / 4 - year / 100 + year / 400;
+    let mut day_of_year = days - preceding_days(year);
+    if day_of_year < 0 {
+        year -= 1;
+        day_of_year = days - preceding_days(year);
+    }
+    let month_index = (100 * day_of_year + 52) / 3_060;
+    (
+        year + (month_index + 2) / 12,
+        (month_index + 2) % 12 + 1,
+        day_of_year - (month_index * 306 + 5) / 10 + 1,
+    )
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_posix_time_tests {
+    use super::*;
+
+    #[test]
+    fn signed_range_and_extreme_calendar_match_pinned_otp() {
+        assert_eq!(
+            selected_posix_seconds(TermIntegerSignMagnitude::Negative(1_u64 << 63)),
+            Some(i64::MIN)
+        );
+        assert_eq!(
+            selected_posix_seconds(TermIntegerSignMagnitude::Nonnegative(1_u64 << 63)),
+            None
+        );
+        assert_eq!(
+            selected_posix_utc_fields(i64::MIN),
+            [-292_277_022_657, 1, 26, 8, 29, 52]
+        );
+        assert_eq!(
+            selected_posix_utc_fields(i64::MAX),
+            [292_277_026_596, 12, 4, 15, 30, 7]
+        );
+    }
 }
 
 // erlang:ref_to_list/1 lives in `process.rs` as a process-BIF so it
@@ -4145,40 +4259,40 @@ pub fn bif_erlang_universaltime_to_localtime_1_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let fields = match args.with_term_ref(0, crate::time_calendar::selected_datetime_fields) {
         Ok(Ok(Some(fields))) => fields,
-        Ok(Ok(None)) => return selected_utc_local_exception(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => return selected_calendar_exception(call, ExceptionSpec::Badarg),
         Ok(Err(rejection)) => {
-            return selected_utc_local_exception(
+            return selected_calendar_exception(
                 call,
                 crate::arith::selected_projection_exception(rejection),
             );
         }
         Err(rejection) => {
-            return selected_utc_local_exception(
+            return selected_calendar_exception(
                 call,
                 crate::arith::selected_access_exception(rejection),
             );
         }
     };
     if !(1902..=i64::from(i32::MAX - 1)).contains(&fields.0) {
-        return selected_utc_local_exception(call, ExceptionSpec::Badarg);
+        return selected_calendar_exception(call, ExceptionSpec::Badarg);
     }
     #[cfg(unix)]
     let local = crate::time_calendar_ffi::utc_to_local_fields(fields);
     #[cfg(not(unix))]
     let local = selected_utc_to_local_fields_nonunix(fields);
     let Some(local) = local else {
-        return selected_utc_local_exception(call, ExceptionSpec::Badarg);
+        return selected_calendar_exception(call, ExceptionSpec::Badarg);
     };
     crate::time_calendar::selected_datetime_result(call, args, local)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_utc_local_exception<'call>(
+fn selected_calendar_exception<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise(exception)
-        .expect("rejected UTC conversion leaves the exception terminal available")
+        .expect("rejected calendar conversion leaves the exception terminal available")
 }
 
 /// Preserve the earlier chrono conversion on hosts without `localtime_r`.
