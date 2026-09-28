@@ -105,6 +105,9 @@ provenance registry and builds its nested maps and ordered application and
 native lists directly in the destination transaction. A plain executable
 still returns `generated => false`, undefined provenance fields, and empty
 lists; an assembled executable keeps manifest order in both lists.
+The selected `dreamvm:blocking_pool_info/0` process row reads the same
+VM-local blocking-pool accounting as the ordinary row and constructs its
+two-field map in the caller's destination transaction.
 
 The seven process-dictionary MFAs retain public stateless registrations for
 lowering and builtin-query compatibility, but their bodies are deliberate

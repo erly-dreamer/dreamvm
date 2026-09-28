@@ -544,6 +544,42 @@ pub fn bif_dreamvm_blocking_pool_info_0(
     Ok(Term::map_from_pairs(pairs))
 }
 
+/// Read this VM's blocking pool accounting without constructing an owning
+/// term graph. The selected process row retains the old caller context.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "dreamvm",
+    name = "blocking_pool_info",
+    arity = 0,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_dreamvm_blocking_pool_info_0_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    _process: &mut dreamvm_process::ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    let accounting = &crate::vm_registries::current_or_fallback().blocking_pool;
+    let in_flight = accounting.in_flight() as i64;
+    let pool_size = accounting.pool_size().map(|size| size as i64);
+    match call.return_built(args, &[], move |builder| {
+        let in_flight = builder.small(in_flight)?;
+        let pool_size = match pool_size {
+            Some(size) => builder.small(size)?,
+            None => builder.atom(Atom::known("unknown"))?,
+        };
+        let map = builder.ordered_atom_map(&[
+            (Atom::known("in_flight"), in_flight),
+            (Atom::known("pool_size"), pool_size),
+        ])?;
+        builder.select(map)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_resource_info_install_failure(call, rejection),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // dreamvm:spawn_native -- the daemon's native-child front door (v0.8)
 // ---------------------------------------------------------------------------
@@ -813,6 +849,7 @@ mod tests {
 
     /// A VM using a host-lent runtime reports an unknown ceiling rather than
     /// guessing from Tokio's changing worker population.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn blocking_pool_info_reports_unknown_for_an_unspecified_runtime_ceiling() {
         use dreamvm_atom_table::AtomTable;
@@ -844,6 +881,7 @@ mod tests {
         crate::clear_current_vm();
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn blocking_pool_info_does_not_count_an_unrelated_pending_trap() {
         use dreamvm_atom_table::AtomTable;
@@ -874,6 +912,7 @@ mod tests {
 
     /// Two live VMs can alternate on one OS thread and one local pid without
     /// sharing their runtime ceiling or active-work gauge.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn blocking_pool_info_alternates_between_known_and_unknown_vms() {
         use dreamvm_atom_table::AtomTable;
