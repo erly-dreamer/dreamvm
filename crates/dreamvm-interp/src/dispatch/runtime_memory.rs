@@ -43,7 +43,8 @@ pub(crate) const MEMORY_CATEGORIES: &[&str] = &[
 ///   (16 bytes: 8-byte header + ~8 chars average). `atom_used` == `atom`.
 /// - `binary`: no refc binary allocator exists yet; returns 0.
 /// - `code`: `module_table.len()` * module-size estimate (4 KiB).
-/// - `ets`: `EtsRegistry::table_count()` * per-table estimate (4 KiB metadata).
+/// - `ets`: `ResidentEtsRegistry::table_count()` * per-table estimate
+///   (4 KiB metadata).
 ///   This is a floor; actual table data lives on the Rust heap and is not
 ///   tracked by DREAM's allocator.
 /// - `total`: sum of processes + system.
@@ -72,12 +73,8 @@ impl MemorySnapshot {
             .module_table
             .as_ref()
             .map_or(0, |modules| (modules.len() as u64).saturating_mul(4096));
-        let ets = ctx.ets_registry.as_ref().map_or(0, |registry| {
-            (registry
-                .read()
-                .expect("ets registry lock poisoned")
-                .table_count() as u64)
-                .saturating_mul(4096)
+        let ets = ctx.resident_ets_registry.as_ref().map_or(0, |registry| {
+            (registry.table_count() as u64).saturating_mul(4096)
         });
 
         Self {

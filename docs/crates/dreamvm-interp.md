@@ -134,10 +134,12 @@ registry's immutable `ac_tab` host query before its native callback. This
 private compatibility effect supplies portable values to the `os_mon` parser;
 it is not an `EnvOps` or SDK app-env authority.
 
-The selected `ProcessBifCtx` carries the resident ETS registry and excludes
-the inverse `EtsRegistry` and ETS BIF tables. Remaining raw ETS call sites in
-the interpreter must move with their dispatch and continuation contracts
-before the selected interpreter can compile against that context.
+`ProcessBifCtx` carries the resident ETS registry. Selected `ets:*` calls use
+the process-owned settlement holder; loaded `ets.beam` handles wrapper calls.
+The interpreter has no inverse ETS BIF or higher-order dispatch table.
+The `erts_internal:ets_raw_first/1` and `ets_raw_next/2` handlers still
+require selected table navigation and process-owned key comparison before
+their inverse registry calls can be retired.
 
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or
@@ -180,7 +182,7 @@ A traced function is reported however dispatch reached it. OTP has one
 breakpoint, on the callee's code entry, and a traced BIF export is re-dispatched
 through that entry rather than called directly. DREAM has no single export
 entry: an MFA resolves through the static BIF table, the process-BIF table, the
-ETS and ETS higher-order tables, the ordered intercept chain, the fun-apply a
+the selected ETS point transaction, the ordered intercept chain, the fun-apply a
 higher-order caller drives, or the `apply` opcode a run-time function name
 compiles to, and each is a separate arrival at the same callee.
 Every one of them runs the call-entry seam, so which internal table happens to

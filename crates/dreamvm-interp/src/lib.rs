@@ -140,18 +140,11 @@ use dreamvm_code_server::{
     ActivatedExecutionModule, CallableGenerationAdmission, CallableGenerationLease,
     CallablePurgeToken, PendingOnLoadExecutionLease, PrepareCallablePurge,
 };
-use dreamvm_error::{
-    AppEnvLookupError, ApplyFunContinuation, ApplyFunExecution, EtsFoldKind, Exception,
-    NativeOutcome,
-};
+use dreamvm_error::{ApplyFunContinuation, ApplyFunExecution, Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     ExceptionFlags, OwnedExceptionTermRole, ResidentException, ResidentExceptionInstallMetadata,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ets::resume_ets_fold;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::{
     ResidentAcTabHostKey, ResidentAcTabHostQueryStep, ResidentEtsBinaryInfoCursor,
@@ -1519,40 +1512,6 @@ pub struct ProcessBifCtx<'a> {
     /// `erts_proc_notify_new_sig` after inserting into the outer queue).
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub signal_wakeups: Vec<dreamvm_term::Pid>,
-    /// ETS BIF dispatch table (A5: ets:* MFA wiring).
-    ///
-    /// When `Some`, the dispatch loop routes `ets:*` external calls through
-    /// `ets_registry` via `EtsBifTable`. When `None`, `ets:*` calls fall
-    /// through to user-module dispatch, so a loaded `ets.beam` serves them and
-    /// an absent one raises `undef`.
-    ///
-    /// Separate from `process_bif_table` because the context type is
-    /// `EtsRegistry` rather than ResidentOps. The V0.4 single-scheduler
-    /// design makes this a simple `Option<&mut EtsRegistry>` -- no locking
-    /// needed since the scheduler runs one process slot at a time.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_bif_table: Option<&'a EtsBifTable>,
-    /// The per-VM ETS registry, required when `ets_bif_table` is `Some`.
-    ///
-    /// `None` when ETS is not configured (e.g. single-function call paths
-    /// via `call_function` that do not need ETS). Must be `Some` when
-    /// `ets_bif_table` or `ets_ho_bif_table` is `Some`; a slot that wires one
-    /// without the other raises `error:undef` for the affected `ets:F/A`
-    /// rather than faulting the interpreter.
-    ///
-    /// Chunk 3 of `docs/design/scheduler/scheduler-environment-decomposition.md`: each
-    /// BIF acquires the appropriate lock per-operation (read for data ops,
-    /// write for directory-mutating ops such as `new/2`, `delete/1`, `rename/2`),
-    /// not per-slot.
-    ///
-    /// Chunk 8: the field holds an owned `Arc<RwLock<EtsRegistry>>` clone rather
-    /// than an `&'a RwLock` borrow. Building the ctx is a cheap `Arc::clone`; it
-    /// carries no `'a` lifetime tie to the shared `Environment`, which is what
-    /// lets a future per-thread scheduler hold its own ctx with no borrow of the
-    /// `Arc<Environment>`. Read/write sites are unchanged: `&Arc<RwLock<_>>`
-    /// derefs to `&RwLock<_>` so `.read()` / `.write()` resolve transparently.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_registry: Option<Arc<RwLock<EtsRegistry>>>,
     /// Selected per-VM ETS owner used by resident table transactions.
     ///
     /// The selected dispatcher never lends this owner to a raw `Term` BIF.
@@ -1569,21 +1528,14 @@ pub struct ProcessBifCtx<'a> {
     /// the `dreamvm_port::ops::*` functions. `None` declines the intercept, so
     /// the call falls through to ordinary MFA dispatch.
     ///
-    /// Paired with `EtsRegistry` in shape: the scheduler holds the authoritative
-    /// `PortTable` and borrows it into each slot's `ProcessBifCtx`. Same-layer
+    /// The scheduler holds the authoritative `PortTable` and borrows it into
+    /// each slot's `ProcessBifCtx`. Same-layer
     /// DAG edge (both layer 7); `dreamvm-port` does not depend on `dreamvm-interp`.
     ///
     /// OTP: `open_port`, `port_command`, etc. are BIFs dispatched from
     /// `erts/preloaded/src/erlang.erl`; the C BEAM's `io.c` / `erl_port.c`
     /// handle them. DREAM's equivalent is `dreamvm_port::ops::*`.
     pub port_table: Option<&'a mut dreamvm_port::PortTable>,
-    /// Higher-order ETS BIF dispatch table (A5 fix-pass: ets:foldl/3, ets:foldr/3).
-    ///
-    /// When `Some`, the dispatch loop routes `ets:foldl/3` and `ets:foldr/3`
-    /// external calls through this table. `None` means HO ETS BIFs are disabled
-    /// for this slot: the call falls through to user-module dispatch.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
     /// When `Some`, the dispatch loop resolves non-BIF external calls by
@@ -1617,10 +1569,8 @@ pub struct ProcessBifCtx<'a> {
     /// uses, so a `code:ensure_loaded/1` call and an implicit
     /// undefined-function auto-load share one code path + module table.
     ///
-    /// Threaded as two flat borrows (matching the `ets_bif_table` /
-    /// `ets_registry` pairing) rather than a nested struct, so the lifetimes
-    /// stay covariant like the other `Option<&'a _>` fields. `None` disables
-    /// the `code:*` interception.
+    /// Threaded as flat borrows so the lifetimes stay covariant like the other
+    /// `Option<&'a _>` fields. `None` disables the `code:*` interception.
     ///
     /// Chunk 4 of `docs/design/scheduler/scheduler-environment-decomposition.md`: each
     /// BIF that mutates the code server acquires the mutex per-operation (not
@@ -2276,8 +2226,8 @@ impl<'a> ProcessBifCtx<'a> {
     /// Build a minimal `ProcessBifCtx` for unit tests.
     ///
     /// All optional/vector fields are set to `None` / `Vec::new()`. Tests that
-    /// need a non-default field (e.g. `init_args`, `halt_request`,
-    /// `ets_bif_table`) override it with a direct field assignment after
+    /// need a non-default field (e.g. `init_args`, `halt_request`) override it
+    /// with a direct field assignment after
     /// construction.
     pub fn for_test(
         table: &'a mut ProcessTable,
@@ -2314,15 +2264,9 @@ impl<'a> ProcessBifCtx<'a> {
             wakeups: Vec::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             signal_wakeups: Vec::new(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_bif_table: None,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_registry: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets_registry: None,
             port_table: None,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ets_ho_bif_table: None,
             module_table: None,
             code_server: None,
             code_path: None,
@@ -15375,26 +15319,6 @@ fn contain_inline_apply_control<P: SchedulingPolicy>(
             panic!("inline dispatch crossed a preflighted external service boundary")
         }
     }
-}
-
-/// The `error:undef` an `ets:F/A` call raises when the slot wired an ETS BIF
-/// table without the `EtsRegistry` those BIFs run against.
-///
-/// The bytecode is well-formed and the call site is an ordinary external call,
-/// so this is not a loader-boundary fault: a VM with no ETS registry simply
-/// does not serve `ets:F/A`, and `undef` is what OTP shows a program calling a
-/// function the node does not have. Carrying it as an `InterpError` instead
-/// would reach the scheduler's fail-fast arm and abort the whole VM on a
-/// user-controlled `.beam`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn unwired_ets_undef(func_name: &str, args: &[Term]) -> InterpError {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-    InterpError::Exception(Exception::undef_with_mfa_no_interner(
-        atom("ets"),
-        atom(func_name),
-        args_list_from_slice(args),
-    ))
 }
 
 fn with_synthetic_mfa_top_frame(
@@ -46422,36 +46346,6 @@ fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_trait
     }
 }
 
-/// Read legacy `ac_tab` state for inverse native application accessors and
-/// `os_mon` compatibility refreshes.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn application_env_value(
-    atom_table: &AtomTable,
-    ets_registry: &Arc<RwLock<EtsRegistry>>,
-    caller: &Pid,
-    app: &'static str,
-    key: &'static str,
-) -> Result<Option<Term>, AppEnvLookupError> {
-    let table = Term::atom_indexed(
-        atom_table
-            .intern("ac_tab")
-            .map_err(AppEnvLookupError::new)?,
-    );
-    let row_key = Term::tuple3(
-        Term::atom_indexed(atom_table.intern("env").map_err(AppEnvLookupError::new)?),
-        Term::atom_indexed(atom_table.intern(app).map_err(AppEnvLookupError::new)?),
-        Term::atom_indexed(atom_table.intern(key).map_err(AppEnvLookupError::new)?),
-    );
-    let registry = ets_registry
-        .read()
-        .map_err(|_| AppEnvLookupError::new(std::io::Error::other("ac_tab lock is poisoned")))?;
-    match registry.lookup_element(&table, caller, row_key, 2) {
-        Ok(value) => Ok(Some(value)),
-        Err(EtsError::BadKey) => Ok(None),
-        Err(source) => Err(AppEnvLookupError::new(source)),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_application_env_value(
     registry: &ResidentEtsRegistry,
@@ -46476,176 +46370,6 @@ fn selected_application_env_value(
             }
             ResidentAcTabHostQueryStep::Missing => return None,
         }
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod application_env_tests {
-    use super::*;
-    use dreamvm_ets::{AccessMode, TableOptions};
-
-    #[test]
-    fn native_application_env_reads_the_live_ac_tab_value() {
-        let atoms = AtomTable::default();
-        let registry = Arc::new(RwLock::new(EtsRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        )));
-        let owner = registry
-            .read()
-            .unwrap()
-            .identity_domain()
-            .mint_pid(1, 0)
-            .expect("test pid");
-        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-        registry
-            .write()
-            .unwrap()
-            .new_table(
-                table.clone(),
-                TableOptions {
-                    access: AccessMode::Public,
-                    named_table: true,
-                    ..TableOptions::default()
-                },
-                owner.clone(),
-            )
-            .unwrap();
-
-        let row = |value| {
-            Term::tuple2(
-                Term::tuple3(
-                    Term::atom_indexed(atoms.intern("env").unwrap()),
-                    Term::atom_indexed(atoms.intern("sample_app").unwrap()),
-                    Term::atom_indexed(atoms.intern("pool_size").unwrap()),
-                ),
-                Term::int(value),
-            )
-        };
-        registry
-            .read()
-            .unwrap()
-            .insert(&table, &owner, row(4))
-            .unwrap();
-        assert!(matches!(
-            application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
-            Ok(Some(value)) if value == Term::int(4)
-        ));
-
-        registry
-            .read()
-            .unwrap()
-            .insert(&table, &owner, row(8))
-            .unwrap();
-        assert!(
-            matches!(
-                application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size"),
-                Ok(Some(value)) if value == Term::int(8)
-            ),
-            "the accessor must not cache an earlier application value"
-        );
-        assert!(matches!(
-            application_env_value(&atoms, &registry, &owner, "sample_app", "missing"),
-            Ok(None)
-        ));
-    }
-
-    #[test]
-    fn native_application_env_does_not_report_runtime_failures_as_undefined() {
-        use std::error::Error as _;
-
-        let atoms = AtomTable::default();
-        let registry = Arc::new(RwLock::new(EtsRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        )));
-        let (owner, caller) = {
-            let registry = registry.read().unwrap();
-            (
-                registry
-                    .identity_domain()
-                    .mint_pid(1, 0)
-                    .expect("test owner"),
-                registry
-                    .identity_domain()
-                    .mint_pid(2, 0)
-                    .expect("test caller"),
-            )
-        };
-
-        let missing_table =
-            application_env_value(&atoms, &registry, &caller, "sample_app", "pool_size")
-                .expect_err("a missing ac_tab is a runtime lookup failure");
-        assert!(
-            missing_table
-                .source()
-                .is_some_and(|source| source.is::<EtsError>())
-        );
-
-        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-        registry
-            .write()
-            .unwrap()
-            .new_table(
-                table,
-                TableOptions {
-                    access: AccessMode::Private,
-                    named_table: true,
-                    ..TableOptions::default()
-                },
-                owner,
-            )
-            .unwrap();
-        let denied = application_env_value(&atoms, &registry, &caller, "sample_app", "pool_size")
-            .expect_err("an inaccessible ac_tab is not an unset key");
-        assert_eq!(denied.to_string(), "ETS access denied");
-    }
-
-    #[test]
-    fn native_application_env_reports_a_malformed_ac_tab_row() {
-        use std::error::Error as _;
-
-        let atoms = AtomTable::default();
-        let registry = Arc::new(RwLock::new(EtsRegistry::new(
-            dreamvm_term::VmIdentityDomain::new(),
-        )));
-        let owner = registry
-            .read()
-            .unwrap()
-            .identity_domain()
-            .mint_pid(1, 0)
-            .expect("test pid");
-        let table = Term::atom_indexed(atoms.intern("ac_tab").unwrap());
-        registry
-            .write()
-            .unwrap()
-            .new_table(
-                table.clone(),
-                TableOptions {
-                    access: AccessMode::Public,
-                    named_table: true,
-                    ..TableOptions::default()
-                },
-                owner.clone(),
-            )
-            .unwrap();
-        let row_key = Term::tuple3(
-            Term::atom_indexed(atoms.intern("env").unwrap()),
-            Term::atom_indexed(atoms.intern("sample_app").unwrap()),
-            Term::atom_indexed(atoms.intern("pool_size").unwrap()),
-        );
-        registry
-            .read()
-            .unwrap()
-            .insert(&table, &owner, Term::tuple(vec![row_key]))
-            .unwrap();
-
-        let malformed = application_env_value(&atoms, &registry, &owner, "sample_app", "pool_size")
-            .expect_err("a short ac_tab row is not an unset key");
-        assert_eq!(malformed.to_string(), "element index not found in object");
-        assert!(
-            malformed
-                .source()
-                .is_some_and(|source| source.is::<EtsError>())
-        );
     }
 }
 
@@ -46953,21 +46677,6 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         // performs -- no cheaper. A context with no per-VM store (off-slot /
         // boot-eval) reads nothing.
         ctx.persistent_term_table.as_ref()?.get(key)
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn application_env(
-        &mut self,
-        ctx: &mut ProcessBifCtx<'_>,
-        app: &'static str,
-        key: &'static str,
-    ) -> Result<Option<Term>, AppEnvLookupError> {
-        let Some(ets_registry) = ctx.ets_registry.as_ref() else {
-            return Err(AppEnvLookupError::new(std::io::Error::other(
-                "application environment state is unavailable in this BIF context",
-            )));
-        };
-        application_env_value(ctx.atom_table, ets_registry, &self.pid, app, key)
     }
 
     fn intern_atom(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &str) -> Result<Term, Exception> {
@@ -51984,33 +51693,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// The terminal step when a return / tail-return unwinds with NO real caller
     /// frame left on the call stack.
     ///
-    /// Two cases, distinguished by `pending_apply_fun`:
-    ///
-    /// - **HO-BIF closure body finished (`pending_apply_fun` non-empty).** A
-    ///   native higher-order BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) parked
-    ///   the process with a fold/map continuation and ran the closure body on its
-    ///   own preemptible slot. The closure's `APPLY_FUN_RETURN_SENTINEL` frame
-    ///   is normally on top of the call stack at the body's return, but a
-    ///   trap+resume INSIDE the body (a blocking-I/O BIF like `prim_file:sync`)
-    ///   resumes at `ip+1` with the body's own frame already unwound, leaving the
-    ///   call stack EMPTY while the continuation still lives in
-    ///   `pending_apply_fun`. Routing X[0] (the closure result) through
-    ///   `handle_sentinel_with_pending_apply_fun` resumes the iteration -- the
-    ///   exact same terminal the on-stack-sentinel arms reach. Without this, the
-    ///   `None` arm would `Halt` the process after the FIRST trapping element,
-    ///   abandoning the rest of the fold (DREAM returned `1` where C BEAM returns
-    ///   the full count -- a BEAM-compat divergence for any HO callback that
-    ///   tail-or-non-tail-traps).
-    ///
-    /// - **True top-level return (`pending_apply_fun` empty).** The process's
-    ///   entry function returned with no caller: `Halt` with X[0] as the exit
-    ///   value (OTP process-exit semantics).
     fn return_terminal(&mut self) -> Result<DispatchStep, InterpError> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        if !self.process.pending_apply_fun.is_empty() {
-            let closure_result = self.process.x_regs[0].clone();
-            return self.handle_sentinel_with_pending_apply_fun(closure_result);
-        }
         // A process about to terminate normally must first process any pending
         // signals. The load-bearing case is a self-targeted exit signal that
         // was queued but never drained because the entry function returned
@@ -56970,229 +56653,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             None => return self.return_terminal(),
         };
         Ok(DispatchStep::Continue)
-    }
-
-    // ---------------------------------------------------------------------------
-    // HO BIF sentinel handler (#54 chunks 4-5)
-    // ---------------------------------------------------------------------------
-
-    /// Called when the `APPLY_FUN_RETURN_SENTINEL` is popped with
-    /// `!pending_apply_fun.is_empty()`. The closure body finished normally;
-    /// `closure_result` is the value in X[0] at pop time.
-    ///
-    /// Dispatches to the appropriate resume hook based on the continuation
-    /// variant, then either:
-    /// - Sets `self.process.ip = resume_ip` and returns `Continue` (final
-    ///   result placed in X[0], outer execution resumes), or
-    /// - Sets up the next iteration (via `setup_closure_entry`) and returns
-    ///   `Continue` (next closure entry in `self.process.ip`).
-    ///
-    /// On exception from the resume hook, returns `Err(InterpError::Exception)`.
-    ///
-    /// # Continuation stack (#135)
-    ///
-    /// `pending_apply_fun` is a `Vec<PendingApplyFun>` (LIFO stack). This
-    /// function pops the TOP entry (the innermost active HO BIF). If the BIF
-    /// produces another `ApplyFunCall`, the new continuation is pushed back on
-    /// top; outer continuations waiting below are untouched. This supports
-    /// nested HO BIF calls (e.g. `ets:foldl(F1, ..., Outer)` where F1's body
-    /// calls `ets:foldl(F2, ..., Inner)`) without clobbering the outer
-    /// continuation. The depth cap (`apply_fun_depth <= 256`) bounds growth.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn handle_sentinel_with_pending_apply_fun(
-        &mut self,
-        closure_result: dreamvm_term::Term,
-    ) -> Result<DispatchStep, InterpError> {
-        use dreamvm_process::PendingApplyFun;
-
-        // C9 copying-collector flip (the inets_probe UAF): a parked HO-BIF
-        // (lists:filtermap / foldl / sort / merge / ...) runs the user closure
-        // across MANY reduction slots, and the per-slot boundary GC reclaims this
-        // process's young region between each closure invocation. The closure's
-        // result is word-copied here out of `x_regs[0]` (under the flip a cons
-        // `Clone` SHARES the arena cell), then accumulated into the continuation's
-        // `out`/`acc` Vec and threaded across every subsequent slot. The
-        // continuation is a GC root, BUT the trace relocates ITS spine to old --
-        // while this independent word-copy keeps pointing at the now-reclaimed
-        // young cell. The same word-copy-escape the slot-boundary detach
-        // (run_loop 9.10 gap 1) and the signal/io_reply boundaries already close.
-        // Detach the result off-heap (heap-independent Box-RAII) so the
-        // accumulated value survives every collection regardless of which heap
-        // GCs. Idempotent + off the cons hot path (one copy per closure result).
-        #[cfg(feature = "unsafe-arena")]
-        let closure_result = closure_result.copy_into(&mut dreamvm_term::Arena::off_heap());
-
-        let pending =
-            self.process.pending_apply_fun.pop().expect(
-                "handle_sentinel_with_pending_apply_fun: pending_apply_fun stack was empty",
-            );
-        let caller_module = self
-            .process
-            .ho_caller_modules
-            .pop()
-            .expect("pending higher-order continuation had no caller module");
-
-        let resume_ip = pending.resume_ip;
-        let omit_raise_site_frame = pending.omit_raise_site_frame;
-
-        // The remaining native higher-order callback arms push the caller's
-        // module onto `ho_caller_modules` at the `ApplyFunCall` site
-        // (the fold closure may run, or tail-call, cross-module: the dialyzer
-        // codeserver's `ets:foldl(fun({K,V},D) -> dict:store(K,V,D) end,
-        // dict:new(), T)` switches cur_module to `dict`). So the resume must
-        // always pop+restore it on completion, keeping `ho_caller_modules` 1:1
-        // with `pending_apply_fun` (the exception-unwind truncation relies on
-        // that invariant too). Previously the ETS arm neither pushed nor
-        // restored, which was invisible only for same-module closures and
-        // corrupted `cur_module` (decoding the caller `resume_ip` against the
-        // callee module) for any cross-module fold callback (GAP-11).
-
-        let bif_result: Result<NativeOutcome, Exception> = match pending.continuation {
-            ApplyFunContinuation::EtsFold {
-                objects,
-                next_idx,
-                acc,
-                fun_term,
-                kind,
-            } => {
-                let ctx = self.proc_ctx.as_deref_mut();
-                resume_ets_fold(
-                    self.process,
-                    ctx,
-                    objects,
-                    next_idx,
-                    acc,
-                    fun_term,
-                    kind,
-                    closure_result,
-                )
-            }
-        };
-
-        let bif_result = match bif_result {
-            Ok(outcome) => outcome,
-            Err(exception) => {
-                drop(self.cur_module.replace(caller_module));
-                return Err(InterpError::Exception(exception));
-            }
-        };
-
-        match bif_result {
-            NativeOutcome::Return(result) => {
-                // HO BIF is done: place result in X[0] and restore the caller's
-                // module (the closure may have run in a different module).
-                self.process.x_regs[0] = result;
-                drop(self.cur_module.replace(caller_module));
-                if resume_ip == APPLY_FUN_TAIL_RETURN {
-                    // The HO BIF was tail-called from a sentinel/halt frame:
-                    // perform a tail return so the result propagates to the
-                    // real return target (or halts at top level).
-                    return self.tail_return_step();
-                }
-                self.process.ip = resume_ip;
-                Ok(DispatchStep::Continue)
-            }
-            NativeOutcome::ApplyFunCall { cont, execution } => {
-                if matches!(
-                    &execution,
-                    ApplyFunExecution::ExternalAutoloadPending { .. }
-                ) {
-                    // This callback has no sentinel or callee owner yet. Keep
-                    // the exact full caller beside the continuation while a
-                    // restricted shared handle owns the wait slot, then let
-                    // the scheduler install the module flight.
-                    let wait_owner = caller_module.shared_execution_handle();
-                    self.process.ho_caller_modules.push(caller_module);
-                    drop(self.cur_module.replace(wait_owner));
-                    self.save_dispatch_module();
-                    return Err(InterpError::ApplyFunRequested {
-                        execution,
-                        resume_ip,
-                        omit_raise_site_frame,
-                        cont: Box::new(cont),
-                    });
-                }
-                if matches!(&execution, ApplyFunExecution::AdmissionPending { .. }) {
-                    // The next callback has not entered and therefore installed
-                    // neither a sentinel nor a callee owner. Retain the HO
-                    // continuation and run the wait slot under the exact caller
-                    // generation until admission can be re-resolved.
-                    let wait_owner = caller_module.shared_execution_handle();
-                    self.process.ho_caller_modules.push(caller_module);
-                    self.process.pending_apply_fun.push(PendingApplyFun {
-                        continuation: cont,
-                        execution,
-                        resume_ip,
-                        omit_raise_site_frame,
-                    });
-                    drop(self.cur_module.replace(wait_owner));
-                    self.save_dispatch_module();
-                    return Err(InterpError::CallablePurgePending {
-                        resume_ip: self.process.ip,
-                    });
-                }
-                if matches!(
-                    &execution,
-                    ApplyFunExecution::NativePending { .. }
-                        | ApplyFunExecution::ExternalMfaPending { .. }
-                ) {
-                    // Native callbacks have no bytecode callee owner to take
-                    // from `dispatch_module`. Preserve the exact caller in the
-                    // HO stack, keep a restricted shared caller handle active,
-                    // and cross the slot boundary so the existing native
-                    // prelude consumes this staged callback exactly once.
-                    let active_caller = caller_module.shared_execution_handle();
-                    self.process.ho_caller_modules.push(caller_module);
-                    drop(self.cur_module.replace(active_caller));
-                    self.save_dispatch_module();
-                    return Err(InterpError::ApplyFunRequested {
-                        execution,
-                        resume_ip,
-                        omit_raise_site_frame,
-                        cont: Box::new(cont),
-                    });
-                }
-                // Next iteration: closure entry is already set up in self.process.ip
-                // (done by setup_closure_entry inside the resume hook). The
-                // caller module was popped alongside the continuation above.
-                // Push it back because the same HO BIF remains active; only
-                // the closure changes.
-                //
-                // Dispatch continues IN THIS SLOT, so `cur_module` must be
-                // switched to the next closure's module now (setup_closure_entry
-                // recorded it on `dispatch_module` but cannot touch the
-                // Dispatcher's `cur_module`). Without this, the closure's
-                // `ip` would be decoded against the previous module.
-                let closure_module = self
-                    .process
-                    .dispatch_module
-                    .take()
-                    .expect("the next higher-order callback installed its execution owner");
-                drop(self.cur_module.replace(closure_module));
-                self.process.ho_caller_modules.push(caller_module);
-                self.process.pending_apply_fun.push(PendingApplyFun {
-                    continuation: cont,
-                    execution,
-                    resume_ip,
-                    omit_raise_site_frame,
-                });
-                // Continue dispatch: the next instruction is the closure entry.
-                Ok(DispatchStep::Continue)
-            }
-            NativeOutcome::Trap(_) => {
-                unreachable!("HO BIF resume hooks do not emit Trap")
-            }
-            NativeOutcome::Yielding(_) => {
-                unreachable!("HO BIF resume hooks do not emit CPU continuations")
-            }
-            NativeOutcome::AwaitMailbox(_) => {
-                unreachable!("HO BIF resume hooks do not emit AwaitMailbox")
-            }
-            NativeOutcome::Except(exc) => {
-                drop(self.cur_module.replace(caller_module));
-                Err(InterpError::Exception(exc))
-            }
-        }
     }
 
     /// Run the local-call trace seam for a call into the function at
@@ -62157,28 +61617,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn refresh_os_mon_config(&self, running: bool) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let env = self.proc_ctx.as_ref().and_then(|ctx| {
-            let registry = ctx.ets_registry.as_ref()?;
-            let caller = self.process.pid.clone();
-            let get = |key: &'static str| {
-                application_env_value(ctx.atom_table, registry, &caller, "os_mon", key)
-                    .ok()
-                    .flatten()
-            };
-            Some(dreamvm_bif_os_mon::OsMonitorEnv {
-                start_cpu_sup: get("start_cpu_sup"),
-                start_memsup: get("start_memsup"),
-                start_disksup: get("start_disksup"),
-                memory_check_interval: get("memory_check_interval"),
-                memsup_helper_timeout: get("memsup_helper_timeout"),
-                system_memory_high_watermark: get("system_memory_high_watermark"),
-                process_memory_high_watermark: get("process_memory_high_watermark"),
-                memsup_system_only: get("memsup_system_only"),
-                disk_space_check_interval: get("disk_space_check_interval"),
-                disk_almost_full_threshold: get("disk_almost_full_threshold"),
-            })
-        });
         #[cfg(feature = "term-heap-kernel-migration")]
         let env = self.proc_ctx.as_ref().and_then(|ctx| {
             let registry = ctx.resident_ets_registry.as_ref()?;
@@ -62589,19 +62027,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Only intercept when ac_tab is NOT registered. When it is registered,
         // fall through to application_controller.beam for the real ETS lookup.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let ac_tab_absent = self
-            .proc_ctx
-            .as_ref()
-            .map(|ctx| {
-                ctx.ets_registry.as_ref().is_none_or(|ets| {
-                    ets.read()
-                        .expect("ets registry lock poisoned")
-                        .get_by_name("ac_tab")
-                        .is_none()
-                })
-            })
-            .unwrap_or(true);
         #[cfg(feature = "term-heap-kernel-migration")]
         let ac_tab_absent = self
             .proc_ctx
@@ -71617,179 +71042,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
                 return FallThrough;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                {
-                    // Fallback 2d: ETS BIF table (A5; ets:new, ets:insert, ...).
-                    let ets_idx = ctx.ets_bif_table.and_then(|t| t.lookup(func_name, arity));
-                    // Resolved only on an ETS-table miss, preserving the
-                    // original lookup order: the ETS table is the hot one and must
-                    // not pay a second probe per call.
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    let ets_ho_idx = if ets_idx.is_none() {
-                        ctx.ets_ho_bif_table
-                            .and_then(|t| t.lookup(func_name, arity))
-                    } else {
-                        None
-                    };
-                    // Chain B (f): OTP's single callee-entry breakpoint, reached
-                    // here through the ETS or ETS higher-order table. Both indices
-                    // are resolved first so the seam (which needs `&mut self`) runs
-                    // before the dispatch borrow is re-taken, and so it runs only
-                    // for an MFA one of the two tables actually claims. An
-                    // `ets:F` that lives in `ets.beam` falls through to the
-                    // user-module arm, which has its own seam.
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    if ets_idx.is_some() || ets_ho_idx.is_some() {
-                        #[cfg(not(feature = "term-heap-kernel-migration"))]
-                        self.native_call_entry_trace(
-                            module_name,
-                            func_name,
-                            dest_arity,
-                            arg_count,
-                            is_tail,
-                        );
-                    }
-                    let ctx = self.proc_ctx.as_mut().expect("checked above");
-                    if let Some(ets_idx) = ets_idx {
-                        if let Some(ets) = ctx.ets_registry.as_ref() {
-                            trace_dispatch(
-                                trace_label,
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::Bif,
-                            );
-                            let args: Vec<Term> = (0..arg_count)
-                                .map(|i| self.process.x_regs[i].clone())
-                                .collect();
-                            // K3 (B5): the select/match scan family does O(n) work
-                            // ignoring Limit; charge reductions proportional to the
-                            // object count. Captured before dispatch (some ops
-                            // mutate the table).
-                            let scan_cost = if is_ets_scan_family(func_name) {
-                                args.first()
-                                    .and_then(|tid| {
-                                        ets.read()
-                                            .expect("ets registry lock poisoned")
-                                            .item_count_of(tid)
-                                    })
-                                    .map(|n| n.min(u32::MAX as u64) as u32)
-                                    .unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            let caller = self.process.pid.clone();
-                            return Handled(
-                                match ctx
-                                    .ets_bif_table
-                                    .unwrap()
-                                    .dispatch(ets_idx, &caller, &args, ets)
-                                {
-                                    Ok(result) => {
-                                        let result = if func_name == "give_away" {
-                                            self.deliver_ets_give_away_transfer(&args, result)
-                                        } else if func_name == "internal_request_all" {
-                                            self.complete_ets_request_all(result)
-                                        } else {
-                                            result
-                                        };
-                                        self.process.x_regs[0] = result;
-                                        let scaled = scan_cost
-                                            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                                            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                                            .unwrap_or(0);
-                                        self.process.charge_reductions(scaled);
-                                        self.advance_after_intercept(is_tail)
-                                    }
-                                    Err(exc) => Err(InterpError::Exception(
-                                        Self::maybe_wrap_apply_top_frame(
-                                            site,
-                                            exc,
-                                            module_name,
-                                            func_name,
-                                            &args,
-                                        ),
-                                    )),
-                                },
-                            );
-                        }
-                        // The slot wired an `ets_bif_table` without an
-                        // `ets_registry`, so this native ETS BIF has nothing to run
-                        // against. That is an embedding-configuration gap, not
-                        // invalid bytecode: the calling `.beam` is well-formed and a
-                        // VM with no ETS simply does not have this function.
-                        // `undef` is what a program sees on such a node, and it is
-                        // catchable. An `InterpError` here reaches the scheduler's
-                        // fail-fast arm and aborts the VM instead.
-                        let args: Vec<Term> = (0..arg_count)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        return Handled(Err(unwired_ets_undef(func_name, &args)));
-                    }
-                    // Fallback 2d: ETS HO-BIF table (ets:foldl/3, ets:foldr/3).
-                    // Snapshot the table while holding the registry borrow, release
-                    // it, then fold with the full ctx so the fold fun can re-enter
-                    // dispatch. OTP treats concurrent modification during a foldl as
-                    // unspecified (erl_db.c), so a fold-start snapshot is valid.
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    if let Some(ho_idx) = ets_ho_idx {
-                        let ho_table = ctx.ets_ho_bif_table.unwrap();
-                        // Capture the resume IP before the fold (the fold's
-                        // setup_closure_entry overwrites `ip`).
-                        let outer_resume_ip = self.process.ip + 1;
-                        let args: Vec<Term> = (0..arg_count)
-                            .map(|i| self.process.x_regs[i].clone())
-                            .collect();
-                        let caller = self.process.pid.clone();
-                        let (snapshot, fold_kind) = match ctx.ets_registry.as_ref() {
-                            Some(ets) => {
-                                let kind = ho_table.kind(ho_idx);
-                                let tid = &args[2];
-                                let guard = ets.read().expect("ets registry lock poisoned");
-                                match kind {
-                                    dreamvm_ets::FoldKind::Left => {
-                                        (guard.snapshot_foldl(tid, &caller), EtsFoldKind::Left)
-                                    }
-                                    dreamvm_ets::FoldKind::Right => {
-                                        (guard.snapshot_foldr(tid, &caller), EtsFoldKind::Right)
-                                    }
-                                }
-                            }
-                            // No registry behind a wired `ets_ho_bif_table`: same
-                            // unwired-slot shape as the native ETS BIF arm above,
-                            // and the same catchable `undef`.
-                            None => {
-                                return Handled(Err(unwired_ets_undef(func_name, &args)));
-                            }
-                        };
-                        // Registry borrow released; fold with the full ctx.
-                        let result = match snapshot {
-                            Ok(objects) => ho_table.fold::<ProcessImpl<P>>(
-                                self.process,
-                                Some(&mut *ctx),
-                                &args,
-                                objects,
-                                fold_kind,
-                            ),
-                            Err(e) => Err(e.into_exception()),
-                        };
-                        return Handled(self.finish_ho_bif_step(
-                            result,
-                            is_tail,
-                            outer_resume_ip,
-                            (module_name, func_name, &args),
-                        ));
-                    }
-                    // `ets:Func` that is neither a native ETS BIF nor an ETS HO BIF:
-                    // it lives in `ets.beam` (e.g. `ets:whereis/1`, `ets:info/1`'s
-                    // record-building wrapper). Fall through to user-module dispatch
-                    // / autoload rather than faulting. The direct CallExt path and
-                    // the dynamic apply sites both need `ets.beam` here. (Pre-
-                    // consolidation `op_apply` had no ETS arm, so `apply(ets, F, _)`
-                    // for a non-BIF `F` autoloaded; routing apply through this shared
-                    // arm must preserve that. OTP serves these from `ets.beam`.)
-                    return FallThrough;
-                }
             }
         }
 
@@ -83550,30 +82802,6 @@ fn dispatch_loop<P: SchedulingPolicy>(
     Dispatcher::new(process, module, bif_table, proc_ctx)
         .with_preemptible(preemptible)
         .run()
-}
-
-/// Whether an `ets:*` function is part of the full-table-scan family, whose
-/// reduction cost (K3 / B5) is charged proportional to the table's object count.
-///
-/// These are the `select`/`match` traversals that walk every object (DREAM does
-/// the whole match in one slice, ignoring `Limit` as a work bound), so without a
-/// size-proportional charge a scan over a large table monopolises its scheduler
-/// slot. OTP `db_select` bumps reductions per matched row and traps on a budget
-/// (`erl_db.c`); DREAM approximates with an up-front charge of the scan size.
-fn is_ets_scan_family(func_name: &str) -> bool {
-    matches!(
-        func_name,
-        "select"
-            | "select_count"
-            | "select_delete"
-            | "internal_select_delete"
-            | "select_replace"
-            | "match"
-            | "match_object"
-            | "match_delete"
-            | "delete_all_objects"
-            | "internal_delete_all"
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -101356,80 +100584,6 @@ mod tests {
         }
     }
 
-    /// A slot that wires `ets_bif_table` without the `EtsRegistry` those BIFs
-    /// run against raises a catchable `error:undef` for `ets:F/A`, not an
-    /// interpreter fault.
-    ///
-    /// The bytecode is well-formed and the call site is an ordinary external
-    /// call, so this is not a loader-boundary fault: a VM with no registry
-    /// simply does not serve `ets:F/A`. Carrying it as an `InterpError` reached
-    /// the scheduler's fail-fast arm and aborted the VM.
-    #[test]
-    fn ets_bif_without_registry_raises_catchable_undef() {
-        use dreamvm_error::Class;
-        let atom_table = Arc::new(make_atom_table());
-        let bif_table = BifTable::new();
-        let ets_bif_table = dreamvm_ets::EtsBifTable::new();
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let module = activated_portable_test_module(
-            [
-                erly_symbols::Atom::from_utf8(b"ets_undef_test").unwrap(),
-                erly_symbols::Atom::from_utf8(b"ets").unwrap(),
-                erly_symbols::Atom::from_utf8(b"delete").unwrap(),
-            ],
-            0,
-            &[],
-            |loci| {
-                vec![
-                    Instruction::CallExt {
-                        arity: 1,
-                        dest: dreamvm_ir::ExtFunc::new(loci[1], loci[2], 1),
-                    },
-                    Instruction::Return,
-                ]
-            },
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        // The mis-wiring under test: a table with nothing behind it.
-        ctx.ets_bif_table = Some(&ets_bif_table);
-        assert!(ctx.ets_registry.is_none());
-
-        let mut process = make_process();
-        process.x_regs[0] = Term::atom_indexed(atom_table.intern("some_table").unwrap());
-        process.ip = 0;
-
-        let err = run(&mut process, &module, &bif_table, Some(&mut ctx)).unwrap_err();
-        match err {
-            InterpError::Exception(exc) => {
-                assert_eq!(exc.class, Class::Error);
-                assert!(
-                    matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "undef"),
-                    "expected error:undef, got {:?}",
-                    exc.value
-                );
-                let (m, f, args) = exc
-                    .synthetic_top_frame
-                    .as_deref()
-                    .expect("undef must synthesise the missing MFA as the top frame");
-                assert!(
-                    matches!(m.view(), ReprView::Atom(a) if a.atom().as_str() == "ets"),
-                    "top frame module must be `ets`, got {m:?}"
-                );
-                assert!(
-                    matches!(f.view(), ReprView::Atom(a) if a.atom().as_str() == "delete"),
-                    "top frame function must be the call's function, got {f:?}"
-                );
-                assert!(
-                    matches!(args.view(), ReprView::Cons(_, _)),
-                    "the top frame carries the actual args list, got {args:?}"
-                );
-            }
-            other => panic!("expected catchable Exception(error:undef), got {other:?}"),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // v0.4 A1a: constructed-IR unit tests for the 14 structural opcodes
     // -----------------------------------------------------------------------
@@ -106943,25 +106097,6 @@ mod tests {
         );
     }
 
-    /// K3 (B5): the ETS scan family is classified for size-proportional charging.
-    #[test]
-    fn ets_scan_family_classification() {
-        for f in [
-            "select",
-            "select_count",
-            "select_delete",
-            "select_replace",
-            "match",
-            "match_object",
-            "match_delete",
-        ] {
-            assert!(is_ets_scan_family(f), "{f} is a scan-family op");
-        }
-        for f in ["new", "insert", "lookup", "delete", "first", "info"] {
-            assert!(!is_ets_scan_family(f), "{f} is NOT a scan-family op");
-        }
-    }
-
     // -----------------------------------------------------------------------
     // H1b: bs_set_position bounds guard
     //
@@ -108501,30 +107636,6 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // erts_internal:ets_raw_first/1 + ets_raw_next/2 (task #122)
-    //
-    // These BIFs are dispatched through `dispatch_erts_internal_bif` and need
-    // `EtsRegistry` access via `ProcessBifCtx`.  The tests below set up a
-    // minimal `ProcessBifCtx` with a real `EtsRegistry` and call
-    // `dispatch::runtime_erts_internal::dispatch_erts_internal_bif` directly,
-    // bypassing the interpreter loop.
-    // -----------------------------------------------------------------------
-
-    /// Helper: build a minimal ProcessBifCtx with a real EtsRegistry.
-    fn make_ets_ctx<'a>(
-        table: &'a mut ProcessTable,
-        bif_table: &'a ProcessBifTable,
-        atom_table: &'a AtomTable,
-        ets_bif_table: &'a EtsBifTable,
-        ets_registry: Arc<RwLock<EtsRegistry>>,
-    ) -> ProcessBifCtx<'a> {
-        let mut ctx = ProcessBifCtx::for_test(table, bif_table, atom_table);
-        ctx.ets_bif_table = Some(ets_bif_table);
-        ctx.ets_registry = Some(ets_registry);
-        ctx
-    }
-
     /// Helper: make a test PID in the same authority domain as both registries.
     fn test_owner_pid(domain: &dreamvm_term::VmIdentityDomain) -> dreamvm_term::Pid {
         domain.mint_pid(99, 0).expect("test owner pid")
@@ -108609,196 +107720,6 @@ mod tests {
                 .expect("code server lock")
                 .has_old_code(&erly_symbols::Atom::from_utf8(b"direct_purge").unwrap()),
             "the exact old generation retires only at matching complete",
-        );
-    }
-
-    /// `erts_internal:ets_raw_first/1` on an empty table returns `'$end_of_table'`.
-    #[test]
-    fn ets_raw_first_empty_table_returns_end_of_table() {
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(atom_table.clone());
-        let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new(
-            process_table.identity_domain().clone(),
-        )));
-        let owner_erl = test_owner_pid(process_table.identity_domain());
-
-        // Create an empty set table (anonymous: name is just an atom used as Tid term).
-        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test").unwrap());
-        let table_opts = TableOptions {
-            table_type: TableType::Set,
-            ..TableOptions::default()
-        };
-        let tid = reg
-            .write()
-            .unwrap()
-            .new_table(tab_name, table_opts, owner_erl.clone())
-            .unwrap();
-        let tid_term = tid.to_term();
-
-        let mut ctx = make_ets_ctx(
-            &mut process_table,
-            &process_bif_table,
-            &atom_table,
-            &ets_bif_table,
-            Arc::clone(&reg),
-        );
-        let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            "ets_raw_first",
-            1,
-            &[tid_term],
-            &mut ctx,
-            &owner_erl,
-            None,
-        );
-        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
-        assert_eq!(
-            expect_runtime_bif_return(result, "ets_raw_first/1 on an empty table"),
-            end_of_table,
-            "ets_raw_first on empty table must return '$end_of_table'"
-        );
-    }
-
-    /// `erts_internal:ets_raw_first/1` on a populated table returns the first key.
-    ///
-    /// Inserts three entries and checks that `ets_raw_first` returns a term that
-    /// is a key in the table (exact order depends on table type).
-    #[test]
-    fn ets_raw_first_populated_table_returns_a_key() {
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(atom_table.clone());
-        let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new(
-            process_table.identity_domain().clone(),
-        )));
-        let owner_erl = test_owner_pid(process_table.identity_domain());
-
-        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_test_pop").unwrap());
-        let table_opts = TableOptions {
-            table_type: TableType::Set,
-            ..TableOptions::default()
-        };
-        let tid = reg
-            .write()
-            .unwrap()
-            .new_table(tab_name, table_opts, owner_erl.clone())
-            .unwrap();
-        let tid_term = tid.to_term();
-
-        // Insert three key-value pairs.  Key is always element 1 of the tuple.
-        for k in 1..=3i64 {
-            let obj = Term::tuple(vec![Term::int(k), Term::int(k * 10)]);
-            reg.read()
-                .unwrap()
-                .insert(&tid_term, &owner_erl, obj)
-                .unwrap();
-        }
-
-        let mut ctx = make_ets_ctx(
-            &mut process_table,
-            &process_bif_table,
-            &atom_table,
-            &ets_bif_table,
-            Arc::clone(&reg),
-        );
-        let result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            "ets_raw_first",
-            1,
-            &[tid_term],
-            &mut ctx,
-            &owner_erl,
-            None,
-        );
-        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
-        let key = expect_runtime_bif_return(result, "ets_raw_first/1 on a populated table");
-        assert_ne!(
-            key, end_of_table,
-            "ets_raw_first on non-empty table must return a key"
-        );
-        // Key must be one of 1..=3.
-        assert!(
-            matches!(key.view(), ReprView::Int(n) if (1..=3).contains(&n)),
-            "key must be in 1..=3, got {key:?}"
-        );
-    }
-
-    /// `erts_internal:ets_raw_next/2` returns `'$end_of_table'` after the last key.
-    #[test]
-    fn ets_raw_next_after_last_key_returns_end_of_table() {
-        let atom_table = std::sync::Arc::new(make_atom_table());
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(atom_table.clone());
-        let ets_bif_table = EtsBifTable::new();
-        let reg = Arc::new(RwLock::new(EtsRegistry::new(
-            process_table.identity_domain().clone(),
-        )));
-        let owner_erl = test_owner_pid(process_table.identity_domain());
-
-        let tab_name = Term::atom(erly_symbols::Atom::from_utf8(b"raw_next_test").unwrap());
-        let table_opts = TableOptions {
-            table_type: TableType::Set,
-            ..TableOptions::default()
-        };
-        let tid = reg
-            .write()
-            .unwrap()
-            .new_table(tab_name, table_opts, owner_erl.clone())
-            .unwrap();
-        let tid_term = tid.to_term();
-
-        // Insert one entry with key 42.
-        let obj = Term::tuple(vec![Term::int(42), Term::int(0)]);
-        reg.read()
-            .unwrap()
-            .insert(&tid_term, &owner_erl, obj)
-            .unwrap();
-
-        // first -> 42
-        let first_key = {
-            let mut ctx = make_ets_ctx(
-                &mut process_table,
-                &process_bif_table,
-                &atom_table,
-                &ets_bif_table,
-                Arc::clone(&reg),
-            );
-            expect_runtime_bif_return(
-                dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-                    "ets_raw_first",
-                    1,
-                    std::slice::from_ref(&tid_term),
-                    &mut ctx,
-                    &owner_erl,
-                    None,
-                ),
-                "ets_raw_first/1 before ets_raw_next/2",
-            )
-        };
-        assert_eq!(first_key, Term::int(42));
-
-        // next(42) -> '$end_of_table'
-        let mut ctx2 = make_ets_ctx(
-            &mut process_table,
-            &process_bif_table,
-            &atom_table,
-            &ets_bif_table,
-            Arc::clone(&reg),
-        );
-        let next_result = dispatch::runtime_erts_internal::dispatch_erts_internal_bif(
-            "ets_raw_next",
-            2,
-            &[tid_term, first_key],
-            &mut ctx2,
-            &owner_erl,
-            None,
-        );
-        let end_of_table = Term::atom(erly_symbols::Atom::from_utf8(b"$end_of_table").unwrap());
-        assert_eq!(
-            expect_runtime_bif_return(next_result, "ets_raw_next/2 after the last key"),
-            end_of_table,
-            "ets_raw_next after last key must return '$end_of_table'"
         );
     }
 

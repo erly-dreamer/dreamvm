@@ -965,9 +965,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: `erl_bif_info.c::system_info_1` `am_ets_count`.
         "ets_count" => {
             let count = ctx
-                .ets_registry
+                .resident_ets_registry
                 .as_ref()
-                .map(|r| r.read().expect("ets registry lock poisoned").table_count() as i64)
+                .map(|registry| registry.table_count() as i64)
                 .unwrap_or(0);
             Some(Term::from(count))
         }
