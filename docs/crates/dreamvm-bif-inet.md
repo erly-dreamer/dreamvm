@@ -8,12 +8,11 @@ through `prim_socket`, and the modern `net` API through `prim_net`.
 
 The crate sits at layer 6. It translates BEAM terms into host networking
 operations and translates results, readiness notifications, and active-mode
-messages back into BEAM terms. In the default composition,
-[`BIF_REGISTRY`](../../crates/dreamvm-bif-inet/src/dispatch.rs) is the
-authoritative list of intercepted MFAs. In the selected term-boundary
-composition, converted bodies publish canonical `BifRegistration` inventory
-rows and the legacy shim registry is absent. The feature selects the same
-boundary in BIF traits, errors, GC, resources, and terms.
+messages back into BEAM terms. The default composition publishes canonical
+`BifRegistration` inventory rows for converted bodies. The legacy
+[`BIF_REGISTRY`](../../crates/dreamvm-bif-inet/src/dispatch.rs) is compiled
+only without the selected feature. The selected feature also chooses the
+matching boundary in BIF traits, errors, GC, resources, and terms.
 
 ## Responsibilities
 
@@ -78,13 +77,13 @@ discarded without permitting handle-key reuse after `2^32` allocations.
   operation-specific resume errors and dead-worker handling through the same
   seam without inheriting socket `{error, closed}` semantics.
 - Active-mode TCP and UDP messages go only to the current controlling process.
-  In the default composition, `controlling_process/2` retargets the provider
-  before an interpreter-owned helper sweeps the old owner's mailbox. In the
-  selected composition, one scheduler transaction quiesces the reader, stages
-  its completion, drains any retained suffix, performs a fresh registry drain,
+  In the default composition, one scheduler transaction quiesces the reader,
+  stages its completion, drains any retained suffix, performs a fresh registry drain,
   pauses delivery, forwards the matching mailbox prefix, and grants ownership
   to the live target. No delivery admitted before the cutoff can appear under
   the new owner, and no delivery admitted after it can return to the old owner.
+  The inverse-gated legacy path retargets the provider before an
+  interpreter-owned helper sweeps the old owner's mailbox.
 - Deferred active-HTTP charlists are process-lifecycle state: on-heap partial
   terms are GC roots, while `message_queue_data = off_heap` builds directly in
   independent fragments and stays outside heap/root accounting. The non-`Send`
@@ -417,9 +416,10 @@ delayed result before `enotconn`.
 same per-VM datagram registry as `gen_udp`, so registry lookup, `inet:close/1`,
 `inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`, and
 owner-exit cleanup are the machinery the datagram host already provides. The
-default composition also provides the direct `controlling_process/2` route.
-The selected composition has no direct `gen_sctp` ownership-transfer producer;
-its UDP mailbox grammar still recognizes and forwards queued
+inverse-gated legacy composition also provides the direct
+`controlling_process/2` route. The default selected composition has no direct
+`gen_sctp` ownership-transfer producer; its UDP mailbox grammar still
+recognizes and forwards queued
 `{sctp, Socket, Address, Port, Payload}` values during a transfer invoked
 through the UDP wrapper. `open/0,1,2` binds a `seqpacket` (one-to-many,
 the default) or `stream` (one-to-one) socket, applying OTP's `#sctp_opts{}`
@@ -824,9 +824,9 @@ claims that the behavior is permanently out of scope.
   gap requires a real port-driver compatibility model or a deliberate complete
   replacement for `prim_inet`, not a resource-returning `open` shim.
 - `gen_sctp` is hosted natively (see the supported surface above) with three
-  deliberate boundaries. The selected composition has no direct
-  `gen_sctp:controlling_process/2` producer; only the default composition
-  exposes that route. The address-bearing options `sctp_primary_addr`,
+  deliberate boundaries. The default selected composition has no direct
+  `gen_sctp:controlling_process/2` producer; only the inverse-gated legacy
+  composition exposes that route. The address-bearing options `sctp_primary_addr`,
   `sctp_set_peer_primary_addr`, `sctp_peer_addr_params`, `sctp_status`, and
   `sctp_get_peer_addr_info` answer `{error, einval}` where OTP answers the
   value: their kernel structures embed a `sockaddr_storage` under a

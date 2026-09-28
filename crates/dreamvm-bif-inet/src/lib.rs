@@ -12,9 +12,8 @@
 //! Application code never calls these functions directly. It calls
 //! `gen_tcp:listen/2`, `socket:open/3`, or `inet:getaddr/2` from Erlang, and
 //! the interpreter dispatches to the registered native body. The default
-//! composition exposes `BIF_REGISTRY`; the selected term-boundary composition
-//! publishes canonical macro inventory. The VM bootstrap installs a per-VM
-//! registry set on each scheduler thread:
+//! composition publishes canonical BIF inventory. The VM bootstrap installs a
+//! per-VM registry set on each scheduler thread:
 //!
 //! ```no_run
 //! use std::sync::Arc;
@@ -53,9 +52,7 @@
 //!
 //! ## Main entry points
 //!
-//! - `BIF_REGISTRY`: the default static list of intercepted MFAs, indexed into
-//!   a `BifTable` at VM startup. The selected composition uses canonical macro
-//!   inventory instead.
+//! - Canonical BIF inventory: the intercepted MFAs consumed at VM startup.
 //! - [`TcpRegistry`] / [`UdpRegistry`]: per-VM classic socket registries.
 //! - [`PrimSocketRegistry`]: per-VM modern `socket` handle registry.
 //! - [`InetMonitorRegistry`]: per-VM `inet:monitor/1` watcher registry.
@@ -190,9 +187,9 @@ pub use tcp::{test_close_listener, test_register_listener_owned};
 pub use tcp::arm_pending_connect_active;
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
 pub use tcp::extract_socket_fd;
-// Default controlling_process/2 flush leg: the pure shape-match predicate the
-// interpreter drives over the old owner's mailbox. The selected composition
-// uses the scheduler-owned transaction instead.
+// Legacy controlling_process/2 flush leg: the pure shape-match predicate the
+// inverse-gated interpreter drives over the old owner's mailbox. The selected
+// default uses the scheduler-owned transaction instead.
 pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
