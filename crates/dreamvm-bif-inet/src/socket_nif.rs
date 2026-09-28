@@ -74,7 +74,7 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection,
+    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
@@ -7208,6 +7208,7 @@ pub fn bif_ps_is_supported_2_selected<'call>(
 ///
 /// A closed slot reports OTP's `{error, closed}` before the syscall; anything
 /// else surfaces the host errno.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_ioctl_fd(slot: &Arc<Slot>, operation: impl FnOnce(BorrowedFd<'_>) -> Term) -> Term {
     let state = slot.state.lock().expect("slot");
     if matches!(&*state, SockState::Closed) {
@@ -7222,12 +7223,14 @@ fn with_ioctl_fd(slot: &Arc<Slot>, operation: impl FnOnce(BorrowedFd<'_>) -> Ter
 /// `{error, {invalid, {ioctl_request, Request}}}` -- `prim_socket.erl`'s
 /// `enc_ioctl_request` failure, which DREAM produces itself because it
 /// intercepts the public `ioctl/2,3,4` ahead of that encoder.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn invalid_ioctl_request(request: Term) -> Term {
     err_invalid(Term::tuple(vec![atom("ioctl_request"), request]))
 }
 
 /// Resolve a request name for the arity that is calling, rejecting a name that
 /// exists but belongs to a different argument shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ioctl_lookup(request: &Term, shapes: &[IoctlShape]) -> Result<libc::c_ulong, Term> {
     let name = atom_name(request).ok_or_else(|| invalid_ioctl_request(request.clone()))?;
     match socket_ioctl::ioctl_request(name) {
@@ -7238,6 +7241,7 @@ fn ioctl_lookup(request: &Term, shapes: &[IoctlShape]) -> Result<libc::c_ulong, 
 
 /// An interface name: a charlist, as `socket.erl`'s `is_list(Name)` guard
 /// admits and `esock_decode_string` consumes.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ioctl_interface_name(name: &Term) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     for element in list_elements(name)? {
@@ -7251,6 +7255,7 @@ fn ioctl_interface_name(name: &Term) -> Option<Vec<u8>> {
 
 /// Flatten a `sockaddr()` map into the 16-byte `struct sockaddr` an interface
 /// set request writes into `ifr_addr`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ioctl_sockaddr_bytes(value: &Term) -> Option<[u8; 16]> {
     let mut raw = [0u8; 16];
     match parse_socket_endpoint(value).ok()? {
@@ -7270,6 +7275,7 @@ fn ioctl_sockaddr_bytes(value: &Term) -> Option<[u8; 16]> {
 /// non-boolean value keeps its raw term so the caller can name it in OTP's
 /// `{ioctl_flag, {Flag, Bad}}` error.
 #[allow(clippy::type_complexity)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ioctl_flag_pairs(value: &Term) -> Option<Vec<(String, Option<bool>, Term)>> {
     Some(
         map_pairs(value)?
@@ -7293,6 +7299,7 @@ fn ioctl_flag_pairs(value: &Term) -> Option<Vec<(String, Option<bool>, Term)>> {
 /// (bytes readable), and `atmark` (out-of-band mark).
 ///
 /// OTP: `prim_socket.erl` `ioctl/2` -> `nif_ioctl/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 2, cost = 10)]
 pub fn bif_ps_ioctl_2(sref: Term, request: Term) -> Result<Term, Exception> {
     let code = match ioctl_lookup(&request, &[IoctlShape::Nullary]) {
@@ -7316,6 +7323,7 @@ pub fn bif_ps_ioctl_2(sref: Term, request: Term) -> Result<Term, Exception> {
 /// interface name.
 ///
 /// OTP: `prim_socket.erl` `ioctl/3` -> `nif_ioctl/3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 3, cost = 10)]
 pub fn bif_ps_ioctl_3(sref: Term, request: Term, arg: Term) -> Result<Term, Exception> {
     let code = match ioctl_lookup(&request, &[IoctlShape::Index, IoctlShape::Name]) {
@@ -7356,6 +7364,7 @@ pub fn bif_ps_ioctl_3(sref: Term, request: Term, arg: Term) -> Result<Term, Exce
 /// kernel rather than being accepted and dropped.
 ///
 /// OTP: `prim_socket.erl` `ioctl/4` -> `enc_ioctl_flags` + `nif_ioctl/4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 4, cost = 10)]
 pub fn bif_ps_ioctl_4(
     sref: Term,
@@ -7387,6 +7396,197 @@ pub fn bif_ps_ioctl_4(
             ioctl_flag_pairs,
         )
     }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_request(
+    args: BifArgs<'_>,
+    shapes: &[IoctlShape],
+) -> Result<Option<(String, libc::c_ulong)>, ExceptionSpec> {
+    let Some(name) = selected_socket_atom_arg(args, 1)? else {
+        return Ok(None);
+    };
+    Ok(match socket_ioctl::ioctl_request(name.as_str()) {
+        Some((code, shape)) if shapes.contains(&shape) => Some((name.as_str().to_owned(), code)),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_slot(args: BifArgs<'_>) -> Result<Option<Arc<Slot>>, ExceptionSpec> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return Ok(None);
+    };
+    let key = args.with_term_ref(0, |value| {
+        value.with_ordinary_ref(|reference| {
+            reference.local_parts(&registry.identity_domain)?;
+            let ids = reference.ids();
+            (ids.len() >= 3).then(|| [ids[0], ids[1], ids[2]])
+        })
+    });
+    match key {
+        Ok(Ok(Some(Some(key)))) => Ok(registry.get(&key)),
+        Ok(Ok(Some(None) | None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_interface_name(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(16)
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
+    let mut invalid = false;
+    let visit = value.visit_list(65_536, |item| match item {
+        TermRefListItem::Element(element) => {
+            let Some(byte) = element.as_small().and_then(|n| u8::try_from(n).ok()) else {
+                invalid = true;
+                return false;
+            };
+            if bytes.len() == bytes.capacity() && bytes.try_reserve(1).is_err() {
+                invalid = true;
+                return false;
+            }
+            bytes.push(byte);
+            true
+        }
+        TermRefListItem::ImproperTail(_) => {
+            invalid = true;
+            false
+        }
+    });
+    if invalid {
+        return Err(ExceptionSpec::Badarg);
+    }
+    match visit {
+        Ok(TermRefListVisit::Proper { .. }) => Ok(bytes),
+        Ok(TermRefListVisit::Limit { .. }) => Err(ExceptionSpec::SystemLimit),
+        Ok(
+            TermRefListVisit::Improper { .. }
+            | TermRefListVisit::Cycle { .. }
+            | TermRefListVisit::Stopped { .. },
+        ) => Err(ExceptionSpec::Badarg),
+        Err(RegionSetTermProjectionRejection::Allocation) => Err(ExceptionSpec::SystemLimit),
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_fd<T>(
+    slot: &Arc<Slot>,
+    operation: impl FnOnce(BorrowedFd<'_>) -> io::Result<T>,
+) -> Result<T, &'static str> {
+    let state = slot.state.lock().expect("slot");
+    if matches!(&*state, SockState::Closed) {
+        return Err("closed");
+    }
+    with_host_socket(&state, |socket| operation(socket.as_fd())).map_err(|error| io_reason(&error))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_invalid_request<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[1], |builder| {
+        let request = builder.argument(0)?;
+        let kind = builder.atom(Atom::known("ioctl_request"))?;
+        let what = builder.tuple(&[kind, request])?;
+        let invalid = builder.atom(Atom::known("invalid"))?;
+        let reason = builder.tuple(&[invalid, what])?;
+        let error = builder.atom(Atom::known("error"))?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_read_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    result: Result<socket_ioctl::SelectedIoctlRead, &'static str>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let result = match result {
+            Ok(value) => socket_ioctl::selected_build_ioctl_read(builder, value)?,
+            Err(reason) => {
+                let error = builder.atom(Atom::known("error"))?;
+                let reason = builder.atom(Atom::known(reason))?;
+                builder.tuple(&[error, reason])?
+            }
+        };
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 2, cost = 10)]
+pub fn bif_ps_ioctl_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (name, code) = match selected_ioctl_request(args, &[IoctlShape::Nullary]) {
+        Ok(Some(request)) => request,
+        Ok(None) => return selected_ioctl_invalid_request(call, args),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = match selected_ioctl_slot(args) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let result = selected_ioctl_fd(&slot, |fd| {
+        socket_ioctl::selected_ioctl_nullary(fd, &name, code)
+    });
+    selected_ioctl_read_terminal(call, args, result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 3, cost = 10)]
+pub fn bif_ps_ioctl_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (name, code) = match selected_ioctl_request(args, &[IoctlShape::Index, IoctlShape::Name]) {
+        Ok(Some(request)) => request,
+        Ok(None) => return selected_ioctl_invalid_request(call, args),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = match selected_ioctl_slot(args) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => return selected_ioctl_read_terminal(call, args, Err("closed")),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let result = if name == "gifname" {
+        let index = match args.with_term_ref(2, |value| value.as_small()) {
+            Ok(Some(value)) => match i32::try_from(value) {
+                Ok(value) => value,
+                Err(_) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+            },
+            Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+            Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+        };
+        selected_ioctl_fd(&slot, |fd| {
+            socket_ioctl::selected_ioctl_by_index(fd, code, index)
+        })
+    } else {
+        let interface = match args.with_term_ref(2, selected_ioctl_interface_name) {
+            Ok(Ok(value)) => value,
+            Ok(Err(exception)) => return selected_socket_raise(call, exception),
+            Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+        };
+        selected_ioctl_fd(&slot, |fd| {
+            socket_ioctl::selected_ioctl_by_name(fd, &name, code, &interface)
+        })
+    };
+    selected_ioctl_read_terminal(call, args, result)
 }
 
 // ---------------------------------------------------------------------------

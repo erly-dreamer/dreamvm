@@ -20,7 +20,194 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{NativeBuild, NativeBuilt};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermBuildRejection;
 use dreamvm_term::Term;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
+
+/// Host-only result of one device-control read. No process term leaves the
+/// descriptor lock; the caller builds this value in its selected destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedIoctlRead {
+    Integer(i32),
+    Boolean(bool),
+    InterfaceName(Vec<u8>),
+    Flags(i16),
+    Sockaddr([u8; 16]),
+    HardwareAddress([u8; 16]),
+    DeviceMap([u8; IF_REQ_UNION_SIZE]),
+    Interfaces(Vec<(Vec<u8>, [u8; 16])>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_charlist<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in bytes.iter().rev() {
+        let value = builder.small(i64::from(*byte))?;
+        list = builder.cons(value, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sockaddr<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    raw: [u8; 16],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let family = u16::from_ne_bytes([raw[0], raw[1]]);
+    let port = u16::from_be_bytes([raw[2], raw[3]]);
+    match i32::from(family) {
+        libc::AF_INET => {
+            let mut octets = [builder.nil()?; 4];
+            for (destination, byte) in octets.iter_mut().zip(raw[4..8].iter()) {
+                *destination = builder.small(i64::from(*byte))?;
+            }
+            let addr = builder.tuple(&octets)?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let port = builder.small(i64::from(port))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("port"), port),
+            ])
+        }
+        libc::AF_INET6 => {
+            let mut octets = [0u8; 16];
+            octets[..8].copy_from_slice(&raw[8..16]);
+            let mut segments = [builder.nil()?; 8];
+            for (index, destination) in segments.iter_mut().enumerate() {
+                let segment = u16::from_be_bytes([octets[2 * index], octets[2 * index + 1]]);
+                *destination = builder.small(i64::from(segment))?;
+            }
+            let addr = builder.tuple(&segments)?;
+            let family = builder.atom(Atom::known("inet6"))?;
+            let flowinfo = builder.small(0)?;
+            let port = builder.small(i64::from(port))?;
+            let scope_id = builder.small(0)?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("flowinfo"), flowinfo),
+                (Atom::known("port"), port),
+                (Atom::known("scope_id"), scope_id),
+            ])
+        }
+        other => {
+            let addr = builder.binary(raw[2..].to_vec())?;
+            let family = builder.small(i64::from(other))?;
+            builder
+                .ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hardware_family(family: u16) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        return match family {
+            libc::ARPHRD_NETROM => Some("netrom"),
+            libc::ARPHRD_ETHER => Some("ether"),
+            libc::ARPHRD_IEEE802 => Some("ieee802"),
+            libc::ARPHRD_DLCI => Some("dlci"),
+            libc::ARPHRD_IEEE1394 => Some("ieee1394"),
+            libc::ARPHRD_LOOPBACK => Some("loopback"),
+            519 => Some("rawip"),
+            libc::ARPHRD_NONE => Some("none"),
+            _ => None,
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = family;
+        None
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_build_ioctl_read<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    read: SelectedIoctlRead,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let value = match read {
+        SelectedIoctlRead::Integer(value) => builder.small(i64::from(value))?,
+        SelectedIoctlRead::Boolean(value) => {
+            builder.atom(Atom::known(if value { "true" } else { "false" }))?
+        }
+        SelectedIoctlRead::InterfaceName(bytes) => selected_charlist(builder, &bytes)?,
+        SelectedIoctlRead::Flags(flags) => {
+            let mut remaining = i32::from(flags) & 0xffff;
+            let mut values = Vec::new();
+            for (name, bit) in IOCTL_FLAGS {
+                if *bit != 0 && remaining & *bit == *bit {
+                    remaining &= !*bit;
+                    values.push(builder.atom(Atom::known(name))?);
+                }
+            }
+            if remaining != 0 {
+                values.push(builder.small(i64::from(remaining as i16))?);
+            }
+            let mut list = builder.nil()?;
+            for value in values.into_iter().rev() {
+                list = builder.cons(value, list)?;
+            }
+            list
+        }
+        SelectedIoctlRead::Sockaddr(raw) => selected_sockaddr(builder, raw)?,
+        SelectedIoctlRead::HardwareAddress(raw) => {
+            let family = u16::from_ne_bytes([raw[0], raw[1]]);
+            let family = match selected_hardware_family(family) {
+                Some(name) => builder.atom(Atom::known(name))?,
+                None => builder.small(i64::from(family))?,
+            };
+            let addr = builder.binary(raw[2..].to_vec())?;
+            builder
+                .ordered_atom_map(&[(Atom::known("addr"), addr), (Atom::known("family"), family)])?
+        }
+        SelectedIoctlRead::DeviceMap(data) => {
+            let word = |at: usize| {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&data[at..at + 8]);
+                u64::from_ne_bytes(buf) as i64
+            };
+            let base_addr = builder.small(i64::from(u16::from_ne_bytes([data[16], data[17]])))?;
+            let dma = builder.small(i64::from(data[19]))?;
+            let irq = builder.small(i64::from(data[18]))?;
+            let mem_end = builder.small(word(8))?;
+            let mem_start = builder.small(word(0))?;
+            let port = builder.small(i64::from(data[20]))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("base_addr"), base_addr),
+                (Atom::known("dma"), dma),
+                (Atom::known("irq"), irq),
+                (Atom::known("mem_end"), mem_end),
+                (Atom::known("mem_start"), mem_start),
+                (Atom::known("port"), port),
+            ])?
+        }
+        SelectedIoctlRead::Interfaces(entries) => {
+            let mut list = builder.nil()?;
+            for (name, raw) in entries.into_iter().rev() {
+                let addr = selected_sockaddr(builder, raw)?;
+                let name = selected_charlist(builder, &name)?;
+                let item = builder.ordered_atom_map(&[
+                    (Atom::known("addr"), addr),
+                    (Atom::known("name"), name),
+                ])?;
+                list = builder.cons(item, list)?;
+            }
+            list
+        }
+    };
+    let ok = builder.atom(Atom::known("ok"))?;
+    builder.tuple(&[ok, value])
+}
 
 /// `IFNAMSIZ`: the fixed interface-name field width in `struct ifreq`.
 const IF_NAME_SIZE: usize = 16;
@@ -207,6 +394,60 @@ fn ioctl_ifconf(fd: impl AsFd) -> io::Result<Vec<IfReq>> {
         out.push(req);
     }
     Ok(out)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ioctl_nullary(
+    fd: impl AsFd,
+    name: &str,
+    request: libc::c_ulong,
+) -> io::Result<SelectedIoctlRead> {
+    if name == "gifconf" {
+        let entries = ioctl_ifconf(fd)?;
+        let mut copied = Vec::new();
+        copied
+            .try_reserve_exact(entries.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        for entry in entries {
+            copied.push((entry.name_string(), entry.sockaddr()));
+        }
+        return Ok(SelectedIoctlRead::Interfaces(copied));
+    }
+    let value = ioctl_int(fd, request)?;
+    if name == "atmark" {
+        Ok(SelectedIoctlRead::Boolean(value != 0))
+    } else {
+        Ok(SelectedIoctlRead::Integer(value))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ioctl_by_index(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    index: i32,
+) -> io::Result<SelectedIoctlRead> {
+    let mut req = IfReq::indexed(index);
+    ioctl_ifreq(fd, request, &mut req)?;
+    Ok(SelectedIoctlRead::InterfaceName(req.name_string()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ioctl_by_name(
+    fd: impl AsFd,
+    name: &str,
+    request: libc::c_ulong,
+    interface: &[u8],
+) -> io::Result<SelectedIoctlRead> {
+    let mut req = IfReq::named(interface);
+    ioctl_ifreq(fd, request, &mut req)?;
+    Ok(match name {
+        "gifindex" | "gifmtu" | "giftxqlen" => SelectedIoctlRead::Integer(req.int()),
+        "gifflags" => SelectedIoctlRead::Flags(req.short()),
+        "gifhwaddr" => SelectedIoctlRead::HardwareAddress(req.sockaddr()),
+        "gifmap" => SelectedIoctlRead::DeviceMap(req.data),
+        _ => SelectedIoctlRead::Sockaddr(req.sockaddr()),
+    })
 }
 
 // ---------------------------------------------------------------------------
