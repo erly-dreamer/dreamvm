@@ -677,6 +677,9 @@ terminal before retiring the registry slot, descriptor, and pending selects.
 `nif_finalize_close/1` completes the synchronous close path. These private
 entries follow the ordinary OTP wrappers; the inverse public callbacks remain
 until the rest of the modern socket provider is selected.
+The selected `nif_listen/2` applies the signed C backlog to the live host
+descriptor, preserves a retryable socket when the host refuses the call, and
+promotes a successful listener into reactor-owned typed state.
 
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection

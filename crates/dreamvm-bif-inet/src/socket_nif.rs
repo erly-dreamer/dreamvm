@@ -7034,7 +7034,6 @@ fn selected_capability_cons<'build>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_capability_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7198,7 +7197,6 @@ fn selected_nif_option_number(level: &str, name: &str) -> Option<i32> {
 /// DREAM-owned copy of the tables.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_supports", arity = 1, cost = 3)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7292,7 +7290,6 @@ fn selected_socket_install_failure(failure: NativeCallInstallRejection) -> Excep
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_socket_raise<'call>(
     call: &mut NativeCall<'call>,
     exception: ExceptionSpec,
@@ -7302,7 +7299,6 @@ fn selected_socket_raise<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_open_result<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7319,12 +7315,12 @@ fn selected_open_result<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn selected_open_integer_range<'call>(
+fn selected_socket_integer_range<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    argument: usize,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.return_built(args, &[2], |builder| {
+    call.return_built(args, &[argument], |builder| {
         let invalid = builder.atom(Atom::known("invalid"))?;
         let range = builder.atom(Atom::known("integer_range"))?;
         let value = builder.argument(0)?;
@@ -7372,7 +7368,6 @@ fn selected_open_use_registry(args: BifArgs<'_>, default: bool) -> Result<bool, 
     cost = 30,
     visibility = "private_nif"
 )]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_open_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7391,7 +7386,7 @@ pub fn bif_ps_nif_open_4_selected<'call>(
         Ok(Ok(
             TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
         )) => {
-            return selected_open_integer_range(call, args);
+            return selected_socket_integer_range(call, args, 2);
         }
         Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -7402,7 +7397,7 @@ pub fn bif_ps_nif_open_4_selected<'call>(
     };
     let protocol = match protocol {
         Ok(value) => value,
-        Err(_) => return selected_open_integer_range(call, args),
+        Err(_) => return selected_socket_integer_range(call, args, 2),
     };
     let use_registry = match selected_open_use_registry(
         args,
@@ -7525,7 +7520,6 @@ fn selected_socket_key(
     cost = 5,
     visibility = "private_nif"
 )]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7558,7 +7552,6 @@ pub fn bif_ps_nif_close_1_selected<'call>(
     cost = 2,
     visibility = "private_nif"
 )]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_finalize_close_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7567,6 +7560,136 @@ pub fn bif_ps_nif_finalize_close_1_selected<'call>(
         .unwrap_or_else(|failure| {
             selected_socket_raise(call, selected_socket_install_failure(failure))
         })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_listen_host(slot: &Slot, backlog: i32) -> Result<(), &'static str> {
+    let mut state = slot.state.lock().expect("slot lock");
+    if slot.typ.is_message_oriented() {
+        let result = match &mut *state {
+            SockState::Closed => return Err("closed"),
+            SockState::Udp(socket) => socket2::SockRef::from(socket.as_ref()).listen(backlog),
+            SockState::Raw(socket) => {
+                if let Err(error) = socket
+                    .listen(backlog)
+                    .and_then(|()| socket.set_nonblocking(true))
+                {
+                    return Err(io_reason(&error));
+                }
+                let owned = std::mem::replace(&mut *state, SockState::Closed);
+                let SockState::Raw(owned) = owned else {
+                    unreachable!("selected listen inspected a raw descriptor")
+                };
+                match ModernDatagram::from_socket(slot.domain, owned) {
+                    Ok(socket) => {
+                        *state = SockState::Udp(Arc::new(socket));
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => return Err("einval"),
+        };
+        result.map_err(|error| io_reason(&error))?;
+        slot.listening.store(true, Ordering::Release);
+        return Ok(());
+    }
+    match &mut *state {
+        SockState::Closed => Err("closed"),
+        SockState::Raw(socket) => {
+            socket
+                .listen(backlog)
+                .and_then(|()| socket.set_nonblocking(true))
+                .map_err(|error| io_reason(&error))?;
+            let owned = std::mem::replace(&mut *state, SockState::Closed);
+            let SockState::Raw(socket) = owned else {
+                unreachable!("selected listen inspected a raw descriptor")
+            };
+            let listener = match slot.domain {
+                SockDomain::Inet | SockDomain::Inet6 => {
+                    let listener: std::net::TcpListener = socket.into();
+                    TcpListener::from_std(listener).map(ModernListener::Tcp)
+                }
+                SockDomain::Local => {
+                    let listener: std::os::unix::net::UnixListener = socket.into();
+                    UnixListener::from_std(listener).map(ModernListener::Unix)
+                }
+            };
+            match listener {
+                Ok(listener) => {
+                    *state = SockState::Listener(Arc::new(listener));
+                    slot.listening.store(true, Ordering::Release);
+                    Ok(())
+                }
+                Err(error) => Err(io_reason(&error)),
+            }
+        }
+        _ => Err("einval"),
+    }
+}
+
+/// OTP's private listen leaf accepts the signed C `int` backlog and reports
+/// integer-range failures using the original argument value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_listen",
+    arity = 2,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_listen_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let backlog = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => i32::try_from(value).ok(),
+        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => i64::try_from(value)
+            .ok()
+            .and_then(|value| i32::try_from(-value).ok()),
+        Ok(Ok(
+            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+        )) => None,
+        Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(backlog) = backlog else {
+        return selected_socket_integer_range(call, args, 1);
+    };
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry
+            .closed
+            .lock()
+            .expect("closed socket map poisoned")
+            .contains_key(&key)
+        {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    match selected_listen_host(&slot, backlog) {
+        Ok(()) => call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            }),
+        Err(reason) => selected_open_result(call, args, "error", reason),
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -7617,7 +7740,6 @@ fn selected_socket_option_arg(
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7634,7 +7756,6 @@ pub fn bif_ps_supports_0_selected<'call>(
 /// `prim_socket:supports(Key) -> [{Capability, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 1, cost = 3)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7657,7 +7778,6 @@ pub fn bif_ps_supports_1_selected<'call>(
 /// `prim_socket:supports(options, Level) -> [{Option, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 2, cost = 3)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_supports_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7688,7 +7808,6 @@ fn is_supported_feature(name: &str) -> bool {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_socket_bool_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7702,7 +7821,6 @@ fn selected_socket_bool_terminal<'call>(
 /// `prim_socket:is_supported(Key) -> boolean()`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 1, cost = 2)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_is_supported_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7726,7 +7844,6 @@ fn is_supported_option_name(level: &str, name: &str) -> bool {
 /// `prim_socket:is_supported(Key, Capability) -> boolean()`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "is_supported", arity = 2, cost = 2)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_is_supported_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -7883,7 +8000,6 @@ fn selected_ioctl_fd<T>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_ioctl_read_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8072,7 +8188,6 @@ enum SelectedIoctlWriteResult {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn selected_ioctl_write_terminal<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8101,7 +8216,6 @@ fn selected_ioctl_write_terminal<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 2, cost = 10)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_2_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8129,7 +8243,6 @@ pub fn bif_ps_nif_ioctl_2_selected<'call>(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 3, cost = 10)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_3_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8178,7 +8291,6 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
 /// `sifflags`, an already encoded numeric-key flag map to this private NIF.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 4, cost = 10)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_nif_ioctl_4_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -8371,7 +8483,6 @@ fn host_iov_max() -> i64 {
 /// `erts/emulator/nifs/common/prim_socket_nif.c` `esock_global_info`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "info", arity = 0, cost = 5)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_ps_info_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
