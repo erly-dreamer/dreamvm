@@ -1427,6 +1427,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-resources",
  "dreamvm-term",
+ "dreamvm-timer",
  "erly-symbols",
  "inventory",
  "libc",

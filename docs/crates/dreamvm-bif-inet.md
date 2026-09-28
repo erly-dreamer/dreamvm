@@ -557,7 +557,8 @@ caller owns its roots, then carries only the IP address through the blocking
 worker and builds the result in the resumed process. Its timer stays opaque for
 this local lookup. Public `inet:gethostbyaddr/1,2` use the same selected
 transaction; the arity-2 form checks the timeout as `inet:start_timer/1` does,
-accepting `infinity` and nonnegative integers before address validation.
+accepting `infinity` or a nonnegative integer whose relative deadline stays
+within OTP's monotonic timer range before address validation.
 
 `resolver_identity` reports the hostname and resolver domain that
 `inet_db:gethostname/0` and `inet_db:res_option(domain)` will answer once the

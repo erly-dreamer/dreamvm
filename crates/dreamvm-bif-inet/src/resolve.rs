@@ -553,7 +553,11 @@ fn selected_reverse_bif<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     // OTP's public arity-2 wrapper calls inet:start_timer/1 before examining
     // the address. The private timer-bearing entry accepts the timer opaquely.
+    // The BIF rejects a relative deadline past ERTS_MONOTONIC_END. This
+    // pinned-OTP bound is also used by erlang:start_timer/3 in process.rs.
     if validate_timeout {
+        const OTP_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
+        let remaining = OTP_MONOTONIC_END_MS.saturating_sub(dreamvm_timer::now_ms());
         let timeout = match args.with_term_ref(1, |value| {
             if value
                 .as_atom()?
@@ -564,7 +568,7 @@ fn selected_reverse_bif<'call>(
             Ok(matches!(
                 value.integer_sign_magnitude()?,
                 TermIntegerSignMagnitude::Nonnegative(milliseconds)
-                    if milliseconds <= i64::MAX as u64
+                    if milliseconds <= remaining
             ))
         }) {
             Ok(Ok(valid)) => valid,
