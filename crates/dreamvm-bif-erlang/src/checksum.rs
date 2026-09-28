@@ -13,13 +13,10 @@
 //! ## MD5 state representation
 //!
 //! OTP stores the streaming MD5 state as an opaque binary (raw C struct bytes).
-//! DREAM stores it as a fixed-format binary that encodes the `md5::Md5` digest
-//! state. Since nobody serialises these across VMs, any stable encoding works.
-//!
-//! The streaming MD5 state is stored as a binary containing:
-//! `[magic(4): 0x4D443530, count(8): u64_be, state(16): 4xu32_be, buf_len(4): u32_be, buf(64): bytes]`
-//! Total: 4 + 8 + 16 + 4 + 64 = 96 bytes.
-//! This is entirely opaque; real code only passes it between md5_init/update/final.
+//! The streaming MD5 state uses OTP's `erts_md5_state` native-endian binary
+//! layout. Its four words, two `size_t` lengths, and 64-byte buffer are
+//! observable through `md5_init/0` and `md5_update/2`, even though callers
+//! should treat the value as opaque. On a 64-bit host the binary is 96 bytes.
 //!
 //! ## CRC32 / Adler32
 //!
@@ -115,21 +112,19 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 // ---------------------------------------------------------------------------
 // MD5 context encoding
 //
-// Format: magic(4) | count(8) | state(16) | buf_len(4) | buf(64) = 96 bytes.
-// Magic: 0x4D443530 ("MD50" ASCII).
-// This is an opaque DREAM-internal encoding; not binary-compatible with OTP's
-// internal C struct layout.
+// OTP erl_md5.h: a,b,c,d (native u32), tot_len (native size_t), len
+// (native size_t), buf[64]. The byte layout is observable, so the safe codec
+// below preserves its field order and native endianness without raw structs.
 // ---------------------------------------------------------------------------
 
-const MD5_CTX_MAGIC: [u8; 4] = [0x4D, 0x44, 0x35, 0x30]; // "MD50"
-const MD5_CTX_LEN: usize = 4 + 8 + 16 + 4 + 64; // 96
+const MD5_CTX_LEN: usize = 16 + 2 * std::mem::size_of::<usize>() + 64;
 
-/// A portable, serialisable MD5 context.
+/// A safe representation of OTP's native MD5 state binary.
 #[derive(Clone)]
 struct Md5Context {
     /// Number of bytes processed so far.
     count: u64,
-    /// Current intermediate hash state (4 x u32, big-endian in the encoding).
+    /// Current intermediate hash state (4 native-endian u32 words).
     state: [u32; 4],
     /// Partial-block buffer.
     buf: [u8; 64],
@@ -154,12 +149,11 @@ impl Md5Context {
 
     fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(MD5_CTX_LEN);
-        out.extend_from_slice(&MD5_CTX_MAGIC);
-        out.extend_from_slice(&self.count.to_be_bytes());
         for &s in &self.state {
-            out.extend_from_slice(&s.to_be_bytes());
+            out.extend_from_slice(&s.to_ne_bytes());
         }
-        out.extend_from_slice(&self.buf_len.to_be_bytes());
+        out.extend_from_slice(&(self.count as usize).to_ne_bytes());
+        out.extend_from_slice(&(self.buf_len as usize).to_ne_bytes());
         out.extend_from_slice(&self.buf);
         out
     }
@@ -168,34 +162,32 @@ impl Md5Context {
         if b.len() != MD5_CTX_LEN {
             return None;
         }
-        if b[..4] != MD5_CTX_MAGIC {
+        let state = [
+            u32::from_ne_bytes(b[0..4].try_into().ok()?),
+            u32::from_ne_bytes(b[4..8].try_into().ok()?),
+            u32::from_ne_bytes(b[8..12].try_into().ok()?),
+            u32::from_ne_bytes(b[12..16].try_into().ok()?),
+        ];
+        let word = std::mem::size_of::<usize>();
+        let count = usize::from_ne_bytes(b[16..16 + word].try_into().ok()?) as u64;
+        let buf_len = usize::from_ne_bytes(b[16 + word..16 + 2 * word].try_into().ok()?);
+        // OTP assumes a context produced by its own BIF. Reject a malformed
+        // public binary before it can index beyond the safe fixed buffer.
+        if buf_len > 64 {
             return None;
         }
-        let count = u64::from_be_bytes(b[4..12].try_into().ok()?);
-        let state = [
-            u32::from_be_bytes(b[12..16].try_into().ok()?),
-            u32::from_be_bytes(b[16..20].try_into().ok()?),
-            u32::from_be_bytes(b[20..24].try_into().ok()?),
-            u32::from_be_bytes(b[24..28].try_into().ok()?),
-        ];
-        let buf_len = u32::from_be_bytes(b[28..32].try_into().ok()?);
         let mut buf = [0u8; 64];
-        buf.copy_from_slice(&b[32..96]);
+        buf.copy_from_slice(&b[16 + 2 * word..]);
         Some(Self {
             count,
             state,
             buf,
-            buf_len,
+            buf_len: buf_len as u32,
         })
     }
 
     /// Update the context with new data.
-    /// We reconstitute an `Md5` state from our context, feed data, then
-    /// extract the state back.
     fn update(&self, data: &[u8]) -> Self {
-        // Rebuild an md5::Md5 from our state, feed data, extract back.
-        // The RustCrypto md5 crate does not expose inner state directly,
-        // so we use our own MD5 implementation here.
         let mut ctx = self.clone();
         ctx.feed(data);
         ctx
@@ -205,27 +197,29 @@ impl Md5Context {
     fn feed(&mut self, data: &[u8]) {
         let mut offset = 0;
 
-        // If there's buffered data, try to fill the 64-byte block.
+        // OTP retains a 64-byte partial buffer when an update fills it
+        // exactly. The next nonempty update or finalization hashes it.
         if self.buf_len > 0 {
             let space = 64 - self.buf_len as usize;
-            let take = data.len().min(space);
-            self.buf[self.buf_len as usize..self.buf_len as usize + take]
-                .copy_from_slice(&data[..take]);
-            self.buf_len += take as u32;
-            offset = take;
-            if self.buf_len == 64 {
-                let block = self.buf;
-                self.process_block(&block);
-                self.count += 64;
-                self.buf_len = 0;
+            if data.len() <= space {
+                self.buf[self.buf_len as usize..self.buf_len as usize + data.len()]
+                    .copy_from_slice(data);
+                self.buf_len += data.len() as u32;
+                return;
             }
+            self.buf[self.buf_len as usize..].copy_from_slice(&data[..space]);
+            let block = self.buf;
+            self.process_block(&block);
+            self.count = self.count.wrapping_add(64);
+            self.buf_len = 0;
+            offset = space;
         }
 
         // Process full 64-byte blocks from the input.
         while offset + 64 <= data.len() {
             let block: [u8; 64] = data[offset..offset + 64].try_into().unwrap();
             self.process_block(&block);
-            self.count += 64;
+            self.count = self.count.wrapping_add(64);
             offset += 64;
         }
 
@@ -243,7 +237,14 @@ impl Md5Context {
         let mut ctx = self.clone();
 
         // Total bit length (before padding).
-        let total_bits = (ctx.count + ctx.buf_len as u64) * 8;
+        let total_bits = ctx.count.wrapping_add(ctx.buf_len as u64).wrapping_mul(8);
+
+        if ctx.buf_len == 64 {
+            let block = ctx.buf;
+            ctx.process_block(&block);
+            ctx.buf = [0u8; 64];
+            ctx.buf_len = 0;
+        }
 
         // Append the 0x80 byte.
         let buf_len = ctx.buf_len as usize;
@@ -411,6 +412,7 @@ impl Md5Context {
 /// Returns the 16-byte MD5 digest of iodata.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5", arity = 1, cost = 10)]
 pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
@@ -418,6 +420,24 @@ pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
     let ctx = ctx.update(&bytes);
     let digest = ctx.finalize();
     Ok(Term::binary(digest.to_vec()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "md5",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_md5_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
+        SelectedChecksum::Md5Digest(Md5Context::new()),
+        0,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -429,10 +449,20 @@ pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
 /// Returns an opaque binary holding the initial MD5 context state.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_init_0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
 pub fn bif_md5_init_0() -> Result<Term, Exception> {
     let ctx = Md5Context::new();
     Ok(Term::binary(ctx.to_bytes()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
+pub fn bif_md5_init_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_md5_return_binary(call, args, Md5Context::new().to_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +475,7 @@ pub fn bif_md5_init_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_update_2`.
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_update", arity = 2, cost = 10)]
 pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
     let ctx_bytes: &[u8] = match context.view() {
@@ -457,6 +488,32 @@ pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
     Ok(Term::binary(new_ctx.to_bytes()))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "md5_update",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_md5_update_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let context = match selected_md5_context(args, 0) {
+        Ok(context) => context,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("rejected MD5 context leaves the exception terminal available");
+        }
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
+        SelectedChecksum::Md5Context(context),
+        1,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // BIF: erlang:md5_final/1
 // ---------------------------------------------------------------------------
@@ -467,6 +524,7 @@ pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_final_1`.
 /// Raises `error:badarg` if Context is not the expected 96-byte binary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
 pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
     let ctx_bytes: &[u8] = match context.view() {
@@ -476,6 +534,52 @@ pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
     let ctx = Md5Context::from_bytes(ctx_bytes).ok_or_else(badarg)?;
     let digest = ctx.finalize();
     Ok(Term::binary(digest.to_vec()))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
+pub fn bif_md5_final_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let context = match selected_md5_context(args, 0) {
+        Ok(context) => context,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("rejected MD5 context leaves the exception terminal available");
+        }
+    };
+    selected_md5_return_binary(call, args, context.finalize().to_vec())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_md5_context(args: BifArgs<'_>, index: usize) -> Result<Md5Context, ExceptionSpec> {
+    match args.with_term_ref(index, |value| {
+        value.with_binary_bytes(Md5Context::from_bytes)
+    }) {
+        Ok(Ok(Some(Some(context)))) => Ok(context),
+        Ok(Ok(Some(None) | None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => Err(crate::arith::selected_projection_exception(rejection)),
+        Err(rejection) => Err(crate::arith::selected_access_exception(rejection)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_md5_return_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    bytes: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_built(args, &[], move |builder| {
+        let result = builder.binary(bytes)?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected MD5 binary leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -743,6 +847,8 @@ fn start_checksum(checksum: SelectedChecksum, data_argument: usize) -> YieldingB
 enum SelectedChecksum {
     Crc32(crc32fast::Hasher),
     Adler(u32),
+    Md5Digest(Md5Context),
+    Md5Context(Md5Context),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -751,14 +857,43 @@ impl SelectedChecksum {
         match self {
             Self::Crc32(hasher) => hasher.update(bytes),
             Self::Adler(value) => *value = adler32_update(*value, bytes),
+            Self::Md5Digest(context) | Self::Md5Context(context) => context.feed(bytes),
         }
     }
 
-    fn finalize(&self) -> u32 {
+    fn scalar_result(&self) -> Option<u32> {
         match self {
-            Self::Crc32(hasher) => hasher.clone().finalize(),
-            Self::Adler(value) => *value,
+            Self::Crc32(hasher) => Some(hasher.clone().finalize()),
+            Self::Adler(value) => Some(*value),
+            Self::Md5Digest(_) | Self::Md5Context(_) => None,
         }
+    }
+
+    fn binary_result(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Md5Digest(context) => Some(context.finalize().to_vec()),
+            Self::Md5Context(context) => Some(context.to_bytes()),
+            Self::Crc32(_) | Self::Adler(_) => None,
+        }
+    }
+
+    fn bytes_per_slice(&self) -> usize {
+        match self {
+            // OTP admits four bytes per available reduction, rounded to a
+            // 64-byte boundary, but BUMP_REDS receives the byte count.
+            Self::Md5Digest(_) | Self::Md5Context(_) => 4 * CRC32_REDUCTIONS_PER_SLICE,
+            Self::Crc32(_) | Self::Adler(_) => CRC32_BYTES_PER_SLICE,
+        }
+    }
+
+    fn charge_for(&self, bytes: usize) -> u32 {
+        let reductions = match self {
+            Self::Md5Digest(_) | Self::Md5Context(_) => bytes,
+            Self::Crc32(_) | Self::Adler(_) => bytes / CRC32_BYTES_PER_REDUCTION,
+        };
+        reductions
+            .try_into()
+            .expect("one checksum slice is bounded")
     }
 }
 
@@ -817,10 +952,8 @@ struct ChecksumContinuation {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ChecksumContinuation {
-    fn reductions_for(bytes: usize) -> u32 {
-        (bytes / CRC32_BYTES_PER_REDUCTION)
-            .try_into()
-            .expect("one checksum slice is bounded")
+    fn reductions_for(&self, bytes: usize) -> u32 {
+        self.checksum.charge_for(bytes)
     }
 
     fn flush_staged(&mut self, staged: &[u8; CRC32_LIST_STAGING_BYTES], staged_len: &mut usize) {
@@ -831,12 +964,13 @@ impl ChecksumContinuation {
     }
 
     fn badarg(
+        &self,
         context: &mut YieldingResumeContext<'_>,
         processed: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         context.raise_badarg()?;
         Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions_for(processed),
+            reductions: self.reductions_for(processed),
         })
     }
 
@@ -845,14 +979,21 @@ impl ChecksumContinuation {
         context: &mut YieldingResumeContext<'_>,
         processed: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let checksum = i64::from(self.checksum.finalize());
+        let scalar = self.checksum.scalar_result().map(i64::from);
+        let binary = self.checksum.binary_result();
         context.return_term(&[], |builder, roots| {
             debug_assert!(roots.is_empty());
-            let checksum = builder.small(checksum)?;
-            builder.select_result(checksum)
+            let value = if let Some(checksum) = scalar {
+                builder.small(checksum)?
+            } else {
+                builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(
+                    binary.expect("MD5 state has a binary result"),
+                ))?
+            };
+            builder.select_result(value)
         })?;
         Ok(YieldingBifStep::Complete {
-            reductions: Self::reductions_for(processed),
+            reductions: self.reductions_for(processed),
         })
     }
 }
@@ -866,21 +1007,22 @@ impl YieldingBifContinuation for ChecksumContinuation {
         let mut processed = 0usize;
         let mut staged = [0_u8; CRC32_LIST_STAGING_BYTES];
         let mut staged_len = 0usize;
+        let slice_bytes = self.checksum.bytes_per_slice();
         loop {
             if self.binary.is_none() && self.work.is_empty() {
                 self.flush_staged(&staged, &mut staged_len);
                 return self.complete(context, processed);
             }
-            if processed == CRC32_BYTES_PER_SLICE {
+            if processed == slice_bytes {
                 self.flush_staged(&staged, &mut staged_len);
                 return Ok(YieldingBifStep::Yielded {
-                    reductions: Self::reductions_for(processed),
+                    reductions: self.reductions_for(processed),
                 });
             }
 
             if let Some(mut cursor) = self.binary.take() {
                 self.flush_staged(&staged, &mut staged_len);
-                let take = (cursor.len - cursor.offset).min(CRC32_BYTES_PER_SLICE - processed);
+                let take = (cursor.len - cursor.offset).min(slice_bytes - processed);
                 if context
                     .with_binary_window(cursor.root, cursor.offset, take, |bytes| {
                         self.checksum.update(bytes);
@@ -919,10 +1061,10 @@ impl YieldingBifContinuation for ChecksumContinuation {
                 }
                 YieldingListCell::Improper => {
                     let Some(byte) = context.small_integer(root)? else {
-                        return Self::badarg(context, processed);
+                        return self.badarg(context, processed);
                     };
                     if !(0..=255).contains(&byte) {
-                        return Self::badarg(context, processed);
+                        return self.badarg(context, processed);
                     }
                     staged[staged_len] = byte as u8;
                     staged_len += 1;
@@ -1872,7 +2014,7 @@ mod selected_crc32_tests {
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(
-            continuation.checksum.finalize(),
+            continuation.checksum.scalar_result().unwrap(),
             crc32fast::hash(&vec![b'x'; 40_000])
         );
         assert!(matches!(
@@ -1890,7 +2032,7 @@ mod selected_crc32_tests {
             YieldingBifStep::Complete { reductions: 0 }
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
-        assert_eq!(continuation.checksum.finalize(), expected);
+        assert_eq!(continuation.checksum.scalar_result().unwrap(), expected);
         assert!(destination.released);
         assert!(destination.returned);
         assert_eq!(destination.visits, 2);
@@ -1919,7 +2061,7 @@ mod selected_crc32_tests {
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(
-            continuation.checksum.finalize(),
+            continuation.checksum.scalar_result().unwrap(),
             super::adler32_update(1, &vec![b'x'; CRC32_BYTES_PER_SLICE])
         );
 
@@ -1929,7 +2071,84 @@ mod selected_crc32_tests {
             YieldingBifStep::Complete { reductions: 0 }
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
-        assert_eq!(continuation.checksum.finalize(), expected);
+        assert_eq!(continuation.checksum.scalar_result().unwrap(), expected);
+        assert!(destination.released);
+        assert!(destination.returned);
+        assert_eq!(destination.visits, 2);
+    }
+
+    #[test]
+    fn md5_state_binary_matches_pinned_otp_layout() {
+        let initial = super::Md5Context::new().to_bytes();
+        assert_eq!(initial.len(), super::MD5_CTX_LEN);
+        #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+        assert_eq!(
+            &initial[..32],
+            &[
+                0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+                0x32, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]
+        );
+
+        let updated = super::Md5Context::from_bytes(&initial)
+            .unwrap()
+            .update(b"abc");
+        let bytes = updated.to_bytes();
+        assert_eq!(
+            super::Md5Context::from_bytes(&bytes).unwrap().finalize(),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72
+            ]
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(&bytes[32..35], b"abc");
+    }
+
+    #[test]
+    fn md5_state_retains_exactly_filled_buffer_until_next_update() {
+        let context = super::Md5Context::new().update(&[0; 63]).update(&[0]);
+        assert_eq!(context.count, 0);
+        assert_eq!(context.buf_len, 64);
+        assert_eq!(
+            context.finalize(),
+            [
+                0x3b, 0x5d, 0x3c, 0x7d, 0x20, 0x7e, 0x37, 0xdc, 0xee, 0xed, 0xd3, 0x01, 0xe3, 0x5e,
+                0x2e, 0x58
+            ]
+        );
+    }
+
+    #[test]
+    fn scoped_md5_update_resumes_from_the_retained_binary() {
+        let bytes = vec![b'x'; 16_001];
+        let expected = super::Md5Context::new().update(&bytes).to_bytes();
+        let mut destination = Destination {
+            bytes,
+            released: false,
+            returned: false,
+            visits: 0,
+        };
+        let mut continuation = ChecksumContinuation {
+            checksum: SelectedChecksum::Md5Context(super::Md5Context::new()),
+            work: vec![root()],
+            binary: None,
+        };
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { reductions: 16_000 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 0 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.checksum.binary_result().unwrap(), expected);
         assert!(destination.released);
         assert!(destination.returned);
         assert_eq!(destination.visits, 2);

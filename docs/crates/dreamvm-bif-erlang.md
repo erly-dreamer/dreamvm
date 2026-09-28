@@ -1300,6 +1300,13 @@ Selected `erlang:adler32/1,2` uses this same rooted iodata traversal and
 state is the scalar Adler accumulator; the continuation validates a `/2`
 seed as an unsigned 32-bit integer before retaining the data root. The old
 owning-term callbacks are confined to the inverse profile.
+Selected `erlang:md5/1`, `md5_update/2`, and `md5_final/1` share the rooted
+iodata traversal and return destination-owned binaries. The MD5 walker admits
+four bytes per remaining reduction, up to a 64-byte-aligned slice, and charges
+the processed byte count as OTP's `erl_bif_chksum.c` does. `md5_init/0` and
+`md5_update/2` expose OTP's native-endian `erts_md5_state` field layout through
+a safe byte codec. The typed parser validates the public context binary before
+hashing or finalization; the inverse callbacks are not selected providers.
 
 `erlang:length/1` follows OTP's `erts_trapping_length_1` and the `i_length`
 opcode pair. It retains the same three values OTP keeps live across a slice
