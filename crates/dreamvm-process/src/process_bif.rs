@@ -1085,7 +1085,7 @@ pub struct SelectedProcessBifRegistration {
     /// Executable lexical reduction cost.
     pub cost_model: dreamvm_bif_traits::BifCostModel,
     /// Cold authoring metadata for cost audit and calibration tooling.
-    pub cost_metadata: dreamvm_error::BifCostMetadata,
+    pub cost_metadata: dreamvm_bif_traits::BifCostMetadata,
     /// The lexical process-aware body.
     pub func: SelectedProcessBifFn,
     /// Rust declaration origin used by duplicate and overlay diagnostics.

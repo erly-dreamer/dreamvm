@@ -765,36 +765,6 @@ impl std::fmt::Debug for DebugFuture {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PendingApplyFun -- HO BIF continuation slot (#54)
-// ---------------------------------------------------------------------------
-
-/// A higher-order BIF continuation retained while its callback runs.
-///
-/// The interpreter owns this state across scheduler slots. On normal callback
-/// return, the apply-fun sentinel handler pops it and invokes the higher-order
-/// BIF's resume hook. Traps and yields use their ordinary process/interpreter
-/// state; they do not need a second wait-reason mirror here.
-///
-/// Invariant: `execution` is set by `ProcessImpl::setup_closure_entry` at
-/// BIF-dispatch time. `resume_ip` is the instruction following the HO BIF call
-/// site (set by the scheduler from `InterpError::ApplyFunRequested`).
-#[derive(Debug)]
-pub struct PendingApplyFun {
-    /// The HO BIF's typed iteration state. Produced by the BIF via
-    /// `NativeOutcome::ApplyFunCall { cont, execution }`; consumed at
-    /// `APPLY_FUN_RETURN_SENTINEL` pop.
-    pub continuation: dreamvm_error::ApplyFunContinuation,
-    /// How the callback enters its scheduler slot. Bytecode carries an entry
-    /// IP; a resolved static native external fun carries its immutable registry
-    /// handle until the interpreter marks it in flight.
-    pub execution: dreamvm_error::ApplyFunExecution,
-    /// The instruction pointer to resume at after the HO BIF finishes (the
-    /// instruction following the HO BIF call site in the outer function).
-    /// Set by the scheduler from `InterpError::ApplyFunRequested::resume_ip`.
-    pub resume_ip: usize,
-}
-
 /// One admitted introspection request at its target serve point.
 ///
 /// The target retains this request until its owning scheduler can observe the
@@ -2089,11 +2059,6 @@ pub struct ProcessFlags {
 /// `Option::None`, so the interp receive path only ever preserved or installed
 /// and never performed OTP's reset branch. This enum restores the third state.
 ///
-/// The `Token` payload is boxed so the two nullary variants stay a bare tag: an
-/// inbox dominated by tokenless messages keeps a thin per-entry footprint (the
-/// same reason the prior `Option<Box<SeqTraceToken>>` boxed its payload).
-#[derive(Debug, Clone, PartialEq, Eq)]
-
 /// Result of admitting one exact message into a resident process.
 ///
 /// The I/O reply arm reports the monitor cleanup which must run only after the

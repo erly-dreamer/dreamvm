@@ -271,7 +271,7 @@ pub use process::PreparedPortMonitorOrigin;
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
     FiberPark, GcInfoSnapshot, GcRequest, MonitorNodesOpts, NodeTypeOpt, OutgoingMonitorTarget,
-    PendingApplyFun, PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose,
+    PendingIntrospect, PendingPurgeCompletion, PendingPurgePurpose,
     PendingPurgeScan, PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process,
     ProcessFlags, ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission,
     SpawnDefaults, SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture,

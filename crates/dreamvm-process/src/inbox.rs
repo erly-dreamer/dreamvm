@@ -6230,14 +6230,6 @@ impl RetiredSelectedSystemTaskRequest {
     }
 }
 
-/// Allocation-complete buffers for the accepted relationship and system-task
-/// signals which process exit must settle before retiring a resident.
-#[doc(hidden)]
-
-/// Failure to reserve the exact accepted-signal exit snapshot.
-#[derive(Debug)]
-#[doc(hidden)]
-
 /// Rootless queued relationship operation retained for selected owner exit.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]

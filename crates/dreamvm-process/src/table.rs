@@ -550,8 +550,6 @@ pub enum SendError {
 ///
 /// With the snapshot collector, `copy_into` is behaviorally a clone of the
 /// already heap-independent term.
-#[inline]
-
 /// One selected outbound distribution send with canonical owned roots.
 ///
 /// The scheduler queues this only after ordinary and sequential SEND trace

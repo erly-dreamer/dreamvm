@@ -220,7 +220,6 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::MonitorDown { target, .. }
         | CrossSchedSignal::Exit { target, .. }
         | CrossSchedSignal::GroupLeader { target, .. }
-        | CrossSchedSignal::SystemTask { target, .. }
         | CrossSchedSignal::IntrospectReply { target, .. }
         | CrossSchedSignal::SuspendProcess { target, .. }
         | CrossSchedSignal::ResumeProcess { target, .. }
