@@ -16,8 +16,7 @@ use erly_symbols::Atom;
 use crate::getifaddrs::bif_getifaddrs_0_shim;
 use crate::net_nif::{
     bif_pn_getaddrinfo_2_shim, bif_pn_getifaddrs_1_shim, bif_pn_getservbyname_2_shim,
-    bif_pn_getservbyport_2_shim, bif_pn_if_index2name_1_shim, bif_pn_if_name2index_1_shim,
-    bif_pn_if_names_0_shim,
+    bif_pn_getservbyport_2_shim, bif_pn_if_names_0_shim,
 };
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
@@ -1070,20 +1069,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 5,
         func: bif_pn_getservbyport_2_shim,
-    },
-    BifEntry {
-        module: "prim_net",
-        function: "if_name2index",
-        arity: 1,
-        cost: 5,
-        func: bif_pn_if_name2index_1_shim,
-    },
-    BifEntry {
-        module: "prim_net",
-        function: "if_index2name",
-        arity: 1,
-        cost: 5,
-        func: bif_pn_if_index2name_1_shim,
     },
     BifEntry {
         module: "prim_net",

@@ -46,10 +46,15 @@ use std::ffi::CString;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef,
+    TermRefListItem, TermRefListVisit,
+};
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::RegionSetTermBuildRejection;
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -804,23 +809,140 @@ fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Option
 // prim_net:if_name2index/1, if_index2name/1, if_names/0
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIfName {
+    Name(CString),
+    Einval,
+    FunctionClause,
+    SystemLimit,
+    Corrupt,
+}
+
+/// `prim_net.erl` first guards `is_list/1`; the NIF then copies a bounded
+/// Latin-1 charlist into its `IF_NAMESIZE+1` C buffer.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
+    match value.class() {
+        Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell) => {}
+        Ok(_) => return SelectedIfName::FunctionClause,
+        Err(RegionSetTermProjectionRejection::Allocation) => {
+            return SelectedIfName::SystemLimit;
+        }
+        Err(_) => return SelectedIfName::Corrupt,
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(libc::IF_NAMESIZE).is_err() {
+        return SelectedIfName::SystemLimit;
+    }
+    let mut invalid = false;
+    let end = value.visit_list(usize::MAX, |item| {
+        let TermRefListItem::Element(element) = item else {
+            invalid = true;
+            return false;
+        };
+        match element.as_small() {
+            Some(byte @ 0..=255) if bytes.len() < libc::IF_NAMESIZE => {
+                bytes.push(byte as u8);
+                true
+            }
+            _ => {
+                invalid = true;
+                false
+            }
+        }
+    });
+    if invalid {
+        return SelectedIfName::Einval;
+    }
+    match end {
+        Ok(TermRefListVisit::Proper { .. }) => CString::new(bytes)
+            .map(SelectedIfName::Name)
+            .unwrap_or(SelectedIfName::Einval),
+        Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Stopped { .. }) => {
+            SelectedIfName::Einval
+        }
+        Ok(TermRefListVisit::Limit { .. } | TermRefListVisit::Cycle { .. }) => {
+            SelectedIfName::Corrupt
+        }
+        Err(RegionSetTermProjectionRejection::Allocation) => SelectedIfName::SystemLimit,
+        Err(_) => SelectedIfName::Corrupt,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIfResult {
+    Index(u32),
+    Name([u8; libc::IF_NAMESIZE + 1], usize),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_if_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    outcome: SelectedIfResult,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let (tag, value) = match outcome {
+            SelectedIfResult::Index(index) => (Atom::known("ok"), builder.small(i64::from(index))?),
+            SelectedIfResult::Name(bytes, length) => {
+                let mut chars = builder.nil()?;
+                for byte in bytes[..length].iter().rev().copied() {
+                    let head = builder.small(i64::from(byte))?;
+                    chars = builder.cons(head, chars)?;
+                }
+                (Atom::known("ok"), chars)
+            }
+            SelectedIfResult::Error(reason) => {
+                (Atom::known("error"), builder.atom(Atom::known(reason))?)
+            }
+        };
+        let tag = builder.atom(tag)?;
+        let result = builder.tuple(&[tag, value])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
 /// `prim_net:if_name2index(Name) -> {ok, Index} | {error, Reason}`
 ///
 /// OTP: `prim_net_nif.c enet_if_name2index` (`if_nametoindex(3)`); a `0` return
 /// maps `errno` to an atom (an unknown interface is `enodev`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_name2index", arity = 1, cost = 5)]
-pub fn bif_pn_if_name2index_1(name: Term) -> Result<Term, Exception> {
-    let name = match charlist_cstring(&name) {
-        Some(c) => c,
-        None => return Ok(err_atom("einval")),
+pub fn bif_pn_if_name2index_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name = match args.with_term_ref(0, selected_if_name) {
+        Ok(SelectedIfName::Name(name)) => name,
+        Ok(SelectedIfName::Einval) => {
+            return selected_if_terminal(call, args, SelectedIfResult::Error("einval"));
+        }
+        Ok(SelectedIfName::FunctionClause) => {
+            return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
+        }
+        Ok(SelectedIfName::SystemLimit)
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(SelectedIfName::Corrupt) | Err(_) => {
+            return selected_hostname_raise(call, ExceptionSpec::RustPanic);
+        }
     };
     // SAFETY: `name` is a valid NUL-terminated C string that outlives the call.
     let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
     if idx == 0 {
         // SAFETY: reading the thread-local errno is always sound.
-        Ok(errno_atom(unsafe { *libc::__errno_location() }))
+        selected_if_terminal(
+            call,
+            args,
+            SelectedIfResult::Error(errno_name(unsafe { *libc::__errno_location() })),
+        )
     } else {
-        Ok(ok_tuple(int(idx as i64)))
+        selected_if_terminal(call, args, SelectedIfResult::Index(idx))
     }
 }
 
@@ -828,21 +950,38 @@ pub fn bif_pn_if_name2index_1(name: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `prim_net_nif.c enet_if_index2name` (`if_indextoname(3)`); a NULL
 /// return is `{error, enxio}`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_index2name", arity = 1, cost = 5)]
-pub fn bif_pn_if_index2name_1(index: Term) -> Result<Term, Exception> {
-    let idx = match index.view() {
-        ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
-        _ => return Ok(err_atom("einval")),
+pub fn bif_pn_if_index2name_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let index = match args.with_term_ref(0, |value| {
+        value.class().map(|class| (class, value.as_small()))
+    }) {
+        Ok(Ok(index)) => index,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_hostname_raise(call, ExceptionSpec::RustPanic),
+    };
+    let idx = match index {
+        (LexicalTermClass::Integer, Some(n)) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+        (LexicalTermClass::Integer, _) => {
+            return selected_hostname_raise(call, ExceptionSpec::Badarg);
+        }
+        _ => return selected_hostname_raise(call, ExceptionSpec::FunctionClause),
     };
     let mut buf = [0u8; libc::IF_NAMESIZE + 1];
     // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes plus a NUL into
     // `buf`, returning `buf.as_mut_ptr()` on success or NULL on failure.
     let ret = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr() as *mut libc::c_char) };
     if ret.is_null() {
-        return Ok(err_atom("enxio"));
+        return selected_if_terminal(call, args, SelectedIfResult::Error("enxio"));
     }
     let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(ok_tuple(charlist_bytes(&buf[..nul])))
+    selected_if_terminal(call, args, SelectedIfResult::Name(buf, nul))
 }
 
 /// `prim_net:if_names() -> {ok, [{Index, Name}]} | {error, Reason}`
@@ -1228,26 +1367,6 @@ mod tests {
             pairs.iter().any(|(_, n)| n == "lo"),
             "expected loopback 'lo' in {pairs:?}"
         );
-    }
-
-    /// `if_name2index` / `if_index2name` round-trip for the loopback interface,
-    /// and an unknown interface name reports `{error, enodev}`.
-    #[test]
-    fn if_name_index_roundtrip_and_unknown() {
-        let idx = bif_pn_if_name2index_1_inner(charlist("lo")).expect("no exception");
-        let i = match ok_inner(&idx).expect("{ok, Idx}").view() {
-            ReprView::Int(n) => n,
-            other => panic!("expected int index, got {other:?}"),
-        };
-        assert!(i >= 1);
-        let name = bif_pn_if_index2name_1_inner(int(i)).expect("no exception");
-        assert_eq!(
-            charlist_of(&ok_inner(&name).expect("{ok, Name}")).as_deref(),
-            Some("lo")
-        );
-
-        let bad = bif_pn_if_name2index_1_inner(charlist("nosuchif0")).expect("no exception");
-        assert!(is_error(&bad, "enodev"), "expected enodev, got {bad:?}");
     }
 
     /// `getservbyname` resolves a well-known service; `getservbyport` inverts

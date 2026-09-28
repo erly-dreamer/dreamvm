@@ -499,6 +499,11 @@ an unrecognized argument follows OTP's `function_clause` socket guard.
 `prim_net:gethostname/0`, the entry used by `net:gethostname/0`, retains the
 full OS hostname and reports POSIX failure as `{error, Reason}`. Its selected
 result build also owns the complete charlist before publication.
+The selected `prim_net:if_name2index/1` and `if_index2name/1` entries validate
+the public `prim_net` list and integer guards before calling the host lookup.
+They build the index or interface-name charlist under one destination owner;
+bad string data remains `{error,einval}`, and an unknown index is
+`{error,enxio}` as in OTP.
 
 The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
 just the dotted-quad. A trailing field expands to fill every octet the leading
