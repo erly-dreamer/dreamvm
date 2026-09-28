@@ -117,6 +117,7 @@ mod pki;
 mod pubkey;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod rand_selected;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod srp;
 mod streaming;
 #[cfg(feature = "term-heap-kernel-migration")]

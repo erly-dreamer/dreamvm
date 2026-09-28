@@ -4,12 +4,15 @@
 //! selected private hash NIFs use the streaming digest state; the helpers here
 //! serve key, MAC, and certificate code until those producers are cut over.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use blake2::{Blake2b512, Blake2s256};
 use digest::Digest;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use md4::Md4;
@@ -54,6 +57,7 @@ pub(crate) fn atom_badarg() -> &'static Atom {
 /// whose tail is `[]`, a `binary()`, or a further `iolist()`. Anything
 /// outside this grammar (a non-byte integer, an atom, a float, a tuple,
 /// etc.) raises `error:badarg`, matching `iolist_to_binary/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn flatten_iodata(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
     match term.view() {
         // Fast path: a single contiguous `binary()` is the overwhelmingly common
@@ -79,6 +83,7 @@ pub(crate) fn flatten_iodata(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
 /// Walk an `iolist()` (a `Nil`-or-`Cons` spine), appending element bytes.
 /// The list may be improper: a non-`Nil` tail must itself be a `binary()` or
 /// a further `iolist()` (`iolist_to_binary/1` semantics).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut cursor = list;
     loop {
@@ -101,6 +106,7 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 
 /// Append a single `iolist()` element: a `byte()`, a `binary()`, or a nested
 /// `iolist()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     match elem.view() {
         ReprView::Int(n) if (0..=255).contains(&n) => {
@@ -117,6 +123,7 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 }
 
 /// Build a fresh `error:badarg` exception.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg().clone()))
 }
