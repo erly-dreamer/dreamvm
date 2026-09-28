@@ -6,8 +6,7 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 Provides the three BIF entry points that OTP's `asn1rt_nif.so` NIF normally
 supplies. DER (Distinguished Encoding Rules) is used throughout TLS certificate
-handling, key storage, and the `:ssl` API surface that `dreamvm-bif-ssl`
-builds on.
+handling, key storage, and certificate validation in loaded OTP `ssl.beam`.
 
 The NIF surface (all three functions are in the `asn1rt_nif` Erlang module):
 
@@ -130,7 +129,8 @@ ASN.1 compiler-generated Erlang modules when encoding.
 ### Out of domain
 
 - Public key cryptography operations (RSA sign/verify, EC operations).
-  Those live in `dreamvm-bif-crypto` or `dreamvm-bif-ssl`.
+  Those live in `dreamvm-bif-crypto`; loaded OTP `ssl.beam` consumes its
+  cryptographic leaves through `crypto.beam` and `public_key.beam`.
 - PEM parsing. Handled by pure-Erlang OTP stdlib code; DREAM runs that
   Erlang code natively.
 

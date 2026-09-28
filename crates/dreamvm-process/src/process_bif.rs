@@ -7,7 +7,7 @@
 //! ## Why this type lives in `dreamvm-process`
 //!
 //! The callback names process-layer [`ResidentOps`], so it lives in this
-//! shared crate used by the Erlang and SSL BIF packages.
+//! lower crate shared by process-aware BIF providers.
 
 use dreamvm_term::Pid;
 

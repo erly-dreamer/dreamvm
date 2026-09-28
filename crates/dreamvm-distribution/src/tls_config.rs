@@ -291,8 +291,7 @@ impl DistTlsConfig {
 /// config that constructs a rustls `ClientConfig`/`ServerConfig` via the
 /// version-pinned builder. `install_default` is idempotent (a no-op once set),
 /// so calling it on every config build is safe and keeps DREAM, not ambient
-/// crate-feature resolution, in charge of provider selection. Mirrors the
-/// pattern in `dreamvm-bif-ssl::tls`.
+/// crate-feature resolution, in charge of provider selection.
 fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }

@@ -37,16 +37,17 @@
 //! - The lexical BIF inventory supplies OTP's private `crypto:*` native leaves
 //!   to the VM when it loads `crypto.beam`.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
-//!   `public_key:pkix_ocsp_validate/5`, used by the TLS stack.
-//! - `decode_otp_certificate_deep_etf`: render the deep OTP certificate
-//!   callback argument from DER in the selected runtime.
+//!   `public_key:pkix_ocsp_validate/5`.
+//! - `decode_otp_certificate_deep_etf`: render a deep OTP certificate
+//!   value from DER without a resident VM term.
 //!
 //! ## Related crates
 //!
 //! `dreamvm-bif-erlang` holds the `erlang:*` BIF family and follows the same
 //! registry and dispatch shape. The VM runtime (`dreamvm-node`) and the
 //! embedding facade (`dreamvm-native`) consume the active stateless inventory
-//! at startup; the TLS stack (`dreamvm-bif-ssl`) consumes the [`ocsp`] validator.
+//! at startup. Loaded OTP `ssl.beam` calls the `crypto.beam` and
+//! `public_key.beam` wrappers that reach these native leaves.
 //!
 //! ## Runtime stance and features
 //!

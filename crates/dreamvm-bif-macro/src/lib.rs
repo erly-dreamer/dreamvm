@@ -1747,8 +1747,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         // Process-aware BIFs use `ProcessBifFn` (a `(&Pid, &[Term], &mut
         // ResidentOps)` signature) and are collected as
         // `ProcessBifRegistration` rather than the stateless `BifRegistration`.
-        // The shared type lives in `dreamvm-process` (both `dreamvm-bif-erlang`
-        // and `dreamvm-bif-ssl` depend on it); the type reference resolves in
+        // The shared type lives in `dreamvm-process`; the type resolves in
         // the consumer's link context, exactly like the `dreamvm-error` path.
         //
         // `origin` is `module_path!()` at the submission site so a

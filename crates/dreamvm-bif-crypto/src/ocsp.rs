@@ -1,9 +1,9 @@
 //! OCSP staple validation, a Rust mirror of OTP's
 //! `public_key:pkix_ocsp_validate/5` and its `pubkey_ocsp` engine.
 //!
-//! The TLS stapling client (`dreamvm-bif-ssl`) hands us the DER bytes the server
-//! stapled in the `status_request` extension, the issuer certificate from the
-//! verified chain, and the end-entity certificate. We decode the
+//! This validator accepts the DER bytes stapled in the `status_request`
+//! extension, the issuer certificate from the verified chain, and the
+//! end-entity certificate. It decodes the
 //! `OCSPResponse` into `BasicOCSPResponse` into `tbsResponseData` /
 //! `SingleResponse`, establish responder trust, verify the responder signature
 //! over `tbsResponseData`, check response freshness and the optional nonce, and

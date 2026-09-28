@@ -49,8 +49,8 @@ arc-swap = { workspace = true }
 # Link-time collection of process-aware BIF registrations (the `#[bif(...,
 # wants_process)]` surface). Mirrors the stateless `BifRegistration` inventory
 # in `dreamvm-error`; the shared `ProcessBifRegistration` type lives here
-# because both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` depend on
-# `dreamvm-process` but bif-ssl cannot depend on bif-erlang.
+# because the BIF macro and `dreamvm-bif-erlang` use it without placing a
+# dependency from `dreamvm-process` back onto the BIF provider.
 inventory = { workspace = true }
 
 # Bounded route-epoch protocol models. Loom is absent from ordinary builds.

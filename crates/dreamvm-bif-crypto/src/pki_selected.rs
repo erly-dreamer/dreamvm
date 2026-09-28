@@ -1,7 +1,7 @@
 //! Selected typed X.509 walker and host ETF certificate renderer.
 //!
 //! OTP `public_key.beam` owns `der_decode/2` and `der_encode/2`. This module
-//! only prepares the deep `OTPCertificate` argument for SSL verify callbacks.
+//! provides a host ETF renderer for the deep `OTPCertificate` shape.
 
 use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
@@ -915,9 +915,9 @@ fn certificate_etf(value: &CertificateResult) -> EtfTerm {
     )
 }
 
-/// Decode the deep OTP certificate callback value without building a VM term.
+/// Decode the deep OTP certificate value without building a VM term.
 ///
-/// The returned ETF tree is host owned and may cross the SSL worker boundary.
+/// The returned ETF tree is host owned and contains no resident VM root.
 pub fn decode_otp_certificate_deep_etf(der: &[u8]) -> Result<EtfTerm, CertificateDecodeError> {
     decode_certificate_result(der, CertificateProfile::OtpDeep).map(|cert| certificate_etf(&cert))
 }

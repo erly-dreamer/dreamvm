@@ -12736,8 +12736,8 @@ fn bif_erts_internal_is_process_alive_2(
 /// `#[bif(..., wants_process)]` submission plus the hand-written process-shim
 /// submits (`exit/2`, `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) across
 /// all linked crates. Because `inventory` collects per binary, a production
-/// node sees both `dreamvm-bif-erlang`'s and `dreamvm-bif-ssl`'s entries; a
-/// `dreamvm-bif-erlang` unit-test binary (no ssl linked) sees only its own.
+/// node may see process BIF entries from sibling crates; an isolated
+/// `dreamvm-bif-erlang` unit-test binary sees only its linked providers.
 ///
 /// This replaces the hand-curated `&[ProcessBifEntry]` static array. It exists
 /// for the consumers that walked that array by MFA -- the process-BIF resolver
@@ -12745,12 +12745,9 @@ fn bif_erts_internal_is_process_alive_2(
 /// membership, and the xtask duplicate/gap sweeps. The runtime dispatch path is
 /// [`ProcessBifTable`], which builds directly from the same inventory.
 ///
-/// Note the production-binary difference from the old array: it now also
-/// carries `ssl:controlling_process/2` (the only non-`dreamvm-bif-erlang`
-/// process BIF). Consumers that treat "in this registry" as "natively provided"
-/// (the resolver, `function_exported`) are correct with it included -- the same
-/// way `io:*` and `rand:*` (also non-BEAM-builtin, natively provided) already
-/// appear here.
+/// Membership means the linked binary has a native provider. The resolver and
+/// `function_exported` use the same inventory for the `io:*` and `rand:*`
+/// process BIFs that this crate supplies.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLock::new(|| {
     inventory::iter::<ProcessBifRegistration>()
@@ -12844,15 +12841,13 @@ submit_legacy_process_bif!("unalias", 1, UNALIAS_COST, shim_unalias_1);
 /// A resolved process-BIF slot: the dispatchable function and its flat or
 /// argument-dependent reduction cost.
 ///
-/// The dispatch table owns a `Vec` of these. Process-aware BIFs from *other*
-/// crates (e.g. `dreamvm-bif-ssl`'s `ssl:controlling_process/2`, whose
-/// mailbox-flush path needs `&mut dreamvm_process::ResidentOps<'_>`) land here alongside `erlang:*`
-/// because every crate submits against the one shared
+/// The dispatch table owns a `Vec` of these. Process-aware BIFs from other
+/// crates can land here alongside `erlang:*` because every crate submits
+/// against the one shared
 /// [`dreamvm_process::ProcessBifRegistration`] type, whose `func` is the shared
 /// [`ProcessBifFn`] built from the lower-tier crates (`dreamvm-term`,
-/// `dreamvm-process`, `dreamvm-error`). `dreamvm-bif-ssl` cannot depend on
-/// `dreamvm-bif-erlang`, which is why the canonical type lives in
-/// `dreamvm-process`.
+/// `dreamvm-process`, `dreamvm-error`). The canonical type lives in
+/// `dreamvm-process` so sibling BIF crates need no dependency on this crate.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
     #[cfg(not(feature = "term-heap-kernel-migration"))]

@@ -1424,7 +1424,7 @@ pub enum ProcessStatus {
     /// re-enqueues it (Waiting -> Runnable): it re-checks its mailbox at the
     /// `LoopRec` boundary on resume.
     Waiting,
-    /// Suspended on a blocking-I/O BIF trap (K1): `gen_tcp`/`ssl`
+    /// Suspended on a blocking-I/O BIF trap (K1): a socket
     /// accept/recv/send/connect spawned a tokio driver task and parked the
     /// caller. Distinct from [`Self::Waiting`] because it has the OPPOSITE
     /// wakeup semantics: the process's IP is already advanced past the BIF call

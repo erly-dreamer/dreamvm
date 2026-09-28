@@ -56,7 +56,8 @@
 //! - `dreamvm-error`: destination recipes for BER decode failures.
 //! - `dreamvm-bif-erlang`: the sibling BIF family covering `erlang:*` and
 //!   related modules.
-//! - `dreamvm-bif-ssl`: consumes this codec for TLS certificate handling.
+//!
+//! OTP's loaded `ssl.beam` reaches these codecs through `public_key.beam`.
 //!
 //! ## Runtime stance
 //!
@@ -67,8 +68,7 @@
 //! Out of scope: schema-driven ASN.1 compilation (OTP's ASN.1 compiler
 //! generates Erlang modules that call these BIFs; compiling arbitrary
 //! schemas is not this crate's job), PEM parsing (handled by pure-Erlang OTP
-//! stdlib), and public-key cryptography (which lives in `dreamvm-bif-crypto`
-//! and `dreamvm-bif-ssl`).
+//! stdlib), and public-key cryptography (which lives in `dreamvm-bif-crypto`).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

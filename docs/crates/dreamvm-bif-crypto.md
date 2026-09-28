@@ -137,8 +137,8 @@ The source is split by cryptographic contract:
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
   `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
   `mldsa` implements the FIPS 204 family;
-- `pki_selected` supplies the typed deep certificate value used by SSL verify
-  callbacks, while `ocsp` handles revocation data. OTP's `public_key` and
+- `pki_selected` supplies a typed deep certificate value, while `ocsp`
+  validates revocation data. OTP's `public_key` and
   `pubkey_pem` BEAM modules own DER and PEM encoding and decoding, including
   password handling and SPKI deep decoding; no native DER or PEM callback is
   registered in the selected runtime;
@@ -416,11 +416,10 @@ dependency gate is tracked explicitly in the backlog.
 OTP's `public_key.beam` owns `der_decode/2` and `der_encode/2`. Those functions
 use its generated ASN.1 modules and transformation code; the selected runtime
 does not override them. The selected certificate helper parses DER into a
-private typed result for SSL verification callbacks and renders the deep
-`'OTPCertificate'` value directly to host ETF. The record tag, arity, field
-order, sentinel atoms, time strings, OIDs, and raw extension values remain
-observable to the callback. OTP's BEAM modules also own PEM handling and
-higher-level path validation.
+private typed result and renders the deep `'OTPCertificate'` value directly
+to host ETF. The record tag, arity, field order, sentinel atoms, time strings,
+OIDs, and raw extension values remain available to callers. OTP's BEAM modules
+also own PEM handling and higher-level path validation.
 
 The pinned OTP `public_key.beam` owns `sign/3,4` and `verify/4,5`. Its clauses
 normalize key records, preserve DSA compatibility, accept external signing
@@ -437,7 +436,7 @@ The certificate DER walker produces a private, certificate-domain result.
 That result names the OTP certificate records, algorithm parameter choices,
 distinguished-name string choices, public-key forms, and extension forms this
 crate implements. Its selected host renderer does not create a detached VM
-term on the SSL worker.
+term on a host worker.
 
 ## Error semantics
 

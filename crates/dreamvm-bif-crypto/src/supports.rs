@@ -14,12 +14,9 @@
 //! - `curves`      contains `secp256r1`, `secp384r1`, `secp521r1`
 //! - `rsa_opts`    contains `rsa_pkcs1_padding`, `rsa_pkcs1_pss_padding`
 //!
-//! DREAM's `dreamvm-bif-ssl` intercepts `ssl:listen/2` natively, so the
-//! TLS handshake itself does not consume `crypto:*`; the rustls backend
-//! drives the cipher math. But `ssl:versions/0` calls into OTP code that
-//! probes `crypto:supports/*` to figure out which versions are available,
-//! and Bandit / Phoenix invoke `ssl:versions/0` during HTTPS endpoint
-//! setup. Without a credible `crypto:supports/*` advertisement,
+//! Loaded OTP `ssl.beam` uses `crypto.beam` during TLS setup and handshake.
+//! Its `ssl:versions/0` path probes `crypto:supports/*` to determine which
+//! versions are available. Without a credible `crypto:supports/*` advertisement,
 //! `ssl:versions/0` reports an empty `available` list and the endpoint
 //! refuses to bind HTTPS.
 //!
@@ -28,8 +25,7 @@
 //! unimplemented surface: every atom advertised has a backing BIF in this crate.
 //! `ecdh` / `x25519` are backed by `crypto:generate_key`/`compute_key`, and
 //! `rsa_pkcs1_pss_padding` by `crypto:sign/5`/`verify/6` (the TLS-discovery gate
-//! also reads these, but the operations are genuinely crate-backed, not
-//! rustls-only stubs).
+//! also reads these, but the operations are genuinely crate-backed).
 //!
 //! Categories advertised:
 //!

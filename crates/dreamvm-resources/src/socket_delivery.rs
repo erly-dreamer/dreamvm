@@ -1,8 +1,6 @@
 //! Active-mode socket-message delivery registry.
 //!
-//! A per-VM registry that bridges socket reader tasks (which live in the socket
-//! BIF crates `dreamvm-bif-inet` /
-//! `dreamvm-bif-ssl`, where the `OwnedReadHalf` / TLS `ReadHalf` are owned) to
+//! A per-VM registry that bridges `dreamvm-bif-inet` socket reader tasks to
 //! the scheduler's mailbox delivery loop (`dreamvm-sched`). It is the socket
 //! analogue of `dreamvm_port::PortTable::drain_port_messages`.
 //!
@@ -18,8 +16,8 @@
 //!
 //! Active-mode delivery has two ends in different crates:
 //!
-//! - The **producer** is a tokio reader task spawned by `inet:setopts` /
-//!   `ssl:setopts` when `{active, once | true | N}` is set.
+//! - The **producer** is a tokio reader task spawned by `inet:setopts` when
+//!   `{active, once | true | N}` is set.
 //!   It reads the socket's read half and pushes [`SocketMessage`] values onto a
 //!   channel.
 //! - The **consumer** is the scheduler's `run_one`, which drains the
@@ -28,10 +26,8 @@
 //!   a parked owner.
 //!
 //! The producer and consumer crates cannot depend on each other:
-//! `dreamvm-bif-inet` cannot depend on `dreamvm-sched`, and the
-//! scheduler should not pull `tokio-rustls` in by depending on
-//! `dreamvm-bif-ssl`. This crate is the lowest shared home both sides already
-//! depend on. A socket is a long-lived
+//! `dreamvm-bif-inet` cannot depend on `dreamvm-sched`. This crate is the
+//! lowest shared home both sides already depend on. A socket is a long-lived
 //! `Resource<T>` whose async lifecycle this crate already exists to coordinate
 //! (see the crate-level docs on the explicit-close and `Drop` hook). The
 //! registry is therefore the natural shared home: producers and the consumer
@@ -41,7 +37,7 @@
 //!
 //! This module holds a `std::sync::mpsc::Receiver` and an active-mode state
 //! machine. No Tokio, no sockets, no `.await`. The tokio reader task that feeds
-//! the channel lives in the socket BIF crates; the `std::sync::mpsc::Sender` it
+//! the channel lives in `dreamvm-bif-inet`; the `std::sync::mpsc::Sender` it
 //! holds is `Send` and works unchanged inside a spawned tokio task.
 //!
 //! # Active-mode semantics
@@ -97,9 +93,10 @@ pub const SOCKET_CHARLIST_CELLS_PER_SLICE: usize = 256;
 
 /// A datum produced by a socket reader task, awaiting delivery to the owner.
 ///
-/// The variants are transport-agnostic; the wrapping atom (`tcp` vs `ssl`) is
-/// selected by the registration's [`SocketKind`], so one type serves both
-/// `dreamvm-bif-inet` and `dreamvm-bif-ssl`.
+/// The variants are transport-agnostic; the wrapping atom is selected by the
+/// registration's [`SocketKind`]. The selected producer is `dreamvm-bif-inet`.
+/// The `Ssl` kind still names the registry's SSL message shape, but loaded OTP
+/// `ssl.beam` does not register a native SSL reader here.
 ///
 /// OTP shapes: `{tcp, S, Data}` (`tcp_message`),
 /// `{tcp_closed, S}` (`tcp_closed_message`), `{tcp_error, S, Reason}`
@@ -127,7 +124,7 @@ pub enum SocketMessage {
     /// A typed BINARY-mode frame produced by the socket BIF crate's length/line
     /// framing machine (active-mode `{packet, N | line | sunrm | tpkt | asn1 |
     /// cdr | fcgi}` delivery). The destination builds the exact payload shape:
-    /// a binary when `header == 0`, a proper byte list when `header > data.len()`,
+/// a binary when `header == 0`, a proper byte list when `header > data.len()`,
     /// or an improper byte-list prefix with a binary tail otherwise.
     ///
     /// Keeping bytes and the header split typed lets the selected scheduler

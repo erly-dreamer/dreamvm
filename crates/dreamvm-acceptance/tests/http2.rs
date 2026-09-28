@@ -93,7 +93,8 @@ fn http2_alpn_negotiate_and_get() {
                  \n\
                  Likely gap: DREAM's `ssl:listen` did not accept / honour\n\
                  `{{alpn_preferred_protocols, [<<\"h2\">>, ...]}}`, or the TLS\n\
-                 handshake failed. See `dreamvm-bif-ssl/src/tls.rs`."
+                 handshake failed. Check OTP ssl.beam over the native socket\n\
+                 and crypto providers."
             )
         });
 
