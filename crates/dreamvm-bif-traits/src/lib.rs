@@ -14,6 +14,7 @@ mod declaration;
 mod introspection;
 mod kernel;
 mod nif_load_term;
+mod nif_load_process;
 mod nif_resource_callback;
 #[doc(hidden)]
 pub mod scheduler_thread;
@@ -36,6 +37,7 @@ pub use nif_load_term::{
     NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection, NifLoadTermNode,
     NifLoadTermNodeId, NifLoadTermNodeKind, NifLoadTermRange,
 };
+pub use nif_load_process::NifLoadProcessEnv;
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
     LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,

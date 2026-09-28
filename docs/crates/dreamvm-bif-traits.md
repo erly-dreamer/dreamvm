@@ -32,6 +32,9 @@ a named process or runtime operation with its own holder and terminal.
 - `NifCallTermDocument` is an immutable source-free semantic document used
   by the selected Rustler bridge. Its bounded builder visits `OwnedTerm`
   without materializing the retired owning `Term` representation.
+- `NifLoadProcessEnv` lends module-load callbacks process identity, atom
+  admission, source-free ETF decoding, and staged sends without exposing a
+  resident word or process table.
 - `ExportLookup`, `TraceMatchSpecTarget`, `TraceCodeBarrier`, `KernelMask`,
   `Sig`, `ProcessSummary`, and `MemoryStats` carry runtime-neutral vocabulary.
   `LocalPidDomain` is an opaque membership proof for a genuine local PID.
