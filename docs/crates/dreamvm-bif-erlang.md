@@ -265,6 +265,10 @@ sample the host wall clock once per call and build their calendar tuples in
 the result destination. The local variants use the host timezone; the UTC
 variant uses UTC. The tuple transaction keeps these clock values independent
 of an owning-term compatibility conversion.
+Selected `erlang:now/0` and `timestamp/0` use the same source-free microsecond
+clock and destination-owned triple. `now/0` shares the process-wide monotonic
+emission state with the inverse callback, while `timestamp/0` returns the
+unmodified wall-clock sample.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return

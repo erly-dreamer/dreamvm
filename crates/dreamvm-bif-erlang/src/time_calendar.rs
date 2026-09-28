@@ -221,6 +221,24 @@ pub(crate) fn us_to_triple(us: i64) -> (i64, i64, i64) {
 /// strictly increasing output -- OTP `bif.c` `now_0` does the same.
 static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 
+fn monotonic_now_us() -> i64 {
+    let mut us = os_system_time_us();
+    loop {
+        let last = LAST_NOW_US.load(Ordering::SeqCst);
+        if us <= last {
+            us = last + 1;
+        }
+        match LAST_NOW_US.compare_exchange(last, us, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return us,
+            Err(new_last) => {
+                if us <= new_last {
+                    us = new_last + 1;
+                }
+            }
+        }
+    }
+}
+
 /// `erlang:now/0` -- deprecated legacy wall-clock as `{MegaSecs, Secs, MicroSecs}`.
 ///
 /// Deprecated since OTP 18. Returns the current wall-clock time as a 3-tuple
@@ -236,32 +254,24 @@ static LAST_NOW_US: AtomicI64 = AtomicI64::new(0);
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:5082` (NIF stub);
 /// real body in `erts/emulator/beam/bif.c` `now_0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
 pub fn bif_erlang_now_0() -> Result<Term, Exception> {
-    let mut us = os_system_time_us();
-    // Spin-CAS: ensure the emitted value is strictly greater than the last.
-    // Bounded: at most a few microseconds of drift on a loaded system.
-    loop {
-        let last = LAST_NOW_US.load(Ordering::SeqCst);
-        if us <= last {
-            us = last + 1;
-        }
-        match LAST_NOW_US.compare_exchange(last, us, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => break,
-            Err(new_last) => {
-                // Another thread beat us; retry with the updated last.
-                if us <= new_last {
-                    us = new_last + 1;
-                }
-            }
-        }
-    }
-    let (mega, secs, micros) = us_to_triple(us);
+    let (mega, secs, micros) = us_to_triple(monotonic_now_us());
     Ok(Term::tuple(vec![
         Term::int(mega),
         Term::int(secs),
         Term::int(micros),
     ]))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "now", arity = 0, cost = 2)]
+pub fn bif_erlang_now_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_timestamp_result(call, args, monotonic_now_us())
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +287,7 @@ pub fn bif_erlang_now_0() -> Result<Term, Exception> {
 /// OTP source: `erlang:timestamp/0` is defined in `erlang.erl` as
 /// `erlang:now()` conceptually but without the strictly-increasing patch;
 /// the BEAM emulator exposes it via a separate NIF stub.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
 pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
     let us = os_system_time_us();
@@ -286,6 +297,36 @@ pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
         Term::int(secs),
         Term::int(micros),
     ]))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "timestamp", arity = 0, cost = 2)]
+pub fn bif_erlang_timestamp_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_timestamp_result(call, args, os_system_time_us())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timestamp_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    us: i64,
+) -> NativeOutcome<'call> {
+    let (mega, secs, micros) = us_to_triple(us);
+    match call.return_built(args, &[], move |builder| {
+        let mega = builder.small(mega)?;
+        let secs = builder.small(secs)?;
+        let micros = builder.small(micros)?;
+        let result = builder.tuple(&[mega, secs, micros])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected timestamp result leaves the terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

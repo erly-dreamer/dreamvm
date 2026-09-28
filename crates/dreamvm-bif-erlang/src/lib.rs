@@ -331,6 +331,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         time_calendar::bif_erlang_time_0_selected_shim as *const (),
         time_calendar::bif_erlang_localtime_0_selected_shim as *const (),
         time_calendar::bif_erlang_universaltime_0_selected_shim as *const (),
+        time_calendar::bif_erlang_now_0_selected_shim as *const (),
+        time_calendar::bif_erlang_timestamp_0_selected_shim as *const (),
         trace::bif_trace_delivered_selected_shim as *const (),
         type_tests::bif_is_atom_selected_shim as *const (),
         type_tests::bif_is_binary_selected_shim as *const (),
