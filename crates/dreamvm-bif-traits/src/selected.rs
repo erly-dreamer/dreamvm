@@ -517,6 +517,22 @@ impl<'view> TermRef<'view> {
         })
     }
 
+    /// Retain one opaque native resource for an operation that outlives this
+    /// lexical read, such as a socket I/O trap.
+    ///
+    /// The returned handle retains the resource allocation and closed state;
+    /// it carries no process word or RegionSet owner. Callers must validate
+    /// its concrete payload type before performing a resource operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for malformed resident storage.
+    pub fn retain_resource(
+        self,
+    ) -> Result<Option<ResourceRef>, RegionSetTermProjectionRejection> {
+        self.joined.as_resource_ref()
+    }
+
     /// Lend one payload-bearing reference from this exact resident owner.
     ///
     /// # Errors
@@ -2205,6 +2221,9 @@ inventory::collect!(BifRegistration);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cost::{
+        BifSchedule, DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
+    };
     use core::any::Any;
     use core::cell::Cell;
     use dreamvm_term as term_crate;

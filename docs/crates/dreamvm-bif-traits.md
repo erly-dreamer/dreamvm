@@ -41,6 +41,10 @@ a named process or runtime operation with its own holder and terminal.
   atom admission, source-free ETF decoding, local process queries, and
   no-sender document delivery. UTF-8 and Latin-1 admission failures are typed
   `SystemLimit`; no raw term or caller process enters this environment.
+- `TermRef::retain_resource` clones an opaque native resource handle from a
+  lexical argument for socket and other asynchronous operations. The handle
+  retains the allocation without retaining its process word or RegionSet owner;
+  the consumer validates the payload type before using it.
 - `ExportLookup`, `TraceMatchSpecTarget`, `TraceCodeBarrier`, `KernelMask`,
   `Sig`, `ProcessSummary`, and `MemoryStats` carry runtime-neutral vocabulary.
   `LocalPidDomain` is an opaque membership proof for a genuine local PID.
