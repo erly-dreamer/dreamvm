@@ -26628,9 +26628,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             request.target(),
             dreamvm_interp::ResidentBifTarget::ProcessDictionary { .. }
         );
-        let once_only_counters = match request.target() {
+        let once_only_resource_bif = match request.target() {
             dreamvm_interp::ResidentBifTarget::Stateless(bif) => {
-                table.selected_once_only_counters(bif)
+                table.selected_once_only_resource_bif(bif)
             }
             _ => false,
         };
@@ -26914,7 +26914,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             },
                             retained_pins: Vec::new(),
                         }
-                    } else if once_only_counters
+                    } else if once_only_resource_bif
                         && let ResidentStatelessBifInvocation::Synchronous {
                             terminal,
                             retained_pins,
@@ -27043,7 +27043,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         pins,
                         plan,
                     } => {
-                        if once_only_counters {
+                        if once_only_resource_bif {
                             if !arguments.is_empty()
                                 || !pins.is_empty()
                                 || !retained_pins.is_empty()
@@ -27117,7 +27117,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         terminal
                     }
                     ResidentStatelessBifStagedTerminal::Exception { spec, value } => {
-                        if once_only_counters {
+                        if once_only_resource_bif {
                             if value.is_some() || !retained_pins.is_empty() {
                                 return Err(ResidentStatelessBifFailure::Dispatch);
                             }
@@ -27287,7 +27287,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             )
                         };
                         let exception = metadata.finish_installed(installed, owner_nil);
-                        let terminal = if once_only_counters || map_size_badmap_once_terminal {
+                        let terminal = if once_only_resource_bif || map_size_badmap_once_terminal {
                             task.interp.finish_resident_stateless_bif_once_exception(
                                 target, spec, exception,
                             )

@@ -34,6 +34,11 @@ the one-shot and streaming private NIFs. It validates the registered NIF
 identity, retains the original arguments, and installs pinned `hash.c` reason
 metadata with the synthetic frame.
 
+Selected atomics share the existing once-only resource-BIF settlement with
+counters. The scheduler prepares a fixed `ok` destination before put, add, or
+successful compare exchange. Other atomic results retain their rootless build
+plan across destination retries, so a resource operation executes once.
+
 The selected yielding map snapshot keeps each prepared resident key or value
 root in the complete running inventory while the heap appends its result cons.
 On B5 growth the same inventory rewrites every holder and refreshes the

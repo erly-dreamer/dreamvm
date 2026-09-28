@@ -151,6 +151,9 @@ selected get, put, add, add_get, exchange, compare_exchange, and info leaves.
 The C allocator accepts extra nonnegative option bits and reads only bit zero,
 which the selected entry preserves. The former native bypasses and their
 owning-term callbacks are absent from the selected registration inventory.
+The selected dispatcher classifies these resource BIFs as once-only. It also
+names `ok` as the prepared fixed atom for put, add, and successful compare
+exchange, so a destination retry cannot repeat an atomic mutation.
 
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame

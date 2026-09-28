@@ -1277,34 +1277,50 @@ impl BifTable {
     /// Return the exact fixed atom whose destination must be prepared before
     /// invoking one nonreplayable selected stateless body.
     ///
-    /// Only counters mutations use this authority. Their validation is pure,
-    /// but the atomic update after an installed `ok` terminal cannot be
-    /// replayed if ordinary result construction later requests a retry.
+    /// Counters and atomics mutations use this authority. Their validation is
+    /// pure, but an update after an installed `ok` terminal cannot be replayed
+    /// if ordinary result construction later requests a retry.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_nonreplayable_fixed_return_atom(&self, bif: BifRef) -> Option<Atom> {
         let entry = self.entry_view(bif)?;
-        (entry.module == "counters"
+        ((entry.module == "counters"
             && entry.arity == 3
             && matches!(entry.function, "add" | "sub" | "put"))
+            || (entry.module == "atomics"
+                && matches!(
+                    (entry.function, entry.arity),
+                    ("add" | "put", 3) | ("compare_exchange", 4)
+                )))
         .then(|| Atom::known("ok"))
     }
 
-    /// Whether one counters callback result must survive destination retry.
+    /// Whether one resource callback result must survive destination retry.
     ///
-    /// Every public counters row charges and executes once. The nonmutating
-    /// term-building rows retain a rootless build plan, invalid arguments
-    /// retain a value-free exception, and mutations use the separately
-    /// prepared fixed-`ok` word.
+    /// Every selected counters and atomics row charges and executes once.
+    /// A term-building row retains a rootless build plan, invalid arguments
+    /// retain a value-free exception, and fixed-`ok` mutations use the
+    /// separately prepared word.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
-    pub fn selected_once_only_counters(&self, bif: BifRef) -> bool {
+    pub fn selected_once_only_resource_bif(&self, bif: BifRef) -> bool {
         self.entry_view(bif).is_some_and(|entry| {
-            entry.module == "counters"
+            (entry.module == "counters"
                 && matches!(
                     (entry.function, entry.arity),
                     ("new" | "get", 2) | ("add" | "sub" | "put", 3) | ("info", 1)
-                )
+                ))
+                || (entry.module == "erts_internal"
+                    && entry.function == "atomics_new"
+                    && entry.arity == 2)
+                || (entry.module == "atomics"
+                    && matches!(
+                        (entry.function, entry.arity),
+                        ("get", 2)
+                            | ("put" | "add" | "add_get" | "exchange", 3)
+                            | ("compare_exchange", 4)
+                            | ("info", 1)
+                    ))
         })
     }
 
