@@ -1033,6 +1033,13 @@ category to one term build that produces the reason, stacktrace, class, and
 selected frame, and writes X0 through X3 only after the whole build commits.
 `raise/3` retains its supplied value and stacktrace through the same role
 schema, and EEP-54 error information is built as the canonical singleton map.
+The selected ordinary `erlang:raise/3` BIF validates class and the full proper
+stacktrace with lexical term references before its registered body can run.
+Invalid syntax returns the atom `badarg` as a value. A valid trace keeps the
+supplied reason and either preserves a short modern trace exactly or builds
+the OTP-capped prefix with legacy frames normalized to four-element tuples.
+The supplied trace stays in the stateless BIF root holder until the replacement
+build commits; the existing exception holder then owns the reason and trace.
 Failed preparation or installation becomes an ordinary resident
 `error:system_limit` exception rather than an interpreter panic or a partially
 written handler register file.

@@ -16,7 +16,34 @@
 %%   top_two/0       -> [{raise_reraise_test, c, 0},
 %%                       {raise_reraise_test, capture, 0}]
 -module(raise_reraise_test).
--export([reraise_equal/0, top_two/0]).
+-export([reraise_equal/0, top_two/0, selected_raise_contract/0]).
+
+%% Pinned erlc lowers this wrapper to call_ext_only erlang:raise/3, so the
+%% ordinary registered BIF is exercised instead of the raw_raise opcode.
+ordinary_raise(Class, Reason, Stack) ->
+    erlang:apply(erlang, raise, [Class, Reason, Stack]).
+
+selected_raise_contract() ->
+    Legacy = [{raise_reraise_test, legacy, 1}],
+    LegacyFun = [{fun erlang:length/1, [argument]}],
+    Modern = [{raise_reraise_test, modern, 1, []}],
+    [
+     {legacy, catch_supplied(Legacy)},
+     {legacy_fun_shape, legacy_fun_shape(catch_supplied(LegacyFun))},
+     {modern, catch_supplied(Modern)},
+     {empty, catch_supplied([])},
+     {invalid_class, ordinary_raise(other, reason, [])},
+     {invalid_frame, ordinary_raise(error, reason, [bad_frame])},
+     {improper_trace, ordinary_raise(error, reason, [{m, f, 0} | tail])}
+    ].
+
+legacy_fun_shape([{Fun, Args, Location}]) when is_function(Fun) ->
+    {Args, Location}.
+
+catch_supplied(Stack) ->
+    try ordinary_raise(error, supplied_reason, Stack)
+    catch error:supplied_reason:Trace -> Trace
+    end.
 
 reraise_equal() ->
     Stack = capture(),
