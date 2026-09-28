@@ -40,7 +40,6 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone as _;
-use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
@@ -370,66 +369,8 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 // prim_file:list_dir/1
 // ---------------------------------------------------------------------------
 
-/// `prim_file:list_dir(Dirname) -> {ok, [Charlist]} | {error, Posix}`.
-///
-/// OTP's `prim_file:list_dir/1` calls `list_dir_1(Name, true)`
-/// (`SkipInvalid=true`). `fs_ops::list_dir` returns the raw bytes of every
-/// entry; [`ok_dir_names`] renders each through the boot-installed filename
-/// encoding (`file:native_name_encoding/0`): under `+fnu` a valid-UTF-8 name is
-/// a code-point charlist and an undecodable name is handled per the
-/// `+fn{u,a}{w,i,e}` warning mode. It is warned then dropped under
-/// `+fnuw`/default ([`InvalidName::Warning`]), silently dropped under `+fnui`
-/// ([`InvalidName::Skip`]), or the whole call fails with
-/// `{error, {no_translation, RawName}}` under `+fnue`
-/// ([`list_dir_invalid_name`] yields [`InvalidName::Error`]). Under `+fnl`
-/// every name is a per-byte latin-1 charlist.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "prim_file",
-    name = "list_dir",
-    arity = 1,
-    cost = 5,
-    wants_env = true
-)]
-pub fn bif_prim_file_list_dir_1(
-    env: &mut dyn EnvOps,
-    dirname: Term,
-) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&dirname) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-
-    let caller = env.self_pid();
-    let group_leader = env.group_leader();
-    if dreamvm_resources::async_bif::owning_pid_attribution().is_none() {
-        return Ok(NativeOutcome::Return(match fs_ops::list_dir(&path) {
-            Ok(names) => ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
-                send_filename_warning(env, raw_name)
-            }),
-            Err(posix) => error_posix(posix),
-        }));
-    }
-
-    crate::trap::trap_io_cancellable_build(
-        move |token| blocking_list_dir(&path, &token),
-        move |result| match result {
-            BlockingIo::Ok(names) => {
-                ok_dir_names_with_warning(names, list_dir_invalid_name(), |raw_name| {
-                    let event = filename_warning_event(&caller, &group_leader, raw_name);
-                    let logger = atom_term("logger");
-                    let _ = dreamvm_resources::native_trap::stage_resume_send(
-                        caller.clone(),
-                        logger,
-                        event,
-                    );
-                })
-            }
-            BlockingIo::Posix(posix) => error_posix(posix),
-            BlockingIo::Closed => error_named_reason("closed"),
-        },
-    )
-}
-
+/// Process-free adapter for the `prim_file:list_dir/1` reply. The live
+/// process-owned provider and its warning terminal live in `selected.rs`.
 fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
@@ -450,49 +391,6 @@ fn list_dir_with_warning(dirname: Term, mut warn: impl FnMut(&[u8])) -> Result<T
 #[doc(hidden)]
 pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
     list_dir_with_warning(dirname, |_| {})
-}
-
-/// Send the warning event emitted by OTP's `prim_file:list_dir_convert/3` for
-/// an undecodable name under `+fnuw`. The send is deliberately best-effort:
-/// OTP wraps it in `catch` because `logger` may not exist during early boot.
-fn send_filename_warning(env: &mut dyn EnvOps, raw_name: &[u8]) {
-    let event = filename_warning_event(&env.self_pid(), &env.group_leader(), raw_name);
-    let _ = env.send(&atom_term("logger"), event);
-}
-
-fn filename_warning_event(
-    caller: &dreamvm_term::Pid,
-    group_leader: &dreamvm_term::Pid,
-    raw_name: &[u8],
-) -> Term {
-    let charlist = |text: &str| {
-        text.chars().rev().fold(Term::nil(), |tail, ch| {
-            Term::cons(Term::int(ch as i64), tail)
-        })
-    };
-    let time_us = filename_warning_time_us();
-    let error_logger = Term::map_from_pairs(vec![(atom_term("tag"), atom_term("warning_msg"))]);
-    let metadata = Term::map_from_pairs(vec![
-        (atom_term("pid"), Term::from(caller.clone())),
-        (atom_term("gl"), Term::from(group_leader.clone())),
-        (atom_term("time"), Term::int(time_us)),
-        (atom_term("error_logger"), error_logger),
-    ]);
-    let raw_names = Term::cons(Term::binary(raw_name.to_vec()), Term::nil());
-    Term::tuple(vec![
-        atom_term("log"),
-        atom_term("warning"),
-        charlist("Non-unicode filename ~p ignored\n"),
-        raw_names,
-        metadata,
-    ])
-}
-
-fn filename_warning_time_us() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_micros().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------

@@ -47,10 +47,9 @@ body publishes its canonical `BifRegistration` through macro inventory and
 the legacy shim registry is absent. The selected feature is forwarded through
 inet, BIF traits, errors, resources, and terms so the provider stack cannot
 mix execution-word callbacks with default lower authorities.
-In the default composition, `prim_file:list_dir/1` joins that surface through
-the Env-BIF inventory. In the selected composition it instead has one
-canonical lexical ProcessBIF registration. Its process-owned continuation
-retains the caller identity and projects the path before dirty-I/O admission;
+`prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
+the selected authority. Its process-owned continuation retains the caller
+identity and projects the path before dirty-I/O admission;
 the scheduler supplies the later group-leader, logger, and term-building
 authority. Together the native entries include:
 
@@ -275,9 +274,7 @@ writes check cancellation between partial host writes. Public
 `prim_file:write_file/{2,3}` retains OTP's observable open-before-iodata-error
 ordering by carrying the validated byte result to the worker and opening the
 path before choosing between the write and `badarg` result. Directory workers
-return raw names. The default `list_dir/1` path captures the group leader before
-parking, builds an owning warning term at completion, and stages that raw send
-separately from its return. The selected path first projects the filename
+return raw names. The `list_dir/1` provider first projects the filename
 through its process-owned yielding continuation. Its worker then carries only
 raw names, filename-policy scalars, and caller identity. At resume, one
 purpose-specific destination transaction samples the caller's current group
@@ -291,9 +288,8 @@ A prepublication refusal retains the same host-only request and parked future.
 It publishes neither warning nor return, and a later scheduler slot retries
 without repeating the filesystem operation. The refused pid is excluded only
 for the rest of that slot, so another ready trap can settle. Process exit and
-cancellation retire the request without a late warning or return. The default
-raw warning-send path remains a separate C1 deletion target; this selected cut
-does not claim `list_dir_all/1` or the other default trap publishers.
+cancellation retire the request without a late warning or return.
+`list_dir_all/1` retains its separate directory reply path.
 `prim_file:open/2` captures its VM-scoped controller before parking and carries
 that capability to resource construction on the worker. The generic resource
 owner registry marks the descriptor closed when the opener exits. If dirty I/O
@@ -363,9 +359,9 @@ Under `+fnuw`, the process-aware `prim_file:list_dir/1` sends the same
 five-element warning event as OTP's `prim_file:list_dir_convert/3`, including
 the caller pid, group leader, microsecond timestamp, and legacy error-logger
 tag. The send is best-effort because `logger` may not exist during early boot.
-The selected path resolves the current registered logger and group leader at
-settlement, drops a warning safely if that logger is absent or dying, and keeps
-multiple invalid-name warnings in OTP's observed order.
+The destination terminal resolves the current registered logger and group
+leader at settlement, drops a warning safely if that logger is absent or
+dying, and keeps multiple invalid-name warnings in OTP's observed order.
 
 Linux `sendfile/8` uses the kernel's zero-copy `sendfile(2)` path. Other Unix
 targets use a functionally equivalent chunked `pread` and `write` fallback.
