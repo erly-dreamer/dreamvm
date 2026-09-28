@@ -33,12 +33,14 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -112,12 +114,17 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation of {name}.erl failed");
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..1_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -138,24 +145,17 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry did not complete within 1_000_000 slots".into())
 }
 
-fn list_elems(t: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(h, tail) => {
-                out.push(h.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
-        }
+fn list_elems(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Nil => Some(&[]),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => Some(elements),
+        _ => None,
     }
 }
 
-fn atom_name(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+fn atom_name(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_owned()),
         _ => None,
     }
 }
@@ -163,8 +163,8 @@ fn atom_name(t: &Term) -> Option<String> {
 /// Decode an `{Id, Desc}` alarm where both Id and Desc are atoms, into the
 /// `(id, desc)` pair of atom names. (The probe uses atom descriptions so the
 /// shape is trivially comparable without charlist handling.)
-fn decode_alarm(t: &Term) -> Option<(String, String)> {
-    let ReprView::Tuple(elems) = t.view() else {
+fn decode_alarm(t: &EtfTerm) -> Option<(String, String)> {
+    let EtfTerm::Tuple(elems) = t else {
         return None;
     };
     if elems.len() != 2 {
@@ -173,7 +173,7 @@ fn decode_alarm(t: &Term) -> Option<(String, String)> {
     Some((atom_name(&elems[0])?, atom_name(&elems[1])?))
 }
 
-fn decode_alarms(t: &Term) -> Vec<(String, String)> {
+fn decode_alarms(t: &EtfTerm) -> Vec<(String, String)> {
     list_elems(t)
         .expect("alarm list")
         .iter()
@@ -246,7 +246,7 @@ fn alarm_handler_set_clear_get_match_c_beam() {
     let result = drive_to_exit(&mut sched, &entry)
         .unwrap_or_else(|e| panic!("alarm_handler driver failed: {e}"));
 
-    let ReprView::Tuple(steps) = result.view() else {
+    let EtfTerm::Tuple(steps) = &result else {
         panic!("expected {{S0,S1,S2,S3,S4}}, got {result:?}");
     };
     assert_eq!(steps.len(), 5);

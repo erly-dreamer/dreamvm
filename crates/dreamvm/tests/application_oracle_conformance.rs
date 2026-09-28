@@ -61,8 +61,8 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -100,11 +100,18 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation failed for {name}");
 }
 
-fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> EtfTerm {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return value,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable application result");
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::dream_to_etf(&value).expect("portable application result");
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("probe process raised an exception: {exc:?}")
             }
@@ -298,8 +305,8 @@ fn application_deterministic_subset_matches_oracle() {
 
     let result = drive_entry(&mut sched, &entry, 500_000);
 
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
+    match &result {
+        EtfTerm::Atom(a) if a.as_str() == "pass" => {
             // Every driveable oracle entry matched OTP behaviour on DREAM.
         }
         other => panic!(

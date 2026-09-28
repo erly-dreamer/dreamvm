@@ -71,12 +71,14 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -110,11 +112,18 @@ fn atom(s: &str) -> Atom {
 // ---------------------------------------------------------------------------
 
 /// Spin the scheduler until the entry process exits; return its exit value.
-fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> EtfTerm {
     let mut idle_parks = 0;
     for _ in 0..30_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return value,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable compile result");
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::dream_to_etf(&value).expect("portable compile result");
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("entry process raised: {exc:?}")
             }
@@ -302,11 +311,11 @@ fn compile_forms_produces_loadable_beam_binary() {
     let result = drive(&mut sched, &entry);
 
     // Expected: {compile_ok, 42}
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            match elems[0].view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
+    match &result {
+        EtfTerm::Tuple(elems) if elems.len() == 2 => {
+            match &elems[0] {
+                EtfTerm::Atom(a) => assert_eq!(
+                    a.as_str(),
                     "compile_ok",
                     "compile:forms/2 + code:load_binary/3 + foo:bar/0 \
                      must return compile_ok; got {result:?}"
@@ -316,8 +325,8 @@ fn compile_forms_produces_loadable_beam_binary() {
                      full result: {result:?}"
                 ),
             }
-            match elems[1].view() {
-                ReprView::Int(42) => {} // green
+            match &elems[1] {
+                EtfTerm::SmallInteger(42) | EtfTerm::Integer(42) => {} // green
                 other => panic!(
                     "foo:bar/0 must return 42 but returned {other:?}; \
                      full result: {result:?}"
@@ -493,20 +502,20 @@ fn compile_file_produces_beam_file() {
     eprintln!("compile_file probe result: {result:?}");
 
     // Assert green state: {compile_file_result, {ok, hello_world}}.
-    match result.view() {
-        ReprView::Tuple(elems)
+    match &result {
+        EtfTerm::Tuple(elems)
             if elems.len() == 2
-                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "compile_file_result") =>
+                && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == "compile_file_result") =>
         {
-            match elems[1].view() {
-                ReprView::Tuple(inner) if inner.len() == 2 => {
+            match &elems[1] {
+                EtfTerm::Tuple(inner) if inner.len() == 2 => {
                     assert!(
-                        matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                        matches!(&inner[0], EtfTerm::Atom(a) if a.as_str() == "ok"),
                         "compile:file/2 must return {{ok, hello_world}}; got {:?}",
                         elems[1]
                     );
                     assert!(
-                        matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "hello_world"),
+                        matches!(&inner[1], EtfTerm::Atom(a) if a.as_str() == "hello_world"),
                         "compile:file/2 must return {{ok, hello_world}}; got {:?}",
                         elems[1]
                     );
@@ -543,11 +552,18 @@ fn drive_with_drains(
     entry: &dreamvm_term::Pid,
     max_slots: u64,
     max_drains: u64,
-) -> Term {
+) -> EtfTerm {
     let mut consecutive_drains = 0u64;
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return value,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable compile:file result");
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::dream_to_etf(&value).expect("portable compile:file result");
+            }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 panic!("entry exited abnormally: {reason:?}")
             }

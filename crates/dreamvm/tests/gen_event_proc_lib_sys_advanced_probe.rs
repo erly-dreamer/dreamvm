@@ -39,10 +39,13 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers (same shape as gen_event_probe.rs / r2_sys_chain_probe.rs)
@@ -73,12 +76,17 @@ fn preload_bytes(
 /// `next_timer_deadline` (bounded) and retry. Only a persistent `Drained` with
 /// With no pending timer, park briefly for off-thread module preparation before
 /// treating a sustained idle period as a genuine round-trip deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_idle_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -120,7 +128,7 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 /// Boot the OTP code path + the named fixtures, spawn `driver:run/0`, and run
 /// it to exit. `fixtures` lists `(label, register_entry?)` -- only the first is
 /// spawned; the rest are preloaded so they autoload by module name.
-fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
+fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<EtfTerm, String> {
     let otp = OtpInstallation::discover().map_err(|_| "skip")?;
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
@@ -155,18 +163,17 @@ fn run_driver(driver: &str, extra_fixtures: &[&str]) -> Result<Term, String> {
                     },
                     SpawnOpts::default(),
                 );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn probe thread")
             .join()
             .expect("probe thread panicked")
     })
-    .map(OffHeapTerm::into_term)
 }
 
 /// Assert the driver returned the bare atom `ok` (its self-asserting success
 /// value); any divergence crashed the driver and is reported instead.
-fn assert_ok(driver: &str, result: Result<Term, String>, surface: &str) {
+fn assert_ok(driver: &str, result: Result<EtfTerm, String>, surface: &str) {
     let value = result.unwrap_or_else(|e| {
         panic!(
             "{driver}: driver did not return cleanly.\n\
@@ -175,8 +182,8 @@ fn assert_ok(driver: &str, result: Result<Term, String>, surface: &str) {
              Hint: DREAMVM_TRACE_DISPATCH=1 for a dispatch trace."
         )
     });
-    match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "ok" => {}
+    match &value {
+        EtfTerm::Atom(a) if a.as_str() == "ok" => {}
         other => panic!("{driver}: expected `ok`, got {other:?} ({value:?})"),
     }
 }

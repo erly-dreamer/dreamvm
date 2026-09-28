@@ -62,12 +62,14 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -137,12 +139,17 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// supervisor process + `sys:get_status` round-trips). A transient `Drained`
 /// (all processes parked in receive-wait) is tolerated until a long consecutive
 /// run signals a true deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -264,17 +271,14 @@ fn get_supervised_procs_enumerates_file_server_2() {
 
     // Collect the ChildName atoms from the returned list.
     let mut names: Vec<String> = Vec::new();
-    let mut cur = result.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                if let ReprView::Atom(a) = head.view() {
-                    names.push(a.atom().as_str().to_owned());
-                }
-                cur = tail.clone();
-            }
-            other => panic!("get_supervised_procs must return a proper list; got {other:?}"),
+    let elements = match &result {
+        EtfTerm::Nil => &[][..],
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        other => panic!("get_supervised_procs must return a proper list; got {other:?}"),
+    };
+    for element in elements {
+        if let EtfTerm::Atom(a) = element {
+            names.push(a.as_str().to_owned());
         }
     }
 

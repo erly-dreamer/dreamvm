@@ -54,9 +54,12 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -104,12 +107,17 @@ fn compile_to_beam(erlc: &Path, src: &str, module_name: &str, dir: &Path) -> Vec
 
 /// Drive the scheduler until `entry` exits. Returns `Ok(value)` on normal
 /// exit or `Err(desc)` on exception or deadlock.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -135,49 +143,41 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 }
 
 /// Format an Erlang-ish term for diagnostic output.
-fn fmt(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
-        ReprView::Int(n) => n.to_string(),
-        ReprView::Nil => "[]".to_owned(),
-        ReprView::Binary(b) => format!("<<{} bytes>>", b.len()),
-        ReprView::Tuple(elems) => {
+fn fmt(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        EtfTerm::SmallInteger(n) => n.to_string(),
+        EtfTerm::Integer(n) => n.to_string(),
+        EtfTerm::Nil => "[]".to_owned(),
+        EtfTerm::Binary(b) => format!("<<{} bytes>>", b.len()),
+        EtfTerm::Tuple(elems) => {
             let inner: Vec<String> = elems.iter().map(fmt).collect();
             format!("{{{}}}", inner.join(", "))
         }
-        ReprView::Cons(pair_h, pair_t) => {
-            // Try charlist first.
-            let mut chars: Vec<char> = Vec::new();
-            let mut cur: &Term = t;
-            let mut is_charlist = true;
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tail) => {
-                        if let ReprView::Int(n) = h.view() {
-                            if (32..=126).contains(&n) {
-                                chars.push(char::from_u32(n as u32).unwrap_or('?'));
-                                cur = tail;
-                            } else {
-                                is_charlist = false;
-                                break;
-                            }
-                        } else {
-                            is_charlist = false;
-                            break;
-                        }
+        EtfTerm::List { elements, tail } => {
+            let printable = elements
+                .iter()
+                .map(|element| match element {
+                    EtfTerm::SmallInteger(value) if (32..=126).contains(value) => {
+                        Some(char::from(*value))
                     }
-                    _ => {
-                        is_charlist = false;
-                        break;
+                    EtfTerm::Integer(value) if (32..=126).contains(value) => {
+                        char::from_u32(*value as u32)
                     }
-                }
+                    _ => None,
+                })
+                .collect::<Option<String>>();
+            if let Some(chars) = printable
+                && !chars.is_empty()
+                && matches!(tail.as_ref(), EtfTerm::Nil)
+            {
+                return format!("\"{chars}\"");
             }
-            if is_charlist && !chars.is_empty() {
-                return format!("\"{}\"", chars.iter().collect::<String>());
+            let mut parts: Vec<String> = elements.iter().map(fmt).collect();
+            if !matches!(tail.as_ref(), EtfTerm::Nil) {
+                parts.push(format!("| {}", fmt(tail)));
             }
-            let (h, tl) = (pair_h, pair_t);
-            format!("[{} | {}]", fmt(h), fmt(tl))
+            format!("[{}]", parts.join(", "))
         }
         _ => format!("{t:?}"),
     }
@@ -375,10 +375,10 @@ fn rebar3_cliff4_post_compile() {
 
     // Green state: {cliff4_ok, {step1_ok, step2_ok, step3_ok}}
     let is_green = matches!(
-        result.view(),
-        ReprView::Tuple(elems)
+        &result,
+        EtfTerm::Tuple(elems)
             if elems.len() == 2
-                && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "cliff4_ok")
+                && matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == "cliff4_ok")
     );
 
     if is_green {
