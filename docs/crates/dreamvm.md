@@ -133,18 +133,13 @@ path.
 
 ## BIF composition
 
-`build_bif_table` begins with inventory registrations, then explicitly extends
-the table with linked BIF families. Explicit extension protects the runtime
-from linker dead stripping while insert-or-skip behavior avoids duplicate
-registrations. The canonical table also includes the scheduler-owned fiber
-bootstrap BIF before lowering, so build-time native artifact identity and the
-scheduled runtime have the same dense ABI inventory. The historical
-five-tuple extension remains conservative explicit/descriptor/normal metadata;
-families with meaningful cold metadata, currently `persistent_term`, use the
-structured extension path so it survives aggregation.
+`build_bif_table` begins with lexical inventory registrations. Explicit link
+anchors keep each selected BIF family in the executable, while the facade
+adds the process BIF resolver. The facade no longer installs the old
+`[Term]` callback registries or the owning-term fiber bootstrap row.
 
-The selected term-kernel build admits only active lexical inventories and adds
-no legacy callback extension. The facade forwards the build selection to every
+The facade admits only active lexical inventories. It forwards the build
+selection to every
 direct provider that exposes a selected boundary, including ASN.1, crypto,
 file, network, list, map, operating-system monitor, password, SSL, logging,
 persistent-term, ETS, and the scheduler stack. Each provider therefore owns
@@ -154,10 +149,8 @@ Zstd are included in that selected provider closure. Jiffy retains JSON roots
 through its process-owned yielding slab. Zstd uses the same lexical yielding
 authority for all OTP leaves, then transfers only owned bytes and typed
 resources to the bounded blocking pool for OTP's four dirty CPU operations.
-Both providers are unconditional facade dependencies. The default facade
-registers their legacy callback inventories, while the selected facade admits
-only their lexical inventories. No provider-only composition selector can
-silently omit either shipped surface.
+Both providers are unconditional facade dependencies whose selected rows are
+retained through their link anchors.
 
 The composition root also owns the production embedded BIF-cost overlay. It is
 currently empty: no measured value has passed scheduler-semantics review. The
