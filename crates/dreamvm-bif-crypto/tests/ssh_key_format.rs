@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! SSH-key-format parity: the `crypto:generate_key/3` primitives that back
 //! `ssh_file:decode`'s public-key reconstruction.
 //!

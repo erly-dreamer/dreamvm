@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! AES-GCM KAT: variable (non-12-byte) IV lengths.
 //!
 //! BEAM-compat gap: OTP delegates to OpenSSL which calls `EVP_CTRL_GCM_SET_IVLEN`

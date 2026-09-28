@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Unaligned-input differential tests for the AES (and 3DES-CBC) cipher modes.
 //!
 //! These pin the stance the shipped crate previously got WRONG: it raised

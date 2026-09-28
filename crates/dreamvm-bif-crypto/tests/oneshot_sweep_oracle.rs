@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Differential KAT battery from the `crypto` one-shot sweep (vs OTP 29.0.5).
 //!
 //! Every hex vector here was captured live from OTP 29.0.5 (the

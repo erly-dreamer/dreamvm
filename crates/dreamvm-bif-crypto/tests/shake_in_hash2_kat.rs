@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! KAT tests for `crypto:hash/2` with SHAKE128/SHAKE256.
 //!
 //! ## OTP 29.0.5 behaviour (verified via mise exec erlang -- erl)

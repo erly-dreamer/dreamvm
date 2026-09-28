@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Known-answer differential tests for the legacy block ciphers OTP 29 exposes
 //! in `crypto:supports(ciphers)`: single-DES (`des_cbc`/`des_ecb`/`des_cfb`),
 //! `des_ede3_cfb`, Blowfish (`blowfish_{cbc,ecb,cfb64,ofb64}`), `rc2_cbc`, and

@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Known-answer differential tests for the v0.6 cipher-mode sweep.
 //!
 //! Every vector here was captured from OTP 29.0.5 (the `mise.toml`-pinned

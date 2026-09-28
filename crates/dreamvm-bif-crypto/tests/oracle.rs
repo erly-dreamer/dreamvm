@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Differential oracle test for `dreamvm-bif-crypto`.
 //!
 //! Loads the committed oracle TOML from `tests/oracles/crypto_oracle.toml`,

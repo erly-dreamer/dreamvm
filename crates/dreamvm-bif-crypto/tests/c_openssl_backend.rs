@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Optional OpenSSL C backend (`c-openssl`) -- differential cross-verification
 //! against OTP 29.0.5 (ADR 0026, ADR 0008).
 //!

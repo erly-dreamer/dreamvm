@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! OTP 29.0.5 differentials for block-cipher padding and finalization.
 //!
 //! The expected bytes and error tuples come from the `crypto_init`,

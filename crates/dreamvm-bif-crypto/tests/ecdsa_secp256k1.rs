@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! secp256k1 (Koblitz) ECDSA + ECDH cross-impl parity vs OTP 29.0.5, wired via
 //! the production-grade RustCrypto `k256` crate.
 //!

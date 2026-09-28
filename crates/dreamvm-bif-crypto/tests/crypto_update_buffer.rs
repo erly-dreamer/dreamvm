@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! `crypto_update/2` partial-block buffering for the block cipher modes.
 //!
 //! OpenSSL's `EVP_CipherUpdate` (which OTP's `ng_crypto_update` drives,

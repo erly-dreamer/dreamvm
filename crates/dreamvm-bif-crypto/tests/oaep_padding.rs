@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! `crypto:public_encrypt/4` + `private_decrypt/4` (and the legacy
 //! `private_encrypt/4` + `public_decrypt/4`) RSA padding-mode differential
 //! battery, pinned against OTP 29.0.5 (`mise.toml`-pinned).

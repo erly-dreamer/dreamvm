@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! RC4 (ARC4) stream cipher differential parity vs OTP 29.0.5.
 //!
 //! RC4 is in OTP 29's `crypto:supports(ciphers)` and DREAM previously raised

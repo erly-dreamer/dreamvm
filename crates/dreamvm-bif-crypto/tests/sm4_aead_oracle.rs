@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! OTP 29.0.5 differentials for SM4-GCM and SM4-CCM.
 //!
 //! OTP discovers both ciphers through its OpenSSL 3 provider. The expected

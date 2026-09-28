@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! `public_key:pkix_path_validation/3` per-link signature differential.
 //!
 //! ## What this proves

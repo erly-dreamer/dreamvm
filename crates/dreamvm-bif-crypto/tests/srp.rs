@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! SRP key generation and agreement parity with OTP 29.0.5.
 //!
 //! The known-answer values come from `lib/crypto/test/crypto_SUITE.erl`

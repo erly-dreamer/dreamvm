@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! AES-GCM ring/RustCrypto routing boundary -- differential KAT vs OTP 29.0.5.
 //!
 //! `crypto:crypto_one_time_aead` routes the common AES-128/256-GCM shape

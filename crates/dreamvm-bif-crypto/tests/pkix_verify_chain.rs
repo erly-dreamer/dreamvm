@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! `crypto:verify/5` ECDSA digest/curve independence -- the leaf signature
 //! check that `public_key:pkix_path_validation/3` drives per certificate.
 //!

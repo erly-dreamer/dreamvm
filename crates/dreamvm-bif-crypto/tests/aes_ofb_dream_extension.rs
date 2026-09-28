@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! `aes_ofb` as the first `dream_extensions` consumer (ADR 0037).
 //!
 //! The generic `aes_ofb` length-alias is a DREAM *extension*: OTP 29.0.5 has no

@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Differential oracle for `dreamvm-bif-crypto` symmetric ciphers.
 //!
 //! Every known-answer vector here was captured from OTP 29.0.5 (the

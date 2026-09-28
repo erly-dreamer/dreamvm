@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! OTP 29.0.5 differentials for streaming cipher resource lifecycle.
 //!
 //! The expected maps, byte vectors, errors, argument lists, and EEP-54

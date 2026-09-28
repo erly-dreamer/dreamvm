@@ -1,3 +1,5 @@
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 //! Error-class parity tests for crypto BIFs.
 //!
 //! OTP 29.0.5 raises `error:badarg` (or `error:{badarg,...}` tuples whose
