@@ -94,6 +94,9 @@ update. The scope copies the exact root words, asks the RegionSet owner for a
 source-free removal receipt, and publishes rewritten roots and binary virtual
 heap totals only after the owner commits. A missing key commits a no-op and
 retains the original map root.
+The resident map-query collection category carries its ordinary roots,
+semantic roots, and separate result slot. Postcollection refresh receives the
+first two ranges while the result slot remains in the rewritten root inventory.
 The cohort form can remain in a move-only bounded detach session. Its exact
 root count and mutable visitor join the scheduler inventory, and its
 postcollection refresh rebinds lower publication receipts before the next

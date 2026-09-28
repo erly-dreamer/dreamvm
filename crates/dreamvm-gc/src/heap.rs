@@ -5111,6 +5111,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     ) -> Self {
         let expected = roots_len
             .checked_add(semantic_roots_len)
+            .and_then(|count| count.checked_add(1))
             .expect("map-query collection category length fits usize");
         assert_eq!(
             category_len, expected,
@@ -5272,6 +5273,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             let category_len = map_query
                 .roots_len
                 .checked_add(map_query.semantic_roots_len)
+                .and_then(|count| count.checked_add(1))
                 .expect("map-query collection category length fits usize");
             let category_end = map_query
                 .category_start
@@ -5280,7 +5282,13 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
             let category = rewritten
                 .get(map_query.category_start..category_end)
                 .expect("verified map-query category remains in rewritten roots");
-            let (roots, semantic_roots) = category.split_at(map_query.roots_len);
+            let (roots, tail) = category.split_at(map_query.roots_len);
+            let (semantic_roots, result) = tail.split_at(map_query.semantic_roots_len);
+            assert_eq!(
+                result.len(),
+                1,
+                "map-query collection category retains one separate result slot"
+            );
             owner
                 .refresh_map_update_candidate_semantics_after_collection(
                     lease,
