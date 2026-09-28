@@ -284,6 +284,68 @@ enum ResidentEtsBinaryInfoSource {
     Ordered(crate::ResidentEtsOrderedSnapshotCursor),
 }
 
+/// One immutable, work-bounded traversal of table keys in backend order.
+///
+/// A bag may yield its key more than once. The resident caller performs exact
+/// comparison and skips equal keys when implementing `raw_next/2`.
+#[must_use = "an ETS key cursor must be advanced or retired"]
+pub struct ResidentEtsRawKeyCursor {
+    source: ResidentEtsBinaryInfoSource,
+    keypos: usize,
+}
+
+/// Why one selected key traversal could not advance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsRawKeyRejection {
+    /// The immutable snapshot or key projection could not allocate.
+    Allocation,
+    /// The retained object does not satisfy its table tuple contract.
+    Projection,
+}
+
+impl ResidentEtsRawKeyCursor {
+    /// Advance by at most one table object and return its independently owned key.
+    pub fn next(&mut self) -> Result<Option<OwnedTerm>, ResidentEtsRawKeyRejection> {
+        let object = match &mut self.source {
+            ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
+                Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
+                Ok(ResidentEtsHashSnapshotStep::End) => None,
+                Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                    return Err(ResidentEtsRawKeyRejection::Allocation);
+                }
+                Err(_) => return Err(ResidentEtsRawKeyRejection::Projection),
+            },
+            ResidentEtsBinaryInfoSource::Ordered(rows) => rows.next().map_err(|reason| {
+                if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                    ResidentEtsRawKeyRejection::Allocation
+                } else {
+                    ResidentEtsRawKeyRejection::Projection
+                }
+            })?,
+        };
+        let Some(object) = object else {
+            return Ok(None);
+        };
+        let path = OwnedTermRolePath::root()
+            .tuple_field(self.keypos - 1)
+            .map_err(|_| ResidentEtsRawKeyRejection::Projection)?;
+        let roles = object
+            .select_same_backing_roles(Box::new([path]))
+            .map_err(|failure| match failure.rejection {
+                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                    ResidentEtsRawKeyRejection::Allocation
+                }
+                _ => ResidentEtsRawKeyRejection::Projection,
+            })?
+            .into_roles();
+        roles
+            .into_iter()
+            .next()
+            .ok_or(ResidentEtsRawKeyRejection::Projection)
+            .map(Some)
+    }
+}
+
 /// The two atom-tuple keys read by the scheduler from OTP's `ac_tab`.
 ///
 /// Names are already detached canonical atoms. This host query does not
@@ -1309,6 +1371,37 @@ impl ResidentEtsTable {
         })
     }
 
+    /// Freeze one backend-order traversal for `erts_internal:ets_raw_first/1`
+    /// and `ets_raw_next/2`. Access and live-table checks belong to the
+    /// caller before this snapshot is taken.
+    pub fn begin_raw_keys(&self) -> Result<ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection> {
+        let source = match &self.storage {
+            ResidentEtsTableStorage::Hash(table) => {
+                ResidentEtsBinaryInfoSource::Hash(table.snapshot().begin_objects(false).map_err(
+                    |reason| match reason {
+                        dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                            ResidentEtsRawKeyRejection::Allocation
+                        }
+                        _ => ResidentEtsRawKeyRejection::Projection,
+                    },
+                )?)
+            }
+            ResidentEtsTableStorage::Ordered(table) => ResidentEtsBinaryInfoSource::Ordered(
+                table.snapshot().begin_objects(false).map_err(|reason| {
+                    if reason == crate::ResidentEtsOrderedRejection::Allocation {
+                        ResidentEtsRawKeyRejection::Allocation
+                    } else {
+                        ResidentEtsRawKeyRejection::Projection
+                    }
+                })?,
+            ),
+        };
+        Ok(ResidentEtsRawKeyCursor {
+            source,
+            keypos: self.options.keypos,
+        })
+    }
+
     /// Selected callback-free storage for a hash-backed table.
     #[must_use]
     pub fn hash(&self) -> Option<&ResidentEtsHashTable> {
@@ -1446,6 +1539,15 @@ impl ResidentEtsRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             limit.max(Self::DEFAULT_MAX_TABLES);
+    }
+
+    /// Effective VM table limit after OTP's default floor is applied.
+    #[must_use]
+    pub fn max_tables(&self) -> u32 {
+        *self
+            .max_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Prepare one unpublished selected table and its exact public-handle

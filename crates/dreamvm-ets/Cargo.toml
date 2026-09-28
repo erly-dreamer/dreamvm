@@ -37,13 +37,5 @@ serde = { workspace = true }
 stats_alloc = "0.1"
 toml = { workspace = true }
 
-[[bench]]
-name = "ets_ops"
-harness = false
-
-[[bench]]
-name = "ets_read_concurrency"
-harness = false
-
 [lints]
 workspace = true
