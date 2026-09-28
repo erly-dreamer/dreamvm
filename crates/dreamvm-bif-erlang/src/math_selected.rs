@@ -5,7 +5,6 @@
 //! result is installed in the caller's destination transaction.
 
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermNumber};
-use dreamvm_term::bigint_to_f64;
 
 fn argument(args: BifArgs<'_>, index: usize) -> Result<f64, ExceptionSpec> {
     let number = match args.with_term_ref(index, |value| value.as_number()) {
@@ -15,7 +14,9 @@ fn argument(args: BifArgs<'_>, index: usize) -> Result<f64, ExceptionSpec> {
         Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
     };
     match number {
-        TermNumber::Integer(value) => bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith),
+        TermNumber::Integer(value) => {
+            crate::arith::selected_bigint_to_f64(&value).ok_or(ExceptionSpec::Badarith)
+        }
         TermNumber::Float(value) => Ok(value),
     }
 }

@@ -26,15 +26,47 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermIntegerSignMagnitude, TermNumber,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{bigint_to_f64, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-use dreamvm_term::{ReprView, Term, bigint_to_f64};
 use num_bigint::BigInt as NumBigInt;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::numeric::as_bigint;
+
+/// Convert a selected integer with OTP's word-at-a-time `big_to_double`
+/// rounding order. `num_traits::ToPrimitive` rounds the complete integer and
+/// can differ at a limb boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_bigint_to_f64(value: &NumBigInt) -> Option<f64> {
+    let mut converted = 0.0;
+    #[cfg(target_pointer_width = "64")]
+    for digit in value.magnitude().iter_u64_digits().rev() {
+        converted *= 18_446_744_073_709_551_616.0;
+        converted += digit as f64;
+        if !converted.is_finite() {
+            return None;
+        }
+    }
+    #[cfg(target_pointer_width = "32")]
+    for digit in value.magnitude().iter_u32_digits().rev() {
+        converted *= 4_294_967_296.0;
+        converted += f64::from(digit);
+        if !converted.is_finite() {
+            return None;
+        }
+    }
+    Some(if value.sign() == num_bigint::Sign::Minus {
+        -converted
+    } else {
+        converted
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -46,7 +78,11 @@ use crate::numeric::as_bigint;
 /// the `f64` range. Matches OTP's `big_to_double` behaviour.
 #[inline]
 fn int_to_f64(n: &NumBigInt) -> f64 {
-    bigint_to_f64(n).unwrap_or_else(|| {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let converted = selected_bigint_to_f64(n);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let converted = bigint_to_f64(n);
+    converted.unwrap_or_else(|| {
         if *n < NumBigInt::ZERO {
             f64::NEG_INFINITY
         } else {
@@ -63,6 +99,7 @@ fn int_to_f64(n: &NumBigInt) -> f64 {
 /// product never becomes an observable float term -- the operation exits with
 /// `error:badarith` instead, so `term_to_binary` and friends never see one.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn finite_float(v: f64) -> Result<Term, Exception> {
     if v.is_finite() {
         Ok(Term::from(v))
@@ -72,6 +109,7 @@ fn finite_float(v: f64) -> Result<Term, Exception> {
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn finite_number_to_f64(t: &Term) -> Result<f64, Exception> {
     let value = match t.view() {
         ReprView::Float(f) => f,
@@ -104,6 +142,7 @@ fn finite_number_to_f64(t: &Term) -> Result<f64, Exception> {
 /// `erlang:+/1` -- unary plus. Identity on numbers; `badarith` otherwise.
 ///
 /// OTP source: `bif.c::erts_unary_plus` -- numeric identity.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 1, cost = 1)]
 pub fn bif_unary_plus(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -112,6 +151,7 @@ pub fn bif_unary_plus(a: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "+", arity = 2, cost = 2)]
 pub fn bif_add(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -241,6 +281,7 @@ pub fn bif_neg_selected<'call>(
 /// `erlang:-/2` -- subtraction.
 ///
 /// OTP source: `erl_arith.c` line 80 (`sminus_2` calls `erts_mixed_minus`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "-", arity = 2, cost = 2)]
 pub fn bif_sub(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -442,8 +483,8 @@ mod selected_test_support {
         RegionTermRefVisitor, TermScope, TermScopeBackend,
     };
     use dreamvm_term::{
-        ExecutionWord, PreparedTermBuildPlan, RegionSetOwner, RegionSetPinnedTerm,
-        SchedulerTermLease, VmIdentityDomain, VmIdentityRuntimeOwner, execution_word_proof,
+        execution_word_proof, ExecutionWord, PreparedTermBuildPlan, RegionSetOwner,
+        RegionSetPinnedTerm, SchedulerTermLease, VmIdentityDomain, VmIdentityRuntimeOwner,
     };
 
     struct RejectingArgs(BifArgAccessRejection);
@@ -733,6 +774,7 @@ mod selected_test_support {
 /// `erlang:*/2` -- multiplication.
 ///
 /// OTP source: `erl_arith.c` line 85 (`stimes_2` calls `erts_mixed_times`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "*", arity = 2, cost = 2)]
 pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
     match (a.view(), b.view()) {
@@ -774,6 +816,7 @@ pub fn bif_mul(a: Term, b: Term) -> Result<Term, Exception> {
 /// finite `f64` values before the operation, matching OTP's `big_to_double`
 /// failure path for out-of-range bignums. Division by zero and non-finite
 /// results raise `badarith`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "/", arity = 2, cost = 2)]
 pub fn bif_float_div(a: Term, b: Term) -> Result<Term, Exception> {
     let av = finite_number_to_f64(&a)?;
@@ -1197,6 +1240,7 @@ fn selected_abs_exception<'call>(
 ///
 /// Shared by `ceil/1`, `floor/1`, `trunc/1`, and `round/1`; callers compute
 /// the rounded value and must rule out non-finite floats first.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn float_to_integer_term(v: f64) -> Result<Term, Exception> {
     // 2^63, exactly representable as f64; equals -(i64::MIN as f64).
     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
@@ -1436,7 +1480,7 @@ pub fn bif_float_selected<'call>(
             Err(rejection) => selected_float_exception(call, selected_install_exception(rejection)),
         },
         TermNumber::Integer(value) => {
-            let Some(result) = bigint_to_f64(&value) else {
+            let Some(result) = selected_bigint_to_f64(&value) else {
                 return selected_float_exception(call, ExceptionSpec::Badarg);
             };
             match call.return_built(args, &[], move |builder| {
