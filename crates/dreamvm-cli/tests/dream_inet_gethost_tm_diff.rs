@@ -6,8 +6,8 @@
 //! resolution through the `inet_gethost_native` external port program. DREAM
 //! ships no such port. The *exported* result-producing BIFs
 //! (`inet:getaddr/2`, `getaddrs/2`, `gethostbyname/1,2`, `gethostbyaddr/1,2`)
-//! were already intercepted in pure Rust, but the *timer-bearing internal*
-//! entry points were not:
+//! were intercepted in pure Rust, but the *timer-bearing internal* entry
+//! points were not:
 //!
 //! - `inet:getaddr_tm/3`, `inet:getaddrs_tm/3`
 //! - `inet:gethostbyname_tm/3`
@@ -21,7 +21,9 @@
 //! lookup. The hermetic workaround was `inet_db:set_lookup([file])`; this test
 //! exercises the DEFAULT `[native]` path with no workaround.
 //! It also probes `gethostbyaddr/1,2`, because all three reverse entry points
-//! share DREAM's scheduler-safe hosts-file implementation.
+//! share DREAM's scheduler-safe hosts-file implementation. The public timed
+//! wrapper must reject a timeout beyond OTP's monotonic deadline range and
+//! validate the timeout before it examines the address.
 //!
 //! ## Why an escript differential
 //!
@@ -53,6 +55,8 @@ main(_) ->
     p("gethostbyname_tm", fun() -> inet:gethostbyname_tm("127.0.0.1", inet, infinity) end),
     p("gethostbyaddr_1", fun() -> inet:gethostbyaddr({127,0,0,1}) end),
     p("gethostbyaddr_2", fun() -> inet:gethostbyaddr({127,0,0,1}, infinity) end),
+    p("gethostbyaddr_2_large_timeout", fun() -> inet:gethostbyaddr({127,0,0,1}, 9223372036854775807) end),
+    p("gethostbyaddr_2_timeout_first", fun() -> inet:gethostbyaddr(42, -1) end),
     p("gethostbyaddr_tm", fun() -> inet:gethostbyaddr_tm({127,0,0,1}, infinity) end),
     application:ensure_all_started(ssh),
     p("ssh_connect_litip", fun() ->
@@ -81,6 +85,8 @@ fn result_lines(stdout: &[u8]) -> Vec<String> {
                 || l.starts_with("gethostbyname_tm=")
                 || l.starts_with("gethostbyaddr_1=")
                 || l.starts_with("gethostbyaddr_2=")
+                || l.starts_with("gethostbyaddr_2_large_timeout=")
+                || l.starts_with("gethostbyaddr_2_timeout_first=")
                 || l.starts_with("gethostbyaddr_tm=")
                 || l.starts_with("ssh_connect_litip=")
         })
@@ -126,6 +132,8 @@ fn dream_inet_gethost_tm_matches_otp() {
             "gethostbyname_tm={ok,{hostent,\"127.0.0.1\",[],inet,4,[{127,0,0,1}]}}",
             "gethostbyaddr_1={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
             "gethostbyaddr_2={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
+            "gethostbyaddr_2_large_timeout={caught,error,badarg}",
+            "gethostbyaddr_2_timeout_first={caught,error,badarg}",
             "gethostbyaddr_tm={ok,{hostent,\"localhost\",[],inet,4,[{127,0,0,1}]}}",
             "ssh_connect_litip={error,econnrefused}",
         ],
