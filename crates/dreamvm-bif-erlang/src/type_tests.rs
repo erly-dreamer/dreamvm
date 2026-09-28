@@ -853,9 +853,76 @@ fn selected_is_number_exception<'call>(
         .expect("a rejected is_number terminal leaves the exception terminal available")
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_float", arity = 1, cost = 1)]
 pub fn bif_is_float(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_float()))
+}
+
+/// Selected lexical `erlang:is_float/1` implementation.
+///
+/// OTP's `is_float_1` tests the term's float class and never raises for a
+/// valid argument. The selected projection borrows that class from the
+/// current process heap without copying the term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_float", arity = 1, cost = 1)]
+pub fn bif_is_float_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_float = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class == LexicalTermClass::Float,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_float_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_float_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_float_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_float_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_float) {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_is_float_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_float_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_is_float_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_float_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_float terminal leaves the exception terminal available")
 }
 
 /// `erlang:is_boolean/1` -- `true` iff `term` is the atom `true` or `false`.
