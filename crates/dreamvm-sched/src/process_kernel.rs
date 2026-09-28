@@ -21584,7 +21584,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         match action {
             Action::Service { allocation_retry } => {
-                RunningMapUpdateSettlement::Retry { allocation_retry }
+                if !allocation_retry && task.interp.fcalls > 0 {
+                    // One bounded semantic step completed. Keep the same
+                    // resident holder in this run slot while reductions remain;
+                    // a fresh slot for every point-state transition makes
+                    // ordinary maps:put/3 churn pay scheduler admission cost
+                    // dozens of times per map insertion.
+                    RunningMapUpdateSettlement::Continue
+                } else {
+                    RunningMapUpdateSettlement::Retry { allocation_retry }
+                }
             }
             Action::QueryReady => match task.interp.finish_map_update_settlement(&request) {
                 Ok(()) => RunningMapUpdateSettlement::Completed,
