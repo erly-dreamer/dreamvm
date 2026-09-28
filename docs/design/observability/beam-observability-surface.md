@@ -291,8 +291,9 @@ cargo nextest run -p dreamvm \
 ```
 
 The scheduler, node, port, and CLI test suites carry the live busy-port,
-sequential-trace, IP-tracer, `observer_backend`, and `etop` cases. Run
-`just gate` before committing and `just preflight` before release work.
+sequential-trace, IP-tracer, `observer_backend`, and `etop` cases. Follow the
+[working loop](../../process/loop.md) for branch-checkpoint,
+integrated-candidate, and release validation.
 
 When compatibility is unclear, use the pinned OTP source as the authority:
 

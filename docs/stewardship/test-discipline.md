@@ -20,6 +20,15 @@ cargo xtask gen-fixtures
 A hand-written instruction stream is appropriate for an IR invariant. It is not
 evidence that a normal compiler-produced module loads and runs correctly.
 
+Evidence attaches to the observable contract, not to every internal leaf that
+helps implement it. Reuse an existing real fixture and oracle when they already
+exercise the changed reachable route and its meaningful result or exception
+boundary. Add or extend a fixture when the change makes a new compiler-produced
+instruction or call shape reachable, or exposes behavior that the maintained
+case does not cover. An internal precursor can use constructed tests for its
+own invariants, but an accepted activation still needs evidence through the
+reachable BEAM boundary.
+
 ## Differential testing
 
 When DREAM must match OTP, run the same meaningful input against both and
@@ -48,7 +57,8 @@ useful for round trips, algebraic laws, and representation invariants.
 
 Neither proves OTP compatibility by itself. A property can faithfully exercise
 the same mistaken model as the implementation, so pair behavioural properties
-with real fixtures or differential cases.
+with real fixtures or differential cases at the affected compatibility
+boundary.
 
 ## Native-facing BIFs
 

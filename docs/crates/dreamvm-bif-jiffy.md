@@ -162,9 +162,10 @@ the application-facing Rust SDK.
 - `examples/jiffy_churn.rs` and the NIF performance rig exercise the current
   encode/decode allocation and throughput paths.
 
-Run `cargo nextest run -p dreamvm-bif-jiffy` for local changes and `just gate`
-before committing. Changes to observable behavior require a real-jiffy
-differential, not only a constructed expected value.
+Run `cargo nextest run -p dreamvm-bif-jiffy` for focused local validation.
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation. Changes to observable behavior require a real-jiffy differential,
+not only a constructed expected value.
 
 ## Dependencies and boundaries
 

@@ -825,5 +825,7 @@ cargo test -p dreamvm-ir --doc
 
 Set `DREAMVM_UPDATE_SNAPSHOT=1` only when an intentional IR change requires
 regenerating `tests/fixtures/factorial_ir.snap`, and review the resulting diff.
-Run `just gate` before committing. Changes to observable instruction semantics
-also need the owning interpreter or JIT tests and the relevant OTP differential.
+Changes to observable instruction semantics also need the owning interpreter or
+JIT tests and the relevant OTP differential before the integrated candidate is
+accepted. Follow the [working loop](../process/loop.md) for broader validation
+cadence.

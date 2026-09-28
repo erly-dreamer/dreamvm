@@ -393,12 +393,7 @@ cargo xtask check-sdk-consumer
 cargo xtask check-native-extension
 ```
 
-Before committing, run:
-
-```bash
-just gate
-```
-
-The gate includes strict rustdoc, layer checks, duplicate-MFA detection,
-registry coverage, shim-call enforcement, the public surface inventory, and
-the external consumer suite.
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation. The workspace gate includes strict rustdoc, layer checks,
+duplicate-MFA detection, registry coverage, shim-call enforcement, the public
+surface inventory, and the external consumer suite.

@@ -1172,5 +1172,6 @@ The Node call, eval, import, typed gen_server, and code-server query tests load
 their BEAM probes through `dreamvm-test-fixtures`. Those tests do not compile
 temporary Erlang source or skip coverage when `erlc` is unavailable.
 
-Finish with `just gate`. Run `just preflight` before pushing or whenever a
-change crosses crate or runtime boundaries.
+Use the focused tests above while iterating. Cross-crate or runtime-boundary
+changes join their owning integrated candidate under the
+[working loop](../process/loop.md), which defines broader validation cadence.

@@ -938,6 +938,7 @@ downcast, and owner-registry contention. Use measurements to justify structural
 changes; numeric results from one machine do not belong as permanent claims in
 this scope document.
 
-Run `just gate` before committing. Changes to cross-thread ownership or queue
-coordination should also run the relevant real scheduler integration test and
-`just preflight` at the integration checkpoint.
+Changes to cross-thread ownership or queue coordination should run the relevant
+real scheduler integration test when they join an integrated candidate. Follow
+the [working loop](../process/loop.md) for branch-checkpoint and broader
+validation cadence.

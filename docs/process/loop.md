@@ -8,13 +8,16 @@ guard against lost findings, not a reporting ritual.
 - Inspect the worktree and recent commits before editing.
 - Read [plan.md](plan.md), the relevant [focused maintainer plan](../plans/),
   crate scope document, and any ADR that owns the boundary being changed.
-- Choose the smallest slice that produces a useful, testable result. Make
+- Choose the smallest slice that produces useful, recoverable progress. Make
   reasonable reversible decisions without waiting for routine confirmation.
 - Prefer a failing regression or external compile proof before fixing a bug.
-- Treat a focused failure that reproduces on its exact command as an
-  actionable bug and fix it in the owning slice. Record a nonreproducing
-  failure or one proved unrelated with its exact command and result; do not
-  widen that evidence into broad-suite hunting or an early preflight.
+- Treat a focused failure that reproduces on its exact command as real evidence.
+  Fix it before claiming an integrated candidate, but do not hold a branch
+  checkpoint open merely to make an incomplete path green. If it is known red,
+  briefly name the failure and next step in the commit body; diagnosis can
+  follow. Record a nonreproducing failure or one proved unrelated with its exact
+  command and result; do not widen that evidence into broad-suite hunting or an
+  early preflight.
 - Keep unrelated changes intact. Record nearby problems instead of widening a
   focused change into a risky refactor.
 - Classify the documentation effect before editing: public behavior, public
@@ -22,15 +25,26 @@ guard against lost findings, not a reporting ritual.
   [documentation standard](../stewardship/documentation.md), and include the
   relevant guide, example, reference, or rustdoc when users will observe the
   change.
-- Run focused checks while iterating, `just gate` before each commit, and
-  `just preflight` at integration or release checkpoints.
-- For the ADR 0048 direct-cutover arc, run workspace nextest after each
-  production authority switch and one serialized `just preflight` after the
-  integrated switch and deletion series. Do not use preflight as the
-  iteration loop for its inactive precursors.
-- Review the final diff for accidental API growth, stale comments, missing
-  error context, and claims unsupported by tests.
-- Commit the coherent slice and continue while safe in-scope work remains.
+- Run targeted checks for the affected code while iterating. Commit branch
+  checkpoints promptly when they preserve useful progress, even when the work
+  is incomplete or a known red remains. A checkpoint is recovery and
+  collaboration history, not an integration claim; it does not require
+  `just gate`, workspace nextest, or preflight capability. Ordinary checkpoints
+  need no status ledger or command transcript; only a known red needs a brief
+  failure and next-step note.
+- When several checkpoints form an integrated candidate, run the risk-matched
+  checks for the behavior they join. For a file 02 runtime-authority candidate,
+  run its affected semantic and feature-composition checks, then batch `just
+  gate` and workspace nextest. Run one serialized `just preflight` only before
+  accepting file 02 or at another explicit release boundary. Do not use broad
+  sweeps as the iteration loop.
+- Review an integrated candidate for accidental API growth, stale comments,
+  missing error context, and claims unsupported by tests. Preserve exact OTP
+  behavior and safety at the accepted boundary even when intermediate branch
+  history is incomplete.
+- Keep useful checkpoint commits in branch history. Do not require a second
+  branch, squash, or retrospective rework merely to make intermediate commits
+  independently mergeable.
 
 Parallel work follows [orchestration.md](orchestration.md). Give subagents
 bounded independent tasks, avoid overlapping edits, and keep design decisions
@@ -72,9 +86,9 @@ Use the questions that fit the risk of the change:
   without this session transcript?
 
 For BEAM-observable changes, compare behavior with the pinned OTP release and
-audit any oracle update. For non-trivial concurrency, unsafe code, public API,
-or multi-file design changes, use a fresh-eyes review before considering the
-slice complete.
+audit any oracle update before accepting the integrated candidate. For
+non-trivial concurrency, unsafe code, public API, or multi-file design changes,
+use a fresh-eyes review before considering the integrated result complete.
 
 ## Re-ground when needed
 

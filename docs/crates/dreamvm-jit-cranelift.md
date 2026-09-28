@@ -1659,8 +1659,8 @@ scan completes natively. Full sieve runs and broad input sweeps belong in the
 performance suites; repeating an exponential recursion tree at every depth does
 not add a new unwind shape.
 
-Before committing changes in this crate, run `just gate`. JIT behavior changes
-also require both feature modes:
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation. JIT behavior changes also require both feature modes:
 
 ```bash
 cargo test -p dreamvm-jit-cranelift

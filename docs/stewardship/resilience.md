@@ -105,6 +105,13 @@ that wait—receive, send with backpressure, accept, or a database query—retur
 `BifReturn::Trap` and resume through the scheduler. Every trap must define
 completion, cancellation, owner exit, and late-result behaviour.
 
+Exercise those outcomes where a change introduces or moves the reachable trap
+or ownership boundary. A leaf that delegates to an unchanged, already-tested
+state machine does not need a duplicate copy of every cancellation, shutdown,
+and stress scenario. It still needs focused evidence for any new translation or
+rooting contract, and an accepted authority switch needs integrated coverage of
+the lifecycle paths it changes.
+
 ## `unwrap` and `panic!`
 
 An `unwrap` is reasonable after a nearby check establishes an invariant the
@@ -121,8 +128,10 @@ use.
 Every shared runtime structure must remain correct with at least two scheduler
 owners. A global pending trap, process-wide current pid, or unqualified
 thread-local registry can silently reintroduce a single-scheduler assumption.
-Make ownership explicit and test cross-scheduler handoff, cancellation, and
-shutdown.
+Make ownership explicit. When a change introduces or moves shared ownership,
+test the applicable cross-scheduler handoff, cancellation, and shutdown paths
+at that boundary; do not reproduce the whole lifecycle matrix for an internal
+leaf that cannot alter those paths.
 
 Use loom for small concurrent primitives whose meaningful interleavings fit a
 model test. Keep the model focused on the owned state machine rather than booting
@@ -135,3 +144,8 @@ Internal substrate changes can alter application behaviour without changing a
 public type. Apply the [user-journey smoke test](../process/smoke-test-discipline.md):
 consider an application using the process model, an embedder controlling VM
 lifecycle, and an operator diagnosing a failure.
+
+This is a review lens, not a demand for three new journey tests for every
+internal edit. Reuse an existing journey when it crosses the changed reachable
+boundary, and add one when a new user-visible failure or lifecycle path would
+otherwise have no integrated evidence.

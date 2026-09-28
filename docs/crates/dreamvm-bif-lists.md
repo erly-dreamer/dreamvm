@@ -203,8 +203,9 @@ The verification layers answer different questions:
   because adding the interpreter as this crate's dev dependency would create a
   cycle.
 
-Run the crate tests for local work and `just gate` before committing. Changes
-to OTP-visible behavior also need the relevant full-VM differential.
+Run the crate tests for local work. Changes to OTP-visible behavior also need
+the relevant full-VM differential before the integrated candidate is accepted.
+Follow the [working loop](../process/loop.md) for broader validation cadence.
 
 ## Performance
 

@@ -1960,8 +1960,9 @@ cargo test -p dreamvm-process
 cargo test -p dreamvm-process --features unsafe-arena
 ```
 
-Run `just gate` before committing workspace changes. The full release path is
-`just preflight`.
+Use the focused commands above while iterating. Follow the
+[working loop](../process/loop.md) for branch-checkpoint,
+integrated-candidate, and final-acceptance validation.
 
 ## Runtime and dependencies
 

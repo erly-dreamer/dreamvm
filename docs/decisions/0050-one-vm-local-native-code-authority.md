@@ -270,8 +270,9 @@ The direct switch requires:
   bindings, leases, hits, misses, refusal, and teardown;
 - representative throughput and retained-memory evidence showing that the
   service does not duplicate per-scheduler compilation or mapping;
-- focused checks and `just gate` for each coherent commit;
-- workspace nextest after the production switch; and
+- targeted checks for branch checkpoints, followed by `just gate` and workspace
+  nextest on the integrated production candidate under the
+  [working loop](../process/loop.md); and
 - the one final integrated preflight required by ADR 0048.
 
 ## Consequences

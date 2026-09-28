@@ -66,13 +66,18 @@ A precursor may land before the cutover when all of these are true:
 - it does not impose the replacement's steady-state cost on production.
 
 Large implementation work may also accumulate on a branch while production
-still uses the old coherent revision. Branch commits remain self-contained and
-functional, but do not need to preserve a runnable mixture of old and new
-authorities. The final production switch is atomic at the named authority
-boundary. If one commit cannot express the complete switch safely, earlier
-commits may install unreachable machinery and later commits may remove
-call-site duplication, but exactly one commit opens the replacement to
-production and that commit leaves no production route to the replaced owner.
+still uses the old coherent revision. Save frequent recoverable checkpoint
+commits there even when the branch is incomplete or known-red. If a checkpoint
+is known-red, its commit body briefly names what is red and the next step;
+otherwise an ordinary commit message is enough. Saving it does not require an
+exact command transcript or complete diagnosis. These checkpoints may remain
+in history and require no squash or rework before integration. They are not
+accepted production revisions. The final production switch is atomic at the
+named authority boundary. If one commit cannot express the complete switch
+safely, earlier commits may install unreachable machinery and later commits
+may remove call-site duplication, but exactly one revision opens the
+replacement to production and that revision leaves no production route to the
+replaced owner.
 
 ### Experiments and tournaments do not become compatibility products
 
@@ -130,17 +135,31 @@ ledger entry; the checker is not implemented yet.
 
 ### Verification follows meaningful authority checkpoints
 
-Each coherent commit runs focused checks for the changed boundary followed by
-`just gate`. A production switchover also runs the workspace nextest suite
-after the focused authority, fault, differential, and concurrency checks pass.
+Active development iterates with the narrow checks affected by the current
+edit. Checkpoint commits are the routine recovery mechanism; routine stashes
+are not. A known-red checkpoint briefly records the red and next step instead
+of waiting for a perfectly curated diff or diagnosis.
+
+When a set of checkpoints forms an integrated production candidate, run the
+focused authority, fault, differential, and concurrency checks followed by
+`just gate`. A production switchover candidate also runs the workspace nextest
+suite. The candidate is accepted only when those checks pass and the named
+boundary has one production authority with no permanent shadow, selector, or
+fallback to the replaced owner.
+
+For file 02, selected-only and local cut checkpoints do not each trigger
+workspace nextest. Batch that suite at the integrated C1 default-switch and
+deletion candidate, where the ordinary production authority is actually under
+acceptance review.
 
 A focused failure that reproduces on its exact command is an actionable bug.
-The owning slice fixes it before commit even when the failure was not the
-change's intended target. A failure that does not reproduce, or that focused
-evidence proves belongs to an unrelated authority, is recorded with its exact
-command and result. It does not justify widening the slice into broad-suite
-hunting or an early preflight. This distinction controls investigation scope;
-it never converts a reproducible correctness failure into an accepted flake.
+It may be preserved in a checkpoint while the owning slice fixes it, but it
+cannot pass the integrated candidate gate or final acceptance. A failure that
+does not reproduce, or that focused evidence proves belongs to an unrelated
+authority, is recorded with its exact command and result. It does not justify
+widening the slice into broad-suite hunting or an early preflight. This
+distinction controls investigation scope; it never converts a reproducible
+correctness failure into an accepted flake.
 
 The integrated direct-cutover arc runs one serialized `just preflight` after
 all selected production switches and bridge deletions are complete. Preflight
@@ -148,9 +167,10 @@ is not an iteration loop for this arc. A failing focused check is rerun at its
 own stage and resolved there. The final preflight remains required before the
 integrated arc is accepted or pushed as complete.
 
-Every commit remains self-contained and preflight-capable. This decision
-changes when the expensive sweep is executed, not the functional quality bar
-at commit boundaries.
+Checkpoint commits have no per-commit `just gate` or preflight-capable
+requirement. The green quality bar applies to the integrated production
+candidate and final accepted result, not every recoverability point on the
+active branch.
 
 ### Evidence is attached to the replacement, not the bridge
 
@@ -189,6 +209,7 @@ baseline. Counters and deterministic artifacts guide iteration before then.
   the candidate and cannot safely compare stateful authorities.
 - **Implicit compatibility adapters.** An unmarked adapter becomes an
   unowned architecture boundary and tends to accumulate state.
-- **Preflight after every precursor.** Focused checks and `just gate` give the
-  needed commit confidence; the full sweep belongs at the integrated
-  checkpoint.
+- **Gate or preflight after every checkpoint.** Narrow affected checks and
+  recoverable commits support iteration. `just gate` and workspace nextest
+  belong at the integrated production candidate; the full sweep belongs at
+  final acceptance.

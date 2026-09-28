@@ -445,9 +445,9 @@ choice provides the shortest complete proof, not merely the easiest demo.
 - [ ] Preserve explicit isolated eval and process calls as distinct documented
   operations.
 - [ ] Delete every bridge whose replacement matrix is complete.
-- [ ] Run focused checks and per-commit gates, then one integrated preflight at
-  the checkpoint. Establish the quiet-host baseline only after the retained
-  changes make it meaningful.
+- [ ] Follow the [working loop](../process/loop.md) for checkpoint and
+  integrated-candidate validation. Establish the quiet-host baseline only
+  after the retained changes make it meaningful.
 
 ## Cross-home acceptance matrix
 

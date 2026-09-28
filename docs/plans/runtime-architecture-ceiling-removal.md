@@ -46,6 +46,10 @@ direct replacement, and ADR 0051 prioritizes a conforming safe production cut
 over reversible policy. Inactive precursors may land first, but each named
 authority cuts over directly and leaves no shadow runtime, selector, or
 compatibility backend. Comparison and rollback use repository history.
+Branch checkpoints may preserve incomplete or known-red progress on the active
+work branch. They are not accepted authority boundaries. Atomicity and the
+single-authority rule apply to the integrated candidate that opens the path,
+not to every intermediate commit in its branch history.
 
 | Boundary | Selected architecture | Current production status | Core closure |
 | --- | --- | --- | --- |
@@ -57,7 +61,7 @@ compatibility backend. Comparison and rollback use repository history.
 | Rust and BEAM process execution | ADR 0045 selects process-owned MFA and fun apply as an active-mode transition of one pid, resident, mailbox, lifecycle, and process-local state owner. Process call and explicit isolated eval remain distinct. | Native MFA and fun apply still create transient helper processes. Async and thread homes still remove mailbox terms through `TaskBridge`. The selected endpoint has no production adoption. | Later, outside file 02, publish and resume one native parent around interpreted or generated child execution, preserve exact roots, scheduling, cancellation, and code lifetime, then directly switch each complete process home and delete its helper and second-mailbox authority. |
 | Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. Entry consumes production `RunLease`; yield or suspension returns it before publication, and resume consumes a fresh lease. | A shared static schema and verifier precursor exist. C3 production `RunLease` is implemented, but no generated path consumes a runtime admission certificate and C1 keeps generated execution disabled. | Later, outside file 02, close the minimum execution-word-safe local-region product, verifier, roots, reductions, `RunLease`, yield, resume, and typed exits required by ADR 0050. Then complete the broader real `gen_server` vertical. |
 | Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b creates an interpreter-only era with a rejection-only legacy tag. Later C4 and C5 work may close P4 and open the exact default-off scheduled local-call surface; it does not block file 02. |
-| Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. File 02 still needs integrated C1 holder and default-collector evidence; later statepoint, literal-activation, and binding evidence belongs to its own work. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
+| Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. File 02 still needs integrated C1 holder and default-collector evidence; later statepoint, literal-activation, and binding evidence belongs to its own work. | Use targeted affected checks while checkpointing branch progress. Batch `just gate` and workspace nextest when checkpoints compose an integrated candidate, then run one final preflight before acceptance. Continuation begins by recording the first new quiet-host baseline. |
 
 The execution-word decision tightens the transitional contract described by
 the term migration design. An unmigrated family may retain an old payload only
@@ -1348,9 +1352,10 @@ binding.
 - [ ] Update crate scopes, ADRs, architecture docs, Rust interop guides,
   generated-code inspection, performance status, and the active frontier to
   describe production behavior.
-- [ ] Run focused checks and `just gate` for each self-contained commit. Run
-  one full `just preflight` after the integrated deletion series, not as an
-  iteration loop.
+- [ ] Commit useful branch checkpoints promptly, including incomplete or
+  known-red states. Use targeted affected checks while iterating. Batch
+  `just gate` and workspace nextest at integrated candidates, then run one full
+  `just preflight` before accepting the integrated deletion series.
 
 The first quiet-host baseline after this checkpoint belongs to continuation.
 Core work uses structural counters and hard density evidence rather than
@@ -1463,11 +1468,12 @@ statepoint, roots, reductions, production `RunLease`, yield, resume, and typed
 exits. It then opens ADR 0050's exact scheduled local-call surface, routes all
 excluded forms to the interpreter, and deletes residual legacy product, global,
 thread-local, per-scheduler, raw-address, and graveyard source.
-Workspace nextest follows that switch. The same owner then joins the production
-word, roots, fragment and literal leases, resident and `RunLease`, compiler
-facts, text, and binding into the complete `gen_server` vertical. The nested
-call, tail call, and same-process re-entry proof close semantic frame ownership
-before any physical engine or call-convention tournament resumes.
+That switch joins the next integrated candidate, where `just gate` and
+workspace nextest run together. The same owner then joins the production word,
+roots, fragment and literal leases, resident and `RunLease`, compiler facts,
+text, and binding into the complete `gen_server` vertical. The nested call,
+tail call, and same-process re-entry proof close semantic frame ownership before
+any physical engine or call-convention tournament resumes.
 
 ### Wave 6: deletion and integrated evidence
 
@@ -1554,10 +1560,10 @@ the same revision:
    pinned OTP agrees on BEAM-visible behavior.
 6. Counter conservation, fault and concurrency tests, safe production
    collector proof, process-density packets, one-VM and two-VM isolation,
-   documentation, bridge audit, per-switch workspace nextest, and the one final
-   integrated preflight all pass. The shim ledger is empty. Continuation begins
-   by recording the quiet-host baseline and updating the active performance
-   frontier.
+   documentation, bridge audit, integrated-candidate gate and workspace
+   nextest, and the one final preflight all pass. The shim ledger is empty.
+   Continuation begins by recording the quiet-host baseline and updating the
+   active performance frontier.
 
 If any statement is false, work remains in this broader plan, but that does not
 extend file 02 past its C1 boundary. Passing the checkpoint does not claim that

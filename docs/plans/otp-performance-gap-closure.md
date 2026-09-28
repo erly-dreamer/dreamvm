@@ -320,9 +320,11 @@ retained decision changes.
 
 ## Commit and checkpoint discipline
 
-Keep each commit self-contained and functional. Use focused tests while
-iterating and run `just gate` before each commit. Run the full preflight only at
-a meaningful integration or push checkpoint, not after every experiment.
+Follow the [working loop](../process/loop.md) for recoverable branch checkpoints
+and integrated candidates. Use focused workload and counter checks while
+iterating. Before retaining a meaningful optimization batch, run `just gate` on
+the integrated candidate. Run the full preflight only at the plan's final
+integration checkpoint, not after every experiment.
 
 An optimization is retained only when it preserves OTP behavior, moves the
 predicted physical counter, materially improves the representative workload's

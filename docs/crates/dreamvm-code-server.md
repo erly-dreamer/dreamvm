@@ -775,8 +775,5 @@ cargo nextest run -p dreamvm-code-server
 cargo nextest run -p dreamvm-sched -E 'test(code_loading_pipeline) | test(boot_executor) | test(purge_live_frame_oracle) | test(cross_sched_purge_live_frame)'
 ```
 
-Before committing, run the repository gate:
-
-```bash
-just gate
-```
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation.

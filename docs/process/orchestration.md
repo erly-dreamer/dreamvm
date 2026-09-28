@@ -7,7 +7,9 @@ tasks touch the same crate, public API, generated file, or design decision.
 ## Invariants
 
 - One maintainer owns integration and final design decisions.
-- The main checkout stays on `main` and is green at commit boundaries.
+- The main checkout may carry the active work branch. Inspect its branch and
+  worktree before acting; do not reset it to `main` or require green branch
+  checkpoints.
 - Every worker knows whether it shares a filesystem or has an isolated
   worktree. Shared workers must not edit overlapping files.
 - Parallel Cargo builds use separate on-disk target directories. Follow the
@@ -19,8 +21,8 @@ tasks touch the same crate, public API, generated file, or design decision.
   accepting a populated target as warm. Do not bypass
   `scripts/agent-pool-reset.sh` by copying a target directory manually.
 - Existing worktree changes belong to their author. Inspect and preserve them.
-- A merged result is not complete until the integrated tree passes the required
-  checks.
+- A result is not accepted until its integrated candidate passes the required
+  checks. Intermediate branch checkpoints may be incomplete or known-red.
 - Runtime authority replacements follow ADR 0048. Workers may prepare
   unreachable precursors in parallel, but one owner performs each production
   switch and deletes the replaced authority. Do not integrate a production
@@ -59,14 +61,20 @@ adjudicates conflicting findings, and verifies the combined result.
 
 - Inspect the worker's diff and commits before applying them.
 - Resolve API and architecture questions before mechanical conflicts.
-- Run the focused tests that prove each task, then `just gate` on the combined
-  result. For an ADR 0048 production switch, run workspace nextest after the
-  focused checks. Run one serialized `just preflight` after the complete
-  direct-cutover integration and deletion series, rather than after each
-  precursor merge.
+- Commit useful branch progress promptly on the active work branch. A checkpoint
+  may be incomplete, fail an affected test, or be unsuitable for merging
+  by itself when its commit message makes that state clear. Do not create a
+  routine stash, recovery branch, or second integration branch, and do not
+  require later squashing or history curation.
+- Run targeted affected tests while assembling checkpoints. When they form an
+  integrated candidate, use risk-matched checks for the behavior they join.
+  For a file 02 runtime-authority candidate, run the relevant semantic and
+  feature-composition checks, then batch `just gate` and workspace nextest on
+  the combined result. Run one serialized `just preflight` before accepting the
+  complete file 02 switch and deletion series.
 - Check `git status`, recent history, and worktree state after integration.
 - Remove obsolete branches or worktrees only after confirming their commits are
-  present on `main` and no uncommitted work remains.
+  present on the accepted work branch or `main` and no uncommitted work remains.
 
 Use a fresh-eyes review for concurrency, unsafe code, public API changes, or a
 large multi-file design. A review should receive the intended outcome and the

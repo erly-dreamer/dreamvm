@@ -220,4 +220,5 @@ cargo test -p dreamvm --test os_mon_callback_probe
 
 The first command covers fixed snapshots and term shaping. The second covers
 VM configuration isolation. The third is the end-to-end application and
-callback probe. Use `just gate` before committing workspace changes.
+callback probe. Follow the [working loop](../../process/loop.md) for
+branch-checkpoint and integrated-candidate validation.

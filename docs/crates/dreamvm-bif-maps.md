@@ -172,7 +172,9 @@ The verification layers answer different questions:
   `maps.beam` paths.
 
 Run the crate tests for local work and the relevant full-VM test when callback
-or iterator behavior changes. Use `just gate` before committing.
+or iterator behavior changes. Follow the
+[working loop](../process/loop.md) for branch-checkpoint and integrated-candidate
+validation.
 
 ## Performance
 

@@ -2017,11 +2017,8 @@ cargo +nightly miri test -p dreamvm-term cons_pool
 cargo +nightly miri test -p dreamvm-term --features unsafe-arena arena_kernel
 ```
 
-Before committing, run the workspace gate:
-
-```bash
-just gate
-```
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation.
 
 See also [ADR 0004](../decisions/0004-identity-types-live-once.md),
 [ADR 0009](../decisions/0009-feature-gated-unsafe-performance.md), and

@@ -406,5 +406,5 @@ cargo test -p dreamvm-error --doc
 ```
 
 End-to-end unwind, mailbox-await, CPU-yielding, and higher-order continuation
-behavior is covered by the interpreter and scheduler suites. Run `just gate`
-before committing.
+behavior is covered by the interpreter and scheduler suites. Follow the
+[working loop](../process/loop.md) for checkpoint and integration validation.

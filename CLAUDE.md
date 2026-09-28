@@ -297,8 +297,9 @@ expensive mistakes.
 The justfile recipes are the canonical entry points:
 
 ```bash
-just gate        # fmt-check + clippy + check-layers + check-version-stamps -- run before every commit
-just preflight   # full local CI sweep -- run before push or when in doubt
+just gate        # integrated candidate check: fmt, clippy, and integrity
+just check       # optional gate plus workspace lib and integration tests
+just preflight   # full local CI sweep before final acceptance
 ```
 
 `just gate`, `just check`, `just integrity`, `just compat-cli`, `just
@@ -307,6 +308,17 @@ list the failures together and exit non-zero (`scripts/sweep.sh` for the shell
 recipes; `Sweep` in `crates/xtask/src/main.rs` for preflight). A sweep is a
 diagnosis, not a tripwire: stopping at the first red used to hide the steps
 below it, so fixing one failure only revealed the next.
+
+On an active development branch, save frequent recoverable checkpoint commits.
+A checkpoint may be incomplete or known-red. If it is known-red, briefly name
+what is red and the next step in the commit body; otherwise use an ordinary
+commit message. No exact command transcript or complete diagnosis is required
+before saving the checkpoint. Use the existing Conventional Commit types, with
+`chore(<scope>): checkpoint ...` available when no more specific type fits.
+Checkpoint commits do not need to be squashed or rewritten before integration.
+Run the narrow checks affected by the current edit while iterating. Do not use
+routine stashes as the progress record; commits provide the recoverable
+history.
 
 Three steps stay abort-first, and only three. `_guard-cargo-target`: a wrong
 Cargo target dir must stop everything before the next command writes tens of
@@ -317,11 +329,13 @@ preflight's `build` stage: everything below it needs a workspace that compiles,
 so continuing produces ~40 cascading failures that say nothing the compiler
 error did not. Preflight's `fmt` collects, because nothing depends on it.
 
-The ADR 0048 direct-cutover arc uses focused checks plus `just gate` for each
-coherent commit, workspace nextest after each production authority switch, and
-one serialized `just preflight` after the integrated switch and deletion
-series. This changes sweep frequency for that arc, not the requirement that
-every commit remain functional and preflight-capable.
+The ADR 0048 direct-cutover arc runs focused checks plus `just gate` when a set
+of checkpoints forms an integrated production candidate. A production
+authority candidate also runs workspace nextest. Run one serialized `just
+preflight` after the integrated switch and deletion series, before accepting
+the result. There is no per-commit gate or preflight-capable requirement.
+Acceptance still requires a green tip with exact BEAM behavior, one runtime
+authority, and the required ownership, resource, failure, and deletion proof.
 
 `just preflight` delegates to `cargo xtask preflight`, which runs many stages
 after its prerequisite check. `cmd_preflight` in `crates/xtask/src/main.rs` is

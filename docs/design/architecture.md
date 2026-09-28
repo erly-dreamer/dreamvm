@@ -185,6 +185,7 @@ The main test-support crates are:
 - `dreamvm-test-epmd` for isolated distribution tests; and
 - `dreamvm-acceptance` for process-level workflows against the built CLI.
 
-Run `just gate` before a commit and `just preflight` for the full workspace and
-language-toolchain sweep. The complete policy is in
+Use targeted checks while iterating. The [working loop](../process/loop.md)
+defines branch-checkpoint, integrated-candidate, and final-acceptance
+validation. The compatibility evidence standard is in
 [Test discipline](../stewardship/test-discipline.md).

@@ -35,7 +35,9 @@ the reasoning and boundaries in more detail.
 ## Resume current work
 
 - Inspect `git status --short`, the current diff, and recent commits. Preserve
-  unfamiliar worktree changes.
+  unfamiliar worktree changes. The main checkout may already be on the active
+  work branch; do not reset it to `main`, create a routine recovery branch, or
+  stash work merely to obtain a clean-looking start.
 - Read [plan.md](plan.md) for the active project direction.
 - Follow the relevant [maintainer plan](../plans/) for the current focused arc.
 - Read the relevant [crate scope document](../crates/) before changing a crate.
@@ -65,8 +67,11 @@ execution.
   during development.
 - OTP source used for compatibility research lives at
   `~/github/erlang/otp/`. Verify behavior there rather than relying on memory.
-- The canonical checks are `just gate` for routine commits and `just preflight`
-  for a full local CI pass.
+- Use targeted affected tests while iterating. Branch checkpoints may be
+  incomplete or known-red and do not require `just gate`. For a file 02
+  runtime-authority candidate, batch `just gate` and workspace nextest. Use
+  `just preflight` once for the final file 02 acceptance or another explicit
+  release boundary.
 - `just preflight` is the strict release-validation path. It fails up front if
   a pinned language install, the offline Hex fixture cache, `cargo-nextest`, or
   Unix PTY support is missing. Before that strict check, it installs missing

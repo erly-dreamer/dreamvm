@@ -323,9 +323,11 @@ Changes to this boundary must preserve the following properties:
 - Every application-facing API is exported through `dreamvm-native`; runtime
   protocol types remain internal even when Rust visibility must be broader.
 
-Run `just gate` for ordinary boundary changes and `just preflight` before
-integration. Changes to trap wakeups, term ownership, or process homes also
-need focused scheduler tests and the maintained native boundary benchmark.
+Follow the [working loop](../../process/loop.md) for checkpoint and integration
+validation. Changes to trap wakeups, term ownership, or process homes also need
+focused scheduler tests at the relevant integrated boundary. Run the maintained
+native boundary benchmark when an integrated performance decision depends on it
+or the change retains a measured cost claim.
 The relevant crate contracts are
 [`dreamvm-native`](../../crates/dreamvm-native.md),
 [`dreamvm-host-runtime`](../../crates/dreamvm-host-runtime.md), and

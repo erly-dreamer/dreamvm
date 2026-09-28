@@ -188,7 +188,8 @@ The parser-only graph is checked separately:
 cargo check -p dreamvm-test-harness --no-default-features --lib
 ```
 
-Use `just gate` before committing workspace changes.
+Follow the [working loop](../process/loop.md) for branch-checkpoint,
+integrated-candidate, and final-acceptance validation.
 
 ## Runtime and dependencies
 

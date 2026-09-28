@@ -13,14 +13,14 @@
 #                     suite says? Per-case verdicts against a committed
 #                     baseline. `just corpus-regen SUITE` re-records one.
 #
-# `just gate`      -- fast pre-commit check: the integrity tier plus
+# `just gate`      -- integrated candidate check: the integrity tier plus
 #                     formatting, clippy, the skewed-feature composition,
 #                     generated-surface and cross-crate schema checks,
 #                     agent-pool cache relocation, standalone Rust consumers,
 #                     and native SDK lints.
 # `just check`     -- gate + fast tests (lib + integration). Catches
-#                     test regressions on the local-commit workflow
-#                     without the full preflight overhead (~10s).
+#                     test regressions when a candidate warrants broader local
+#                     coverage without running the full preflight.
 # `just preflight` -- full local CI sweep. Covers fmt, build, clippy,
 #                     strict pinned-tool, offline Hex fixture, and PTY
 #                     prerequisites, nextest +
@@ -31,9 +31,8 @@
 #                     check-compat-matrix, surface inventory, fixture and trace
 #                     checks, external Rust consumers, and native SDK lints),
 #                     plus the default-off term-heap kernel migration matrix.
-#                     Run before push
-#                     or when in doubt. Delegates to
-#                     `cargo xtask preflight`.
+#                     Run before final acceptance. Delegates to `cargo xtask
+#                     preflight`.
 # `just plt-check`: explicit release/nightly full DREAM-built PLT
 #                     dialyzer check. Too slow for routine preflight.
 # `just check-layers` -- layer rule only.
@@ -102,7 +101,7 @@ integrity: _guard-cargo-target
 
 # Every integrity invariant that is expected to PASS today. `gate` runs this
 # rather than `integrity` so the expected-red coverage stages stay out of the
-# pre-commit answer.
+# integrated-candidate answer.
 integrity-core: _guard-cargo-target
     #!/usr/bin/env bash
     set -uo pipefail
@@ -171,7 +170,7 @@ corpus SUITE="lists_SUITE": _guard-cargo-target
 corpus-regen SUITE="lists_SUITE": _guard-cargo-target
     cargo xtask corpus regen {{SUITE}}
 
-# Fast pre-commit gate. Keep this list in sync with xtask preflight.
+# Integrated candidate gate. Keep this list in sync with xtask preflight.
 #
 # Every step runs even after one fails, and the failures are listed together at
 # the end (see `scripts/sweep.sh`). A gate is a diagnosis, not a tripwire: it is
@@ -219,11 +218,9 @@ gate: _guard-cargo-target
     sweep_step "corpus coverage" 'cargo xtask corpus-coverage --check'
     sweep_report "gate"
 
-# Pre-commit + fast tests. Adds `cargo test --lib --tests` to `just gate`
-# so a BIF / registry / IR change that breaks an existing unit or integration
-# test surfaces on commit instead of on push. Doctests + the slow JIT unsafe
-# test are left to `just preflight`; the resulting recipe is ~10s on a warm
-# cache.
+# Candidate gate + fast tests. Adds `cargo test --lib --tests` to `just gate`
+# when a BIF / registry / IR change warrants broader local coverage. Doctests +
+# the slow JIT unsafe test are left to `just preflight`.
 #
 # `gate` is a step rather than a dependency so a red gate still leaves you the
 # test result, and `--no-fail-fast` is on the cargo run for the same reason it

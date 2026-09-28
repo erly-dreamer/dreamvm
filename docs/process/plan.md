@@ -151,10 +151,13 @@ selectors and scaffolding that no longer protect a unique risk. A stale product
 tag may remain only to reject old artifacts. Repository history supplies
 rollback; no shadow authority or compatibility backend survives the switch.
 
-Use focused semantic tests, real BEAM fixtures, and pinned-OTP differentials
-for each authority cut, workspace nextest after production switches, and one
-serialized `just preflight` for the integrated deletion series. Prefer those
-proofs and the compiler over new source inventories or status machinery.
+Use targeted semantic tests while assembling the authority cut. Commit useful
+branch checkpoints promptly even when they are incomplete or carry a
+known red. When the checkpoints compose an integrated candidate, run the
+relevant real BEAM fixtures and pinned-OTP differentials, then batch `just gate`
+and workspace nextest. Run one serialized `just preflight` before accepting the
+file 02 switch and deletion series. Prefer those proofs and the compiler over
+new source inventories or status machinery.
 
 File 03 `ProcessHome`, broader Rust-to-BEAM interop, later C3 movement, C2
 attachment and policy optimization, and C5 native execution are explicitly
@@ -251,11 +254,10 @@ recorded budget. See the
 - Keep the external SDK, assembly examples, and acceptance scenario healthy.
   A user-visible behavior or API change is incomplete until its guide,
   reference, example, and rustdoc effects are handled.
-- Run ordinary commits through `just gate`; use `just preflight` at integration
-  and release checkpoints as described in the [working loop](loop.md). For the
-  ADR 0048 direct-cutover arc, run workspace nextest after each production
-  switch and one serialized preflight only after the integrated arc and bridge
-  deletion are complete.
+- Use targeted affected tests for branch checkpoints. Batch `just gate` and
+  workspace nextest at file 02 integrated authority candidates as described in
+  the [working loop](loop.md), and run one serialized preflight only before the
+  file 02 acceptance or another explicit release boundary.
 
 ## Later-wave research
 

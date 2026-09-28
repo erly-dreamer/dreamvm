@@ -3073,9 +3073,7 @@ Useful local commands:
 cargo nextest run -p dreamvm-sched
 cargo test -p dreamvm-sched --doc
 cargo xtask check-layers
-just gate
 ```
 
-Before committing scheduler changes, run `just gate`. Run `just preflight`
-before integration or whenever a change crosses crate, feature, CLI, or
-toolchain boundaries.
+Follow the [working loop](../process/loop.md) for checkpoint and integration
+validation.
