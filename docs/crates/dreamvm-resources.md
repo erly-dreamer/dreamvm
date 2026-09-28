@@ -274,7 +274,7 @@ purges the generation binding. Both erased access paths check the concrete
 Rust type and reject a mismatch rather than casting by registration name or by
 a process-global `TypeId` table. A structural workspace guard admits one
 production manifest implementation and one production path each for allocation
-publication, binary-lease construction, and term construction.
+publication and binary-lease construction.
 
 The same allocation can safely own a selected binary window. The internal
 constructor accepts a higher-ranked selector
@@ -292,9 +292,7 @@ allocation-manifest edge; values through the 512-bit copy threshold release it.
 Selector panics are contained before any term is exposed and release the
 temporary lease. On the pinned toolchain, the cold path requests a 56-byte
 binary-lease allocation. Its retained wrapper requests 72 bytes ordinarily
-and 80 bytes under `term-heap-kernel-migration`; the latter feature adds
-private pinned-Writable root metadata. Those allocation requests include the
-`Arc` header around 56-byte and 64-byte payloads, respectively. The path leaves
+with the selected root metadata. The request includes the `Arc` header. The path leaves
 the ordinary 16-byte `BinaryStorage` and 32-byte binary, bit-binary, and
 match-context records unchanged and adds no `ProcessHeap` field.
 
@@ -325,11 +323,11 @@ their explicit-close contract.
 Rust's `needs_drop::<T>()` answer, and an optional type-erased process-down
 callback. The Rustler shim invokes custom callbacks with a fresh
 process-independent environment. Callback-time allocation uses only the job's
-retained exact generation and is rejected after purge or while stopping. The
-environment exposes exact-VM atom/ref/ETF, local liveness/name lookup, and a
-no-sender NIF send; it does not expose ProcessState, the resident Store,
-general `EnvOps`, caller
-pid, or timeslice authority.
+retained exact generation and is rejected after purge or while stopping. The selected `NifResourceCallbackEnv` exposes exact-VM identity, UTF-8 and
+Latin-1 atom admission, source-free ETF decoding, local liveness and name
+lookup, and no-sender delivery of an immutable `NifCallTermDocument`. Atom
+admission failure is a typed `system_limit`. It exposes no raw owning term,
+ProcessState, resident Store, general `EnvOps`, caller pid, or timeslice.
 
 `NativeResourceDomain` also owns per-allocation process monitors. One active
 monitor reserves one slot in the same bounded scheduler auxiliary queue as
@@ -361,8 +359,8 @@ typed Arc; borrowed decode lends from the call-rooted erased owner. Exact
 generation/type leases govern decode, while same-domain later generations may
 re-encode an old allocation. Resource-backed binary ownership uses this same
 allocation identity and exact lease; it does not add close semantics. The
-resource-layer owner substrate is complete, while the Rustler-facing
-constructor and environment authority remain shim work.
+resource-layer owner retains the allocation while the Rustler shim constructs
+the selected term document and exact-generation reference.
 Each native resource domain also owns an independent weak magic-reference
 table. Actual direct ETF exposure inserts the allocation's exact VM-local
 reference identity without increasing its strong count. Direct VM-bound decode
@@ -610,17 +608,8 @@ without pretending the peer left the node pool.
 These modules own queues and state machines, not I/O. Tokio tasks, distribution
 drivers, socket readers, and scheduler wake policy live above this crate.
 
-Cross-thread payloads must be heap-independent. Current transport envelopes
-use `OffHeapTerm` and materialize process-local terms only on the receiving
-owner thread. Adding a payload-bearing variant requires updating its detach
-and materialize paths together until the selected boundary below replaces
-that procedural contract.
-
-### Selected term-boundary migration
-
-Under `term-heap-kernel-migration`, the `Exit` and `MonitorDown` variants of
-`CrossSchedSignal` carry immutable `OwnedTerm` reasons. Selected message
-transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload or one closed
+Cross-thread payloads are heap-independent. `Exit` and `MonitorDown` carry
+immutable `OwnedTerm` reasons. Message transport uses `OwnedMessageEnvelope`: one `OwnedTerm` payload or one closed
 native build recipe, a typed preserve/reset/install sequence-token action, and
 the scalar EEP-76 priority intent. Native recipes cover socket-registry
 lifecycle, socket select or abort, classic inet async accept, and `prim_tty`
@@ -628,11 +617,8 @@ readiness messages. They retain only `Ref`, `ResourceRef`, atom, and scalar
 DTOs. Recipe clones share one publication identity so cancellation removes
 exactly the queued notification, not a value-equal sibling. An install token
 retains its label as a separate `OwnedTerm` plus only scalar metadata and typed
-sender identity.
-`CrossSchedSignal::Send`, inbound
-distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered
-messages retain that envelope through their lower queues. Their default-build
-fields remain `OffHeapTerm` and preserve the existing ABI.
+sender identity. `CrossSchedSignal::Send`, inbound distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered
+messages retain that envelope through their lower queues.
 
 The selected envelopes survive source heap retirement, queue cloning, FIFO
 delivery, cancellation, selective native draining, and drop without a legacy
@@ -646,8 +632,7 @@ introspection carriers enter one process-owned `ArrivalIngress` or its N=1
 owner-local equivalent. The cross-scheduler channel transports only a typed
 arrival notice for a nonquiet accepted frontier; scheduler controls remain a
 separate lane. `Receiver::close_and_drain_owned` returns every accepted notice
-so the VM can classify and purpose-retire it outside the channel lock. The
-default runtime retains its cfg-isolated `InboxProducer` and delivery wake.
+so the VM can classify and purpose-retire it outside the channel lock.
 
 The selected process-liveness channel separates request ownership from reply
 completion. `ProcessLivenessAck` can only become a default-false
@@ -669,28 +654,15 @@ registered-name setup carries its optional name to the target owner, and a
 monitor DOWN carries either `Pid` or `Name { name, node }`. Neither record can
 name a scheduler slot or resident generation.
 
-The selected `native_trap` async and blocking paths publish plain
-`Send + 'static` worker data into one mutex-protected slot before firing the
-scheduler wake. `trap_future_resume_with` retains its async producer and typed
-recipe constructors. `trap_blocking_resume_with` additionally retains
-cooperative cancellation. A ready slot becomes exactly
+`native_trap` publishes plain `Send + 'static` worker data to one
+mutex-protected slot before firing the scheduler wake. The ready slot becomes
 `TrapCompletion::Resume`; a producer that dies without publishing selects the
-caller's dead-worker recipe. Dropping a blocking holder requests cancellation.
-`trap_future_resume_host` is the corresponding lexical-adapter seam: an
-off-slot operation returns its plain host value, while an attributed operation
-returns only the destination-scoped trap. This keeps synchronous selected
-adapters from constructing a compatibility `Term` merely to select their
-terminal. Pre-admission failures are the rootless
-`SelectedTrapAdmissionError::{NoRuntime, Storage}` dispositions; the lexical
-owner decides which resident exception terminal each one selects.
-Neither the ready nor dead-worker recipe can carry `Term`, `OffHeapTerm`,
-`ExecutionWord`, or an exception with process-local words. The recipe is
-consumed later under an explicit `ResumeContext` and `TermBuilder`, which owns
-result or exception installation. Ordinary rootless destination builds use the
-shared `dreamvm-error` completion adapter; the resources tests exercise that
-same consumer instead of defining a second recipe. The default-only trap
-builder still reports result residency to its caller, but no longer stages
-process sends during trap polling.
+caller's dead-worker recipe. `trap_future_resume_host` returns a plain host
+value off slot and a destination-scoped trap when attributed to a process.
+`trap_blocking_resume_future_with` retains cooperative cancellation and
+publishes only a destination-scoped recipe. No process-local word or owning
+`Term` crosses the worker boundary; the destination `ResumeContext` and
+`TermBuilder` install the eventual result or exception.
 
 The process mailbox-await state owns its move-only recipe while parked. The
 recipe may retain typed data and exact detached resources while contributing
@@ -701,14 +673,9 @@ once. Yielding continuations and deferred-message builders remain non-`Send`
 resident state with exact execution-word root counts and scans; they do not use
 this detached trap substrate.
 
-The selected HTTP charlist builder is not yet such a holder. Its common
-`DeferredMessageBuildStep::Complete` terminal still publishes `Vec<Term>` plus
-legacy off-heap state, while the destination process and scheduler still own
-the corresponding root scan and mailbox publication. The selected resources
-composition therefore leaves `DeferredHttpMessageBuilder` unavailable. Its
-cutover must land with that complete process and scheduler holder boundary; a
-resources-only `ExecutionWord` shadow or a `Term` bridge would not close the
-lifecycle.
+The HTTP charlist builder is a selected `DeferredMessageBuilder`. It retains
+parsed host data and exact execution-word roots while the destination owner
+constructs and publishes each bounded slice.
 
 Empty-path costs matter because the scheduler polls several of these queues.
 Channels keep a pending count or equivalent fast check so an empty slot does
@@ -733,17 +700,11 @@ checks it cannot be interrupted. Current `native_trap` launches an admitted
 closure on Tokio's blocking workers when a runtime is entered, or on the VM's
 bounded standard-worker fallback otherwise. Both paths publish owned Rust data
 before waking the scheduler. Higher layers own operation-specific errors and
-result construction. Legacy helpers build their ready result through the
-existing result-residency path. The selected
-`trap_blocking_resume_with` helper instead publishes only a recipe and defers
-all BEAM construction to `ResumeContext`. The narrow legacy process-local
-constructor certifies its ready result only after its builder runs inside the
-scheduler-scoped resume collector; a pending poll cannot leak that
-certification into another process. Runtime hosts which already own a reply or
-mailbox protocol use the same plain-data producer below the trap wrapper,
-passing an explicit VM
-accounting handle and retaining the cancellation guard for the service's
-lifetime. Tokio's own blocking queue is unbounded, so DREAM admits at most the
+result construction. The blocking trap publishes only a recipe and defers BEAM
+term construction to `ResumeContext`. Runtime hosts that already own a reply
+or mailbox protocol use the same plain-data producer and retain the
+cancellation guard for the service's lifetime. Tokio's own blocking queue
+is unbounded, so DREAM admits at most the
 configured worker allowance plus a short per-VM queue; host-lent runtimes with
 an unknown ceiling receive only that queue allowance. The fallback lets
 sibling schedulers in one VM reuse four workers rather than creating one
@@ -762,7 +723,7 @@ fail an invariant check instead of blocking that scheduler.
 `native_panic` contains the shared low-layer pieces of the native panic
 contract:
 
-- `rust_panic_reason` builds a bounded `{rust_panic, Message}` exit reason;
+- `RustPanicMessage` carries bounded panic text to the destination term owner;
 - `MAX_PANIC_MSG_BYTES` caps that message at 256 bytes; and
 - `CaughtDispatch` marks a panic that a synchronous native boundary will
   isolate, allowing the process-level panic hook to remain quiet.

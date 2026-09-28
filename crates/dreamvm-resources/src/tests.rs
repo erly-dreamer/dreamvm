@@ -514,42 +514,6 @@ fn panicking_drop_is_caught_on_natural_drop() {
     );
 }
 
-/// P4: `rust_panic_reason` builds `{rust_panic, Msg}` with `Msg` a binary, and a
-/// message longer than the cap is truncated to <= `MAX_PANIC_MSG_BYTES` bytes.
-#[test]
-fn rust_panic_reason_is_tuple_with_bounded_binary() {
-    use crate::{MAX_PANIC_MSG_BYTES, rust_panic_reason};
-    use dreamvm_term::ReprView;
-
-    let long = "boom ".repeat(200); // 1000 bytes, well over the 256-byte cap
-    let reason = rust_panic_reason(&long);
-
-    let elems = match reason.view() {
-        ReprView::Tuple(es) => es.to_vec(),
-        other => panic!("reason must be a 2-tuple; got {other:?}"),
-    };
-    assert_eq!(elems.len(), 2, "reason is {{rust_panic, Msg}}");
-    assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "rust_panic"),
-        "first element is the rust_panic atom, got {:?}",
-        elems[0]
-    );
-    match elems[1].view() {
-        ReprView::Binary(b) => {
-            assert!(
-                b.len() <= MAX_PANIC_MSG_BYTES,
-                "the message binary is hard-capped at {MAX_PANIC_MSG_BYTES} bytes, got {}",
-                b.len()
-            );
-            assert!(
-                long.as_bytes().starts_with(b),
-                "the truncated message is a prefix of the original"
-            );
-        }
-        other => panic!("Msg must be a binary; got {other:?}"),
-    }
-}
-
 /// P4: a message that already fits passes through unchanged, and truncation
 /// never splits a multi-byte UTF-8 codepoint.
 #[test]

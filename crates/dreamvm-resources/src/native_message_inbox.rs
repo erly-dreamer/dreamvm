@@ -55,12 +55,9 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
 use dreamvm_term::Pid;
 use erly_symbols::Atom;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::cross_sched::OwnedMessageEnvelope;
 
 /// Soft-cap depth at which the native-message inbox flags backlog on its
@@ -81,10 +78,7 @@ pub struct PidMessage {
     /// The local destination process.
     pub to: Pid,
     /// The fully formed term ready for insertion into the process mailbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub msg: OffHeapTerm,
     /// Complete immutable payload and delivery metadata.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub message: OwnedMessageEnvelope,
 }
@@ -96,10 +90,7 @@ pub struct RegisteredMessage {
     /// time. Resolution at the consumer preserves per-VM name isolation.
     pub to: Atom,
     /// The fully formed message term ready for insertion into the mailbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub msg: OffHeapTerm,
     /// Complete immutable payload and delivery metadata.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub message: OwnedMessageEnvelope,
 }
@@ -140,24 +131,13 @@ impl NativeMessageInbox {
     /// [`NATIVE_MESSAGE_SOFT_CAP`] overflow counter). The completion is always
     /// enqueued -- never dropped -- because it is a reply owed to a specific
     /// waiting acceptor; see [`NATIVE_MESSAGE_SOFT_CAP`].
-    pub fn push(
-        &self,
-        to: Pid,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
-    ) {
+    pub fn push(&self, to: Pid, message: OwnedMessageEnvelope) {
         let depth = {
             let mut buf = self
                 .buf
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(PidMessage {
-                to,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                msg,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                message,
-            });
+            buf.push(PidMessage { to, message });
             buf.len()
         };
         self.queued.store(depth, Ordering::Relaxed);
@@ -172,24 +152,13 @@ impl NativeMessageInbox {
     /// The scheduler resolves `to` against its own VM's name authority. This is
     /// the native equivalent of an emulator service sending to a registered
     /// system process; it never consults another VM's name table.
-    pub fn push_registered(
-        &self,
-        to: Atom,
-        #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
-    ) {
+    pub fn push_registered(&self, to: Atom, message: OwnedMessageEnvelope) {
         let depth = {
             let mut buf = self
                 .registered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.push(RegisteredMessage {
-                to,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                msg,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                message,
-            });
+            buf.push(RegisteredMessage { to, message });
             buf.len()
         };
         self.registered_queued.store(depth, Ordering::Relaxed);
@@ -377,33 +346,13 @@ pub fn current_or_fallback() -> Arc<NativeMessageInbox> {
 ///
 /// Called from a tokio worker task after the accept future resolves.
 /// See [`NativeMessageInbox::push`].
-pub fn push(
-    to: Pid,
-    #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
-    #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
-) {
-    current_or_fallback().push(
-        to,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        message,
-    );
+pub fn push(to: Pid, message: OwnedMessageEnvelope) {
+    current_or_fallback().push(to, message);
 }
 
 /// Push a native message to a local registered process on the current VM.
-pub fn push_registered(
-    to: Atom,
-    #[cfg(not(feature = "term-heap-kernel-migration"))] msg: OffHeapTerm,
-    #[cfg(feature = "term-heap-kernel-migration")] message: OwnedMessageEnvelope,
-) {
-    current_or_fallback().push_registered(
-        to,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        message,
-    );
+pub fn push_registered(to: Atom, message: OwnedMessageEnvelope) {
+    current_or_fallback().push_registered(to, message);
 }
 
 /// Drain all pending completions on the current per-VM inbox.
@@ -438,253 +387,4 @@ pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
 /// Drain registered-name messages accepted by `keep` from the current VM.
 pub fn drain_registered_where(keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
     current_or_fallback().drain_registered_where(keep)
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    fn test_pid(n: u32) -> Pid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("atom");
-        Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
-    }
-
-    fn dummy_msg(tag: &str) -> OffHeapTerm {
-        OffHeapTerm::detach(&dreamvm_term::Term::atom(
-            erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("atom"),
-        ))
-    }
-
-    #[test]
-    fn push_then_drain_round_trips() {
-        let inbox = NativeMessageInbox::new();
-        inbox.push(test_pid(1), dummy_msg("a"));
-        inbox.push(test_pid(2), dummy_msg("b"));
-        let drained = inbox.drain();
-        assert_eq!(drained.len(), 2);
-        assert!(inbox.drain().is_empty(), "second drain is empty");
-    }
-
-    #[test]
-    fn drain_where_keeps_only_matching_and_requeues_rest() {
-        let inbox = NativeMessageInbox::new();
-        inbox.push(test_pid(1), dummy_msg("mine"));
-        inbox.push(test_pid(2), dummy_msg("theirs"));
-        inbox.push(test_pid(1), dummy_msg("mine2"));
-
-        let mine = inbox.drain_where(|to| to == &test_pid(1));
-        assert_eq!(mine.len(), 2, "only pid-1 completions taken");
-        assert_eq!(mine[0].to, test_pid(1));
-        assert_eq!(mine[1].to, test_pid(1));
-
-        // The foreign completion stays queued for its owner.
-        let theirs = inbox.drain_where(|to| to == &test_pid(2));
-        assert_eq!(theirs.len(), 1, "pid-2's completion was left behind");
-        assert_eq!(theirs[0].to, test_pid(2));
-    }
-
-    #[test]
-    fn remove_where_preserves_unmatched_order_and_depth() {
-        let inbox = NativeMessageInbox::new();
-        inbox.push(test_pid(1), dummy_msg("keep-a"));
-        inbox.push(test_pid(2), dummy_msg("remove"));
-        inbox.push(test_pid(1), dummy_msg("keep-b"));
-
-        let removed = inbox.remove_where(|message| message.to == test_pid(2));
-        assert_eq!(removed, 1);
-        assert_eq!(inbox.len(), 2);
-
-        let remaining = inbox.drain();
-        assert!(
-            matches!(remaining[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "keep-a")
-        );
-        assert!(
-            matches!(remaining[1].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "keep-b")
-        );
-    }
-
-    #[test]
-    fn two_inboxes_isolate() {
-        // Two independent NativeMessageInbox instances (the per-VM isolation
-        // invariant) must never see each other's completions -- even when the
-        // destination pids collide, which is exactly the multi-VM-in-one-OS-
-        // process case that surfaced as `{error, closed}`.
-        let inbox_a = NativeMessageInbox::new();
-        let inbox_b = NativeMessageInbox::new();
-
-        // Same pid number in both: pre-lift, a shared global + creation-
-        // normalising lookup let one VM steal the other's like-numbered
-        // completion. Per-VM inboxes make the collision irrelevant.
-        inbox_a.push(test_pid(7), dummy_msg("alpha"));
-        inbox_b.push(test_pid(7), dummy_msg("beta"));
-
-        let drained_a = inbox_a.drain_where(|_| true);
-        let drained_b = inbox_b.drain_where(|_| true);
-
-        assert_eq!(drained_a.len(), 1, "VM A drained only its own completion");
-        assert!(
-            matches!(drained_a[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "alpha"),
-            "VM A sees only its own payload"
-        );
-        assert_eq!(drained_b.len(), 1, "VM B drained only its own completion");
-        assert!(
-            matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
-            "VM B sees only its own payload"
-        );
-    }
-
-    #[test]
-    fn registered_messages_are_filtered_and_isolated() {
-        let inbox_a = NativeMessageInbox::new();
-        let inbox_b = NativeMessageInbox::new();
-        let registry = Atom::from_utf8(b"socket_registry").expect("atom");
-        let logger = Atom::from_utf8(b"logger").expect("atom");
-
-        inbox_a.push_registered(registry.clone(), dummy_msg("add"));
-        inbox_a.push_registered(logger.clone(), dummy_msg("log"));
-        inbox_b.push_registered(registry.clone(), dummy_msg("other_vm"));
-
-        let socket_messages = inbox_a.drain_registered_where(|name| name == &registry);
-        assert_eq!(socket_messages.len(), 1);
-        assert_eq!(socket_messages[0].to, registry);
-        assert_eq!(inbox_a.len(), 1, "unmatched local name stays queued");
-        assert_eq!(inbox_b.len(), 1, "another VM's inbox is untouched");
-        assert_eq!(
-            inbox_a.drain_registered_where(|name| name == &logger).len(),
-            1
-        );
-    }
-
-    /// Flooding past the soft cap records the depth metrics without losing a
-    /// single completion: the high-water gauge tracks the peak, the soft-cap
-    /// counter fires, and a drain returns every acceptor reply (dropping one
-    /// would hang its acceptor). Returning from the push loop proves no block.
-    #[test]
-    fn flood_past_soft_cap_records_metrics_without_dropping() {
-        let inbox = NativeMessageInbox::new();
-        let n = NATIVE_MESSAGE_SOFT_CAP + 128;
-        for i in 0..n {
-            inbox.push(test_pid((i % 512) as u32 + 1), dummy_msg("done"));
-        }
-
-        assert_eq!(
-            inbox.len(),
-            n,
-            "every completion is retained (nothing dropped)"
-        );
-        assert!(
-            inbox.high_water() >= NATIVE_MESSAGE_SOFT_CAP,
-            "high-water reached at least the soft cap: {}",
-            inbox.high_water()
-        );
-        assert!(
-            inbox.soft_cap_hits() > 0,
-            "pushes past the soft cap are counted"
-        );
-
-        let drained = inbox.drain();
-        assert_eq!(drained.len(), n, "drain returns all flooded completions");
-        assert!(inbox.is_empty(), "inbox empty after drain");
-        assert!(
-            inbox.high_water() >= NATIVE_MESSAGE_SOFT_CAP,
-            "high-water is monotonic; drain does not reset it"
-        );
-    }
-
-    #[test]
-    fn slot_install_routes_push_to_installed_inbox() {
-        // With an inbox installed for the slot, the push free function lands
-        // in *that* inbox, not the per-thread fallback. Clearing the slot
-        // reverts free-function pushes to the fallback.
-        let inbox = Arc::new(NativeMessageInbox::new());
-        set_current_inbox(Arc::clone(&inbox));
-        push(test_pid(3), dummy_msg("slotted"));
-        clear_current_inbox();
-
-        let drained = inbox.drain();
-        assert_eq!(drained.len(), 1, "push landed in the installed inbox");
-        assert_eq!(drained[0].to, test_pid(3));
-    }
-
-    // -- Mutex poisoning ----------------------------------------------------
-    //
-    // A contained panic (BIF, native process, fiber) can land while a
-    // scheduler holds one of this module's locks. `resilience.md` ("Mutex
-    // poisoning") requires a later acquisition to recover rather than
-    // re-raise: these critical sections are plain container operations, so
-    // the guarded value still satisfies its own invariants. Resolving the
-    // poison with `unwrap` would re-raise the contained panic on whatever
-    // thread arrived next, often outside any `catch_unwind`.
-
-    #[test]
-    fn poisoned_buffer_locks_do_not_disable_the_inbox() {
-        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
-
-        let owner = std::sync::Arc::clone(&inbox);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = owner.buf.lock().expect("pid buffer lock");
-                panic!("poison the pid buffer");
-            })
-            .join()
-            .is_err()
-        );
-        inbox.push(test_pid(1), dummy_msg("one"));
-        assert_eq!(inbox.drain().len(), 1);
-
-        let owner = std::sync::Arc::clone(&inbox);
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = owner.registered.lock().expect("registered buffer lock");
-                panic!("poison the registered buffer");
-            })
-            .join()
-            .is_err()
-        );
-        let name = erly_symbols::Atom::from_utf8(b"socket_registry").expect("atom");
-        inbox.push_registered(name, dummy_msg("two"));
-        assert_eq!(inbox.drain_registered_where(|_| true).len(), 1);
-    }
-
-    // A caller predicate is arbitrary code that runs inside the critical
-    // section. `drain_where` and `drain_registered_where` therefore decide
-    // against the intact queue before taking it apart, so a panicking
-    // predicate leaves every queued message where a later caller finds it.
-    #[test]
-    fn a_panicking_drain_predicate_loses_no_queued_message() {
-        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
-        inbox.push(test_pid(1), dummy_msg("one"));
-        inbox.push(test_pid(2), dummy_msg("two"));
-
-        let owner = std::sync::Arc::clone(&inbox);
-        assert!(
-            std::thread::spawn(move || {
-                owner.drain_where(|_| panic!("predicate panics mid-drain"));
-            })
-            .join()
-            .is_err()
-        );
-
-        assert_eq!(inbox.len(), 2);
-        assert_eq!(inbox.drain_where(|_| true).len(), 2);
-    }
-
-    #[test]
-    fn a_panicking_registered_drain_predicate_loses_no_queued_message() {
-        let inbox = std::sync::Arc::new(NativeMessageInbox::new());
-        let name = erly_symbols::Atom::from_utf8(b"socket_registry").expect("atom");
-        inbox.push_registered(name.clone(), dummy_msg("one"));
-        inbox.push_registered(name, dummy_msg("two"));
-
-        let owner = std::sync::Arc::clone(&inbox);
-        assert!(
-            std::thread::spawn(move || {
-                owner.drain_registered_where(|_| panic!("predicate panics mid-drain"));
-            })
-            .join()
-            .is_err()
-        );
-
-        assert_eq!(inbox.drain_registered_where(|_| true).len(), 2);
-    }
 }

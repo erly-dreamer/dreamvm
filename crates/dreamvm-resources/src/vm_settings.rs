@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::vm_services::VmServices;
-use dreamvm_term::{OffHeapTerm, Term};
+use dreamvm_term::OwnedTerm;
 
 /// Encoding reported by `file:native_name_encoding/0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,14 +69,16 @@ pub enum WarningMapMode {
 /// Raw `kernel.error_logger_format_depth` state for one VM.
 ///
 /// The value is retained rather than normalized because OTP distinguishes the
-/// atom `unlimited`, integers, and every other term at read time. The detached
-/// wrapper makes arbitrary invalid values safe to keep in VM-shared settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// atom `unlimited`, integers, and every other term at read time. Compound
+/// values retain one detached owner until the VM consumes the setting.
+#[derive(Clone)]
 pub enum ErrorLoggerFormatDepth {
     /// The application environment does not contain the key.
     Unset,
+    /// A scalar depth installed by VM construction or a host setting.
+    Integer(i64),
     /// The exact configured term, including `unlimited` or an invalid value.
-    Value(OffHeapTerm),
+    Value(OwnedTerm),
 }
 
 /// Scalar settings belonging to one VM.
@@ -201,19 +203,22 @@ impl VmSettings {
 
     /// Set the configured error logger format depth.
     pub fn set_format_depth(&self, depth: Option<i64>) {
-        let depth = depth.map(Term::int);
-        self.set_format_depth_term(depth.as_ref());
-    }
-
-    /// Store the exact configured `error_logger_format_depth` term.
-    pub fn set_format_depth_term(&self, value: Option<&Term>) {
         *self
             .format_depth
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = value
-            .map_or(ErrorLoggerFormatDepth::Unset, |term| {
-                ErrorLoggerFormatDepth::Value(OffHeapTerm::detach(term))
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = depth.map_or(
+            ErrorLoggerFormatDepth::Unset,
+            ErrorLoggerFormatDepth::Integer,
+        );
+    }
+
+    /// Store an exact detached `error_logger_format_depth` value.
+    pub fn set_format_depth_owned(&self, value: Option<OwnedTerm>) {
+        *self
+            .format_depth
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            value.map_or(ErrorLoggerFormatDepth::Unset, ErrorLoggerFormatDepth::Value);
     }
 
     #[must_use]
@@ -488,7 +493,7 @@ mod poisoning_tests {
 
         assert!(matches!(
             settings.format_depth(),
-            ErrorLoggerFormatDepth::Value(_)
+            ErrorLoggerFormatDepth::Integer(30)
         ));
         settings.set_format_depth(None);
         assert!(matches!(

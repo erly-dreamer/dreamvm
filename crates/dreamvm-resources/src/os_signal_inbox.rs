@@ -9,10 +9,8 @@
 //! another VM cannot subscribe or prune a local subscriber. Async I/O and
 //! watcher lifetimes stay in `dreamvm-bif-erlang`; this module remains sans-I/O.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,27 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use dreamvm_term::{Pid, VmIdentityDomain};
 
 /// One host signal occurrence pending delivery inside a VM.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OsSignalEvent {
-    /// The Erlang atom name, for example `"sigwinch"`.
-    pub signal_name: String,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl OsSignalEvent {
-    fn assert_gc_field_contract(&self) {
-        let Self { signal_name } = self;
-        let _: &String = signal_name;
-    }
-}
-
 /// One recipient in a selected OS-signal fan-out snapshot.
 ///
 /// The server, when enabled and registered, is always the first recipient.
 /// Native subscribers follow in subscription order. Keeping the purpose with
 /// the exact pid lets the scheduler prune only dead native subscribers.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedOsSignalRecipient {
@@ -50,7 +32,6 @@ pub enum SelectedOsSignalRecipient {
     Native(Pid),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOsSignalRecipient {
     /// Return the exact target without discarding its snapshot purpose.
     #[must_use]
@@ -68,7 +49,6 @@ impl SelectedOsSignalRecipient {
 }
 
 /// The current recipient of one selected VM-global signal-front claim.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SelectedOsSignalDelivery {
@@ -77,7 +57,6 @@ pub struct SelectedOsSignalDelivery {
 }
 
 /// Why the selected queue front could not be claimed.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedOsSignalClaimError {
@@ -85,7 +64,6 @@ pub enum SelectedOsSignalClaimError {
     Storage,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOsSignalDelivery {
     /// Return the immutable signal atom spelling retained by the queue.
     #[must_use]
@@ -100,7 +78,6 @@ impl SelectedOsSignalDelivery {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 struct SelectedQueuedOsSignalEvent {
     signal_name: Arc<str>,
@@ -108,7 +85,6 @@ struct SelectedQueuedOsSignalEvent {
     next_recipient: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Default)]
 struct SelectedOsSignalQueue {
     events: VecDeque<SelectedQueuedOsSignalEvent>,
@@ -121,7 +97,6 @@ struct SelectedOsSignalQueue {
 /// Recipient progress lives in the inbox rather than in this handle. Dropping
 /// the handle therefore releases the claim without allocating and exposes only
 /// the undelivered suffix. Events pushed meanwhile remain behind this front.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "an OS-signal front claim must advance, commit, or restore on drop"]
@@ -131,7 +106,6 @@ pub struct SelectedOsSignalFrontClaim {
     active: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedOsSignalFrontClaim {
     /// Snapshot the current undelivered recipient.
     ///
@@ -224,7 +198,6 @@ impl SelectedOsSignalFrontClaim {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedOsSignalFrontClaim {
     fn drop(&mut self) {
         if !self.active {
@@ -295,9 +268,6 @@ impl SubscriptionState {
 #[derive(Debug)]
 pub struct OsSignalInbox {
     identity_domain: VmIdentityDomain,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    events: Mutex<Vec<OsSignalEvent>>,
-    #[cfg(feature = "term-heap-kernel-migration")]
     events: Mutex<SelectedOsSignalQueue>,
     queued: AtomicUsize,
     subscriptions: Mutex<SubscriptionState>,
@@ -316,15 +286,10 @@ impl OsSignalInbox {
             pending_arms,
         } = self;
         let _: &VmIdentityDomain = identity_domain;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: &Mutex<Vec<OsSignalEvent>> = events;
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: &Mutex<SelectedOsSignalQueue> = events;
         let _: &AtomicUsize = queued;
         let _: &Mutex<SubscriptionState> = subscriptions;
         let _: &AtomicBool = pending_arms;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let _: fn(&OsSignalEvent) = OsSignalEvent::assert_gc_field_contract;
         let _: fn(&SubscriptionState) = SubscriptionState::assert_gc_field_contract;
     }
 
@@ -332,9 +297,6 @@ impl OsSignalInbox {
     pub fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             identity_domain,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            events: Mutex::new(Vec::new()),
-            #[cfg(feature = "term-heap-kernel-migration")]
             events: Mutex::new(SelectedOsSignalQueue::default()),
             queued: AtomicUsize::new(0),
             subscriptions: Mutex::new(SubscriptionState::default()),
@@ -349,18 +311,6 @@ impl OsSignalInbox {
 
     /// Queue one occurrence for this VM.
     pub fn push(&self, signal_name: impl Into<String>) {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let depth = {
-            let mut events = self
-                .events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            events.push(OsSignalEvent {
-                signal_name: signal_name.into(),
-            });
-            events.len()
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let mut queue = self
                 .events
@@ -373,24 +323,9 @@ impl OsSignalInbox {
             });
             self.queued.store(queue.events.len(), Ordering::Relaxed);
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        self.queued.store(depth, Ordering::Relaxed);
     }
 
     /// Drain every occurrence currently queued for this VM.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn drain(&self) -> Vec<OsSignalEvent> {
-        if !self.has_pending() {
-            return Vec::new();
-        }
-        let mut events = self
-            .events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained = std::mem::take(&mut *events);
-        self.queued.store(0, Ordering::Relaxed);
-        drained
-    }
 
     /// Exclusively claim the oldest selected occurrence and snapshot fan-out.
     ///
@@ -403,7 +338,6 @@ impl OsSignalInbox {
     ///
     /// Returns [`SelectedOsSignalClaimError::Storage`] if the complete
     /// recipient snapshot cannot reserve storage.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn claim_front(
         self: &Arc<Self>,
         signal_server: Option<Pid>,
@@ -516,21 +450,6 @@ impl OsSignalInbox {
     }
 
     /// Snapshot the native subscribers for one signal.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn subscribers_for(&self, signal_name: &str) -> Vec<Pid> {
-        self.subscriptions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .subscribers
-            .get(signal_name)
-            .map(|subscribers| {
-                subscribers
-                    .iter()
-                    .map(|subscriber| subscriber.pid.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 
     /// Remove a dead native subscriber.
     pub fn prune_subscriber(&self, signal_name: &str, pid: &Pid) -> bool {
@@ -564,14 +483,6 @@ impl OsSignalInbox {
     }
 
     /// Whether this VM currently handles a signal through `erl_signal_server`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn server_delivery_enabled(&self, signal_name: &str) -> bool {
-        self.subscriptions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .server_delivery
-            .contains(signal_name)
-    }
 
     /// Whether a native process in this VM still subscribes to the signal.
     pub fn has_native_subscribers(&self, signal_name: &str) -> bool {
@@ -590,29 +501,6 @@ mod tests {
 
     fn inbox() -> OsSignalInbox {
         OsSignalInbox::new(VmIdentityDomain::new())
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn independent_vm_queues_do_not_consume_each_other() {
-        let vm_a = inbox();
-        let vm_b = inbox();
-        vm_a.push("sigwinch");
-        vm_b.push("sigwinch");
-        assert_eq!(vm_a.drain().len(), 1);
-        assert_eq!(vm_b.drain().len(), 1);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn recreated_vm_starts_empty() {
-        let old_vm = inbox();
-        old_vm.push("sigcont");
-        assert_eq!(old_vm.drain().len(), 1);
-        drop(old_vm);
-
-        let new_vm = inbox();
-        assert!(new_vm.drain().is_empty());
     }
 
     #[test]
@@ -639,49 +527,15 @@ mod tests {
         assert!(!inbox.subscribe(foreign.clone(), "sigterm"));
         assert!(!inbox.subscribe(external.clone(), "sigterm"));
         assert!(inbox.subscribe(local.clone(), "sigterm"));
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(inbox.subscribers_for("sigterm"), vec![local.clone()]);
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(inbox.has_native_subscribers("sigterm"));
 
         assert!(!inbox.prune_subscriber("sigterm", &foreign));
         assert!(!inbox.prune_subscriber("sigterm", &external));
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(inbox.subscribers_for("sigterm"), vec![local.clone()]);
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(inbox.has_native_subscribers("sigterm"));
         assert!(inbox.prune_subscriber("sigterm", &local));
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert!(inbox.subscribers_for("sigterm").is_empty());
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(!inbox.has_native_subscribers("sigterm"));
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn subscriber_identity_survives_distribution_activation() {
-        use dreamvm_term::{NodeIdentityReservation, NodeName};
-
-        let domain = VmIdentityDomain::new();
-        let inbox = OsSignalInbox::new(domain.clone());
-        let pid = domain.mint_pid(9, 1).expect("local pid");
-        assert!(inbox.subscribe(pid.clone(), "sigcont"));
-
-        let token = domain.begin_distribution_incarnation().unwrap();
-        let node = NodeName::parse("signals@lifecycle.test").unwrap();
-        let mut reservation = NodeIdentityReservation::exact(node.clone(), 17).unwrap();
-        domain
-            .activate_distribution(&token, &mut reservation)
-            .unwrap();
-
-        let subscribers = inbox.subscribers_for("sigcont");
-        assert_eq!(subscribers, vec![pid.clone()]);
-        assert_eq!(subscribers[0].node_atom().as_str(), node.as_str());
-        assert!(inbox.prune_subscriber("sigcont", &pid));
-        assert!(inbox.subscribers_for("sigcont").is_empty());
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_claim_snapshots_server_then_native_and_restores_only_suffix() {
         let domain = VmIdentityDomain::new();
@@ -747,7 +601,6 @@ mod tests {
         assert!(!inbox.has_pending());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_claim_keeps_snapshot_after_subscription_changes() {
         let domain = VmIdentityDomain::new();
@@ -769,7 +622,6 @@ mod tests {
         claim.commit();
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_first_recipient_refusal_restores_the_same_front() {
         let domain = VmIdentityDomain::new();
@@ -824,9 +676,6 @@ mod tests {
             .is_err()
         );
         inbox.push("sigterm");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(inbox.drain().len(), 1);
-        #[cfg(feature = "term-heap-kernel-migration")]
         {
             let claim = inbox
                 .claim_front(None)
@@ -846,9 +695,6 @@ mod tests {
             .is_err()
         );
         inbox.set_server_delivery("sigterm", true);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert!(inbox.server_delivery_enabled("sigterm"));
-        #[cfg(feature = "term-heap-kernel-migration")]
         assert!(
             inbox
                 .subscriptions

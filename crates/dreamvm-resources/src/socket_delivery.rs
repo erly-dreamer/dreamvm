@@ -77,29 +77,22 @@ use std::sync::{Arc, Mutex};
 #[cfg(loom)]
 use loom::sync::{Arc, Mutex};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     DeferredMessageBuildDisposition, DeferredMessageBuilder, PreparedDeferredMessageBuild,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     BuiltTerm, ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
-    ReprView, ResourceRef, TermBuilder,
+    ResourceRef, TermBuilder,
 };
-use dreamvm_term::{Pid, Term, VmIdentityDomain};
+use dreamvm_term::{Pid, VmIdentityDomain};
 
 use crate::http_delivery::HttpParsed;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::http_delivery::http_parsed_to_term;
 
 /// Maximum list payload cells built by one selected socket-delivery slice.
 ///
 /// One byte becomes one cons cell and costs one reduction. The complete byte
 /// vector remains process owned, so this bounds each turn without imposing a
 /// total message-size cap.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub const SOCKET_CHARLIST_CELLS_PER_SLICE: usize = 256;
 
 /// A datum produced by a socket reader task, awaiting delivery to the owner.
@@ -553,9 +546,6 @@ struct SocketRegistration {
     owner: Pid,
     /// The socket term handle (`Repr::Resource`) that user code matches on as
     /// the `Socket` element of each message tuple.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    socket_term: OffHeapTerm,
-    #[cfg(feature = "term-heap-kernel-migration")]
     socket: ResourceRef,
     /// TCP vs TLS: selects the atom family.
     kind: SocketKind,
@@ -568,7 +558,6 @@ struct SocketRegistration {
 }
 
 /// Why one selected controlling-process pause rejected before mutation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SocketOwnerTransferPauseError {
@@ -588,7 +577,6 @@ pub enum SocketOwnerTransferPauseError {
 /// registration passive and old-owned, which is OTP's post-pause state after
 /// `port_connect` rejects the new owner. A successful commit changes owner and
 /// restores the sampled active mode under one registry lock.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a paused socket owner transfer must commit or remain passive"]
 pub struct SocketOwnerTransferPause {
@@ -599,7 +587,6 @@ pub struct SocketOwnerTransferPause {
     prior_active: ActiveMode,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SocketOwnerTransferPause {
     /// Active state sampled before the registry became passive.
     #[must_use]
@@ -651,10 +638,7 @@ pub struct PendingDelivery {
     /// Destination process.
     pub owner: Pid,
     /// The socket term (`Socket` element of the tuple).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub socket_term: Term,
     /// Typed socket identity for selected destination-owned construction.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub socket: ResourceRef,
     /// TCP or SSL atom family.
     pub kind: SocketKind,
@@ -774,9 +758,6 @@ struct RegistryInner {
 
 struct PendingPassive {
     owner: Pid,
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    socket_term: OffHeapTerm,
-    #[cfg(feature = "term-heap-kernel-migration")]
     socket: ResourceRef,
     kind: SocketKind,
 }
@@ -850,15 +831,10 @@ impl SocketDeliveryRegistry {
     /// the reader channel and the active mode when `setopts({active, _})` is
     /// issued. Returns `None` when `owner` is external or belongs to another
     /// VM identity domain.
-    pub fn register(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> Option<u64> {
+    pub fn register(&self, owner: Pid, socket: ResourceRef, kind: SocketKind) -> Option<u64> {
         if !self.accepts_owner(&owner) {
             return None;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let socket = match socket_term.view() {
-            ReprView::Resource(socket) => socket.clone(),
-            _ => return None,
-        };
         let mut reg = self
             .inner
             .lock()
@@ -869,9 +845,6 @@ impl SocketDeliveryRegistry {
             id,
             SocketRegistration {
                 owner,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                socket_term: OffHeapTerm::detach(&socket_term),
-                #[cfg(feature = "term-heap-kernel-migration")]
                 socket,
                 kind,
                 active: ActiveMode::Passive,
@@ -926,15 +899,10 @@ impl SocketDeliveryRegistry {
     /// OTP sends this even for zero or negative updates on an already-passive
     /// socket, so the queue is independent of the active reader registration.
     /// Returns `false` without mutation when `owner` is not local to this VM.
-    pub fn notify_passive(&self, owner: Pid, socket_term: Term, kind: SocketKind) -> bool {
+    pub fn notify_passive(&self, owner: Pid, socket: ResourceRef, kind: SocketKind) -> bool {
         if !self.accepts_owner(&owner) {
             return false;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let socket = match socket_term.view() {
-            ReprView::Resource(socket) => socket.clone(),
-            _ => return false,
-        };
         {
             let mut reg = self
                 .inner
@@ -942,9 +910,6 @@ impl SocketDeliveryRegistry {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.pending_passive.push_back(PendingPassive {
                 owner,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                socket_term: OffHeapTerm::detach(&socket_term),
-                #[cfg(feature = "term-heap-kernel-migration")]
                 socket,
                 kind,
             });
@@ -988,7 +953,6 @@ impl SocketDeliveryRegistry {
     /// lock that changes active mode. No channel item is consumed. The caller
     /// separately quiesces the provider reader before treating the returned
     /// token as the mailbox cutoff.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn pause_owner_transfer(
         self: &Arc<Self>,
@@ -1117,9 +1081,6 @@ impl SocketDeliveryRegistry {
             if chosen {
                 out.push(PendingDelivery {
                     owner: pending.owner,
-                    #[cfg(not(feature = "term-heap-kernel-migration"))]
-                    socket_term: pending.socket_term.into_term(),
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     socket: pending.socket,
                     kind: pending.kind,
                     message: SocketMessage::Passive,
@@ -1162,9 +1123,6 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Data(bytes),
@@ -1181,13 +1139,10 @@ impl SocketDeliveryRegistry {
                         // framed, port-protocol, or not). `FramedList` (raw list
                         // bytes) and `FramedHttp` (the parsed HTTP structure) are
                         // the same one-credit message; only their term-build site
-                        // differs (in `message_term`, not the reader task).
+                        // differs only at the destination-owned builder.
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: framed,
@@ -1203,9 +1158,6 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: sctp,
@@ -1226,9 +1178,6 @@ impl SocketDeliveryRegistry {
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Datagram {
@@ -1243,9 +1192,6 @@ impl SocketDeliveryRegistry {
                     SocketMessage::ErrorThenClosed(reason) => {
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Error(reason),
@@ -1253,9 +1199,6 @@ impl SocketDeliveryRegistry {
                         });
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Closed,
@@ -1271,9 +1214,6 @@ impl SocketDeliveryRegistry {
                         // active messages.
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: close_or_err,
@@ -1288,9 +1228,6 @@ impl SocketDeliveryRegistry {
                         // defensively if a producer ever sends it through `rx`.
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
-                            #[cfg(not(feature = "term-heap-kernel-migration"))]
-                            socket_term: s.socket_term.as_term().clone(),
-                            #[cfg(feature = "term-heap-kernel-migration")]
                             socket: s.socket.clone(),
                             kind: s.kind,
                             message: SocketMessage::Passive,
@@ -1388,8 +1325,8 @@ pub fn current_or_fallback() -> Arc<SocketDeliveryRegistry> {
 ///
 /// See [`SocketDeliveryRegistry::register`].
 #[cfg(not(loom))]
-pub fn register(owner: Pid, socket_term: Term, kind: SocketKind) -> Option<u64> {
-    current_or_fallback().register(owner, socket_term, kind)
+pub fn register(owner: Pid, socket: ResourceRef, kind: SocketKind) -> Option<u64> {
+    current_or_fallback().register(owner, socket, kind)
 }
 
 /// Arm (or re-arm) active-mode delivery on a registered socket.
@@ -1403,8 +1340,8 @@ pub fn arm(id: u64, active: ActiveMode, owner: Pid, rx: Option<Receiver<SocketMe
 /// Queue the immediate passive notification produced by a numeric active-count
 /// update reaching zero.
 #[cfg(not(loom))]
-pub fn notify_passive(owner: Pid, socket_term: Term, kind: SocketKind) -> bool {
-    current_or_fallback().notify_passive(owner, socket_term, kind)
+pub fn notify_passive(owner: Pid, socket: ResourceRef, kind: SocketKind) -> bool {
+    current_or_fallback().notify_passive(owner, socket, kind)
 }
 
 /// Read the current active mode of a registration, if it exists.
@@ -1490,7 +1427,6 @@ pub fn drain() -> Vec<PendingDelivery> {
 /// The terminal variant remains host-owned while this rootless recipe records
 /// canonical atom and resource values. The destination resolves and publishes
 /// the complete tuple under its own mailbox transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn prepare_selected_socket_terminal_plan(
     message: &SocketMessage,
@@ -1549,7 +1485,6 @@ pub fn prepare_selected_socket_terminal_plan(
 /// builds the data notification and optional active-count exhaustion notice
 /// in one complete inventory and publishes them at that one retained mailbox
 /// position.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketDataBuilder {
     data: Vec<u8>,
@@ -1558,7 +1493,6 @@ pub struct SelectedDeferredSocketDataBuilder {
     emit_passive: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketDataBuilder {
     /// Copy one raw delivery before destination admission mutates any owner.
     ///
@@ -1637,7 +1571,6 @@ impl SelectedDeferredSocketDataBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
     fn prepare_selected(
         &self,
@@ -1660,14 +1593,12 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDataBuilder {
 /// retains its exact [`PendingDelivery`] until this builder acquires the
 /// destination placeholder. The destination then constructs and publishes the
 /// transport-specific tuple under one complete inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketPassiveBuilder {
     socket: ResourceRef,
     kind: SocketKind,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketPassiveBuilder {
     /// Copy one passive notice without mutating the scheduler FIFO head.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -1714,7 +1645,6 @@ impl SelectedDeferredSocketPassiveBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketPassiveBuilder {
     fn prepare_selected(
         &self,
@@ -1738,7 +1668,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketPassiveBuilder {
 /// builder. The complete byte vector remains owned here while list or header
 /// prefixes are built in bounded reverse slices under the destination's root
 /// inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketPortDataBuilder {
     data: Vec<u8>,
@@ -1752,7 +1681,6 @@ pub struct SelectedDeferredSocketPortDataBuilder {
     current: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketPortDataBuilder {
     /// Copy one typed port-data source while its scheduler FIFO head remains.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -1871,7 +1799,6 @@ impl SelectedDeferredSocketPortDataBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketPortDataBuilder {
     fn prepare_selected(
         &self,
@@ -1905,7 +1832,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketPortDataBuilder {
 /// Binary payloads complete in one destination pass. List payloads build one
 /// bounded reverse slice at a time and expose only their partial tail to the
 /// complete process root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketDatagramBuilder {
     from: DatagramFrom,
@@ -1918,7 +1844,6 @@ pub struct SelectedDeferredSocketDatagramBuilder {
     current: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketDatagramBuilder {
     /// Copy one typed datagram while its exact scheduler FIFO head remains.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -2122,7 +2047,6 @@ impl SelectedDeferredSocketDatagramBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
     fn prepare_selected(
         &self,
@@ -2149,7 +2073,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketDatagramBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedOwnedSctpSndRcvInfo {
     stream: u16,
     ssn: u16,
@@ -2162,13 +2085,11 @@ struct SelectedOwnedSctpSndRcvInfo {
     assoc_id: i32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnedSctpPayload {
     Data { data: Vec<u8>, list: bool },
     Event(SelectedOwnedSctpEvent),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedOwnedSctpEvent {
     AssocChange {
         state: SctpAssocState,
@@ -2207,7 +2128,6 @@ enum SelectedOwnedSctpEvent {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedSocketSctpBuildPhase {
     PayloadOrCauses,
     EventInfoFlags,
@@ -2215,7 +2135,6 @@ enum SelectedSocketSctpBuildPhase {
     AncillaryList,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 struct SelectedSctpSndRcvInfoFields {
     stream: u16,
@@ -2228,7 +2147,6 @@ struct SelectedSctpSndRcvInfoFields {
     assoc_id: i32,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl From<&SelectedOwnedSctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
     fn from(info: &SelectedOwnedSctpSndRcvInfo) -> Self {
         Self {
@@ -2244,7 +2162,6 @@ impl From<&SelectedOwnedSctpSndRcvInfo> for SelectedSctpSndRcvInfoFields {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_socket_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &str,
@@ -2254,7 +2171,6 @@ fn selected_socket_atom<'build>(
     builder.atom(atom)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_socket_ip<'build>(
     builder: &mut TermBuilder<'build>,
     ip: std::net::IpAddr,
@@ -2283,7 +2199,6 @@ fn selected_socket_ip<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_sctp_sndrcvinfo<'build>(
     builder: &mut TermBuilder<'build>,
     info: SelectedSctpSndRcvInfoFields,
@@ -2308,7 +2223,6 @@ fn selected_sctp_sndrcvinfo<'build>(
 /// Construction copies the complete typed source before destination admission.
 /// Later slices can therefore build each nested reverse list under the exact
 /// process root inventory without retaining the scheduler FIFO head.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketSctpBuilder {
     from: std::net::SocketAddr,
@@ -2327,7 +2241,6 @@ pub struct SelectedDeferredSocketSctpBuilder {
     ancillary_list: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketSctpBuilder {
     /// Copy one typed SCTP delivery while its exact scheduler FIFO head remains.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -2940,7 +2853,6 @@ impl SelectedDeferredSocketSctpBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketSctpBuilder {
     fn prepare_selected(
         &self,
@@ -3023,7 +2935,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketSctpBuilder {
 /// payload root. This preserves the exact OTP distinction between a proper
 /// list (`header > len`) and an improper list with an empty binary tail
 /// (`header == len`).
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketFramedBuilder {
     data: Vec<u8>,
@@ -3036,7 +2947,6 @@ pub struct SelectedDeferredSocketFramedBuilder {
     current: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketFramedBuilder {
     /// Copy one typed frame while the exact scheduler FIFO head remains live.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -3165,7 +3075,6 @@ impl SelectedDeferredSocketFramedBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketFramedBuilder {
     fn prepare_selected(
         &self,
@@ -3199,7 +3108,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketFramedBuilder {
 /// its destination placeholder, this builder constructs the charlist in
 /// bounded reverse chunks and exposes its one partial tail to the complete
 /// process root inventory between slices.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDeferredSocketListBuilder {
     data: Vec<u8>,
@@ -3210,7 +3118,6 @@ pub struct SelectedDeferredSocketListBuilder {
     current: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredSocketListBuilder {
     /// Copy one list delivery while the exact scheduler FIFO head remains live.
     pub fn try_from_delivery(delivery: &PendingDelivery) -> Result<Self, ()> {
@@ -3307,7 +3214,6 @@ impl SelectedDeferredSocketListBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredSocketListBuilder {
     fn prepare_selected(
         &self,
@@ -3334,385 +3240,6 @@ impl DeferredMessageBuilder for SelectedDeferredSocketListBuilder {
     }
 }
 
-/// Build the BEAM mailbox term for a delivery's data/close/error message.
-///
-/// Shapes (OTP `inet_drv.c` / `ssl` / `gen_udp`):
-/// - TCP `Data`  -> `{tcp, Socket, <<Data>>}`
-/// - classic inet `PortData` -> `{Socket, {data, Payload}}`
-/// - SSL `Data`  -> `{ssl, Socket, <<Data>>}`
-/// - `Closed`    -> `{tcp_closed, Socket}` / `{ssl_closed, Socket}` / `{udp_closed, Socket}`
-/// - `Error`     -> `{tcp_error, Socket, Reason}` / `{ssl_error, Socket, Reason}` / `{udp_error, Socket, Reason}`
-/// - UDP `Datagram { from, data }` -> `{udp, Socket, IP, Port, <<Data>>}`
-///
-/// The `tcp`/`ssl`/`udp`/`*_closed`/`*_error` atoms are interned via the supplied
-/// closure so this module stays free of an atom-table dependency.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn message_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
-where
-    F: FnMut(&str) -> Term,
-{
-    let (data_atom, closed_atom, error_atom) = match delivery.kind {
-        SocketKind::Tcp => ("tcp", "tcp_closed", "tcp_error"),
-        SocketKind::Ssl => ("ssl", "ssl_closed", "ssl_error"),
-        SocketKind::Udp => ("udp", "udp_closed", "udp_error"),
-        SocketKind::Sctp => ("sctp", "sctp_closed", "sctp_error"),
-    };
-    match &delivery.message {
-        SocketMessage::Data(bytes) => Term::tuple(vec![
-            atom(data_atom),
-            delivery.socket_term.clone(),
-            Term::binary(bytes.clone()),
-        ]),
-        SocketMessage::PortData { data, list, header } => {
-            let payload = port_data_payload(data, *list, *header);
-            Term::tuple(vec![
-                delivery.socket_term.clone(),
-                Term::tuple(vec![atom("data"), payload]),
-            ])
-        }
-        SocketMessage::Framed { data, header } => {
-            let payload = port_data_payload(data, false, *header);
-            Term::tuple(vec![atom(data_atom), delivery.socket_term.clone(), payload])
-        }
-        SocketMessage::FramedHttp { parsed, binary } => {
-            // This direct conversion serves `http_bin` and standalone callers.
-            // Active `http` charlists are intercepted by the scheduler and built
-            // through `DeferredHttpMessageBuilder` so one long field cannot
-            // monopolise a turn. Wrap as `{http, S, Payload}` (OTP
-            // `http_request_inetdrv`, `inet_drv.c:2925`); SSL uses `https`.
-            let wrap_atom = match delivery.kind {
-                SocketKind::Ssl => "https",
-                _ => "http",
-            };
-            Term::tuple(vec![
-                atom(wrap_atom),
-                delivery.socket_term.clone(),
-                http_parsed_to_term(parsed, *binary),
-            ])
-        }
-        SocketMessage::FramedList(bytes) => {
-            // Build the `{mode, list}` charlist HERE (in-slot at delivery, with
-            // the owner's `Region` installed by the scheduler) so its cons spine
-            // is GC-reclaimable, not off-slot immortal (#47). Wraps as
-            // `{tcp | ssl, S, Charlist}` -- the same shape a length/line binary
-            // `Framed` delivers, just a list payload.
-            Term::tuple(vec![
-                atom(data_atom),
-                delivery.socket_term.clone(),
-                bytes_to_charlist(bytes),
-            ])
-        }
-        SocketMessage::Datagram {
-            from,
-            data,
-            ancillary,
-            list,
-        } => {
-            // OTP: `{udp, Socket, IP, Port, Data}` or, when ancillary receive
-            // options produced control values,
-            // `{udp, Socket, IP, Port, Ancillary, Data}`.
-            // `lib/kernel/src/gen_udp.erl` active-mode message shape. `Data` is
-            // a charlist in `{mode, list}` and a binary in `{mode, binary}`,
-            // matching the passive `recv` payload shape exactly.
-            let (ip_tuple, port_term) = match from {
-                DatagramFrom::Inet(addr) => (
-                    sockaddr_ip_to_term(addr.ip()),
-                    Term::int(addr.port() as i64),
-                ),
-                // A Unix-domain peer has no port; OTP always reports 0.
-                DatagramFrom::Unix(path) if path.is_empty() => (
-                    Term::tuple(vec![atom("unspec"), Term::binary(Vec::new())]),
-                    Term::int(0),
-                ),
-                DatagramFrom::Unix(path) => (
-                    Term::tuple(vec![atom("local"), Term::binary(path.clone())]),
-                    Term::int(0),
-                ),
-            };
-            let data_term = if *list {
-                bytes_to_charlist(data)
-            } else {
-                Term::binary(data.clone())
-            };
-            if ancillary.is_empty() {
-                Term::tuple(vec![
-                    atom(data_atom),
-                    delivery.socket_term.clone(),
-                    ip_tuple,
-                    port_term,
-                    data_term,
-                ])
-            } else {
-                let ancillary_term = ancillary.iter().rev().fold(Term::nil(), |tail, item| {
-                    let (name, value) = match item {
-                        DatagramAncillary::Ttl(value) => ("ttl", *value),
-                        DatagramAncillary::Tos(value) => ("tos", *value),
-                        DatagramAncillary::TClass(value) => ("tclass", *value),
-                    };
-                    Term::cons(Term::tuple(vec![atom(name), Term::int(value as i64)]), tail)
-                });
-                Term::tuple(vec![
-                    atom(data_atom),
-                    delivery.socket_term.clone(),
-                    ip_tuple,
-                    port_term,
-                    ancillary_term,
-                    data_term,
-                ])
-            }
-        }
-        SocketMessage::Sctp {
-            from,
-            ancillary,
-            payload,
-        } => {
-            // OTP: `{sctp, Socket, FromIP, FromPort, {AncData, Data}}`, with
-            // `sctp_error` replacing `sctp` when the payload is one of the
-            // three error notifications. Unlike `gen_udp`, the ancillary list
-            // and the payload always share one nested tuple, even when the
-            // list is empty.
-            let tag = match payload {
-                SctpPayload::Event(event) if event.is_error() => atom(error_atom),
-                _ => atom(data_atom),
-            };
-            let ancillary_term = ancillary.iter().rev().fold(Term::nil(), |tail, info| {
-                Term::cons(sctp_sndrcvinfo_term(info, &mut atom), tail)
-            });
-            let payload_term = match payload {
-                SctpPayload::Data { data, list } => {
-                    if *list {
-                        bytes_to_charlist(data)
-                    } else {
-                        Term::binary(data.clone())
-                    }
-                }
-                SctpPayload::Event(event) => sctp_event_term(event, &mut atom),
-            };
-            Term::tuple(vec![
-                tag,
-                delivery.socket_term.clone(),
-                sockaddr_ip_to_term(from.ip()),
-                Term::int(from.port() as i64),
-                Term::tuple(vec![ancillary_term, payload_term]),
-            ])
-        }
-        SocketMessage::Closed => Term::tuple(vec![atom(closed_atom), delivery.socket_term.clone()]),
-        SocketMessage::Error(reason) => Term::tuple(vec![
-            atom(error_atom),
-            delivery.socket_term.clone(),
-            atom(reason),
-        ]),
-        SocketMessage::ErrorThenClosed(_) => {
-            unreachable!("ErrorThenClosed expands during registry drain")
-        }
-        SocketMessage::Passive => passive_term(delivery, atom),
-    }
-}
-
-/// Build one `#sctp_sndrcvinfo{}` record term.
-///
-/// A record is a tuple whose first element is the record name, so this is the
-/// ten-element tuple `inet_sctp.hrl` defines and OTP's
-/// `sctp_parse_sndrcvinfo` loads. The `ppid` arrives already converted to host
-/// order, matching the driver's `sock_ntohl`.
-///
-/// Exposed because the passive `gen_sctp:recv/1,2` path builds the same record
-/// for its `{ok, {FromIP, FromPort, AncData, Data}}` reply.
-pub fn sctp_sndrcvinfo_term<F>(info: &SctpSndRcvInfo, atom: &mut F) -> Term
-where
-    F: FnMut(&str) -> Term,
-{
-    let flags = info.flags.iter().rev().fold(Term::nil(), |tail, flag| {
-        Term::cons(atom(flag.name()), tail)
-    });
-    Term::tuple(vec![
-        atom("sctp_sndrcvinfo"),
-        Term::int(info.stream as i64),
-        Term::int(info.ssn as i64),
-        flags,
-        Term::int(info.ppid as i64),
-        Term::int(info.context as i64),
-        Term::int(info.timetolive as i64),
-        Term::int(info.tsn as i64),
-        Term::int(info.cumtsn as i64),
-        Term::int(info.assoc_id as i64),
-    ])
-}
-
-/// Build one SCTP notification record term.
-///
-/// Field order follows `inet_sctp.hrl` and the tuple sizes follow
-/// `sctp_parse_async_event`. Exposed for the passive `gen_sctp:recv/1,2` path,
-/// which returns the same records as its `Data` element.
-pub fn sctp_event_term<F>(event: &SctpEvent, atom: &mut F) -> Term
-where
-    F: FnMut(&str) -> Term,
-{
-    match event {
-        SctpEvent::AssocChange {
-            state,
-            error,
-            outbound_streams,
-            inbound_streams,
-            assoc_id,
-        } => Term::tuple(vec![
-            atom("sctp_assoc_change"),
-            atom(state.name()),
-            Term::int(*error as i64),
-            Term::int(*outbound_streams as i64),
-            Term::int(*inbound_streams as i64),
-            Term::int(*assoc_id as i64),
-        ]),
-        SctpEvent::PaddrChange {
-            addr,
-            state,
-            error,
-            assoc_id,
-        } => {
-            // OTP loads the address through `load_inet_get_address`, which
-            // always produces the `{IP, Port}` pair. A family the driver cannot
-            // stringify never reaches the BEAM there; DREAM reports the record
-            // default (`[0,0,0,0]`, an empty-ish address) for that case rather
-            // than inventing an address.
-            let addr_term = match addr {
-                Some(addr) => Term::tuple(vec![
-                    sockaddr_ip_to_term(addr.ip()),
-                    Term::int(addr.port() as i64),
-                ]),
-                None => Term::nil(),
-            };
-            Term::tuple(vec![
-                atom("sctp_paddr_change"),
-                addr_term,
-                atom(state.name()),
-                Term::int(*error as i64),
-                Term::int(*assoc_id as i64),
-            ])
-        }
-        SctpEvent::SendFailed {
-            data_sent,
-            error,
-            info,
-            assoc_id,
-            data,
-        } => Term::tuple(vec![
-            atom("sctp_send_failed"),
-            atom(if *data_sent { "true" } else { "false" }),
-            Term::int(*error as i64),
-            sctp_sndrcvinfo_term(info, atom),
-            Term::int(*assoc_id as i64),
-            Term::binary(data.clone()),
-        ]),
-        SctpEvent::RemoteError {
-            error,
-            assoc_id,
-            causes,
-        } => {
-            let causes_term = causes.iter().rev().fold(Term::nil(), |tail, code| {
-                Term::cons(Term::int(*code as i64), tail)
-            });
-            Term::tuple(vec![
-                atom("sctp_remote_error"),
-                Term::int(*error as i64),
-                Term::int(*assoc_id as i64),
-                causes_term,
-            ])
-        }
-        SctpEvent::ShutdownEvent { assoc_id } => Term::tuple(vec![
-            atom("sctp_shutdown_event"),
-            Term::int(*assoc_id as i64),
-        ]),
-        SctpEvent::AdaptationEvent {
-            adaptation_ind,
-            assoc_id,
-        } => Term::tuple(vec![
-            atom("sctp_adaptation_event"),
-            Term::int(*adaptation_ind as i64),
-            Term::int(*assoc_id as i64),
-        ]),
-        SctpEvent::PdapiEvent { assoc_id } => Term::tuple(vec![
-            atom("sctp_pdapi_event"),
-            atom("partial_delivery_aborted"),
-            Term::int(*assoc_id as i64),
-        ]),
-    }
-}
-
-/// Convert datagram bytes to an Erlang charlist (`{mode, list}` payload).
-///
-/// Each byte becomes a small-integer cons cell, matching OTP's `{mode, list}`
-/// delivery where the UDP driver builds a list of byte values.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn bytes_to_charlist(data: &[u8]) -> Term {
-    data.iter().rev().fold(Term::nil(), |tail, &b| {
-        Term::cons(Term::int(b as i64), tail)
-    })
-}
-
-/// Shape classic inet bytes as the payload of a port `data` message.
-///
-/// In list mode the whole payload is a proper byte list. In binary mode a zero
-/// header produces a binary, a header larger than the payload produces a
-/// proper list, and any other header produces an improper byte-list prefix
-/// with the remaining binary as its tail. This is OTP's `inet_port_data` /
-/// `inet_port_binary_data` split in `inet_drv.c`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn port_data_payload(data: &[u8], list: bool, header: u32) -> Term {
-    let header = header as usize;
-    if list || header > data.len() {
-        return bytes_to_charlist(data);
-    }
-    let mut payload = Term::binary(data[header..].to_vec());
-    for &byte in data[..header].iter().rev() {
-        payload = Term::cons(Term::int(byte as i64), payload);
-    }
-    payload
-}
-
-/// Convert an `IpAddr` to an OTP-style IP-address tuple term.
-///
-/// IPv4: `{A, B, C, D}`. IPv6: `{S0, .., S7}`.
-fn sockaddr_ip_to_term(ip: std::net::IpAddr) -> Term {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Term::tuple(vec![
-                Term::int(o[0] as i64),
-                Term::int(o[1] as i64),
-                Term::int(o[2] as i64),
-                Term::int(o[3] as i64),
-            ])
-        }
-        std::net::IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            Term::tuple(segs.iter().map(|&s| Term::int(s as i64)).collect())
-        }
-    }
-}
-
-/// Build the `{tcp_passive, Socket}` / `{ssl_passive, Socket}` /
-/// `{udp_passive, Socket}` notification term.
-///
-/// OTP: `packet_passive_message` (`inet_drv.c:4190`), emitted when an active:N
-/// socket reverts to passive. For UDP the message is `{udp_passive, Socket}`,
-/// matching `lib/kernel/src/gen_udp.erl` active-mode passive notification.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn passive_term<F>(delivery: &PendingDelivery, mut atom: F) -> Term
-where
-    F: FnMut(&str) -> Term,
-{
-    let passive_atom = match delivery.kind {
-        SocketKind::Tcp => "tcp_passive",
-        SocketKind::Ssl => "ssl_passive",
-        SocketKind::Udp => "udp_passive",
-        // OTP's inet driver emits the passive notification from the same
-        // `packet_passive_message` for every classic socket kind; SCTP's
-        // active:N countdown reverts through it too.
-        SocketKind::Sctp => "sctp_passive",
-    };
-    Term::tuple(vec![atom(passive_atom), delivery.socket_term.clone()])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3734,27 +3261,14 @@ mod tests {
         Pid::external(erly_symbols::Pid::new(node, n, 0, 0))
     }
 
-    fn dummy_socket_term() -> Term {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            // Selected registration validates and retains the lexical resource
-            // identity used by destination-owned message construction.
-            Term::resource(dummy_socket_ref())
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            // The legacy registry carries this fixture through without
-            // interpreting it.
-            Term::atom(erly_symbols::Atom::from_utf8(b"socket_handle").expect("atom"))
-        }
+    fn dummy_socket_term() -> ResourceRef {
+        dummy_socket_ref()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn dummy_socket_ref() -> ResourceRef {
         crate::Resource::new_unregistered(()).as_resource_ref()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn registered_owner(registry: &SocketDeliveryRegistry, id: u64) -> Pid {
         registry
             .inner
@@ -3767,7 +3281,6 @@ mod tests {
             .clone()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn owner_transfer_pause_commits_provider_and_registry_before_rearming() {
         let registry = Arc::new(test_registry());
@@ -3775,11 +3288,7 @@ mod tests {
         let new_owner = test_pid(&registry, 71);
         let socket = dummy_socket_ref();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Tcp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Tcp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
 
@@ -3802,7 +3311,6 @@ mod tests {
         assert_eq!(registry.active_mode(id), Some(ActiveMode::True));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn owner_transfer_cutoff_drains_old_prefix_before_new_owner_delivery() {
         let registry = Arc::new(test_registry());
@@ -3811,11 +3319,7 @@ mod tests {
         let socket = dummy_socket_ref();
         let (tx, rx) = channel();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Udp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Udp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), Some(rx),));
 
@@ -3839,18 +3343,13 @@ mod tests {
         assert_eq!(new_suffix[0].owner, new_owner);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn dropped_owner_transfer_pause_leaves_old_owner_passive() {
         let registry = Arc::new(test_registry());
         let old_owner = test_pid(&registry, 72);
         let socket = dummy_socket_ref();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Udp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Udp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
 
@@ -3863,7 +3362,6 @@ mod tests {
         assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn owner_transfer_pause_rejects_stale_authority_without_mutation() {
         let registry = Arc::new(test_registry());
@@ -3872,11 +3370,7 @@ mod tests {
         let socket = dummy_socket_ref();
         let other_socket = dummy_socket_ref();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Tcp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Tcp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
 
@@ -3892,7 +3386,6 @@ mod tests {
         assert_eq!(registry.active_mode(id), Some(ActiveMode::True));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn owner_transfer_provider_failure_retires_active_mode() {
         let registry = Arc::new(test_registry());
@@ -3900,11 +3393,7 @@ mod tests {
         let new_owner = test_pid(&registry, 76);
         let socket = dummy_socket_ref();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Tcp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Tcp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::True, old_owner.clone(), None));
         let pause = registry
@@ -3919,7 +3408,6 @@ mod tests {
         assert_eq!(registry.active_mode(id), Some(ActiveMode::Passive));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn owner_transfer_rejects_foreign_target_after_pause() {
         let registry = Arc::new(test_registry());
@@ -3929,11 +3417,7 @@ mod tests {
             .expect("foreign owner");
         let socket = dummy_socket_ref();
         let id = registry
-            .register(
-                old_owner.clone(),
-                Term::resource(socket.clone()),
-                SocketKind::Udp,
-            )
+            .register(old_owner.clone(), socket.clone(), SocketKind::Udp)
             .expect("local socket registration");
         assert!(registry.arm(id, ActiveMode::Once, old_owner.clone(), None));
         let pause = registry
@@ -4322,204 +3806,6 @@ mod tests {
         assert_eq!(delivered[0].owner.node_atom().as_str(), node.as_str());
     }
 
-    /// `message_term` builds the active-mode UDP 5-tuple
-    /// `{udp, Socket, {A,B,C,D}, Port, Data}` with `Data` shaped by the live
-    /// `{mode, _}` flag: a binary in binary mode, a charlist in list mode --
-    /// byte-identical to the passive `recv` payload. OTP 29.0.5 differential:
-    /// `{udp, S, {127,0,0,1}, P, <<"hi">>}` (binary) /
-    /// `{udp, S, {127,0,0,1}, P, "hi"}` (list).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn udp_datagram_message_term_honours_mode() {
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-        let from = DatagramFrom::Inet(SocketAddr::new(
-            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
-            4242,
-        ));
-        let mk = |list: bool| {
-            let socket_term = dummy_socket_term();
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let socket = match socket_term.view() {
-                ReprView::Resource(socket) => socket.clone(),
-                _ => unreachable!("selected dummy socket is a resource"),
-            };
-            PendingDelivery {
-                owner: standalone_pid(1),
-                socket_term,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                socket,
-                kind: SocketKind::Udp,
-                message: SocketMessage::Datagram {
-                    from: from.clone(),
-                    data: b"hi".to_vec(),
-                    ancillary: Vec::new(),
-                    list,
-                },
-                emit_passive: false,
-            }
-        };
-        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-
-        // Binary mode -> 5-tuple with a binary payload.
-        let bin = message_term(&mk(false), atom);
-        let bin_elems = match bin.view() {
-            dreamvm_term::ReprView::Tuple(es) => es.to_vec(),
-            other => panic!("expected a tuple, got {other:?}"),
-        };
-        assert_eq!(bin_elems.len(), 5, "UDP active message is a 5-tuple");
-        assert!(
-            matches!(bin_elems[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "udp"),
-            "first element is the udp atom"
-        );
-        // IP is a 4-tuple, NOT a string.
-        assert!(
-            matches!(bin_elems[2].view(), dreamvm_term::ReprView::Tuple(ip) if ip.len() == 4),
-            "IP is a 4-tuple {{127,0,0,1}}, got {:?}",
-            bin_elems[2]
-        );
-        assert!(
-            matches!(bin_elems[3].view(), dreamvm_term::ReprView::Int(4242)),
-            "port is the integer 4242, got {:?}",
-            bin_elems[3]
-        );
-        assert!(
-            matches!(bin_elems[4].view(), dreamvm_term::ReprView::Binary(b) if b == b"hi"),
-            "binary mode delivers a binary payload, got {:?}",
-            bin_elems[4]
-        );
-
-        // List mode -> same 5-tuple shape but a charlist payload.
-        let lst = message_term(&mk(true), atom);
-        let lst_elems = match lst.view() {
-            dreamvm_term::ReprView::Tuple(es) => es.to_vec(),
-            other => panic!("expected a tuple, got {other:?}"),
-        };
-        // Walk the charlist: [$h, $i].
-        let mut chars = Vec::new();
-        let mut cur = lst_elems[4].clone();
-        loop {
-            match cur.view() {
-                dreamvm_term::ReprView::Nil => break,
-                dreamvm_term::ReprView::Cons(h, t) => {
-                    match h.view() {
-                        dreamvm_term::ReprView::Int(n) => chars.push(n as u8),
-                        other => panic!("charlist element must be an int, got {other:?}"),
-                    }
-                    cur = t.clone();
-                }
-                other => panic!("list mode must deliver a proper charlist, got {other:?}"),
-            }
-        }
-        assert_eq!(chars, b"hi", "list mode delivers the bytes as a charlist");
-
-        let socket_term = dummy_socket_term();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let socket = match socket_term.view() {
-            ReprView::Resource(socket) => socket.clone(),
-            _ => unreachable!("selected dummy socket is a resource"),
-        };
-        let with_ancillary = PendingDelivery {
-            owner: standalone_pid(1),
-            socket_term,
-            #[cfg(feature = "term-heap-kernel-migration")]
-            socket,
-            kind: SocketKind::Udp,
-            message: SocketMessage::Datagram {
-                from: from.clone(),
-                data: b"hi".to_vec(),
-                ancillary: vec![DatagramAncillary::Ttl(42), DatagramAncillary::Tos(8)],
-                list: false,
-            },
-            emit_passive: false,
-        };
-        let ancillary_term = message_term(&with_ancillary, atom);
-        let dreamvm_term::ReprView::Tuple(elements) = ancillary_term.view() else {
-            panic!("expected an ancillary UDP tuple");
-        };
-        assert_eq!(elements.len(), 6, "ancillary UDP delivery is a 6-tuple");
-        let dreamvm_term::ReprView::Cons(first, rest) = elements[4].view() else {
-            panic!("ancillary values must be a list");
-        };
-        assert!(matches!(first.view(), dreamvm_term::ReprView::Tuple(pair)
-                if matches!(pair[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "ttl")
-                && matches!(pair[1].view(), dreamvm_term::ReprView::Int(42))));
-        let dreamvm_term::ReprView::Cons(second, _) = rest.view() else {
-            panic!("ancillary list is missing its second value");
-        };
-        assert!(matches!(second.view(), dreamvm_term::ReprView::Tuple(pair)
-                if matches!(pair[0].view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "tos")
-                && matches!(pair[1].view(), dreamvm_term::ReprView::Int(8))));
-        assert!(
-            matches!(elements[5].view(), dreamvm_term::ReprView::Binary(data) if data == b"hi")
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn classic_port_data_honours_list_binary_and_header_shapes() {
-        let delivery = |list, header| {
-            let socket_term = dummy_socket_term();
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let socket = match socket_term.view() {
-                ReprView::Resource(socket) => socket.clone(),
-                _ => unreachable!("selected dummy socket is a resource"),
-            };
-            PendingDelivery {
-                owner: standalone_pid(1),
-                socket_term,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                socket,
-                kind: SocketKind::Tcp,
-                message: SocketMessage::PortData {
-                    data: b"abcd".to_vec(),
-                    list,
-                    header,
-                },
-                emit_passive: false,
-            }
-        };
-        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
-        let payload = |term: Term| {
-            let dreamvm_term::ReprView::Tuple(outer) = term.view() else {
-                panic!("port delivery must be a tuple")
-            };
-            let dreamvm_term::ReprView::Tuple(data) = outer[1].view() else {
-                panic!("port delivery must contain a data tuple")
-            };
-            data[1].clone()
-        };
-
-        assert!(matches!(
-            payload(message_term(&delivery(false, 0), atom)).view(),
-            dreamvm_term::ReprView::Binary(bytes) if bytes == b"abcd"
-        ));
-
-        let list = payload(message_term(&delivery(true, 0), atom));
-        let mut current = list;
-        for expected in b"abcd" {
-            let dreamvm_term::ReprView::Cons(head, tail) = current.view() else {
-                panic!("list-mode port payload must be a proper list")
-            };
-            assert!(
-                matches!(head.view(), dreamvm_term::ReprView::Int(n) if n == i64::from(*expected))
-            );
-            current = tail.clone();
-        }
-        assert!(matches!(current.view(), dreamvm_term::ReprView::Nil));
-
-        let headed = payload(message_term(&delivery(false, 2), atom));
-        let dreamvm_term::ReprView::Cons(a, tail) = headed.view() else {
-            panic!("header payload must start with a list prefix")
-        };
-        let dreamvm_term::ReprView::Cons(b, tail) = tail.view() else {
-            panic!("header payload must contain the complete list prefix")
-        };
-        assert!(matches!(a.view(), dreamvm_term::ReprView::Int(97)));
-        assert!(matches!(b.view(), dreamvm_term::ReprView::Int(98)));
-        assert!(matches!(tail.view(), dreamvm_term::ReprView::Binary(bytes) if bytes == b"cd"));
-    }
-
     // -- Mutex poisoning ----------------------------------------------------
     //
     // A contained panic (BIF, native process, fiber) can land while a
@@ -4599,7 +3885,6 @@ mod tests {
         assert_eq!(registry.drain_where(|_| true).len(), queued_before);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     mod selected_sctp_builder_tests {
         use core::convert::Infallible;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

@@ -12,11 +12,9 @@
 //! These types cross the active-mode reader-task boundary inside a
 //! [`crate::socket_delivery::SocketMessage::FramedHttp`]: the reader task
 //! (`dreamvm-bif-inet`) parses each line but ships the `HttpParsed` structure as
-//! raw data. The default socket term builder constructs the
-//! `{http_request, ...}` tuple on the scheduler thread while the owner process's
-//! young `Region` is installed. The selected deferred builder constructs it
-//! under the destination's complete root inventory. Building its charlist
-//! fields in the reader task would allocate outside either process owner.
+//! raw data. The deferred builder constructs the resulting tuple under the
+//! destination's complete root inventory. Building charlist fields in the
+//! reader task would allocate outside the process owner.
 //!
 //! This crate is the lowest shared home of the producer (`dreamvm-bif-inet`)
 //! and the consumer (`dreamvm-sched`), so it is the natural home for the shared
@@ -29,16 +27,11 @@
 //! `http` and `http_bin` differ only in how string fields render: `http`
 //! produces charlists, `http_bin` produces binaries (OTP `http_load_string`).
 //! The parser hands back raw byte slices; the binary-versus-charlist choice
-//! lives here, at [`http_parsed_to_term`].
+//! lives here, in the prepared HTTP payload plans and deferred builder.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::DeferredMessageBuildStep;
 use dreamvm_error::DeferredMessageBuilder;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{DeferredMessageBuildDisposition, PreparedDeferredMessageBuild};
-use dreamvm_term::Term;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     BuiltTerm, ExecutionWord, OwnedBinaryBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
     ResourceRef, TermBuilder,
@@ -140,142 +133,6 @@ pub enum HttpParsed {
     Error(Vec<u8>),
 }
 
-/// Build an atom term from a byte string.
-///
-/// Content-addressed via `erly_symbols::Atom` (ADR 0004) -- no VM atom-table
-/// interner needed, the same pattern the async-BIF trap registry uses.
-fn http_atom(name: &[u8]) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII HTTP atom"))
-}
-
-/// Render a string field as a charlist (`http`) or a binary (`http_bin`),
-/// matching OTP `http_load_string` (`inet_drv.c:2798`).
-fn http_string(bytes: &[u8], binary: bool) -> Term {
-    if binary {
-        Term::binary(bytes.to_vec())
-    } else {
-        bytes.iter().rev().fold(Term::nil(), |tail, &b| {
-            Term::cons(Term::int(b as i64), tail)
-        })
-    }
-}
-
-/// Build the request-URI term per OTP `http_load_uri` (`inet_drv.c:2856`).
-fn http_uri_term_with<F>(uri: &HttpUri, string: &mut F) -> Term
-where
-    F: FnMut(&[u8]) -> Term,
-{
-    match uri {
-        HttpUri::Star => http_atom(b"*"),
-        HttpUri::AbsPath(path) => Term::tuple(vec![http_atom(b"abs_path"), string(path)]),
-        HttpUri::AbsoluteUri {
-            https,
-            host,
-            port,
-            path,
-        } => {
-            let scheme = if *https {
-                http_atom(b"https")
-            } else {
-                http_atom(b"http")
-            };
-            // Port 0/None renders as the atom 'undefined' (OTP `am_undefined`).
-            let port_term = match port {
-                Some(p) => Term::int(*p as i64),
-                None => http_atom(b"undefined"),
-            };
-            Term::tuple(vec![
-                http_atom(b"absoluteURI"),
-                scheme,
-                string(host),
-                port_term,
-                string(path),
-            ])
-        }
-        HttpUri::Scheme { scheme, rest } => {
-            Term::tuple(vec![http_atom(b"scheme"), string(scheme), string(rest)])
-        }
-        HttpUri::String(s) => string(s),
-    }
-}
-
-/// Convert a parsed HTTP line into the Erlang term `gen_tcp:recv` returns (the
-/// inner term that `{ok, _}` wraps, or that active mode wraps as
-/// `{http, S, _}`). `binary` selects http vs http_bin.
-///
-/// The active-mode reader (`dreamvm-bif-inet`) ships the [`HttpParsed`] as raw
-/// data in [`crate::socket_delivery::SocketMessage::FramedHttp`], and this build
-/// runs at delivery with the owner's `Region` installed; the passive `recv` path
-/// builds the identical payload in-slot at trap resume. Active `{http, S, P}`
-/// and passive `{ok, P}` therefore carry a byte-identical `P`.
-pub fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
-    http_parsed_to_term_with(parsed, &mut |bytes| http_string(bytes, binary))
-}
-
-fn http_parsed_to_term_with<F>(parsed: &HttpParsed, string: &mut F) -> Term
-where
-    F: FnMut(&[u8]) -> Term,
-{
-    match parsed {
-        HttpParsed::Request {
-            method,
-            uri,
-            version,
-        } => {
-            let meth_term = match method {
-                Ok(name) => http_atom(name.as_bytes()),
-                Err(bytes) => string(bytes),
-            };
-            let version_term = Term::tuple(vec![
-                Term::int(version.major as i64),
-                Term::int(version.minor as i64),
-            ]);
-            Term::tuple(vec![
-                http_atom(b"http_request"),
-                meth_term,
-                http_uri_term_with(uri, string),
-                version_term,
-            ])
-        }
-        HttpParsed::Response {
-            version,
-            status,
-            phrase,
-        } => {
-            let version_term = Term::tuple(vec![
-                Term::int(version.major as i64),
-                Term::int(version.minor as i64),
-            ]);
-            Term::tuple(vec![
-                http_atom(b"http_response"),
-                version_term,
-                Term::int(*status as i64),
-                string(phrase),
-            ])
-        }
-        HttpParsed::Header {
-            field,
-            reserved,
-            value,
-        } => {
-            // {http_header, FieldNum, Field, Reserved, Value}
-            let (field_num, field_term) = match field {
-                Ok((num, atom)) => (*num as i64, http_atom(atom.as_bytes())),
-                Err(name) => (0, string(name)),
-            };
-            Term::tuple(vec![
-                http_atom(b"http_header"),
-                Term::int(field_num),
-                field_term,
-                string(reserved),
-                string(value),
-            ])
-        }
-        HttpParsed::Eoh => http_atom(b"http_eoh"),
-        HttpParsed::Error(line) => Term::tuple(vec![http_atom(b"http_error"), string(line)]),
-    }
-}
-
 fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
     match parsed {
         HttpParsed::Request { method, uri, .. } => {
@@ -319,7 +176,6 @@ fn string_field(parsed: &HttpParsed, index: usize) -> Option<&[u8]> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_http_atom<'build>(
     builder: &mut TermBuilder<'build>,
     name: &str,
@@ -329,7 +185,6 @@ fn selected_http_atom<'build>(
     builder.atom(atom)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_http_uri<'build>(
     builder: &mut TermBuilder<'build>,
     uri: &HttpUri,
@@ -375,7 +230,6 @@ fn selected_http_uri<'build>(
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_http_payload<'build>(
     builder: &mut TermBuilder<'build>,
     parsed: &HttpParsed,
@@ -459,7 +313,6 @@ fn selected_http_payload<'build>(
 /// Parsed bytes and the socket resource remain host-owned until this rootless
 /// plan enters the exact destination transaction. Unlike `http`, every string
 /// field is a binary, so the complete message has no incremental cons spine.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn prepare_selected_http_bin_message_plan(
     parsed: &HttpParsed,
@@ -500,7 +353,6 @@ pub fn prepare_selected_http_bin_message_plan(
 
 /// Prepare the passive notification that immediately follows a numeric
 /// active-mode delivery when its counter reaches zero.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn prepare_selected_http_passive_plan(
     socket: &ResourceRef,
@@ -531,7 +383,6 @@ pub fn prepare_selected_http_passive_plan(
 /// The parser bytes and resource identity remain process independent. Only
 /// `built` and `current` are resident roots, and one pass adds at most
 /// [`HTTP_CHARLIST_CELLS_PER_SLICE`] cons cells before yielding.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub struct SelectedDeferredHttpMessageBuilder {
     parsed: HttpParsed,
     socket: ResourceRef,
@@ -544,7 +395,6 @@ pub struct SelectedDeferredHttpMessageBuilder {
     built: Vec<ExecutionWord>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDeferredHttpMessageBuilder {
     /// Prepare one selected owner-process builder without publishing its
     /// mailbox placeholder.
@@ -703,7 +553,6 @@ impl SelectedDeferredHttpMessageBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DeferredMessageBuilder for SelectedDeferredHttpMessageBuilder {
     fn prepare_selected(
         &self,
@@ -737,265 +586,5 @@ impl DeferredMessageBuilder for SelectedDeferredHttpMessageBuilder {
 
     fn term_root_count(&self) -> usize {
         self.root_count()
-    }
-}
-
-/// Stateful active-mode `http` message builder.
-///
-/// The reader task supplies only parsed bytes. This builder is installed on
-/// the controlling process and incrementally conses string fields directly in
-/// the mailbox's configured residency: the young region for `on_heap`, or an
-/// independent fragment for `off_heap`. `http_bin` never uses this path because
-/// its string fields are binaries and have no unbounded cons spine.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub struct DeferredHttpMessageBuilder {
-    parsed: HttpParsed,
-    socket: Term,
-    kind: SocketKind,
-    emit_passive: bool,
-    off_heap: bool,
-    field: usize,
-    next_byte: usize,
-    current: Term,
-    built: Vec<Term>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl DeferredHttpMessageBuilder {
-    /// Create an owner-process builder for one active HTTP delivery.
-    pub fn new(
-        parsed: HttpParsed,
-        socket: Term,
-        kind: SocketKind,
-        emit_passive: bool,
-        off_heap: bool,
-    ) -> Self {
-        let next_byte = string_field(&parsed, 0).map_or(0, <[u8]>::len);
-        Self {
-            parsed,
-            socket,
-            kind,
-            emit_passive,
-            off_heap,
-            field: 0,
-            next_byte,
-            current: Term::nil(),
-            built: Vec::new(),
-        }
-    }
-
-    fn finish_messages(&self) -> Vec<Term> {
-        let mut built = self.built.iter().cloned();
-        let payload = http_parsed_to_term_with(&self.parsed, &mut |_| {
-            built.next().expect("every HTTP string field was built")
-        });
-        debug_assert!(built.next().is_none());
-        let data_atom = match self.kind {
-            SocketKind::Ssl => b"https".as_slice(),
-            SocketKind::Tcp | SocketKind::Udp | SocketKind::Sctp => b"http".as_slice(),
-        };
-        let mut messages = vec![Term::tuple(vec![
-            http_atom(data_atom),
-            self.socket.clone(),
-            payload,
-        ])];
-        if self.emit_passive {
-            let passive = match self.kind {
-                SocketKind::Tcp => b"tcp_passive".as_slice(),
-                SocketKind::Ssl => b"ssl_passive".as_slice(),
-                SocketKind::Udp => b"udp_passive".as_slice(),
-                SocketKind::Sctp => b"sctp_passive".as_slice(),
-            };
-            messages.push(Term::tuple(vec![http_atom(passive), self.socket.clone()]));
-        }
-        messages
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl DeferredMessageBuilder for DeferredHttpMessageBuilder {
-    fn resume(&mut self) -> DeferredMessageBuildStep {
-        let _off_heap = self.off_heap.then(dreamvm_term::OffHeapScope::enter);
-        let mut reductions = 0u32;
-        while reductions < HTTP_CHARLIST_CELLS_PER_SLICE as u32 {
-            let Some(bytes) = string_field(&self.parsed, self.field) else {
-                return DeferredMessageBuildStep::Complete {
-                    messages: self.finish_messages(),
-                    reductions,
-                    off_heap: self.off_heap,
-                };
-            };
-            if self.next_byte == 0 {
-                self.built
-                    .push(std::mem::replace(&mut self.current, Term::nil()));
-                self.field += 1;
-                self.next_byte = string_field(&self.parsed, self.field).map_or(0, <[u8]>::len);
-                continue;
-            }
-            self.next_byte -= 1;
-            self.current = Term::cons(
-                Term::int(bytes[self.next_byte] as i64),
-                self.current.clone(),
-            );
-            reductions += 1;
-        }
-        DeferredMessageBuildStep::Yielded { reductions }
-    }
-
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-        if self.off_heap {
-            return Box::new(std::iter::empty());
-        }
-        Box::new(
-            std::iter::once(&mut self.socket)
-                .chain(std::iter::once(&mut self.current).chain(self.built.iter_mut())),
-        )
-    }
-
-    fn term_root_count(&self) -> usize {
-        if self.off_heap {
-            0
-        } else {
-            2 + self.built.len()
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dreamvm_term::ReprView;
-
-    /// Walk a charlist term into the bytes it encodes; panics on a non-charlist.
-    fn charlist_bytes(t: &Term) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut cur = t.clone();
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(h, tail) => {
-                    match h.view() {
-                        ReprView::Int(n) => out.push(n as u8),
-                        other => panic!("charlist element must be an int, got {other:?}"),
-                    }
-                    cur = tail.clone();
-                }
-                other => panic!("expected a proper charlist, got {other:?}"),
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn http_request_charlist_uri_is_a_string() {
-        // `http` (binary = false): the abs_path renders as a charlist, the shape
-        // OTP `http` mode delivers.
-        let parsed = HttpParsed::Request {
-            method: Ok("GET"),
-            uri: HttpUri::AbsPath(b"/a/b".to_vec()),
-            version: HttpVersion { major: 1, minor: 1 },
-        };
-        let t = http_parsed_to_term(&parsed, false);
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("http_request is a 4-tuple, got {t:?}");
-        };
-        assert_eq!(elems.len(), 4);
-        assert!(
-            matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_request")
-        );
-        assert!(matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "GET"));
-        let ReprView::Tuple(uri) = elems[2].view() else {
-            panic!("uri is {{abs_path, Path}}, got {:?}", elems[2]);
-        };
-        assert!(matches!(uri[0].view(), ReprView::Atom(a) if a.atom().as_str() == "abs_path"));
-        assert_eq!(
-            charlist_bytes(&uri[1]),
-            b"/a/b",
-            "http mode path is a charlist"
-        );
-    }
-
-    #[test]
-    fn http_bin_request_uri_is_a_binary() {
-        // `http_bin` (binary = true): the abs_path renders as a binary.
-        let parsed = HttpParsed::Request {
-            method: Ok("GET"),
-            uri: HttpUri::AbsPath(b"/a/b".to_vec()),
-            version: HttpVersion { major: 1, minor: 1 },
-        };
-        let t = http_parsed_to_term(&parsed, true);
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("http_request is a 4-tuple, got {t:?}");
-        };
-        let ReprView::Tuple(uri) = elems[2].view() else {
-            panic!("uri is {{abs_path, Path}}, got {:?}", elems[2]);
-        };
-        assert!(
-            matches!(uri[1].view(), ReprView::Binary(b) if b == b"/a/b"),
-            "http_bin mode path is a binary, got {:?}",
-            uri[1]
-        );
-    }
-
-    #[test]
-    fn http_eoh_is_a_bare_atom() {
-        let t = http_parsed_to_term(&HttpParsed::Eoh, false);
-        assert!(matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn deferred_http_charlist_is_bounded_and_emits_passive_adjacent() {
-        let line = (0..(HTTP_CHARLIST_CELLS_PER_SLICE * 2 + 17))
-            .map(|n| b'a' + (n % 26) as u8)
-            .collect::<Vec<_>>();
-        let mut builder = DeferredHttpMessageBuilder::new(
-            HttpParsed::Error(line.clone()),
-            Term::int(55),
-            SocketKind::Tcp,
-            true,
-            false,
-        );
-
-        for _ in 0..2 {
-            assert_eq!(builder.term_root_count(), 2);
-            assert!(matches!(
-                builder.resume(),
-                DeferredMessageBuildStep::Yielded { reductions }
-                    if reductions == HTTP_CHARLIST_CELLS_PER_SLICE as u32
-            ));
-        }
-        let DeferredMessageBuildStep::Complete {
-            messages,
-            reductions,
-            off_heap,
-        } = builder.resume()
-        else {
-            panic!("the third bounded slice must complete")
-        };
-        assert_eq!(reductions, 17, "the final slice charges remaining cells");
-        assert!(!off_heap);
-        assert_eq!(messages.len(), 2);
-
-        let ReprView::Tuple(data) = messages[0].view() else {
-            panic!("HTTP data message is a tuple")
-        };
-        assert!(matches!(data[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http"));
-        assert_eq!(data[1], Term::int(55));
-        let ReprView::Tuple(payload) = data[2].view() else {
-            panic!("http_error payload is a tuple")
-        };
-        assert!(
-            matches!(payload[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_error")
-        );
-        assert_eq!(charlist_bytes(&payload[1]), line);
-
-        let ReprView::Tuple(passive) = messages[1].view() else {
-            panic!("passive notification is a tuple")
-        };
-        assert!(
-            matches!(passive[0].view(), ReprView::Atom(a) if a.atom().as_str() == "tcp_passive")
-        );
-        assert_eq!(passive[1], Term::int(55));
     }
 }

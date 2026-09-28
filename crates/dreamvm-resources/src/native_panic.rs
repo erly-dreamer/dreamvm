@@ -4,11 +4,8 @@
 //! into a contained, typed fault rather than a VM crash. This module provides the two pieces that synchronous native
 //! catch sites and the daemon panic hook must agree on:
 //!
-//! - [`rust_panic_reason`] turns a caught native-process panic into the BEAM
-//!   term `{rust_panic, Msg}`, with `Msg` encoded as a binary and
-//!   hard-capped at [`MAX_PANIC_MSG_BYTES`] so a runaway (bug- or
-//!   attacker-supplied) payload cannot bloat the exit signal that propagates to
-//!   linked and monitoring processes.
+//! - [`RustPanicMessage`] carries bounded panic text to the destination term
+//!   owner, which constructs the BEAM-visible exit reason.
 //!
 //! - [`CaughtDispatch`] and [`in_caught_dispatch`] mark a synchronous
 //!   `catch_unwind` region. The process host, BIF dispatch macro, and JIT use
@@ -18,9 +15,6 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-
-use dreamvm_term::Term;
-use erly_symbols::Atom;
 
 /// Hard cap on the byte length of a `{rust_panic, Msg}` message.
 ///
@@ -140,25 +134,6 @@ mod rust_panic_message_tests {
         drop(clone);
         assert!(allocation.upgrade().is_none());
     }
-}
-
-/// Build the abnormal-exit reason `{rust_panic, Msg}` for a caught
-/// native-process panic, with `Msg` the (truncated) panic message as a binary.
-///
-/// Used by `RustProcessHost::drive` when a `RustProcess` body panics. The pure
-/// atom `rust_panic` remains the reason for the pure-BEAM BIF tier
-/// (`dreamvm-bif-erlang::dispatch::rust_panic_exception`); the tuple form here
-/// is the DREAM-native-process extension that carries the message.
-///
-/// # Panics
-///
-/// Never panics. The `rust_panic` atom is a fixed ASCII literal, which
-/// `Atom::from_utf8` always accepts.
-pub fn rust_panic_reason(msg: &str) -> Term {
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom")),
-        Term::binary(truncate_panic_message(msg).as_bytes().to_vec()),
-    ])
 }
 
 thread_local! {

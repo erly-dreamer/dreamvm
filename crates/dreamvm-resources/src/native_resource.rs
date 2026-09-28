@@ -442,41 +442,12 @@ impl<T: Send + Sync + 'static> NativeResourceArc<T> {
         Arc::ptr_eq(native_allocation(&self.allocation).lease.domain(), domain)
     }
 
-    /// Construct a binary whose bytes are selected from this allocation.
-    ///
-    /// The selector must return bytes borrowed from `T` (or static bytes), so
-    /// the type system rejects unrelated captured storage. The selected
-    /// window and this exact allocation are then yoked together without
-    /// `unsafe` in DREAM. DREAM reports the selected window's length as the
-    /// retained binary size. It does not invent an ERTS resource-header size
-    /// for its different allocation representation.
-    ///
-    /// ```compile_fail
-    /// # use dreamvm_resources::NativeResourceArc;
-    /// # fn rejected(resource: &NativeResourceArc<Vec<u8>>) {
-    /// let unrelated = vec![1, 2, 3];
-    /// let _ = resource.compat_binary_from_selector(move |_| unrelated.as_slice());
-    /// # }
-    /// ```
-    #[doc(hidden)]
-    pub fn compat_binary_from_selector<F>(
-        &self,
-        selector: F,
-    ) -> Result<dreamvm_term::Term, NativeResourceBinaryError>
-    where
-        F: for<'a> FnOnce(&'a T) -> &'a [u8],
-    {
-        let lease = self.compat_binary_lease_from_selector(selector)?;
-        Ok(dreamvm_term::Term::native_resource_binary(lease))
-    }
-
     /// Select bytes while retaining this exact native-resource allocation.
     ///
-    /// This is the selected construction counterpart to
-    /// [`Self::compat_binary_from_selector`]. It returns the moveable owner
-    /// lease rather than materializing a legacy term, so a destination
-    /// scheduler can install the resource-backed binary in its resident term
-    /// owner without copying the selected bytes.
+    /// The selector must return bytes borrowed from `T` (or static bytes), so
+    /// the type system rejects unrelated captured storage. The returned lease
+    /// retains the exact allocation and selected byte window for installation
+    /// by the destination's resident term owner.
     #[doc(hidden)]
     pub fn compat_binary_lease_from_selector<F>(
         &self,
@@ -650,50 +621,6 @@ impl ErasedNativeResource {
     pub fn same_allocation(&self, other: &Self) -> bool {
         self.allocation.same_allocation(&other.allocation)
     }
-
-    /// Recover the exact allocation retained by a compatibility binary root.
-    ///
-    /// Copied binary subranges and unrelated binaries have no resource owner
-    /// and return `None`.
-    #[doc(hidden)]
-    pub fn from_binary(term: &dreamvm_term::Term) -> Option<Self> {
-        Some(Self {
-            allocation: term.native_resource_binary_lease()?.allocation(),
-        })
-    }
-
-    /// Borrow the exact lease retained by a compatibility binary root.
-    ///
-    /// Copied and materialized binary values have no compatible owner and
-    /// return `None`.
-    #[doc(hidden)]
-    pub fn binary_type_lease(term: &dreamvm_term::Term) -> Option<&NativeResourceTypeLease> {
-        Some(
-            &term
-                .native_resource_binary_lease()?
-                .recover_manifest::<NativeResourceAllocation>()?
-                .lease,
-        )
-    }
-
-    /// Borrow the selected binary's retained allocation as `T`.
-    ///
-    /// The returned borrow is anchored in `term`, which owns the external
-    /// binary root for the complete call.
-    #[doc(hidden)]
-    pub fn binary_downcast_ref<T: Send + Sync + 'static>(
-        term: &dreamvm_term::Term,
-    ) -> Option<Result<&T, NativeResourceTypeMismatch>> {
-        let lease = term.native_resource_binary_lease()?;
-        let allocation = lease.recover_manifest::<NativeResourceAllocation>()?;
-        let actual = allocation.value_type_id;
-        Some(
-            allocation
-                .value()
-                .downcast_ref::<T>()
-                .ok_or_else(|| NativeResourceTypeMismatch::new::<T>(actual)),
-        )
-    }
 }
 
 fn save_native_resource_reference(
@@ -860,10 +787,7 @@ mod tests {
             production_binary_constructors,
             std::slice::from_ref(&expected)
         );
-        assert_eq!(
-            production_term_constructors,
-            std::slice::from_ref(&expected)
-        );
+        assert!(production_term_constructors.is_empty());
     }
 
     #[derive(Debug)]
@@ -874,103 +798,37 @@ mod tests {
     }
 
     #[test]
-    fn selected_binary_supports_field_interior_static_and_empty_windows() {
+    fn selected_binary_lease_supports_field_interior_static_and_empty_windows() {
         let resource = allocation(BinaryFields {
             prefix: [1, 2],
             nested: vec![10, 20, 30, 40, 50],
             suffix: [8, 9],
         });
-
         let field = resource
-            .compat_binary_from_selector(|value| &value.prefix)
+            .compat_binary_lease_from_selector(|value| &value.prefix)
             .unwrap();
         let interior = resource
-            .compat_binary_from_selector(|value| &value.nested[1..4])
+            .compat_binary_lease_from_selector(|value| &value.nested[1..4])
             .unwrap();
-        let static_bytes = resource.compat_binary_from_selector(|_| b"static").unwrap();
+        let static_bytes = resource
+            .compat_binary_lease_from_selector(|_| b"static")
+            .unwrap();
         let empty = resource
-            .compat_binary_from_selector(|value| &value.suffix[..0])
+            .compat_binary_lease_from_selector(|value| &value.suffix[..0])
             .unwrap();
-
-        assert_eq!(field.as_binary(), Some(&[1, 2][..]));
-        assert_eq!(interior.as_binary(), Some(&[20, 30, 40][..]));
-        assert_eq!(static_bytes.as_binary(), Some(&b"static"[..]));
-        assert_eq!(empty.as_binary(), Some(&[][..]));
-        assert_eq!(field.bitstring_referenced_byte_size(), Some(2));
-        assert_eq!(interior.bitstring_referenced_byte_size(), Some(3));
-        assert_eq!(static_bytes.bitstring_referenced_byte_size(), Some(6));
-        assert_eq!(empty.bitstring_referenced_byte_size(), Some(0));
-
-        let field_lease = field.native_resource_binary_lease().unwrap();
-        let interior_lease = interior.native_resource_binary_lease().unwrap();
-        assert!(!field_lease.same_binary_lease(interior_lease));
-        assert!(
-            field_lease
-                .allocation()
-                .same_allocation(&interior_lease.allocation()),
-            "two selectors mint distinct BinRefs over one exact allocation",
-        );
-        let mut field_info = Vec::new();
-        field.for_each_refc_binary(|info| field_info.push(info));
-        let mut interior_info = Vec::new();
-        interior.for_each_refc_binary(|info| interior_info.push(info));
-        assert_eq!(field_info.len(), 1);
-        assert_eq!(interior_info.len(), 1);
-        assert_ne!(field_info[0].id, interior_info[0].id);
-        assert_eq!(field_info[0].size, 2);
-        assert_eq!(interior_info[0].size, 3);
-
-        for binary in [&field, &interior, &static_bytes, &empty] {
-            let allocation =
-                ErasedNativeResource::from_binary(binary).expect("resource binary allocation");
-            assert!(resource.same_erased_allocation(&allocation));
+        assert_eq!(field.as_slice(), &[1, 2]);
+        assert_eq!(interior.as_slice(), &[20, 30, 40]);
+        assert_eq!(static_bytes.as_slice(), b"static");
+        assert!(empty.as_slice().is_empty());
+        assert_eq!(field.retained_byte_size(), 2);
+        assert_eq!(interior.retained_byte_size(), 3);
+        assert!(!field.same_binary_lease(&interior));
+        assert!(field.allocation().same_allocation(&interior.allocation()));
+        for lease in [&field, &interior, &static_bytes, &empty] {
+            assert!(resource.same_erased_allocation(&ErasedNativeResource {
+                allocation: lease.allocation(),
+            }));
         }
-    }
-
-    #[test]
-    fn selected_binary_retains_exact_allocation_and_old_generation_lease() {
-        struct Value {
-            bytes: Vec<u8>,
-            drops: Arc<AtomicUsize>,
-        }
-
-        impl Drop for Value {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let generation = committed_set::<Value>();
-        let weak_generation = Arc::downgrade(&generation);
-        let resource = NativeResourceArc::new(
-            Value {
-                bytes: vec![3, 4, 5, 6],
-                drops: Arc::clone(&drops),
-            },
-            generation.lease_for::<Value>().unwrap(),
-            reference(21),
-        )
-        .unwrap();
-        let binary = resource
-            .compat_binary_from_selector(|value| &value.bytes[1..3])
-            .unwrap();
-        let owner = ErasedNativeResource::from_binary(&binary).unwrap();
-
-        assert!(resource.same_erased_allocation(&owner));
-        assert_eq!(owner.reference(), &reference(21));
-        assert_eq!(owner.lease().name(), "resource");
-        drop(generation);
-        drop(resource);
-        assert!(weak_generation.upgrade().is_some());
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        assert_eq!(binary.as_binary(), Some(&[4, 5][..]));
-
-        drop(owner);
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        drop(binary);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert!(weak_generation.upgrade().is_none());
     }
 
     #[test]
@@ -1015,65 +873,6 @@ mod tests {
     }
 
     #[test]
-    fn derived_small_copy_releases_while_large_and_repacked_views_keep_one_lease() {
-        struct Value {
-            bytes: Vec<u8>,
-            drops: Arc<AtomicUsize>,
-        }
-
-        impl Drop for Value {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        let value: Vec<u8> = (0..=199).collect();
-        let mut prefixed = Vec::with_capacity(value.len() + 1);
-        prefixed.push(value[0] >> 1);
-        for pair in value.windows(2) {
-            prefixed.push((pair[0] << 7) | (pair[1] >> 1));
-        }
-        prefixed.push(value[value.len() - 1] << 7);
-        let expected_small = prefixed[..64].to_vec();
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let resource = allocation(Value {
-            bytes: prefixed,
-            drops: Arc::clone(&drops),
-        });
-        let source = resource
-            .compat_binary_from_selector(|resource| &resource.bytes)
-            .unwrap();
-        let source_lease = source.native_resource_binary_lease().unwrap();
-        let small = source.binary_subrange(0, 64).unwrap();
-        let large = source.binary_subrange(0, 65).unwrap();
-        let repacked = source.bitstring_subrange(1, 200 * 8).unwrap();
-
-        assert!(small.native_resource_binary_lease().is_none());
-        assert!(
-            large
-                .native_resource_binary_lease()
-                .unwrap()
-                .same_binary_lease(source_lease)
-        );
-        assert!(
-            repacked
-                .native_resource_binary_lease()
-                .unwrap()
-                .same_binary_lease(source_lease)
-        );
-        assert_eq!(repacked.as_binary(), Some(value.as_slice()));
-
-        drop(resource);
-        drop(source);
-        drop(large);
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        drop(repacked);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        assert_eq!(small.as_binary(), Some(expected_small.as_slice()));
-    }
-
-    #[test]
     fn panicking_selector_is_contained_and_releases_its_temporary_lease() {
         struct Value(Arc<AtomicUsize>);
 
@@ -1085,7 +884,7 @@ mod tests {
 
         let drops = Arc::new(AtomicUsize::new(0));
         let resource = allocation(Value(Arc::clone(&drops)));
-        let result = resource.compat_binary_from_selector(|_| panic!("selector panic"));
+        let result = resource.compat_binary_lease_from_selector(|_| panic!("selector panic"));
 
         assert_eq!(
             result.unwrap_err(),
@@ -1124,23 +923,21 @@ mod tests {
         }
     }
 
-    impl dreamvm_bif_traits::NifReferenceMint for EmptyCallbackEnv {
+    impl dreamvm_bif_traits::NifResourceCallbackEnv for EmptyCallbackEnv {
         fn make_ref(&mut self) -> dreamvm_term::Ref {
             self.identity_domain.mint_ref([1, 0, 0]).unwrap()
         }
-    }
 
-    impl dreamvm_bif_traits::NifExternalTermDecoder for EmptyCallbackEnv {
-        fn decode_nif_external_term(
+        fn decode_nif_external_term_selected(
             &mut self,
             _data: &[u8],
             _safe: bool,
-        ) -> Option<(dreamvm_term::Term, usize)> {
+        ) -> Option<(
+            std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+            usize,
+        )> {
             None
         }
-    }
-
-    impl dreamvm_bif_traits::NifResourceCallbackEnv for EmptyCallbackEnv {
         fn local_node(&self) -> erly_symbols::Atom {
             self.local_node.clone()
         }
@@ -1153,17 +950,19 @@ mod tests {
             self.identity_domain.clone()
         }
 
-        fn intern_atom(
+        fn intern_atom_utf8(
             &mut self,
             _name: &str,
-        ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             panic!("unused test callback operation")
         }
 
         fn intern_atom_latin1(
             &mut self,
             _bytes: &[u8],
-        ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+        ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure>
+        {
             panic!("unused test callback operation")
         }
 
@@ -1183,7 +982,11 @@ mod tests {
             None
         }
 
-        fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
+        fn nif_send_selected(
+            &mut self,
+            _target: &dreamvm_term::Pid,
+            _msg: std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>,
+        ) -> bool {
             false
         }
     }
@@ -1244,7 +1047,7 @@ mod tests {
         )
         .unwrap();
         let binary = resource
-            .compat_binary_from_selector(|value| &value.bytes)
+            .compat_binary_lease_from_selector(|value| &value.bytes)
             .unwrap();
 
         drop(resource);

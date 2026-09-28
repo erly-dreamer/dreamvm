@@ -25,14 +25,10 @@
 //! `std::sync::Mutex` and `Arc` only under the normal build, loom's
 //! model-checked equivalents under `cfg(loom)`. No Tokio, no `.await`.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-use dreamvm_term::{AtomIndex, OffHeapTerm, Pid, Ref};
-#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{AtomIndex, Pid, Ref};
 use dreamvm_term::{
     DetachedTerm, OwnedTerm, Port, PreparedTermBuildPlan, RegionSetTermBuildRejection, ResourceRef,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 use erly_symbols::Atom;
 
 #[cfg(not(loom))]
@@ -82,13 +78,9 @@ pub enum StagedToken {
     /// The default payload is the detached canonical
     /// `{Flags, Label, Serial, Sender, LastCnt}` wire term. The selected payload
     /// is `OwnedSeqTraceToken`.
-    Install(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedSeqTraceToken,
-    ),
+    Install(OwnedSeqTraceToken),
     /// A selected inbound distribution token whose label remains a compiled
     /// ETF recipe until the destination publication transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
     InstallEtf(SelectedEtfSeqTraceToken),
 }
 
@@ -99,12 +91,8 @@ impl StagedToken {
         match self {
             Self::Preserve | Self::Reset => {}
             Self::Install(token) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &OffHeapTerm = token;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedSeqTraceToken = token;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::InstallEtf(token) => {
                 let _: &SelectedEtfSeqTraceToken = token;
             }
@@ -113,7 +101,6 @@ impl StagedToken {
 }
 
 /// Typed selected sequence-trace token with a compiled inbound ETF label.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct SelectedEtfSeqTraceToken {
@@ -135,7 +122,6 @@ pub struct SelectedEtfSeqTraceToken {
 /// immutable compiled ETF recipe until the destination process supplies its
 /// complete root inventory. This carrier contains no term owner, execution
 /// word, or destination authority.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub enum SelectedEtfExitReason {
@@ -149,7 +135,6 @@ pub enum SelectedEtfExitReason {
     Abnormal(Arc<dreamvm_etf::SelectedEtfTermBuildRecipe>),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedEtfExitReason {
     /// Retain one arbitrary compiled reason.
     #[doc(hidden)]
@@ -193,7 +178,6 @@ impl SelectedEtfExitReason {
 /// A `_TT` opcode carries one typed token whose label remains compiled beside
 /// the reason. A plain opcode carries no token. The scheduler consumes both in
 /// one destination-owned transaction before publishing the exit signal.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct SelectedEtfExitEnvelope {
@@ -201,7 +185,6 @@ pub struct SelectedEtfExitEnvelope {
     trace_token: Option<SelectedEtfSeqTraceToken>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedEtfExitEnvelope {
     /// Seal one decoded exit reason and optional typed sequence token.
     #[doc(hidden)]
@@ -236,7 +219,6 @@ impl SelectedEtfExitEnvelope {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedEtfSeqTraceToken {
     /// Seal one decoded distribution token without constructing a term owner.
     #[allow(clippy::too_many_arguments)]
@@ -309,7 +291,6 @@ impl SelectedEtfSeqTraceToken {
 /// identity or scalar metadata from OTP's five-field token. This transport
 /// value exposes no `Term`, execution word, fragment coordinate, or raw owner
 /// projection.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct OwnedSeqTraceToken {
@@ -325,7 +306,6 @@ pub struct OwnedSeqTraceToken {
     sender: Option<Pid>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedSeqTraceToken {
     /// Construct one complete owned transport token.
     #[allow(clippy::too_many_arguments)]
@@ -420,7 +400,6 @@ impl OwnedSeqTraceToken {
 }
 
 /// A socket-registry lifecycle transition built in the destination owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SocketRegistryAction {
@@ -429,7 +408,6 @@ pub enum SocketRegistryAction {
 }
 
 /// One modern socket readiness notification built in the destination owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub enum SocketSelectEvent {
@@ -438,7 +416,6 @@ pub enum SocketSelectEvent {
 }
 
 /// The result leg of a classic `{inet_async, ...}` accept completion.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub enum InetAsyncResult {
@@ -452,7 +429,6 @@ pub enum InetAsyncResult {
 /// No execution word, detached `Term`, heap coordinate, or owner projection
 /// can leave the producer. The scheduler consumes the recipe only after it
 /// has entered the destination process's complete publication transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub enum OwnedMessageBuildRecipe {
@@ -473,7 +449,6 @@ pub enum OwnedMessageBuildRecipe {
     PrimTtySelect { tty: ResourceRef, reader_ref: Ref },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedMessageBuildRecipe {
     fn atom(name: &[u8]) -> Atom {
         Atom::from_utf8(name).expect("native message recipe atom is valid UTF-8")
@@ -554,7 +529,6 @@ impl OwnedMessageBuildRecipe {
 }
 
 /// Selected message graph or recipe retained between runtime owners.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub enum OwnedMessagePayload {
@@ -565,7 +539,6 @@ pub enum OwnedMessagePayload {
 }
 
 /// Selected message graph and metadata retained between runtime owners.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct OwnedMessageEnvelope {
@@ -574,7 +547,6 @@ pub struct OwnedMessageEnvelope {
     priority: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedMessageEnvelope {
     /// Retain one complete message until its destination owner imports it.
     #[doc(hidden)]
@@ -725,7 +697,6 @@ pub enum CrossSchedMonitorObject {
 }
 
 /// BEAM-visible object retained by a selected cross-scheduler port DOWN.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrossSchedPortMonitorObject {
     /// A monitor established directly against one port handle.
@@ -734,7 +705,6 @@ pub enum CrossSchedPortMonitorObject {
     Name(AtomIndex),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CrossSchedPortMonitorObject {
     fn assert_owned_root_contract(&self) {
         match self {
@@ -754,7 +724,6 @@ impl CrossSchedPortMonitorObject {
 /// either restores the exact signal for retry or consumes it into the resident
 /// delivery transaction. If a closed scheduler inbox abandons the carrier,
 /// its destructor contains retirement of the reason owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct CrossSchedPortMonitorDown {
@@ -764,7 +733,6 @@ pub struct CrossSchedPortMonitorDown {
     reason: Option<OwnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl CrossSchedPortMonitorDown {
     /// Create one exact cross-scheduler port-monitor DOWN source.
     pub fn new(
@@ -825,7 +793,6 @@ impl CrossSchedPortMonitorDown {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for CrossSchedPortMonitorDown {
     fn drop(&mut self) {
         let Some(reason) = self.reason.take() else {
@@ -868,12 +835,9 @@ impl CrossSchedMonitorObject {
 ///
 /// # Payload note
 ///
-/// Payloads use in-VM identity types plus [`OffHeapTerm`] and never the process
-/// layer's `ExitReason` / `Signal` types: `CrossSchedSignal` must stay `Send`
-/// and cheap to move across the inbox. Like
-/// [`crate::dist_inbox::DistEvent`], it carries a detached exit reason that is
-/// converted at the drain site. The scheduler drain materializes the term and
-/// converts it to `ExitReason` before writing to the table.
+/// Payloads use in-VM identity types and detached `OwnedTerm` owners rather
+/// than process-layer signals. The receiving scheduler imports a payload under
+/// its destination owner before publication.
 #[derive(Debug)]
 pub enum CrossSchedSignal {
     /// A message sent to `target`'s mailbox (`Pid ! Msg`, `erlang:send/2,3`,
@@ -882,15 +846,11 @@ pub enum CrossSchedSignal {
         /// The owning-scheduler-local destination pid.
         target: Pid,
         /// The message term.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        msg: OffHeapTerm,
         /// The three-state seq_trace message token (preserve, reset, or install)
         /// in its transport shape. `dreamvm-process` converts the sender's
         /// `MsgToken` into this at the routing site and back at the drain, so a
         /// tokenless user send resets (and an active one installs) across the
         /// scheduler seam exactly as the resident `N = 1` path does.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        token: StagedToken,
         /// EEP-76 priority flag: `true` when this is an
         /// `erlang:send(PrioAlias, Msg, [priority])` that resolved to a target
         /// owned by a sibling scheduler. The owning scheduler honours it by
@@ -900,10 +860,7 @@ pub enum CrossSchedSignal {
         /// collapsing to an ordinary message. `false` for every ordinary send
         /// (the overwhelming common case; byte-identical to the pre-EEP-76
         /// envelope).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        priority: bool,
         /// Complete immutable message owner and delivery metadata.
-        #[cfg(feature = "term-heap-kernel-migration")]
         message: OwnedMessageEnvelope,
     },
     /// A link request from `from` to `target` (`erlang:link/1`). The target
@@ -970,10 +927,7 @@ pub enum CrossSchedSignal {
         /// The BEAM-visible monitor object captured at establishment.
         object: CrossSchedMonitorObject,
         /// The exit reason term (converted to `ExitReason` at the drain site).
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: OffHeapTerm,
         /// Immutable reason carried without a process-heap or legacy owner.
-        #[cfg(feature = "term-heap-kernel-migration")]
         reason: OwnedTerm,
     },
     /// A port-monitor DOWN routed to its observer's owning scheduler.
@@ -981,7 +935,6 @@ pub enum CrossSchedSignal {
     /// The destination builds `{'DOWN', Ref, port, Object, Reason}` only under
     /// its resident inventory, then removes the matching outgoing monitor
     /// origin. The immutable reason remains in this FIFO carrier on refusal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     PortMonitorDown(CrossSchedPortMonitorDown),
     /// An exit signal (`erlang:exit/2`, link propagation across schedulers).
     /// `target` is the recipient; `from` is the signalling process; `reason` is
@@ -992,10 +945,7 @@ pub enum CrossSchedSignal {
         /// The process sending the exit signal.
         from: Pid,
         /// The exit reason term.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        reason: OffHeapTerm,
         /// Immutable exit reason carried between scheduler owners.
-        #[cfg(feature = "term-heap-kernel-migration")]
         reason: OwnedTerm,
         /// Whether this exit is a *link-propagated* exit (a linked peer died)
         /// rather than a direct `erlang:exit/2`. The receiver's signal drain
@@ -1024,81 +974,16 @@ pub enum CrossSchedSignal {
         /// The new group-leader pid.
         group_leader: Pid,
     },
-    /// A validated process system task delivered to a sibling-owned target.
-    /// The owning scheduler stages it into the target's process-signal stream;
-    /// the target replies only after executing the task.
-    SystemTask {
-        /// Process that must execute the task.
-        target: Pid,
-        /// Process that receives the tagged result tuple.
-        requester: Pid,
-        /// Opaque request correlation value.
-        request_id: OffHeapTerm,
-        /// Validated operation payload.
-        task: CrossSchedSystemTask,
-    },
-    /// A wakeup hint for `target` (decoupled delivery): "new entries may
-    /// have been staged into `target`'s `Inbox`; ingest and schedule it."
-    ///
-    /// This is the wakeup half of the delivery/placement split. A cross-scheduler
-    /// sender delivers by staging DIRECTLY into the receiver's stable
-    /// `Arc<InboxProducer>` (ordered, FIFO-safe) and then emits this `Wake` onto
-    /// the receiver's CURRENT owning-scheduler inbox so that scheduler ingests the
-    /// producer and marks `target` runnable. Unlike delivery signals, a `Wake`
-    /// carries no payload or ordering obligation. It is
-    /// idempotent ("ingest whatever is staged"), so a stale or coalesced `Wake`
-    /// can never reorder messages; it only affects wake latency, which the next
-    /// reduction-boundary ingest recovers. It is therefore forwardable one hop
-    /// like any process-targeted signal, but as a coordination hint (the
-    /// per-scheduler inbox), never re-staged into a producer.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    Wake {
-        /// The process to ingest + schedule.
-        target: Pid,
-    },
     /// A completed module-autoload flight made one parked waiter runnable.
-    #[cfg(feature = "term-heap-kernel-migration")]
     AutoloadReady {
         /// The exact-generation waiter owned by the destination scheduler.
         target: Pid,
     },
-    /// An introspection request (`erlang:process_info(OtherPid, Key)` for a
-    /// snapshot key) routed to the target's owning scheduler.
-    ///
-    /// Unlike the fire-and-forget variants, this is a request/reply signal. The
-    /// target's owning scheduler does not answer it at the drain (the live
-    /// `call_stack`, `pdict`, and `ip` live in the scheduler-layer
-    /// `ProcessImpl`, materialised only when the interpreter runs the target's
-    /// slot). Instead the drain parks it on the target `Process`'s
-    /// `pending_introspect` field; the interpreter drains that at the target's
-    /// next slot, snapshots its own state via `process_info_self_exec_state`
-    /// (the same builder the self-case uses), and delivers the result back.
-    ///
-    /// This variant carries only the in-VM `Pid`/`Ref` identity plus a compact
-    /// item set, so it stays `Send` and cheap to move on the inbox. With one
-    /// scheduler, the interpreter elides the inbox hop and parks directly on
-    /// the local target with an [`IntrospectReply`] cell. With
-    /// multiple schedulers, the request and reply both use the owning scheduler's
-    /// inbox.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    IntrospectRequest {
-        /// The process to introspect (owning-scheduler-local).
-        target: Pid,
-        /// The process that gets the reply (the trapped requester).
-        requester: Pid,
-        /// Correlates the reply to the requester's trapped `process_info` BIF.
-        req_ref: Ref,
-        /// Which snapshot keys to compute.
-        items: IntrospectItems,
-    },
     /// One synchronous control acknowledgement routed back to the requester's
     /// home scheduler so its trap resumes.
     ///
-    /// The default heap uses this envelope for legacy process introspection,
-    /// code checks, and sibling controls. Selected process introspection owns a
-    /// dedicated detached reply cell, while purge uses canonical internal
-    /// system-task CPC. The selected raw envelope therefore remains only for
-    /// sibling suspend, resume, and timer-control acknowledgements.
+    /// Process introspection has a dedicated detached reply cell. This
+    /// envelope carries sibling suspend and resume acknowledgements.
     ///
     /// `target` is the requester, so the router picks its home rather than the
     /// controlled process's. `req_ref` correlates to the trapped requester's
@@ -1110,45 +995,10 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// Correlates the reply to the trapped requester's waiter slot.
         req_ref: Ref,
-        /// The default transport's detached legacy result.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        result: OffHeapTerm,
-        /// The selected sibling-control result, owned independently of either
+        /// The sibling-control result, owned independently of either
         /// process heap and moved exactly once into this envelope.
-        #[cfg(feature = "term-heap-kernel-migration")]
         result: OwnedTerm,
     },
-    /// A `check_process_code` live-frame request (`soft_purge` / `purge`).
-    ///
-    /// The same self-serve-at-next-slot shape as [`Self::IntrospectRequest`],
-    /// but the target's per-process operation is a boolean frame scan, not a
-    /// key-term build: "does this process have a live frame (continuation pointer / return
-    /// address) into the old instance of `module`?" The DREAM analogue of OTP's
-    /// `ERTS_PSTT_CPC` system task (`erl_process.c`, `beam_bif_load.c`
-    /// `check_process_code`). The purge orchestrator fans these out across every
-    /// process and collects: `soft_purge` refuses iff any process answers `true`.
-    ///
-    /// `module` is the module-name atom (a `Term`); the old-instance
-    /// identity itself (the `Arc<DreamModule>` generation) lives at the interp
-    /// layer and is resolved at the serve point from the code server, so it
-    /// cannot ride this envelope, only the name does. The reply rides
-    /// the same [`IntrospectReply`] cell (a boolean `Term`).
-    ///
-    /// With one scheduler the purge orchestrator parks the request directly on
-    /// each local target. Multi-scheduler fan-out uses the same reply transport
-    /// and its quiesce barrier.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    CheckProcessCode {
-        /// The process to scan (owning-scheduler-local).
-        target: Pid,
-        /// The purge orchestrator that gets the boolean verdict.
-        requester: Pid,
-        /// Correlates the reply to the trapped purge BIF.
-        req_ref: Ref,
-        /// The module whose old instance the scan looks for (name atom).
-        module: OffHeapTerm,
-    },
-
     /// A `suspend_process` request routed to the owning scheduler of a
     /// sibling-owned target (`erlang:suspend_process/1,2` /
     /// `erts_internal:suspend_process/2` at N>1).
@@ -1226,59 +1076,6 @@ pub enum CrossSchedSignal {
         suspender: Pid,
     },
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    /// A cross-scheduler `erlang:cancel_timer/1,2` / `read_timer/1,2` routed to
-    /// the scheduler that armed the timer.
-    ///
-    /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
-    /// single-owner inside ProcessState, so a caller on a different scheduler
-    /// cannot consult it directly. The timer ref
-    /// carries the arming scheduler's home (OTP's word-one thread-id field; see
-    /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes the request to
-    /// that home. The owner consults its wheel under `&mut` using the same
-    /// `TimerWheel::cancel` / `read` operations as the local path and replies:
-    ///
-    /// - `cancel = true`: remove the timer, reply the remaining ms (or `false`).
-    /// - `cancel = false`: peek the remaining ms (or `false`) without removing.
-    ///
-    /// The reply path mirrors [`Self::SuspendProcess`]: a synchronous request
-    /// (`async_mode = false`) traps the caller on its `introspect_reply_waiters`
-    /// slot, and the owner routes a [`Self::IntrospectReply`] back carrying the
-    /// result term (`ok` when `info = false`, else the remaining ms / `false`).
-    /// An asynchronous request (`async_mode = true`) has already returned `ok`
-    /// on the caller's scheduler; the owner instead delivers the `{cancel_timer | \
-    /// read_timer, Ref, Result}` info message to `requester` (unless
-    /// `info = false`), matching OTP `access_sched_local_btm`'s remote arm.
-    ///
-    /// This is a coordination signal routed by home index (through the process
-    /// table's `route_control_to_home`), not by target pid: the arming
-    /// scheduler owns the wheel regardless of where `requester` currently lives.
-    /// It is never enqueued at N=1 / for a self-armed timer (the BIF consults its
-    /// own wheel directly there).
-    AccessTimer {
-        /// The `0`-based home index of the scheduler that armed the timer -- the
-        /// routing key (where the wheel lives).
-        arming_home: usize,
-        /// The provenance-bearing timer ref retained by the owning wheel.
-        ///
-        /// Its numeric words carry the arming home and remain stable across
-        /// distribution lifecycle changes; routing never reconstructs it from
-        /// its currently visible node/creation.
-        timer_ref: Ref,
-        /// The caller that gets the ack / async info message.
-        requester: Pid,
-        /// Correlates the ack to the caller's trapped BIF (sync path only).
-        req_ref: Ref,
-        /// `true` = `cancel_timer` (remove); `false` = `read_timer` (peek).
-        cancel: bool,
-        /// `true` = async (owner delivers the info message); `false` = sync (owner
-        /// routes an `IntrospectReply` to the trapped caller).
-        async_mode: bool,
-        /// The `{info, Bool}` opt: when `false`, the sync reply is `ok` and the
-        /// async path delivers no info message.
-        info: bool,
-    },
-
     /// A trace-flag write routed to the owning scheduler of a sibling-owned
     /// target (`erlang:trace/3` and `erts_internal:trace/4` at N>1).
     ///
@@ -1313,25 +1110,8 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
-            Self::Send {
-                target,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                msg,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                token,
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                priority,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                message,
-            } => {
+            Self::Send { target, message } => {
                 let _: &Pid = target;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &OffHeapTerm = msg;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &StagedToken = token;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &bool = priority;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedMessageEnvelope = message;
             }
             Self::Link { target, from } => {
@@ -1378,12 +1158,8 @@ impl CrossSchedSignal {
                 let _: &Pid = target;
                 let _: &Ref = mref;
                 let _: &CrossSchedMonitorObject = object;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &OffHeapTerm = reason;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = reason;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::PortMonitorDown(down) => {
                 down.assert_owned_root_contract();
             }
@@ -1396,9 +1172,6 @@ impl CrossSchedSignal {
             } => {
                 let _: &Pid = target;
                 let _: &Pid = from;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &OffHeapTerm = reason;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = reason;
                 let _: &bool = link_exit;
                 let _: &bool = priority;
@@ -1410,37 +1183,11 @@ impl CrossSchedSignal {
                 let _: &Pid = target;
                 let _: &Pid = group_leader;
             }
-            Self::SystemTask {
-                target,
-                requester,
-                request_id,
-                task,
-            } => {
-                let _: &Pid = target;
-                let _: &Pid = requester;
-                let _: &OffHeapTerm = request_id;
-                let _: &CrossSchedSystemTask = task;
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Wake { target } => {
-                let _: &Pid = target;
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::AutoloadReady { target } => {
                 let _: &Pid = target;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::IntrospectRequest {
-                target,
-                requester,
-                req_ref,
-                items,
-            } => {
-                let _: &Pid = target;
-                let _: &Pid = requester;
-                let _: &Ref = req_ref;
-                let _: &IntrospectItems = items;
-            }
+
             Self::IntrospectReply {
                 target,
                 req_ref,
@@ -1448,23 +1195,9 @@ impl CrossSchedSignal {
             } => {
                 let _: &Pid = target;
                 let _: &Ref = req_ref;
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &OffHeapTerm = result;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = result;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::CheckProcessCode {
-                target,
-                requester,
-                req_ref,
-                module,
-            } => {
-                let _: &Pid = target;
-                let _: &Pid = requester;
-                let _: &Ref = req_ref;
-                let _: &OffHeapTerm = module;
-            }
+
             Self::SuspendProcess {
                 target,
                 requester,
@@ -1489,37 +1222,15 @@ impl CrossSchedSignal {
                 let _: &Pid = target;
                 let _: &Pid = suspender;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::AccessTimer {
-                arming_home,
-                timer_ref,
-                requester,
-                req_ref,
-                cancel,
-                async_mode,
-                info,
-            } => {
-                let _: &usize = arming_home;
-                let _: &Ref = timer_ref;
-                let _: &Pid = requester;
-                let _: &Ref = req_ref;
-                let _: &bool = cancel;
-                let _: &bool = async_mode;
-                let _: &bool = info;
-            }
         }
         let _: fn(&StagedToken) = StagedToken::assert_detached_root_contract;
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: fn(&OwnedMessageEnvelope) = OwnedMessageEnvelope::assert_owned_root_contract;
         let _: fn(&CrossSchedMonitorObject) =
             CrossSchedMonitorObject::assert_detached_root_contract;
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: fn(&CrossSchedPortMonitorObject) =
             CrossSchedPortMonitorObject::assert_owned_root_contract;
-        #[cfg(feature = "term-heap-kernel-migration")]
         let _: fn(&CrossSchedPortMonitorDown) =
             CrossSchedPortMonitorDown::assert_owned_root_contract;
-        let _: fn(&CrossSchedSystemTask) = CrossSchedSystemTask::assert_detached_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
     }
 }
@@ -1527,17 +1238,14 @@ impl CrossSchedSignal {
 /// Which execution-state snapshot keys one process-info request asks its
 /// target to compute, the DREAM analogue of OTP's `item_ix[]` array.
 ///
-/// The default heap carries this type in
-/// `CrossSchedSignal::IntrospectRequest`. The selected heap carries it in one
-/// process-owned stable signal and retains arbitrary key terms as `OwnedTerm`.
+/// A process-owned stable signal carries this type and retains arbitrary key
+/// terms as `OwnedTerm`.
 ///
 /// The variant is intentionally not `#[non_exhaustive]`; API hardening is
 /// deferred to the coordinated 1.0 review.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(PartialEq, Eq))]
 pub enum IntrospectItems {
     /// `process_info(Pid)` with OTP's fixed default key set.
-    #[cfg(feature = "term-heap-kernel-migration")]
     DefaultList,
     /// `process_info(Pid, current_stacktrace)`.
     CurrentStacktrace,
@@ -1547,12 +1255,8 @@ pub enum IntrospectItems {
     /// `process_info(Pid, {dictionary, Key})`: a single dictionary entry,
     /// `undefined` when absent. The looked-up key rides in the request
     /// (OTP `ERTS_PI_IX_DICTIONARY_LOOKUP`, the `ERTS_PI_FLAG_KEY_TUPLE2`
-    /// arm). The default envelope carries an `OffHeapTerm`; the selected
-    /// stable signal owns the key independently as `OwnedTerm`.
-    DictionaryKey(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    /// arm). The stable signal owns the key independently as `OwnedTerm`.
+    DictionaryKey(OwnedTerm),
     /// `process_info(Pid, stack_size)`: the target's stack size in words.
     /// OTP `ERTS_PI_IX_STACK_SIZE` (`STACK_START - stop`); DREAM serves
     /// it via the snapshot because the Y-stack lives in the scheduler-layer
@@ -1590,20 +1294,6 @@ pub enum IntrospectItems {
     /// allocator-dependent counts are pinned structurally rather than
     /// byte-for-byte).
     GcInfo,
-    /// `check_process_code` live-frame scan (`soft_purge` / `purge`). This is not
-    /// a `process_info` key-term build: the per-process operation asks whether
-    /// this process holds a live frame (continuation pointer / return address)
-    /// into the old instance of the carried module. This is the DREAM analogue of
-    /// OTP's `check_process_code` `is_CP` stack scan. The carried `Term` is the
-    /// module-name atom; the serve point resolves the old-instance
-    /// `Arc<DreamModule>` (the generation identity) from the code server and
-    /// scans this process's `cur_module` / `dispatch_module`
-    /// / `call_stack` frame modules by `Arc::ptr_eq`. The reply is a boolean
-    /// `Term` (`true` / `false`) on the shared [`IntrospectReply`] cell. Unlike
-    /// the `process_info` snapshot keys, this one fans out to every process and
-    /// the orchestrator collects a barrier over all replies.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    CheckProcessCode(OffHeapTerm),
     /// `process_info(Pid, [Key, ...])`: the list-of-keys form. The carried
     /// `Vec` holds one [`KeyListItem`] per requested key in request order. Each
     /// item is either a scheduler-layer [`Snapshot`](KeyListItem::Snapshot)
@@ -1623,10 +1313,7 @@ pub enum IntrospectItems {
     /// requests) gives a single point-in-time snapshot and a single trap/resume,
     /// matching OTP's single-pass `process_info_bif` over the item array.
     /// OTP source: the `process_info_bif` list arm and its result builder.
-    KeyList(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] Vec<KeyListItem>,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    KeyList(OwnedTerm),
     /// A single process-layer `process_info` key routed to a sibling-owned
     /// target's owning scheduler for resolution. The carried `Term` is the raw
     /// key (`status`, `links`, `message_queue_len`, `memory`,
@@ -1639,15 +1326,11 @@ pub enum IntrospectItems {
     /// carry a rootless `running` override from lexical invocation. The reply
     /// is the bare single-key value, not `{Key, Value}`-wrapped, matching the
     /// single-key `process_info/2` shape.
-    OwnerLayer6(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    OwnerLayer6(OwnedTerm),
 }
 
 impl IntrospectItems {
     /// Clone the exact immutable request role that the target must import.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_owned_source(&self) -> Option<OwnedTerm> {
         match self {
@@ -1671,7 +1354,6 @@ impl IntrospectItems {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::DefaultList => {}
             Self::CurrentStacktrace
             | Self::Dictionary
@@ -1682,18 +1364,11 @@ impl IntrospectItems {
             | Self::CurrentFunction
             | Self::CurrentLocation
             | Self::GcInfo => {}
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::DictionaryKey(key) | Self::CheckProcessCode(key) | Self::OwnerLayer6(key) => {
-                let _: &OffHeapTerm = key;
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::DictionaryKey(key) | Self::OwnerLayer6(key) => {
                 let _: &OwnedTerm = key;
             }
             Self::KeyList(items) => {
-                #[cfg(not(feature = "term-heap-kernel-migration"))]
-                let _: &Vec<KeyListItem> = items;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &OwnedTerm = items;
             }
         }
@@ -1703,10 +1378,6 @@ impl IntrospectItems {
 
 /// One element of an [`IntrospectItems::KeyList`], in request order.
 #[derive(Debug)]
-#[cfg_attr(
-    not(feature = "term-heap-kernel-migration"),
-    derive(Clone, PartialEq, Eq)
-)]
 pub enum KeyListItem {
     /// A scheduler-layer snapshot key: the carried [`IntrospectItems`] is served
     /// at the target's serve point against its live `ProcessImpl`. (Never itself
@@ -1716,10 +1387,7 @@ pub enum KeyListItem {
     /// parked). The carried `Term` is the final `{Key, Value}` entry, emitted
     /// verbatim by the serve point. Used on the local or self path, where the
     /// requester's table holds the target's record.
-    Resolved(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    Resolved(OwnedTerm),
     /// A process-layer key routed to a sibling-owned target's owning scheduler
     /// for resolution. The carried `Term` is the raw key; the owning scheduler
     /// resolves it via the process-info BIF in always-wrap mode against its
@@ -1727,10 +1395,7 @@ pub enum KeyListItem {
     /// into the list. The requester cannot pre-resolve it (its table lacks the
     /// sibling target's record), so unlike `Resolved` the value is filled at
     /// the owner.
-    OwnerResolve(
-        #[cfg(not(feature = "term-heap-kernel-migration"))] OffHeapTerm,
-        #[cfg(feature = "term-heap-kernel-migration")] OwnedTerm,
-    ),
+    OwnerResolve(OwnedTerm),
 }
 
 impl KeyListItem {
@@ -1741,11 +1406,7 @@ impl KeyListItem {
             Self::Snapshot(item) => {
                 let _: &IntrospectItems = item;
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::Resolved(value) | Self::OwnerResolve(value) => {
-                let _: &OffHeapTerm = value;
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             Self::Resolved(value) | Self::OwnerResolve(value) => {
                 let _: &OwnedTerm = value;
             }
@@ -1754,121 +1415,10 @@ impl KeyListItem {
     }
 }
 
-/// A pollable reply cell for scheduler-owned process introspection.
-///
-/// With one scheduler, the requester and target share a thread. The requester's
-/// `process_info` BIF traps on a future that polls this cell; the target's
-/// interpreter slot fills it via [`IntrospectReply::deliver`]. The scheduler
-/// polls the trap future at each slot boundary with a no-op waker, so a filled
-/// cell is observed on the next poll.
-///
-/// # Why this is not a Tokio oneshot
-///
-/// This crate stays tokio-free so its loom suite compiles under `--cfg loom`
-/// (the same reason `CrossSchedSignal` lives here). A `std::sync::Mutex` cell is
-/// loom-model-checkable; a tokio oneshot is not. The cell is the reply analogue
-/// of the [`Channel`] request transport.
-///
-/// # Multiple schedulers
-///
-/// A cross-scheduler requester cannot share an `Arc` poll-cell with a
-/// target on another thread and have the trap resume cheaply (the requester's
-/// scheduler must observe the fill). The reply instead returns through the
-/// requester scheduler's inbox and its `req_ref`-keyed resume registry.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone)]
-pub struct IntrospectReply {
-    cell: Arc<Mutex<Option<OffHeapTerm>>>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl IntrospectReply {
-    /// Compile-time ownership contract for the detached reply cell.
-    #[doc(hidden)]
-    pub fn assert_detached_root_contract(&self) {
-        let Self { cell } = self;
-        let _: &Arc<Mutex<Option<OffHeapTerm>>> = cell;
-    }
-
-    /// Create an empty reply cell. The requester holds one clone (its trap
-    /// future polls it); the parked request on the target holds the other (the
-    /// serve point fills it).
-    pub fn new() -> Self {
-        IntrospectReply {
-            cell: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// Fill the cell with the computed result. Called by the target's
-    /// interpreter slot once it has snapshotted its own execution state. A
-    /// second `deliver` overwrites (never happens: one request, one serve).
-    pub fn deliver(&self, result: Term) {
-        *self
-            .cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(OffHeapTerm::detach(&result));
-    }
-
-    /// Take the result if it has been delivered, leaving the cell empty.
-    /// Returns `None` while the request is still in flight; the trap future
-    /// returns `Poll::Pending` and is re-polled next slot.
-    pub fn take(&self) -> Option<Term> {
-        self.cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .map(OffHeapTerm::into_term)
-    }
-
-    /// `true` once the serve point has filled the cell, without consuming it.
-    ///
-    /// Purge fan-out polls many cells to decide when every candidate has
-    /// replied; the trapped orchestrator then `take`s
-    /// each verdict exactly once on resume. A non-consuming peek is needed so
-    /// the readiness check and the verdict read are separate steps.
-    pub fn is_delivered(&self) -> bool {
-        self.cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-
-    /// Clone the raw slot used by a requester's routed-reply registry.
-    ///
-    /// Cross-scheduler requests do not let the target thread fill this cell
-    /// directly. The target routes an `IntrospectReply` envelope home, and the
-    /// requester's scheduler fills this slot while draining that envelope. The
-    /// higher-level poller can keep using `IntrospectReply` for local and routed
-    /// candidates alike.
-    #[doc(hidden)]
-    pub fn routed_waiter_slot(&self) -> Arc<Mutex<Option<OffHeapTerm>>> {
-        Arc::clone(&self.cell)
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Default for IntrospectReply {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl std::fmt::Debug for IntrospectReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let pending = self.cell.lock().map(|g| g.is_none()).unwrap_or(true);
-        f.debug_struct("IntrospectReply")
-            .field("pending", &pending)
-            .finish()
-    }
-}
-
 /// One selected process-introspection result after caller-owned ingress.
 ///
-/// `Undefined` is the OTP dead-target fallback. `Term` owns the exact target
-/// snapshot until the trapped requester installs it in its own process heap.
-#[cfg(feature = "term-heap-kernel-migration")]
+/// `Undefined` is the OTP dead-target fallback. `DetachedTerm` owns the exact
+/// target snapshot until the trapped requester installs it in its own heap.
 #[doc(hidden)]
 pub enum ResidentIntrospectResult {
     /// The target disappeared before serving the ordered request.
@@ -1877,7 +1427,6 @@ pub enum ResidentIntrospectResult {
     Term(DetachedTerm),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentIntrospectResult {
     /// Consume the result into its optional detached owner.
     #[must_use]
@@ -1889,7 +1438,6 @@ impl ResidentIntrospectResult {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct ResidentIntrospectReplyState {
     result: Option<ResidentIntrospectResult>,
@@ -1900,15 +1448,13 @@ struct ResidentIntrospectReplyState {
 /// producer, its caller-side wait, and the stable requester-ingress fence.
 ///
 /// The ready payload is either the scalar dead-target fallback or one
-/// move-only [`DetachedTerm`]. No process word, `Term`, `OffHeapTerm`, raw word,
+/// move-only [`DetachedTerm`]. No process word or raw owner coordinate,
 /// or heap authority crosses this cell.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 struct ResidentIntrospectReplyCell {
     state: Arc<Mutex<ResidentIntrospectReplyState>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentIntrospectReplyCell {
     fn new() -> Self {
         Self {
@@ -1934,14 +1480,12 @@ impl ResidentIntrospectReplyCell {
 /// Accepted requests convert this producer into a stable caller-ingress
 /// [`ResidentIntrospectReplyFence`]. Dropping an unconverted producer fails
 /// closed with the OTP `undefined` result so no admitted trap can strand.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyAck {
     cell: ResidentIntrospectReplyCell,
     armed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentIntrospectReplyAck {
     /// Create one unique producer and its caller-side wait.
     #[must_use]
@@ -1972,7 +1516,6 @@ impl ResidentIntrospectReplyAck {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for ResidentIntrospectReplyAck {
     fn drop(&mut self) {
         if !self.armed {
@@ -1984,7 +1527,6 @@ impl Drop for ResidentIntrospectReplyAck {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ResidentIntrospectReplyAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2000,7 +1542,6 @@ impl std::fmt::Debug for ResidentIntrospectReplyAck {
 /// fallback with one detached snapshot immediately before publishing the fence
 /// through the requester's arrival route. Only requester-side signal folding
 /// completes the wait.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyFence {
     cell: ResidentIntrospectReplyCell,
@@ -2008,7 +1549,6 @@ pub struct ResidentIntrospectReplyFence {
     armed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentIntrospectReplyFence {
     /// Select the served target result before stable reply publication.
     pub fn select_result(&mut self, result: DetachedTerm) {
@@ -2025,7 +1565,6 @@ impl ResidentIntrospectReplyFence {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for ResidentIntrospectReplyFence {
     fn drop(&mut self) {
         if !self.armed {
@@ -2037,7 +1576,6 @@ impl Drop for ResidentIntrospectReplyFence {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ResidentIntrospectReplyFence {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2052,13 +1590,11 @@ impl std::fmt::Debug for ResidentIntrospectReplyFence {
 }
 
 /// Caller-side future for one selected process-introspection answer.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ResidentIntrospectReplyWait {
     cell: ResidentIntrospectReplyCell,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::future::Future for ResidentIntrospectReplyWait {
     type Output = ResidentIntrospectResult;
 
@@ -2092,9 +1628,6 @@ impl CrossSchedSignal {
     /// routing function.
     pub fn target(&self) -> &Pid {
         match self {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            CrossSchedSignal::IntrospectRequest { target, .. }
-            | CrossSchedSignal::CheckProcessCode { target, .. } => target,
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }
@@ -2104,36 +1637,24 @@ impl CrossSchedSignal {
             | CrossSchedSignal::MonitorDown { target, .. }
             | CrossSchedSignal::Exit { target, .. }
             | CrossSchedSignal::GroupLeader { target, .. }
-            | CrossSchedSignal::SystemTask { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
             | CrossSchedSignal::SuspendProcess { target, .. }
             | CrossSchedSignal::ResumeProcess { target, .. }
             | CrossSchedSignal::ReleaseSuspend { target, .. }
             | CrossSchedSignal::SetTraceFlags { target, .. } => target,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            CrossSchedSignal::Wake { target } => target,
-            #[cfg(feature = "term-heap-kernel-migration")]
+
             CrossSchedSignal::AutoloadReady { target } => target,
-            #[cfg(feature = "term-heap-kernel-migration")]
             CrossSchedSignal::PortMonitorDown(down) => down.target(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            // `AccessTimer` routes by `arming_home` through the by-home control
-            // router, not by a target pid; `requester` is the reply destination.
-            // This arm exists only so the router can name a pid uniformly. It is
-            // never consulted for `AccessTimer`'s outbound (home-index) routing.
-            CrossSchedSignal::AccessTimer { requester, .. } => requester,
         }
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct ProcessLivenessState {
     result: Option<bool>,
     waker: Option<std::task::Waker>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn settle_process_liveness(
     state: &std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
     result: bool,
@@ -2154,13 +1675,11 @@ fn settle_process_liveness(
 /// converted into a [`ProcessLivenessReplyFence`], which is admitted through
 /// the requester's exact arrival route before completion. Dropping either unique
 /// half fails closed so retirement cannot strand a caller.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessLivenessAck {
     state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
     armed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessLivenessAck {
     /// Create one unique completion producer and its caller-side wait.
     #[must_use]
@@ -2193,14 +1712,12 @@ impl ProcessLivenessAck {
 /// request prefix marks it alive before publishing this fence through the
 /// requester's arrival route. Only the requester-side signal fold calls
 /// [`Self::complete`].
-#[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessLivenessReplyFence {
     state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
     result: bool,
     armed: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessLivenessReplyFence {
     /// Select the live-target result before stable reply publication.
     pub fn mark_alive(&mut self) {
@@ -2217,7 +1734,6 @@ impl ProcessLivenessReplyFence {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for ProcessLivenessReplyFence {
     fn drop(&mut self) {
         if !self.armed {
@@ -2230,7 +1746,6 @@ impl Drop for ProcessLivenessReplyFence {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ProcessLivenessReplyFence {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2241,7 +1756,6 @@ impl std::fmt::Debug for ProcessLivenessReplyFence {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for ProcessLivenessAck {
     fn drop(&mut self) {
         if !self.armed {
@@ -2254,7 +1768,6 @@ impl Drop for ProcessLivenessAck {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ProcessLivenessAck {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2265,13 +1778,11 @@ impl std::fmt::Debug for ProcessLivenessAck {
 }
 
 /// Caller-side future for one ordered process-liveness answer.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 pub struct ProcessLivenessWait {
     state: std::sync::Arc<std::sync::Mutex<ProcessLivenessState>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessLivenessWait {
     /// Whether the unique producer has selected its boolean result.
     #[must_use]
@@ -2293,7 +1804,6 @@ impl ProcessLivenessWait {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for ProcessLivenessWait {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2303,7 +1813,6 @@ impl std::fmt::Debug for ProcessLivenessWait {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::future::Future for ProcessLivenessWait {
     type Output = bool;
 
@@ -2326,36 +1835,6 @@ impl std::future::Future for ProcessLivenessWait {
             state.waker = Some(context.waker().clone());
         }
         std::task::Poll::Pending
-    }
-}
-
-/// Layer-neutral payload for a cross-scheduler process system task.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CrossSchedSystemTask {
-    /// Explicit process collection; `major` forces a full sweep.
-    GarbageCollect {
-        /// `true` forces a full sweep; `false` requests a minor collection.
-        major: bool,
-    },
-    /// Scan the target for direct references to a module's old generation.
-    CheckProcessCode {
-        /// Module whose old generation the target is scanned against.
-        module: dreamvm_term::AtomIndex,
-    },
-}
-
-impl CrossSchedSystemTask {
-    /// Compile-time ownership contract for a transported system task.
-    #[doc(hidden)]
-    pub fn assert_detached_root_contract(&self) {
-        match self {
-            Self::GarbageCollect { major } => {
-                let _: &bool = major;
-            }
-            Self::CheckProcessCode { module } => {
-                let _: &dreamvm_term::AtomIndex = module;
-            }
-        }
     }
 }
 
@@ -3176,7 +2655,6 @@ impl<T> OwnedBatchQueue<T> {
     ///
     /// Returns `entry` unchanged if another uncommitted entry already occupies
     /// the front slot.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn restore_entry_front(&mut self, entry: T) -> Result<(), T> {
         if self.restored_front.is_some() {
             return Err(entry);
@@ -3895,7 +3373,6 @@ impl<T> Receiver<T> {
     /// The untouched suffix is restored under the same queue lock. The caller
     /// must either commit the returned entry or restore it with
     /// [`Self::restore_front`].
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn take_front(&self) -> Option<T> {
         if self.0.queued.load(Ordering::Acquire) == 0 {
@@ -3921,7 +3398,6 @@ impl<T> Receiver<T> {
     /// Concurrent producers may have appended newer entries after
     /// [`Self::take_front`]. The queue's dedicated restored-front slot keeps
     /// the rejected entry ahead of them without allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn restore_front(&self, entry: T) {
         let depth = {
@@ -3955,7 +3431,6 @@ impl<T> Drop for Receiver<T> {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn closing_receiver_contains_abandoned_port_down_reason_retirement() {
         struct PanicsOnDrop {
@@ -4035,13 +3510,11 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn poll_liveness(wait: &mut ProcessLivenessWait) -> std::task::Poll<bool> {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn poll_introspect(
         wait: &mut ResidentIntrospectReplyWait,
     ) -> std::task::Poll<ResidentIntrospectResult> {
@@ -4049,7 +3522,6 @@ mod tests {
         std::future::Future::poll(std::pin::Pin::new(wait), &mut context)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn process_liveness_reply_completes_only_after_fence() {
         let (ack, mut wait) = ProcessLivenessAck::channel();
@@ -4061,7 +3533,6 @@ mod tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(true));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn process_liveness_ack_drop_fails_closed() {
         let (ack, mut wait) = ProcessLivenessAck::channel();
@@ -4069,7 +3540,6 @@ mod tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn resident_introspect_ack_drop_fails_closed() {
         let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
@@ -4084,7 +3554,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn resident_introspect_fence_completes_only_at_caller_ingress() {
         let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
@@ -4100,7 +3569,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn resident_introspect_fence_drop_fails_closed() {
         let (ack, mut wait) = ResidentIntrospectReplyAck::channel();
@@ -4112,7 +3580,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn process_liveness_reply_drop_fails_closed() {
         let (ack, mut wait) = ProcessLivenessAck::channel();
@@ -4122,7 +3589,6 @@ mod tests {
         assert_eq!(poll_liveness(&mut wait), std::task::Poll::Ready(false));
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn process_liveness_settlement_wakes_once() {
         struct CountWake(std::sync::atomic::AtomicUsize);
@@ -4212,11 +3678,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn off(term: Term) -> OffHeapTerm {
-        OffHeapTerm::detach(&term)
-    }
-
     fn test_pid(n: u32) -> Pid {
         test_domain().mint_pid(n, 0).expect("test pid")
     }
@@ -4232,15 +3693,6 @@ mod tests {
         let p = test_pid(7);
         let sig = CrossSchedSignal::Send {
             target: p.clone(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            msg: off(Term::atom(
-                erly_symbols::Atom::from_utf8(b"hello").expect("valid"),
-            )),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            token: StagedToken::Reset,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            priority: false,
-            #[cfg(feature = "term-heap-kernel-migration")]
             message: OwnedMessageEnvelope::new(
                 OwnedTerm::portable_atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
                 StagedToken::Reset,
@@ -4262,7 +3714,6 @@ mod tests {
         assert_eq!(rx.drain(), Vec::<u32>::new());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_head_restore_stays_ahead_of_concurrent_producers() {
         let (tx, rx) = Channel::<u32>::new();
@@ -4281,7 +3732,6 @@ mod tests {
         assert!(rx.is_empty());
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_retry_restores_one_head_without_duplication() {
         let (tx, rx) = Channel::<u32>::new();
@@ -4390,96 +3840,6 @@ mod tests {
         assert!(!tx.0.receiver_open.load(Ordering::Acquire));
         assert_eq!(tx.0.queued.load(Ordering::Acquire), 0);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn introspect_request_target_matches_constructed_pid() {
-        let target = test_pid(7);
-        let requester = test_pid(8);
-        let req_ref = Ref::external(
-            erly_symbols::Ref::new(
-                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
-                0,
-                &[1, 0, 0],
-            )
-            .expect("valid ref"),
-        );
-        let sig = CrossSchedSignal::IntrospectRequest {
-            target: target.clone(),
-            requester,
-            req_ref,
-            items: IntrospectItems::CurrentStacktrace,
-        };
-        // The router picks the target's home scheduler -- never the requester's.
-        assert_eq!(sig.target(), &target);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn introspect_items_dictionary_key_carries_lookup_key() {
-        // The `{dictionary, Key}` form carries the looked-up key in the
-        // request envelope -- a plain `Term`, like `Send`'s `msg`. The variant
-        // stays `Clone` + `PartialEq` so the request can be parked and compared.
-        let lookup_key = off(Term::atom(
-            erly_symbols::Atom::from_utf8(b"colour").expect("valid"),
-        ));
-        let item = IntrospectItems::DictionaryKey(lookup_key.clone());
-        assert_eq!(item.clone(), IntrospectItems::DictionaryKey(lookup_key));
-        // A different key is a different item (PartialEq is structural).
-        let other = off(Term::atom(
-            erly_symbols::Atom::from_utf8(b"count").expect("valid"),
-        ));
-        assert_ne!(item, IntrospectItems::DictionaryKey(other));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn check_process_code_target_matches_constructed_pid() {
-        // The purge orchestrator fans out a CheckProcessCode per process;
-        // the router still picks the SCANNED target's home scheduler, never the
-        // orchestrator's (same `target()` contract as every other variant).
-        let target = test_pid(11);
-        let requester = test_pid(12);
-        let req_ref = Ref::external(
-            erly_symbols::Ref::new(
-                erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid atom"),
-                0,
-                &[2, 0, 0],
-            )
-            .expect("valid ref"),
-        );
-        let module = off(Term::atom(
-            erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
-        ));
-        let sig = CrossSchedSignal::CheckProcessCode {
-            target: target.clone(),
-            requester,
-            req_ref,
-            module,
-        };
-        assert_eq!(sig.target(), &target);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn check_process_code_item_carries_module_name() {
-        // The boolean op carries only the layer-4 module-name atom; the
-        // Old-instance Arc identity is resolved at the interpreter serve point.
-        let m = off(Term::atom(
-            erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
-        ));
-        let item = IntrospectItems::CheckProcessCode(m.clone());
-        assert_eq!(item.clone(), IntrospectItems::CheckProcessCode(m));
-        let other = off(Term::atom(
-            erly_symbols::Atom::from_utf8(b"other_mod").expect("valid"),
-        ));
-        assert_ne!(
-            IntrospectItems::CheckProcessCode(off(Term::atom(
-                erly_symbols::Atom::from_utf8(b"phoenix_worker").expect("valid"),
-            ))),
-            IntrospectItems::CheckProcessCode(other)
-        );
     }
 
     #[test]
@@ -4614,24 +3974,6 @@ mod tests {
         assert!(!ov.remove(&external));
         assert_eq!(ov.get(&local), Some(2));
     }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn introspect_reply_round_trips_the_result() {
-        let reply = IntrospectReply::new();
-        // In flight: nothing delivered yet, so the trap future would poll Pending.
-        assert!(reply.take().is_none());
-
-        // The serve point fills the cell; the requester (a clone, modelling the
-        // cross-thread share) observes it exactly once.
-        let serve_side = reply.clone();
-        serve_side.deliver(Term::int(42));
-
-        let got = reply.take().expect("delivered result must be observable");
-        assert_eq!(got, Term::int(42));
-        // Taken once: the cell is now empty again (no double-resume).
-        assert!(reply.take().is_none());
-    }
 }
 
 // -- Mutex poisoning --------------------------------------------------------
@@ -4670,27 +4012,6 @@ mod poisoning_tests {
         )
         .unwrap_or_else(|_| panic!("the receiver remains open"));
         assert_eq!(rx.drain(), vec![1, 2, 3, 4]);
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn poisoned_reply_cell_does_not_lose_an_introspection_verdict() {
-        let reply = IntrospectReply::new();
-        reply.deliver(Term::int(7));
-
-        let owner = reply.clone();
-        assert!(
-            std::thread::spawn(move || {
-                let _guard = owner.cell.lock().expect("reply cell lock");
-                panic!("poison the reply cell");
-            })
-            .join()
-            .is_err()
-        );
-
-        assert!(reply.is_delivered());
-        assert_eq!(reply.take(), Some(Term::int(7)));
-        assert!(reply.take().is_none());
     }
 
     #[test]

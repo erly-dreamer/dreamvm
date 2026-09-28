@@ -19,12 +19,9 @@ fault-inject = []
 # Maintainer-only counters for the shared migration-override authority. Runtime
 # owners read or take them only after every scheduler using the directory stops.
 test-observability = []
-# Temporary direct-cutover composition for destination-scoped native trap
-# completion. This forwards the selected owned completion protocol without
-# exposing a compatibility result arm.
-term-heap-kernel-migration = [
-    "dep:dreamvm-etf",
-]
+# Legacy feature spelling retained for dependent manifests. Selected term
+# ownership is the ordinary source path.
+term-heap-kernel-migration = []
 # Per-reference alias-reply timeline capture. Off by default; `enabled()` is a
 # compile-time false and optimized builds remove the hooks. Enable with
 # `dreamvm-resources/alias-trace` and select a sink through `DREAM_ALIAS_TRACE`.
@@ -36,7 +33,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 # crates. native_trap owns the shared NativeOutcome/Exception boundary so
 # layer-6 BIF crates do not own one another's scheduling substrate.
 dreamvm-error = { path = "../dreamvm-error" }
-dreamvm-etf = { path = "../dreamvm-etf", optional = true }
+dreamvm-etf = { path = "../dreamvm-etf" }
 # Narrow process-independent environment consumed by Rustler resource
 # destructor jobs. Same-layer DAG: bif-traits does not depend on resources.
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }

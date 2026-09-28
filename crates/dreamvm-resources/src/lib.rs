@@ -121,7 +121,6 @@ mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
 pub mod http_delivery;
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub mod inet_control;
 pub mod io_accounting;
@@ -147,7 +146,6 @@ mod owner_grant;
 pub mod owner_grant;
 #[doc(hidden)]
 pub mod owner_grant_runtime;
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub mod pg_service;
 #[doc(hidden)]
@@ -162,13 +160,10 @@ pub mod vm_settings;
 
 pub use build_info::{ApplicationBuildInfo, BuildInfo, NativeCrate, build_info, set_build_info};
 pub use cancel::{CancelOnDrop, CancelToken};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use cross_sched::IntrospectReply;
 pub use cross_sched::{
-    Channel, CrossSchedMonitorObject, CrossSchedSignal, CrossSchedSystemTask,
-    CrossSchedulerActivity, IntrospectItems, Receiver, Sender, StagedToken,
+    Channel, CrossSchedMonitorObject, CrossSchedSignal, CrossSchedulerActivity, IntrospectItems,
+    Receiver, Sender, StagedToken,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use cross_sched::{
     CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, InetAsyncResult,
@@ -184,7 +179,6 @@ pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,
     DistInboxSender, DistMonitorObject, DistMonitorRecipient,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use dist_inbox::{
     SelectedInboundDistSpawnOptions, SelectedInboundDistSpawnPriority,
@@ -202,7 +196,7 @@ pub use loaded_resource_call::{
 pub use native_message_inbox::{NativeMessageInbox, PidMessage};
 pub use native_panic::{
     CaughtDispatch, MAX_PANIC_MSG_BYTES, RustPanicMessage, RustPanicMessageSnapshotError,
-    in_caught_dispatch, rust_panic_reason, truncate_panic_message,
+    in_caught_dispatch, truncate_panic_message,
 };
 /// Rustler module-load and resource-registration compatibility plumbing.
 ///
