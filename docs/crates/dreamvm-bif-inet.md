@@ -738,6 +738,16 @@ detached binary, issues one nonblocking stream send, and retains a blocked
 writer in the existing per-socket FIFO. A partial result reports only the
 written byte count; the loaded `prim_socket.erl` wrapper retains the unsent
 binary and retries after the readiness notification.
+The selected private `{otp, controlling_process}` setter accepts option 1003
+after checking the current controller and a local target PID. It installs
+`ok` before moving descriptor ownership under the registry lock used by
+owner-exit reclamation. Reader and writer select requests keep their own
+requestor PIDs through that move. A malformed target yields the wrapper's
+`{error, {invalid, {socket_option, Option, Value}}}`; a different caller gets
+`{error, {invalid, not_owner}}`. The selected BIF boundary currently has no
+process-liveness receipt for an already dead target. OTP immediately closes
+such a transferred descriptor after its new monitor reports DOWN; DREAM still
+needs that exact liveness check before claiming dead-target parity.
 The selected send and sendv leaves treat an interrupted write like a
 temporarily unavailable descriptor, preserving the writer's FIFO slot and
 arming the same readiness retry as the pinned OTP send path.

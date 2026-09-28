@@ -1509,48 +1509,53 @@ impl PrimSocketRegistry {
             retire_owner_select(&slot.pending_recvfrom, Some(owner));
             retire_owner_select(&slot.pending_recvmsg, Some(owner));
         }
-        let victims: Vec<RefKey> = self
-            .slots
-            .lock()
-            .expect("prim_socket registry poisoned")
-            .iter()
-            .filter_map(|(key, slot)| (slot.owner().as_ref() == Some(owner)).then_some(*key))
-            .collect();
+        // Select and remove victims under one registry lock. A successful
+        // selected controlling-process transfer holds this same lock through
+        // owner publication, so an exiting old controller cannot reclaim a
+        // socket after it has moved to its new controller.
+        let victims: Vec<Arc<Slot>> = {
+            let mut slots = self.slots.lock().expect("prim_socket registry poisoned");
+            let keys: Vec<RefKey> = slots
+                .iter()
+                .filter_map(|(key, slot)| (slot.owner().as_ref() == Some(owner)).then_some(*key))
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| slots.remove(&key))
+                .collect()
+        };
         let mut closed = 0;
-        for key in &victims {
-            if let Some(slot) = self.remove(key) {
-                stop_queue_on_controller_exit(
-                    &slot.accept_queue,
-                    &slot.pending_accept,
+        for slot in victims {
+            stop_queue_on_controller_exit(
+                &slot.accept_queue,
+                &slot.pending_accept,
+                &slot.registry.socket_ref,
+            );
+            stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
+            stop_queue_on_controller_exit(
+                &slot.read_queue,
+                &slot.pending_recv,
+                &slot.registry.socket_ref,
+            );
+            stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
+            stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
+            stop_queue_on_controller_exit(
+                &slot.write_queue,
+                &slot.pending_send,
+                &slot.registry.socket_ref,
+            );
+            slot.active_sendfile
+                .lock()
+                .expect("active sendfile poisoned")
+                .take();
+            close_slot_state(&slot);
+            if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
+                notify_socket_registry(
+                    &slot.registry.registry_inbox,
+                    "del",
                     &slot.registry.socket_ref,
                 );
-                stop_all_select(&slot.pending_connect, &slot.registry.socket_ref, true);
-                stop_queue_on_controller_exit(
-                    &slot.read_queue,
-                    &slot.pending_recv,
-                    &slot.registry.socket_ref,
-                );
-                stop_all_select(&slot.pending_recvfrom, &slot.registry.socket_ref, true);
-                stop_all_select(&slot.pending_recvmsg, &slot.registry.socket_ref, true);
-                stop_queue_on_controller_exit(
-                    &slot.write_queue,
-                    &slot.pending_send,
-                    &slot.registry.socket_ref,
-                );
-                slot.active_sendfile
-                    .lock()
-                    .expect("active sendfile poisoned")
-                    .take();
-                close_slot_state(&slot);
-                if slot.registry.use_registry.swap(false, Ordering::AcqRel) {
-                    notify_socket_registry(
-                        &slot.registry.registry_inbox,
-                        "del",
-                        &slot.registry.socket_ref,
-                    );
-                }
-                closed += 1;
             }
+            closed += 1;
         }
         // Reclaim retained closed-socket snapshots owned by the exiting process,
         // so a closed handle's `info/1` metadata cannot outlive its owner.
@@ -9011,6 +9016,95 @@ fn selected_rcvbuf_value(value: TermRef<'_>) -> Result<Option<(u32, usize)>, Exc
     Ok(size?.map(|size| (reads, size)))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_controller_pid_arg(
+    args: BifArgs<'_>,
+    registry: &PrimSocketRegistry,
+) -> Result<Option<Pid>, ExceptionSpec> {
+    match args.with_term_ref(3, |value| value.with_pid(Clone::clone)) {
+        Ok(Ok(Some(pid))) => Ok(pid
+            .local_parts(&registry.identity_domain)
+            .is_some()
+            .then_some(pid)),
+        Ok(Ok(None)) => Ok(None),
+        Ok(Err(rejection)) => Err(selected_option_projection_failure(rejection)),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_not_socket_controller<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], |builder| {
+        let error = builder.atom(Atom::known("error"))?;
+        let invalid = builder.atom(Atom::known("invalid"))?;
+        let not_owner = builder.atom(Atom::known("not_owner"))?;
+        let detail = builder.tuple(&[invalid, not_owner])?;
+        let result = builder.tuple(&[error, detail])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+/// Publish option 1003 under the same registry lock used by owner-exit
+/// reclamation. Existing reader and writer requestors retain their original
+/// PID, as in OTP; transferring descriptor control does not transfer a select.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_set_controller<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    registry: &PrimSocketRegistry,
+    key: RefKey,
+    slot: &Arc<Slot>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(caller) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    if caller.local_parts(&registry.identity_domain).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let slots = registry
+        .slots
+        .lock()
+        .expect("prim_socket registry poisoned");
+    if !slots
+        .get(&key)
+        .is_some_and(|current| Arc::ptr_eq(current, slot))
+    {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    let mut owner = slot.owner.lock().expect("socket owner poisoned");
+    if owner.as_ref() != Some(&caller) {
+        return selected_not_socket_controller(call, args);
+    }
+    let target = match selected_controller_pid_arg(args, registry) {
+        Ok(Some(target)) => target,
+        Ok(None) => return selected_open_result(call, args, "invalid", "value"),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let outcome = call
+        .return_atom(args, Atom::known("ok"))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        *owner = Some(target);
+    }
+    drop(owner);
+    drop(state);
+    drop(slots);
+    outcome
+}
+
 /// The OTP wrapper passes the descriptor-local `rcvbuf` option as level
 /// `otp`, number 1004, native flag zero. Installing `ok` before mutation
 /// keeps a failed result terminal from changing the listener's option state.
@@ -9056,6 +9150,9 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
     };
     if native != 0 || level.as_ref().is_none_or(|level| level.as_str() != "otp") {
         return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    if option == 1003 {
+        return selected_set_controller(call, args, &registry, key, &slot);
     }
     if option != 1004 {
         return selected_open_result(call, args, "invalid", "socket_option");
