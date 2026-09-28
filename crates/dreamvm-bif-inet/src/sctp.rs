@@ -70,7 +70,7 @@ use std::time::Duration;
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
     NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit,
+    TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
@@ -1186,6 +1186,89 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
         cumtsn: 0,
         assoc_id: i32::try_from(number(9)?).map_err(|_| ExceptionSpec::Badarg)?,
     })
+}
+
+/// Collect iodata under the lexical argument root before admitting a host
+/// send. The owner walker is iterative, accepts binary improper tails, and
+/// refuses cycles without retaining a resident word in the async task.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_iodata(value: TermRef<'_>) -> Result<Vec<u8>, ExceptionSpec> {
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let walk = selected_projection(value.walk_selected(|event| match event {
+        TermRefWalkEvent::Leave { .. } => TermRefWalkControl::Skip,
+        TermRefWalkEvent::Enter { edge, value } => {
+            let step = match value.class() {
+                Ok(dreamvm_term::LexicalTermClass::Nil) => Ok(TermRefWalkControl::Skip),
+                Ok(dreamvm_term::LexicalTermClass::ListCell) => Ok(TermRefWalkControl::ListCell),
+                Ok(dreamvm_term::LexicalTermClass::Integer)
+                    if matches!(edge, TermRefWalkEdge::ListHead) =>
+                {
+                    match value
+                        .as_small()
+                        .and_then(|number| u8::try_from(number).ok())
+                    {
+                        Some(byte) => bytes
+                            .try_reserve(1)
+                            .map_err(|_| ExceptionSpec::SystemLimit)
+                            .map(|()| {
+                                bytes.push(byte);
+                                TermRefWalkControl::Skip
+                            }),
+                        None => Err(ExceptionSpec::Badarg),
+                    }
+                }
+                Ok(dreamvm_term::LexicalTermClass::Binary { .. }) => {
+                    let copied = selected_projection(value.with_binary_bytes(|source| {
+                        bytes
+                            .try_reserve(source.len())
+                            .map_err(|_| ExceptionSpec::SystemLimit)?;
+                        bytes.extend_from_slice(source);
+                        Ok::<(), ExceptionSpec>(())
+                    }));
+                    copied.and_then(|copied| {
+                        copied
+                            .ok_or(ExceptionSpec::Badarg)?
+                            .map(|()| TermRefWalkControl::Skip)
+                    })
+                }
+                Ok(_) => Err(ExceptionSpec::Badarg),
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    Err(ExceptionSpec::SystemLimit)
+                }
+                Err(_) => Err(ExceptionSpec::RustPanic),
+            };
+            match step {
+                Ok(control) => control,
+                Err(error) => {
+                    failure = Some(error);
+                    TermRefWalkControl::Stop
+                }
+            }
+        }
+    }))?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match walk {
+        TermRefWalkVisit::Complete { .. } => Ok(bytes),
+        TermRefWalkVisit::Cycle { .. } | TermRefWalkVisit::Stopped { .. } => {
+            Err(ExceptionSpec::Badarg)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_assoc_id(assoc: TermRef<'_>, allow_integer: bool) -> Result<i32, ExceptionSpec> {
+    if allow_integer && let Some(number) = assoc.as_small() {
+        return i32::try_from(number).map_err(|_| ExceptionSpec::Badarg);
+    }
+    if selected_projection(assoc.tuple_arity())? != Some(6)
+        || selected_field(assoc, 0, selected_atom)?.as_str() != "sctp_assoc_change"
+    {
+        return Err(ExceptionSpec::Badarg);
+    }
+    i32::try_from(selected_field(assoc, 5, selected_small)?).map_err(|_| ExceptionSpec::Badarg)
 }
 
 // ---------------------------------------------------------------------------
@@ -2867,6 +2950,120 @@ fn assoc_id_of(term: &Term) -> Option<i32> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSctpSendResume(SctpTrapReply);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedSctpSendResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_sctp_trap_reply(self.0, builder)
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_send_resume(reply: SctpTrapReply) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedSctpSendResume(reply))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_send_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: SctpTrapReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        SctpTrapReply::Atom(atom) => call.return_atom(args, atom).unwrap_or_else(|failure| {
+            selected_open_raise(call, selected_sctp_error_install_failure(failure))
+        }),
+        SctpTrapReply::Error(reason) => selected_sctp_listen_error(call, args, reason),
+        _ => selected_open_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_send_admit<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    resource: dreamvm_term::ResourceRef,
+    info: sys::SndRcvInfo,
+    data: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let inner = match socket.with_value(|state| state.clone_inner()) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    let (cancel_sender, cancel_receiver) = tokio::sync::oneshot::channel::<()>();
+    match trap_io_build(
+        async move {
+            let Some(descriptor) = as_sctp(&inner.sock_handle) else {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("einval"));
+            };
+            let closed = inner.shutdown.notified();
+            tokio::pin!(closed);
+            closed.as_mut().enable();
+            if inner.is_closed() {
+                return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+            }
+            let mut cancel_receiver = cancel_receiver;
+            loop {
+                let mut guard = tokio::select! {
+                    biased;
+                    _ = &mut cancel_receiver => {
+                        return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+                    }
+                    () = &mut closed => {
+                        return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+                    }
+                    ready = descriptor.io().writable() => match ready {
+                        Ok(guard) => guard,
+                        Err(error) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                    },
+                };
+                if inner.is_closed() {
+                    return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
+                }
+                let raw = sys::raw_fd(descriptor.socket());
+                match guard.try_io(|_| sys::send_message(raw, &data, None, Some(&info))) {
+                    Ok(Ok(sent)) => {
+                        inner.stats.record_send(sent);
+                        return SctpTrapReply::Atom(erly_symbols::Atom::known("ok"));
+                    }
+                    Ok(Err(error)) => return SctpTrapReply::Error(io_reason_atom(&error)),
+                    Err(_would_block) => continue,
+                }
+            }
+        },
+        || SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
+        selected_sctp_send_resume,
+        || selected_sctp_send_resume(SctpTrapReply::Error(erly_symbols::Atom::known("closed"))),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_sctp_send_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let _cancel_on_drop = cancel_sender;
+                future.await
+            }))
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_open_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_open_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
 /// Decode an `#sctp_sndrcvinfo{}` record into the kernel structure.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn sndrcvinfo_from_term(term: &Term) -> Option<sys::SndRcvInfo> {
@@ -2943,6 +3140,35 @@ pub fn bif_sctp_send_3(
     send_impl(socket_term, info, data)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "send", arity = 3, cost = 20)]
+pub fn bif_sctp_send_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let info = match args.with_term_ref(1, selected_sndrcvinfo) {
+        Ok(Ok(info)) => info,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(2, selected_sctp_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_sctp_send_admit(call, args, resource, info, data)
+}
+
 /// `gen_sctp:send(Socket, Assoc, Stream, Data) -> ok | {error, Reason}`
 ///
 /// OTP: `lib/kernel/src/gen_sctp.erl:send/4` -> `inet_sctp:send/4`, which reads
@@ -3000,6 +3226,77 @@ pub fn bif_sctp_send_4(
     send_impl(socket_term, info, data)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "send", arity = 4, cost = 20)]
+pub fn bif_sctp_send_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let assoc_id = match args.with_term_ref(1, |assoc| selected_sctp_assoc_id(assoc, true)) {
+        Ok(Ok(assoc_id)) => assoc_id,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let stream = match args.with_term_ref(2, |term| {
+        u16::try_from(selected_small(term)?).map_err(|_| ExceptionSpec::Badarg)
+    }) {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let data = match args.with_term_ref(3, selected_sctp_iodata) {
+        Ok(Ok(data)) => data,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(socket) = lookup_sctp(&resource) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    };
+    let handle = match socket.with_value(|state| state.clone_inner().sock_handle) {
+        Ok(handle) => handle,
+        Err(_) => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+        }
+    };
+    let Some(descriptor) = as_sctp(&handle) else {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+    };
+    let defaults = sys::get_opt(
+        descriptor.socket(),
+        sys::SCTP_DEFAULT_SEND_PARAM,
+        &sys::SndRcvInfo {
+            assoc_id,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default();
+    let info = sys::SndRcvInfo {
+        stream,
+        ssn: 0,
+        flags: defaults.flags,
+        ppid: defaults.ppid,
+        context: defaults.context,
+        timetolive: defaults.timetolive,
+        tsn: 0,
+        cumtsn: 0,
+        assoc_id,
+    };
+    selected_sctp_send_admit(call, args, resource, info, data)
+}
+
 /// `gen_sctp:eof(Socket, Assoc) -> ok | {error, posix()}`
 ///
 /// OTP: `lib/kernel/src/gen_sctp.erl:eof/2` -> a zero-length `sendmsg` whose
@@ -3010,6 +3307,41 @@ pub fn bif_sctp_eof_2(socket_term: Term, assoc: Term) -> Result<NativeOutcome, E
     eof_or_abort(socket_term, assoc, sys::SCTP_EOF)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_eof_or_abort<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    flag: u16,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let assoc_id = match args.with_term_ref(1, |assoc| selected_sctp_assoc_id(assoc, false)) {
+        Ok(Ok(assoc_id)) => assoc_id,
+        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_open_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_open_raise(call, ExceptionSpec::RustPanic),
+    };
+    let info = sys::SndRcvInfo {
+        flags: flag,
+        assoc_id,
+        ..Default::default()
+    };
+    selected_sctp_send_admit(call, args, resource, info, Vec::new())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "eof", arity = 2, cost = 15)]
+pub fn bif_sctp_eof_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_sctp_eof_or_abort(call, args, sys::SCTP_EOF)
+}
+
 /// `gen_sctp:abort(Socket, Assoc) -> ok | {error, posix()}`
 ///
 /// OTP: `lib/kernel/src/gen_sctp.erl:abort/2` -> a zero-length `sendmsg` whose
@@ -3018,6 +3350,15 @@ pub fn bif_sctp_eof_2(socket_term: Term, assoc: Term) -> Result<NativeOutcome, E
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_sctp_abort_2(socket_term: Term, assoc: Term) -> Result<NativeOutcome, Exception> {
     eof_or_abort(socket_term, assoc, sys::SCTP_ABORT)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "abort", arity = 2, cost = 15)]
+pub fn bif_sctp_abort_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_sctp_eof_or_abort(call, args, sys::SCTP_ABORT)
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
