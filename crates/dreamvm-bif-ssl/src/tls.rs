@@ -41,7 +41,9 @@ use std::sync::RwLock as StdRwLock;
 
 use dreamvm_bif_traits::BifProcess;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+};
 #[cfg(test)]
 use dreamvm_error::ApplyFunExecution;
 use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome, SslFilterComponent};
@@ -51,7 +53,10 @@ use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, Resu
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{CancelToken, Resource};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
+use dreamvm_term::{
+    BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    TermBuilder,
+};
 use dreamvm_term::{Pid, ReprView, ResourceRef, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
@@ -7657,6 +7662,7 @@ const DREAM_GROUPS: &[&str] = &["x25519mlkem768", "x25519", "secp384r1", "secp25
 /// # Errors
 ///
 /// Never returns [`Err`]. The group list is static.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 0, cost = 3)]
 pub fn bif_groups_0() -> Result<Term, Exception> {
     Ok(rebuild_list(
@@ -7674,6 +7680,7 @@ pub fn bif_groups_0() -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 1, cost = 3)]
 pub fn bif_groups_1(which_term: Term) -> Result<Term, Exception> {
     match which_term.view() {
@@ -7683,6 +7690,76 @@ pub fn bif_groups_1(which_term: Term) -> Result<Term, Exception> {
         // OTP: `groups(Other)` has no clause -> function_clause.
         _ => Err(function_clause()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_groups_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_built(args, &[], |builder| {
+        let mut tail = builder.nil()?;
+        for name in DREAM_GROUPS.iter().rev() {
+            let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+                .expect("the fixed group name is a valid atom");
+            let head = builder.atom(atom)?;
+            tail = builder.cons(head, tail)?;
+        }
+        builder.select(tail)
+    }) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let exception = match failure {
+                NativeCallInstallRejection::Allocation
+                | NativeCallInstallRejection::Build(
+                    RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+                ) => ExceptionSpec::SystemLimit,
+                _ => ExceptionSpec::RustPanic,
+            };
+            call.raise(exception)
+                .expect("a rejected group list leaves the exception terminal available")
+        }
+    }
+}
+
+/// Return the exact selected group list advertised by DREAM's TLS provider.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 0, cost = 3)]
+pub fn bif_groups_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_groups_terminal(call, args)
+}
+
+/// OTP's `groups(default)` clause delegates to the same supported group list.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 1, cost = 3)]
+pub fn bif_groups_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let valid = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "default",
+        Ok(Ok(None)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected group argument leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected group argument leaves the exception terminal available");
+        }
+    };
+    if !valid {
+        return call
+            .raise(ExceptionSpec::FunctionClause)
+            .expect("a rejected group argument leaves the exception terminal available");
+    }
+    selected_groups_terminal(call, args)
 }
 
 /// The named elliptic curves DREAM's rustls ring provider supports for ECDHE,
