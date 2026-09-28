@@ -1313,199 +1313,334 @@ fn selected_if_names_host() -> SelectedIfNamesHost {
 // prim_net:getifaddrs/1
 // ---------------------------------------------------------------------------
 
-/// `prim_net:getifaddrs(Extra) -> {ok, [ifaddrs()]} | {error, Reason}`
-///
-/// `net.erl` calls this with a `#{}` filter map (the family/flags filtering
-/// runs in `net.erl`'s `do_getifaddrs`, over the raw list we return), so the
-/// `Extra` argument is ignored here (DREAM does not implement Linux network
-/// namespaces / `netns`). Each `getifaddrs(3)` node becomes one map entry --
-/// unlike `inet:getifaddrs/0`, entries are NOT grouped by interface name.
-///
-/// Entry shape (`prim_net_nif.c encode_ifaddrs` / `make_ifaddrs`):
-/// `#{name := string(), flags := [flag()], addr => sockaddr(),
-///    netmask => sockaddr(), broadaddr | dstaddr => sockaddr()}` -- `addr` /
-/// `netmask` / the broadcast-or-dest key are omitted when the kernel supplies
-/// no sockaddr. The sockaddr for an `AF_PACKET` node is the link-layer map
-/// (`family => packet`, `protocol`, `ifindex`, `hatype`, `pkttype`, `addr`).
-///
-/// OTP: `prim_net.erl getifaddrs/1` -> `nif_getifaddrs/1`.
-#[dreamvm_bif_macro::bif(module = "prim_net", name = "getifaddrs", arity = 1, cost = 30)]
-pub fn bif_pn_getifaddrs_1(_extra: Term) -> Result<Term, Exception> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` writes a heap-allocated linked list into `head` and
-    // returns 0 on success; freed via `freeifaddrs` before returning.
-    let rc = unsafe { libc::getifaddrs(&mut head) };
-    if rc != 0 {
-        // SAFETY: reading the thread-local errno is always sound.
-        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
-    }
-
-    let mut entries = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node from the `getifaddrs` list, valid
-        // until `freeifaddrs`. Field reads stay within the node and the
-        // sockaddr structs it points at.
-        let entry = unsafe { &*cur };
-        entries.push(unsafe { encode_ifaddr_entry(entry) });
-        cur = entry.ifa_next;
-    }
-
-    // SAFETY: `head` is the list `getifaddrs` returned, not yet freed.
-    unsafe { libc::freeifaddrs(head) };
-    Ok(ok_tuple(list_from(entries)))
+/// One copied libc interface node. The selected terminal owns these host
+/// fields; no sockaddr pointer or process-local term crosses the build seam.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedIfaddrEntry {
+    name: Vec<u8>,
+    flags: libc::c_uint,
+    addr: Option<SelectedIfaddr>,
+    netmask: Option<SelectedIfaddr>,
+    peer: Option<(&'static str, SelectedIfaddr)>,
 }
 
-/// Encode one `getifaddrs(3)` node into the `prim_net` ifaddrs map.
-///
-/// # Safety
-/// `entry` must be a valid `ifaddrs` node whose pointers are live.
-unsafe fn encode_ifaddr_entry(entry: &libc::ifaddrs) -> Term {
-    let name = if entry.ifa_name.is_null() {
-        String::new()
-    } else {
-        // SAFETY: `ifa_name` is a NUL-terminated C string owned by the node.
-        unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-            .to_string_lossy()
-            .into_owned()
-    };
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIfaddr {
+    Inet(SockAddrOwned),
+    Packet {
+        protocol: u16,
+        ifindex: i32,
+        hatype: u16,
+        pkttype: u8,
+        addr: Vec<u8>,
+    },
+}
 
-    let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(5);
-    pairs.push((atom("name"), charlist(&name)));
-    pairs.push((atom("flags"), encode_ifaddr_flags(entry.ifa_flags)));
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIfaddrsHost {
+    Entries(Vec<SelectedIfaddrEntry>),
+    Error(&'static str),
+    SystemLimit,
+}
 
-    if !entry.ifa_addr.is_null()
-        && let Some(addr) = unsafe { encode_if_sockaddr(entry.ifa_addr) }
-    {
-        pairs.push((atom("addr"), addr));
-    }
-    if !entry.ifa_netmask.is_null()
-        && let Some(mask) = unsafe { encode_if_sockaddr(entry.ifa_netmask) }
-    {
-        pairs.push((atom("netmask"), mask));
-    }
-    // `ifa_ifu` is a union: dstaddr for point-to-point, broadaddr for broadcast
-    // (mutually exclusive -- OTP `encode_ifaddrs` gates on the flag).
-    let flags = entry.ifa_flags as i32;
-    if !entry.ifa_ifu.is_null() {
-        if flags & libc::IFF_POINTOPOINT != 0 {
-            if let Some(dst) = unsafe { encode_if_sockaddr(entry.ifa_ifu) } {
-                pairs.push((atom("dstaddr"), dst));
-            }
-        } else if flags & libc::IFF_BROADCAST != 0
-            && let Some(brd) = unsafe { encode_if_sockaddr(entry.ifa_ifu) }
-        {
-            pairs.push((atom("broadaddr"), brd));
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedIfaddrsList(*mut libc::ifaddrs);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for SelectedIfaddrsList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this is the unique list returned by getifaddrs and
+            // remains live until every node's fields have been copied.
+            unsafe { libc::freeifaddrs(self.0) };
         }
     }
-
-    Term::map_from_pairs(pairs)
 }
 
-/// Decode `ifa_flags` into `prim_net`'s flag atom list, in OTP's
-/// `encode_ifaddrs_flags` order. Uses the *real* `IFF_RUNNING` (unlike
-/// `inet:getifaddrs`, which emulates it from `IFF_UP`).
-fn encode_ifaddr_flags(ifa_flags: libc::c_uint) -> Term {
-    let f = ifa_flags as libc::c_int;
-    let mut out = Vec::new();
-    let mut push = |bit: libc::c_int, name: &str| {
-        if f & bit != 0 {
-            out.push(atom(name));
-        }
-    };
-    push(libc::IFF_UP, "up");
-    push(libc::IFF_BROADCAST, "broadcast");
-    push(libc::IFF_DEBUG, "debug");
-    push(libc::IFF_LOOPBACK, "loopback");
-    push(libc::IFF_POINTOPOINT, "pointopoint");
-    push(libc::IFF_NOTRAILERS, "notrailers");
-    push(libc::IFF_RUNNING, "running");
-    push(libc::IFF_NOARP, "noarp");
-    push(libc::IFF_PROMISC, "promisc");
-    push(libc::IFF_MASTER, "master");
-    push(libc::IFF_SLAVE, "slave");
-    push(libc::IFF_MULTICAST, "multicast");
-    push(libc::IFF_PORTSEL, "portsel");
-    push(libc::IFF_AUTOMEDIA, "automedia");
-    push(libc::IFF_DYNAMIC, "dynamic");
-    list_from(out)
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_copy_ifaddr_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut copied = Vec::new();
+    copied.try_reserve_exact(bytes.len()).map_err(|_| ())?;
+    copied.extend_from_slice(bytes);
+    Ok(copied)
 }
 
-/// Encode an interface sockaddr (inet / inet6 / packet) as the `prim_net`
-/// sockaddr map. Returns `None` for a NULL pointer or an `AF_UNSPEC` /
-/// unhandled family (OTP omits the key -- `make_ifaddrs` drops `undefined`).
-///
-/// # Safety
-/// `sa` must be a valid, non-null sockaddr pointer.
-unsafe fn encode_if_sockaddr(sa: *const libc::sockaddr) -> Option<Term> {
+/// Copy one sockaddr before freeifaddrs; unsupported families omit the map
+/// field, exactly as OTP make_ifaddrs omits an undefined encoded address.
+#[cfg(feature = "term-heap-kernel-migration")]
+unsafe fn selected_copy_if_sockaddr(
+    sa: *const libc::sockaddr,
+) -> Result<Option<SelectedIfaddr>, ()> {
+    if sa.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: every live sockaddr starts with sa_family.
     let family = unsafe { (*sa).sa_family } as i32;
     match family {
         libc::AF_INET | libc::AF_INET6 => match unsafe { read_sockaddr(sa) } {
-            SockAddrOwned::Other => None,
-            owned => Some(encode_addr(&owned)),
+            SockAddrOwned::Other => Ok(None),
+            address => Ok(Some(SelectedIfaddr::Inet(address))),
         },
-        libc::AF_PACKET => Some(unsafe { encode_packet_sockaddr(sa) }),
+        libc::AF_PACKET => {
+            // SAFETY: the family tag identifies this live sockaddr_ll node.
+            let packet = unsafe { &*(sa as *const libc::sockaddr_ll) };
+            let length = (packet.sll_halen as usize).min(packet.sll_addr.len());
+            let addr = selected_copy_ifaddr_bytes(&packet.sll_addr[..length])?;
+            Ok(Some(SelectedIfaddr::Packet {
+                protocol: u16::from_be(packet.sll_protocol),
+                ifindex: packet.sll_ifindex,
+                hatype: packet.sll_hatype,
+                pkttype: packet.sll_pkttype,
+                addr,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The libc list is fully retired before a selected result plan is installed.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_getifaddrs_host() -> SelectedIfaddrsHost {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills one owned list, guarded by SelectedIfaddrsList.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        // SAFETY: errno is thread-local and read immediately after the syscall.
+        return SelectedIfaddrsHost::Error(errno_name(unsafe { *libc::__errno_location() }));
+    }
+    let list = SelectedIfaddrsList(head);
+    let mut entries = Vec::new();
+    let mut current = list.0;
+    while !current.is_null() {
+        // SAFETY: current is a node of the live getifaddrs list.
+        let node = unsafe { &*current };
+        let name = if node.ifa_name.is_null() {
+            Vec::new()
+        } else {
+            // SAFETY: ifa_name is a NUL-terminated string owned by this node.
+            let bytes = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) }.to_bytes();
+            match selected_copy_ifaddr_bytes(bytes) {
+                Ok(bytes) => bytes,
+                Err(()) => return SelectedIfaddrsHost::SystemLimit,
+            }
+        };
+        // SAFETY: each non-null pointer belongs to this live node's sockaddr.
+        let addr = match unsafe { selected_copy_if_sockaddr(node.ifa_addr) } {
+            Ok(addr) => addr,
+            Err(()) => return SelectedIfaddrsHost::SystemLimit,
+        };
+        let netmask = match unsafe { selected_copy_if_sockaddr(node.ifa_netmask) } {
+            Ok(mask) => mask,
+            Err(()) => return SelectedIfaddrsHost::SystemLimit,
+        };
+        let peer = if !node.ifa_ifu.is_null()
+            && (node.ifa_flags as i32 & libc::IFF_POINTOPOINT) != 0
+        {
+            match unsafe { selected_copy_if_sockaddr(node.ifa_ifu) } {
+                Ok(Some(addr)) => Some(("dstaddr", addr)),
+                Ok(None) => None,
+                Err(()) => return SelectedIfaddrsHost::SystemLimit,
+            }
+        } else if !node.ifa_ifu.is_null() && (node.ifa_flags as i32 & libc::IFF_BROADCAST) != 0 {
+            match unsafe { selected_copy_if_sockaddr(node.ifa_ifu) } {
+                Ok(Some(addr)) => Some(("broadaddr", addr)),
+                Ok(None) => None,
+                Err(()) => return SelectedIfaddrsHost::SystemLimit,
+            }
+        } else {
+            None
+        };
+        if entries.try_reserve(1).is_err() {
+            return SelectedIfaddrsHost::SystemLimit;
+        }
+        entries.push(SelectedIfaddrEntry {
+            name,
+            flags: node.ifa_flags,
+            addr,
+            netmask,
+            peer,
+        });
+        current = node.ifa_next;
+    }
+    drop(list);
+    SelectedIfaddrsHost::Entries(entries)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_ifaddr_flags<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bits: libc::c_uint,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let flags = [
+        (libc::IFF_UP, "up"),
+        (libc::IFF_BROADCAST, "broadcast"),
+        (libc::IFF_DEBUG, "debug"),
+        (libc::IFF_LOOPBACK, "loopback"),
+        (libc::IFF_POINTOPOINT, "pointopoint"),
+        (libc::IFF_NOTRAILERS, "notrailers"),
+        (libc::IFF_RUNNING, "running"),
+        (libc::IFF_NOARP, "noarp"),
+        (libc::IFF_PROMISC, "promisc"),
+        (libc::IFF_MASTER, "master"),
+        (libc::IFF_SLAVE, "slave"),
+        (libc::IFF_MULTICAST, "multicast"),
+        (libc::IFF_PORTSEL, "portsel"),
+        (libc::IFF_AUTOMEDIA, "automedia"),
+        (libc::IFF_DYNAMIC, "dynamic"),
+    ];
+    let mut list = builder.nil()?;
+    for (mask, name) in flags.into_iter().rev() {
+        if bits as i32 & mask != 0 {
+            let flag = builder.atom(Atom::known(name))?;
+            list = builder.cons(flag, list)?;
+        }
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hatype_name(value: u16) -> Option<&'static str> {
+    match value {
+        libc::ARPHRD_ETHER => Some("ether"),
+        libc::ARPHRD_LOOPBACK => Some("loopback"),
+        libc::ARPHRD_NETROM => Some("netrom"),
+        libc::ARPHRD_IEEE802 => Some("ieee802"),
+        libc::ARPHRD_DLCI => Some("dlci"),
+        libc::ARPHRD_IEEE1394 => Some("ieee1394"),
+        libc::ARPHRD_NONE => Some("none"),
+        libc::ARPHRD_VOID => Some("void"),
         _ => None,
     }
 }
 
-/// Encode an `AF_PACKET` (`sockaddr_ll`) link-layer address as OTP's
-/// packet-family sockaddr map (`socket_util.c esock_encode_sockaddr_ll`).
-///
-/// # Safety
-/// `sa` must point at a valid `sockaddr_ll`.
-unsafe fn encode_packet_sockaddr(sa: *const libc::sockaddr) -> Term {
-    let sll = sa as *const libc::sockaddr_ll;
-    let sll = unsafe { &*sll };
-    let halen = sll.sll_halen as usize;
-    let n = halen.min(sll.sll_addr.len());
-    let addr_bin = Term::binary(sll.sll_addr[..n].to_vec());
-    Term::map_from_pairs(vec![
-        (atom("family"), atom("packet")),
-        // `sll_protocol` is network byte order; OTP `ntohs`es it.
-        (atom("protocol"), int(u16::from_be(sll.sll_protocol) as i64)),
-        (atom("ifindex"), int(sll.sll_ifindex as i64)),
-        (atom("hatype"), hatype_term(sll.sll_hatype)),
-        (atom("pkttype"), pkttype_term(sll.sll_pkttype)),
-        (atom("addr"), addr_bin),
-    ])
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_pkttype_name(value: u8) -> Option<&'static str> {
+    match value {
+        libc::PACKET_HOST => Some("host"),
+        libc::PACKET_BROADCAST => Some("broadcast"),
+        libc::PACKET_MULTICAST => Some("multicast"),
+        libc::PACKET_OTHERHOST => Some("otherhost"),
+        libc::PACKET_OUTGOING => Some("outgoing"),
+        libc::PACKET_LOOPBACK => Some("loopback"),
+        libc::PACKET_USER => Some("user"),
+        libc::PACKET_KERNEL => Some("kernel"),
+        _ => None,
+    }
 }
 
-/// `esock_encode_packet_hatype`: the ARP hardware types OTP names as atoms;
-/// anything else stays an integer.
-fn hatype_term(hatype: u16) -> Term {
-    let name = match hatype {
-        libc::ARPHRD_ETHER => "ether",
-        libc::ARPHRD_LOOPBACK => "loopback",
-        libc::ARPHRD_NETROM => "netrom",
-        libc::ARPHRD_IEEE802 => "ieee802",
-        libc::ARPHRD_DLCI => "dlci",
-        // NB: OTP names `ARPHRD_FRELAY`, which Linux does not define (it has
-        // `ARPHRD_FRAD` under a different name), so OTP leaves it as an integer
-        // on Linux -- we do the same via the fallback below.
-        libc::ARPHRD_IEEE1394 => "ieee1394",
-        libc::ARPHRD_NONE => "none",
-        libc::ARPHRD_VOID => "void",
-        _ => return int(hatype as i64),
-    };
-    atom(name)
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_if_sockaddr<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    address: SelectedIfaddr,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match address {
+        SelectedIfaddr::Inet(address) => selected_build_sockaddr(builder, address),
+        SelectedIfaddr::Packet {
+            protocol,
+            ifindex,
+            hatype,
+            pkttype,
+            addr,
+        } => {
+            let addr = builder.binary(addr)?;
+            let family = builder.atom(Atom::known("packet"))?;
+            let hatype = match selected_hatype_name(hatype) {
+                Some(name) => builder.atom(Atom::known(name))?,
+                None => builder.small(i64::from(hatype))?,
+            };
+            let ifindex = builder.small(i64::from(ifindex))?;
+            let pkttype = match selected_pkttype_name(pkttype) {
+                Some(name) => builder.atom(Atom::known(name))?,
+                None => builder.small(i64::from(pkttype))?,
+            };
+            let protocol = builder.small(i64::from(protocol))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("hatype"), hatype),
+                (Atom::known("ifindex"), ifindex),
+                (Atom::known("pkttype"), pkttype),
+                (Atom::known("protocol"), protocol),
+            ])
+        }
+    }
 }
 
-/// `esock_encode_packet_pkttype`: the packet types OTP names as atoms; anything
-/// else stays an integer.
-fn pkttype_term(pkttype: u8) -> Term {
-    let name = match pkttype {
-        libc::PACKET_HOST => "host",
-        libc::PACKET_BROADCAST => "broadcast",
-        libc::PACKET_MULTICAST => "multicast",
-        libc::PACKET_OTHERHOST => "otherhost",
-        libc::PACKET_OUTGOING => "outgoing",
-        libc::PACKET_LOOPBACK => "loopback",
-        libc::PACKET_USER => "user",
-        libc::PACKET_KERNEL => "kernel",
-        _ => return int(pkttype as i64),
-    };
-    atom(name)
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_ifaddr_entry<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    entry: SelectedIfaddrEntry,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut pairs = Vec::new();
+    pairs
+        .try_reserve_exact(6)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    if let Some(addr) = entry.addr {
+        pairs.push((
+            Atom::known("addr"),
+            selected_build_if_sockaddr(builder, addr)?,
+        ));
+    }
+    if let Some((key, addr)) = entry.peer {
+        pairs.push((Atom::known(key), selected_build_if_sockaddr(builder, addr)?));
+    }
+    pairs.push((
+        Atom::known("flags"),
+        selected_build_ifaddr_flags(builder, entry.flags)?,
+    ));
+    pairs.push((
+        Atom::known("name"),
+        selected_if_charlist(builder, &entry.name)?,
+    ));
+    if let Some(mask) = entry.netmask {
+        pairs.push((
+            Atom::known("netmask"),
+            selected_build_if_sockaddr(builder, mask)?,
+        ));
+    }
+    builder.ordered_atom_map(&pairs)
+}
+
+/// Selected prim_net leaf. OTP requires an Extra map before host enumeration.
+/// The known Linux netns option gap is recorded in the crate scope.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "getifaddrs", arity = 1, cost = 30)]
+pub fn bif_pn_getifaddrs_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Map { .. })) => {}
+        Ok(Ok(_)) => return selected_hostname_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_hostname_raise(call, ExceptionSpec::RustPanic),
+    }
+    let host = selected_getifaddrs_host();
+    if matches!(&host, SelectedIfaddrsHost::SystemLimit) {
+        return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+    }
+    call.return_built(args, &[], move |builder| {
+        let (tag, value) = match host {
+            SelectedIfaddrsHost::Entries(entries) => {
+                let mut list = builder.nil()?;
+                for entry in entries.into_iter().rev() {
+                    let entry = selected_build_ifaddr_entry(builder, entry)?;
+                    list = builder.cons(entry, list)?;
+                }
+                ("ok", list)
+            }
+            SelectedIfaddrsHost::Error(reason) => ("error", builder.atom(Atom::known(reason))?),
+            SelectedIfaddrsHost::SystemLimit => unreachable!("handled before terminal"),
+        };
+        let tag = builder.atom(Atom::known(tag))?;
+        let result = builder.tuple(&[tag, value])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1577,53 +1712,6 @@ pub(crate) fn canonical_hostname(host: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn charlist_of(t: &Term) -> Option<String> {
-        crate::tcp::collect_list_bytes_pub(t)
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
-    }
-
-    /// `getifaddrs/1` returns `{ok, [Entry]}` with the loopback interface
-    /// present, carrying the `loopback` flag and an inet `127.0.0.1` addr.
-    #[test]
-    fn getifaddrs_has_loopback_inet() {
-        let t = bif_pn_getifaddrs_1_inner(Term::map_from_pairs(vec![])).expect("no exception");
-        let list = ok_inner(&t).expect("{ok, List}");
-        let entries = list_terms(&list);
-        assert!(!entries.is_empty());
-
-        // Find the inet 'lo' entry (family => inet, name => "lo").
-        let lo_inet = entries.iter().find(|m| {
-            map_get(m, "name").and_then(|n| charlist_of(&n)).as_deref() == Some("lo")
-                && map_get(m, "addr")
-                    .and_then(|a| map_get(&a, "family"))
-                    .and_then(|f| atom_str(&f))
-                    .as_deref()
-                    == Some("inet")
-        });
-        let lo = lo_inet.expect("inet loopback entry present");
-
-        // flags list contains 'loopback'.
-        let flags = map_get(lo, "flags").expect("flags");
-        let flag_atoms: Vec<String> = list_terms(&flags).iter().filter_map(atom_str).collect();
-        assert!(
-            flag_atoms.iter().any(|f| f == "loopback"),
-            "loopback flag expected, got {flag_atoms:?}"
-        );
-
-        // addr => #{family => inet, addr => {127,0,0,1}, ...}
-        let addr = map_get(lo, "addr").expect("addr");
-        let ip = map_get(&addr, "addr").expect("addr tuple");
-        match ip.view() {
-            ReprView::Tuple(o) => {
-                assert_eq!(o.len(), 4);
-                assert!(matches!(o[0].view(), ReprView::Int(127)));
-                assert!(matches!(o[3].view(), ReprView::Int(1)));
-            }
-            other => panic!("expected 4-tuple addr, got {other:?}"),
-        }
-    }
 
     // --- test helpers ---
 

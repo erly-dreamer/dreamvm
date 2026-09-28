@@ -527,6 +527,12 @@ appearance order, keeps hardware addresses after the IP options, releases the
 libc list, and builds the exact classic option tuples under one selected
 destination owner. Its interface name is copied as raw bytes before the
 charlist build, preserving the host's byte spelling.
+`prim_net:getifaddrs/1` requires an Extra map, copies each libc interface node
+in kernel order without grouping, and releases the libc list before building
+the modern address maps in the destination owner. The copied snapshot retains
+interface flags, IPv4 and IPv6 sockaddrs, packet-family metadata, and the
+broadcast or point-to-point peer address. Unsupported sockaddr families omit
+their corresponding map field, following OTP's `undefined` handling.
 The selected `prim_net:getservbyname/2` and `getservbyport/2` entries check
 the public list and integer guards before accepting bounded Latin-1 service
 strings. Their POSIX lookup copies the service name while holding the
@@ -1005,7 +1011,10 @@ claims that the behavior is permanently out of scope.
   trap pool. A valid address with only a remote PTR record can therefore return
   `nxdomain` on DREAM.
 - Timer-bearing classic resolution calls do not apply the supplied BEAM
-  deadline to the host lookup.
+  deadline to the host lookup. The selected direct public
+  `inet:gethostbyaddr/2` entry also does not arm and stop the timer that OTP's
+  public wrapper uses; that wrapper still depends on an unavailable selected
+  `erlang:start_timer/3` producer.
 - `net:getifaddrs(Extra)` ignores the Linux network-namespace selector accepted
   by OTP. The native interface and service implementations are POSIX-oriented.
   A FreeBSD cross-check currently stops in `getifaddrs` and `prim_net` because

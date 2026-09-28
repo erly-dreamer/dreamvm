@@ -13,7 +13,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::net_nif::bif_pn_getifaddrs_1_shim;
 use crate::sctp::{
     bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
     bif_sctp_connect_5_shim, bif_sctp_connect_init_3_shim, bif_sctp_connect_init_4_shim,
@@ -887,13 +886,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // `prim_net:*` -- the modern `net` API NIF surface (esock, default-on in
     // OTP 29). Native host over POSIX name/interface/service resolution; see
     // `net_nif.rs`. `net.erl` calls these public functions cross-module.
-    BifEntry {
-        module: "prim_net",
-        function: "getifaddrs",
-        arity: 1,
-        cost: 30,
-        func: bif_pn_getifaddrs_1_shim,
-    },
 ];
 
 // ---------------------------------------------------------------------------
