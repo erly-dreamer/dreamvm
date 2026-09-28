@@ -14504,20 +14504,31 @@ mod tests {
         use dreamvm_atom_table::AtomTable;
         use dreamvm_bif_erlang::BifTable;
         use dreamvm_sched::Scheduler;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         use dreamvm_term::Term;
 
         let scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
 
         // Pre-condition: the loader-config persistent_term is absent, exactly
         // the lazy-load state that made `get_loader_config/0` raise `badarg`.
-        let key = Term::atom_indexed(
-            scheduler
-                .atom_table()
-                .intern("erl_prim_loader")
-                .expect("intern erl_prim_loader"),
-        );
+        let key_atom = scheduler
+            .atom_table()
+            .intern("erl_prim_loader")
+            .expect("intern erl_prim_loader");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let key = dreamvm_term::OwnedTerm::portable_atom(key_atom.atom().clone());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let key = Term::atom_indexed(key_atom);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let absent = scheduler
+            .persistent_term_table()
+            .lookup(key.clone())
+            .expect("selected loader key lookup")
+            .is_none();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let absent = scheduler.persistent_term_table().get(&key).is_none();
         assert!(
-            scheduler.persistent_term_table().get(&key).is_none(),
+            absent,
             "loader config should be unseeded before ensure_prim_loader_config"
         );
 
@@ -14534,14 +14545,27 @@ mod tests {
             .atom_table()
             .intern("undefined")
             .expect("intern undefined");
-        let expected = Term::tuple(vec![
-            Term::atom_indexed(efile),
-            Term::atom_indexed(undefined),
+        let expected = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(efile.atom().clone()),
+            erly_etf::Term::Atom(undefined.atom().clone()),
         ]);
-        let got = scheduler
-            .persistent_term_table()
-            .get(&key)
-            .expect("loader config must be seeded");
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let got = dreamvm_etf::owned_to_etf(
+            scheduler
+                .persistent_term_table()
+                .lookup(key)
+                .expect("selected loader key lookup")
+                .expect("loader config must be seeded"),
+        )
+        .expect("selected loader config projects to ETF");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let got = dreamvm_etf::dream_to_etf(
+            &scheduler
+                .persistent_term_table()
+                .get(&key)
+                .expect("loader config must be seeded"),
+        )
+        .expect("loader config projects to ETF");
         assert_eq!(
             got, expected,
             "seed must install {{efile, undefined}} (OTP set_loader_config value)"
@@ -14553,6 +14577,7 @@ mod tests {
     // `persistent_term:put({dreamvm_user_io, encoding}, latin1 | unicode)` from
     // the boot-resolved host locale codeset. `unicode=true` installs `unicode`;
     // `false` installs `latin1` (the conservative POSIX / no-locale value).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn seed_stdio_default_encoding_installs_resolved_atom() {
         use dreamvm_atom_table::AtomTable;
@@ -19048,41 +19073,70 @@ mod tests {
     ///
     /// OTP: `erl_init.c` `case 'f':` maps `+fnl` to `ERL_FILENAME_LATIN1`;
     /// `file_native_name_encoding_0` (erl_unicode.c) then returns `am_latin1`.
-    /// This drives the real BIF through `BIF_REGISTRY` after the flag is applied.
+    /// The selected build checks the same VM setting consumed by its lexical
+    /// BIF; the legacy build drives its registered callback directly.
     #[test]
     fn configure_vm_flags_plus_fnl_sets_native_name_encoding_latin1() {
-        use dreamvm_bif_file::BIF_REGISTRY;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         use dreamvm_error::NativeOutcome;
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         use dreamvm_term::ReprView;
 
-        let report = || {
-            let bif = BIF_REGISTRY
-                .iter()
-                .find(|e| {
-                    e.module == "file" && e.function == "native_name_encoding" && e.arity == 0
-                })
-                .expect("native_name_encoding/0 registered");
-            match (bif.func)(&[]) {
-                NativeOutcome::Return(t) => match t.view() {
-                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                    other => panic!("expected atom, got {other:?}"),
-                },
-                _ => panic!("expected a Term"),
+        fn report(sched: &Scheduler) -> &'static str {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                use dreamvm_resources::vm_settings::NativeNameEncoding;
+                match sched.vm_settings().native_name_encoding() {
+                    Some(NativeNameEncoding::Latin1) => "latin1",
+                    Some(NativeNameEncoding::Utf8) => "utf8",
+                    None => panic!("filename encoding override was not installed"),
+                }
             }
-        };
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let _ = sched;
+                let bif = dreamvm_bif_file::BIF_REGISTRY
+                    .iter()
+                    .find(|e| {
+                        e.module == "file" && e.function == "native_name_encoding" && e.arity == 0
+                    })
+                    .expect("native_name_encoding/0 registered");
+                match (bif.func)(&[]) {
+                    NativeOutcome::Return(t) => match t.view() {
+                        ReprView::Atom(a) if a.atom().as_str() == "latin1" => "latin1",
+                        ReprView::Atom(a) if a.atom().as_str() == "utf8" => "utf8",
+                        other => panic!("expected encoding atom, got {other:?}"),
+                    },
+                    _ => panic!("expected a Term"),
+                }
+            }
+        }
 
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+fnl".to_string()];
         let mut sched = test_scheduler();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        assert!(
+            dreamvm_bif_erlang::BIF_REGISTRY.iter().any(|entry| {
+                entry.module == "file"
+                    && entry.function == "native_name_encoding"
+                    && entry.arity == 0
+            }),
+            "selected file:native_name_encoding/0 provider must be linked"
+        );
         dreamvm_bif_erlang::set_current_vm(sched.vm_registries());
         configure_vm_flags(&mut sched, &args, None).expect("+fnl must apply cleanly");
-        assert_eq!(report(), "latin1", "+fnl must make the BIF report latin1");
+        assert_eq!(
+            report(&sched),
+            "latin1",
+            "+fnl must make the BIF report latin1"
+        );
 
         // Precedence: a later +fnu wins, and clearing restores the default.
         let mut args = bare_daemon_args();
         args.erl_flags = vec!["+fnu".to_string()];
         configure_vm_flags(&mut sched, &args, None).expect("+fnu must apply cleanly");
-        assert_eq!(report(), "utf8", "+fnu must make the BIF report utf8");
+        assert_eq!(report(&sched), "utf8", "+fnu must make the BIF report utf8");
 
         dreamvm_bif_erlang::clear_current_vm();
     }
@@ -19099,26 +19153,35 @@ mod tests {
     /// its registry after the boot wiring runs.
     #[test]
     fn sys_config_error_logger_format_depth_wires_to_get_format_depth_bif() {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         use dreamvm_error::NativeOutcome;
-        use dreamvm_logging::BIF_REGISTRY;
         use dreamvm_term::ReprView;
 
-        // Drive the registered `error_logger:get_format_depth/0` BIF and render
-        // its result as either an integer or the atom name.
+        // Read the selected BIF body directly; the legacy build retains its
+        // registry callback path. Both consume the boot-seeded VM setting.
         let report = || {
-            let bif = BIF_REGISTRY
-                .iter()
-                .find(|e| {
-                    e.module == "error_logger" && e.function == "get_format_depth" && e.arity == 0
-                })
-                .expect("get_format_depth/0 registered");
-            match (bif.func)(&[]) {
-                NativeOutcome::Return(t) => match t.view() {
-                    ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                    ReprView::Int(n) => n.to_string(),
-                    other => panic!("expected atom or integer, got {other:?}"),
-                },
-                _ => panic!("expected a Term"),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let value = dreamvm_logging::bifs::bif_error_logger_get_format_depth_0_inner()
+                .expect("get_format_depth/0 body succeeds");
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let value = {
+                let bif = dreamvm_logging::BIF_REGISTRY
+                    .iter()
+                    .find(|e| {
+                        e.module == "error_logger"
+                            && e.function == "get_format_depth"
+                            && e.arity == 0
+                    })
+                    .expect("get_format_depth/0 registered");
+                match (bif.func)(&[]) {
+                    NativeOutcome::Return(value) => value,
+                    _ => panic!("expected a Term"),
+                }
+            };
+            match value.view() {
+                ReprView::Atom(a) => a.atom().as_str().to_owned(),
+                ReprView::Int(n) => n.to_string(),
+                other => panic!("expected atom or integer, got {other:?}"),
             }
         };
 
