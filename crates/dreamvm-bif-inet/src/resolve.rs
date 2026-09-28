@@ -48,8 +48,9 @@ use crate::trap::trap_blocking_build;
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
-    TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
+    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -85,6 +86,80 @@ fn build_addrs_result(
     };
     let result = crate::selected_build::ok_value(builder, value)?;
     builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_ip<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    ip: IpAddr,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let (parts, len) = match ip {
+        IpAddr::V4(ip) => {
+            let mut parts = [0i64; 8];
+            for (index, byte) in ip.octets().into_iter().enumerate() {
+                parts[index] = i64::from(byte);
+            }
+            (parts, 4)
+        }
+        IpAddr::V6(ip) => (ip.segments().map(i64::from), 8),
+    };
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for part in parts.into_iter().take(len) {
+        values.push(builder.small(part)?);
+    }
+    builder.tuple(&values)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_list<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    values: &[NativeBuilt<'build>],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for value in values.iter().rev() {
+        list = builder.cons(*value, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_error(
+    builder: &mut NativeBuild<'_, '_>,
+    reason: erly_symbols::Atom,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+    let reason = builder.atom(reason)?;
+    let result = builder.tuple(&[error, reason])?;
+    builder.select(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_addrs_result(
+    addrs: Option<Vec<IpAddr>>,
+    first_only: bool,
+    builder: &mut NativeBuild<'_, '_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let Some(addrs) = addrs.filter(|addrs| !addrs.is_empty()) else {
+        return native_error(builder, atom_nxdomain());
+    };
+    let value = if first_only {
+        native_ip(builder, addrs[0])?
+    } else {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(addrs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for address in addrs {
+            values.push(native_ip(builder, address)?);
+        }
+        native_list(builder, &values)?
+    };
+    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+    let result = builder.tuple(&[ok, value])?;
+    builder.select(result)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -214,11 +289,9 @@ fn selected_addrs_terminal<'call>(
         reply => call
             .return_built(args, &[], move |builder| match reply {
                 SelectedAddrsReply::Addresses(addresses) => {
-                    build_addrs_result(Some(addresses), first_only, builder)
+                    native_addrs_result(Some(addresses), first_only, builder)
                 }
-                SelectedAddrsReply::Nxdomain => {
-                    crate::selected_build::error_result(builder, atom_nxdomain())
-                }
+                SelectedAddrsReply::Nxdomain => native_error(builder, atom_nxdomain()),
                 SelectedAddrsReply::SystemLimit => unreachable!("handled above"),
             })
             .unwrap_or_else(|failure| {
@@ -278,12 +351,10 @@ fn selected_addrs_error<'call>(
     args: BifArgs<'call>,
     reason: erly_symbols::Atom,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.return_built(args, &[], move |builder| {
-        crate::selected_build::error_result(builder, reason)
-    })
-    .unwrap_or_else(|failure| {
-        selected_hostname_raise(call, selected_hostname_install_exception(failure))
-    })
+    call.return_built(args, &[], move |builder| native_error(builder, reason))
+        .unwrap_or_else(|failure| {
+            selected_hostname_raise(call, selected_hostname_install_exception(failure))
+        })
 }
 
 /// Both exported timer-bearing entries share OTP's `getaddrs_tm/3` lexical
@@ -538,7 +609,7 @@ fn selected_reverse_terminal<'call>(
     address: IpAddr,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.return_built(args, &[], move |builder| {
-        build_reverse_result(name, address, builder)
+        native_reverse_result(name, address, builder)
     })
     .unwrap_or_else(|failure| {
         selected_hostname_raise(call, selected_hostname_install_exception(failure))
@@ -590,9 +661,7 @@ fn selected_reverse_bif<'call>(
         Ok(Ok(Some(address))) => address,
         Ok(Ok(None)) => {
             return call
-                .return_built(args, &[], |builder| {
-                    crate::selected_build::error_result(builder, atom_einval())
-                })
+                .return_built(args, &[], |builder| native_error(builder, atom_einval()))
                 .unwrap_or_else(|failure| {
                     selected_hostname_raise(call, selected_hostname_install_exception(failure))
                 });
@@ -698,6 +767,46 @@ fn build_reverse_result(
     )?;
     let result = crate::selected_build::ok_value(builder, hostent)?;
     builder.select_result(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn native_reverse_result(
+    name: Option<String>,
+    ip: IpAddr,
+    builder: &mut NativeBuild<'_, '_>,
+) -> Result<(), RegionSetTermBuildRejection> {
+    let Some(name) = name else {
+        return native_error(builder, atom_nxdomain());
+    };
+    let tag = builder.atom(erly_symbols::Atom::known("hostent"))?;
+    let mut chars = Vec::new();
+    chars
+        .try_reserve_exact(name.len())
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    for byte in name.bytes() {
+        chars.push(builder.small(i64::from(byte))?);
+    }
+    let name = native_list(builder, &chars)?;
+    let aliases = builder.nil()?;
+    let address_type = builder.atom(if ip.is_ipv6() {
+        atom_inet6()
+    } else {
+        atom_inet()
+    })?;
+    let address_length = builder.small(if ip.is_ipv6() { 16 } else { 4 })?;
+    let address = native_ip(builder, ip)?;
+    let address_list = native_list(builder, &[address])?;
+    let hostent = builder.tuple(&[
+        tag,
+        name,
+        aliases,
+        address_type,
+        address_length,
+        address_list,
+    ])?;
+    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+    let result = builder.tuple(&[ok, hostent])?;
+    builder.select(result)
 }
 
 /// Resolve the local reverse-lookup subset in OTP order.

@@ -672,8 +672,10 @@ until the rest of the modern socket provider is selected.
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection
 copies only the name, and the immediate or resumed result is built under the
-destination process owner. The existing inet address differential covers its
-tuple, literal, and error cases.
+destination process owner. Immediate address and reverse-host results now use
+the selected native destination builder directly; resumed results use the same
+tuple shapes through the resume builder. The existing inet address differential
+covers its tuple, literal, and error cases.
 
 The selected `inet:gethostbyname_tm/3` entry projects the name and family
 lexically, keeps DNS results as host addresses across its trap, and builds
