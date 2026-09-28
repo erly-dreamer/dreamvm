@@ -1184,8 +1184,138 @@ pub(crate) fn selected_sndrcvinfo(term: TermRef<'_>) -> Result<sys::SndRcvInfo, 
         timetolive: u32::try_from(number(6)?).map_err(|_| ExceptionSpec::Badarg)?,
         tsn: 0,
         cumtsn: 0,
-        assoc_id: i32::try_from(number(9)?).map_err(|_| ExceptionSpec::Badarg)?,
+        assoc_id: u32::try_from(number(9)?).map_err(|_| ExceptionSpec::Badarg)? as i32,
     })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedSctpInfoFailure {
+    Exception(ExceptionSpec),
+    RecordField(usize),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_info_field<T>(
+    record: TermRef<'_>,
+    index: usize,
+    read: impl for<'field> FnOnce(TermRef<'field>) -> Result<T, SelectedSctpInfoFailure>,
+) -> Result<T, SelectedSctpInfoFailure> {
+    selected_projection(record.with_tuple_element(index, read))
+        .map_err(SelectedSctpInfoFailure::Exception)?
+        .ok_or(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarg))?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_is_undefined(value: TermRef<'_>) -> Result<bool, SelectedSctpInfoFailure> {
+    Ok(selected_projection(value.as_atom())
+        .map_err(SelectedSctpInfoFailure::Exception)?
+        .as_ref()
+        .is_some_and(|atom| atom.as_str() == "undefined"))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_uint_field(
+    value: TermRef<'_>,
+    bits: u32,
+    field: usize,
+) -> Result<(), SelectedSctpInfoFailure> {
+    if selected_sctp_is_undefined(value)? {
+        return Ok(());
+    }
+    if selected_projection(value.class()).map_err(SelectedSctpInfoFailure::Exception)?
+        != dreamvm_term::LexicalTermClass::Integer
+    {
+        // prim_inet:type_value_2(uintN, X) evaluates X band Mask.
+        return Err(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarith));
+    }
+    match value.as_small() {
+        Some(number) if number >= 0 && (number as u64) <= ((1_u64 << bits) - 1) => Ok(()),
+        _ => Err(SelectedSctpInfoFailure::RecordField(field)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_ignored_field(
+    value: TermRef<'_>,
+    field: usize,
+) -> Result<(), SelectedSctpInfoFailure> {
+    if selected_sctp_is_undefined(value)? {
+        Ok(())
+    } else {
+        Err(SelectedSctpInfoFailure::RecordField(field))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_flags_field(value: TermRef<'_>) -> Result<(), SelectedSctpInfoFailure> {
+    if selected_sctp_is_undefined(value)? {
+        return Ok(());
+    }
+    let mut invalid = false;
+    let mut projection_failure = None;
+    let visit = selected_projection(value.visit_list(65_536, |item| match item {
+        TermRefListItem::Element(flag) => {
+            let valid = match selected_projection(flag.as_atom()) {
+                Ok(atom) => atom.as_ref().is_some_and(|atom| {
+                    matches!(atom.as_str(), "unordered" | "addr_over" | "abort" | "eof")
+                }),
+                Err(exception) => {
+                    projection_failure = Some(exception);
+                    false
+                }
+            };
+            invalid = !valid;
+            valid
+        }
+        TermRefListItem::ImproperTail(_) => false,
+    }))
+    .map_err(SelectedSctpInfoFailure::Exception)?;
+    if let Some(exception) = projection_failure {
+        return Err(SelectedSctpInfoFailure::Exception(exception));
+    }
+    if invalid {
+        return Err(SelectedSctpInfoFailure::RecordField(4));
+    }
+    match visit {
+        TermRefListVisit::Proper { .. } => Ok(()),
+        TermRefListVisit::Limit { .. } => Err(SelectedSctpInfoFailure::Exception(
+            ExceptionSpec::SystemLimit,
+        )),
+        _ => Err(SelectedSctpInfoFailure::Exception(
+            ExceptionSpec::FunctionClause,
+        )),
+    }
+}
+
+/// Validate the selected send record in prim_inet:type_value_record order.
+/// Fields ignored by the kernel encoder still require literal undefined.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_send_info(
+    record: TermRef<'_>,
+) -> Result<sys::SndRcvInfo, SelectedSctpInfoFailure> {
+    if selected_projection(record.tuple_arity()).map_err(SelectedSctpInfoFailure::Exception)?
+        != Some(10)
+    {
+        return Err(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarg));
+    }
+    let tag = selected_sctp_info_field(record, 0, |value| {
+        selected_projection(value.as_atom())
+            .map_err(SelectedSctpInfoFailure::Exception)?
+            .ok_or(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarg))
+    })?;
+    if tag.as_str() != "sctp_sndrcvinfo" {
+        return Err(SelectedSctpInfoFailure::Exception(ExceptionSpec::Badarg));
+    }
+    selected_sctp_info_field(record, 1, |value| selected_sctp_uint_field(value, 16, 2))?;
+    selected_sctp_info_field(record, 2, |value| selected_sctp_ignored_field(value, 3))?;
+    selected_sctp_info_field(record, 3, selected_sctp_flags_field)?;
+    selected_sctp_info_field(record, 4, |value| selected_sctp_uint_field(value, 32, 5))?;
+    selected_sctp_info_field(record, 5, |value| selected_sctp_uint_field(value, 32, 6))?;
+    selected_sctp_info_field(record, 6, |value| selected_sctp_uint_field(value, 32, 7))?;
+    selected_sctp_info_field(record, 7, |value| selected_sctp_ignored_field(value, 8))?;
+    selected_sctp_info_field(record, 8, |value| selected_sctp_ignored_field(value, 9))?;
+    selected_sctp_info_field(record, 9, |value| selected_sctp_uint_field(value, 32, 10))?;
+    selected_sndrcvinfo(record).map_err(SelectedSctpInfoFailure::Exception)
 }
 
 /// Collect iodata under the lexical argument root before admitting a host
@@ -2971,6 +3101,74 @@ fn selected_sctp_send_resume(reply: SctpTrapReply) -> Box<dyn ResumeRecipe + Sen
     Box::new(SelectedSctpSendResume(reply))
 }
 
+/// prim_inet:type_value_record throws this exact source-backed type reason.
+/// The original record is a builder argument root, so GC may rewrite it while
+/// the error term is built without copying or exposing a resident word.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_type_error_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    field: usize,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[1], move |builder| {
+        let zero = builder.small(0)?;
+        let empty = builder.nil()?;
+        let uint16 = native_sctp_atom(builder, "uint16")?;
+        let uint32 = native_sctp_atom(builder, "uint32")?;
+        let uint16_default = native_sctp_list(builder, &[uint16, zero])?;
+        let uint32_default = native_sctp_list(builder, &[uint32, zero])?;
+        let mut enum_pairs = Vec::new();
+        enum_pairs
+            .try_reserve_exact(4)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for (name, value) in [
+            ("unordered", i64::from(sys::SCTP_UNORDERED)),
+            ("addr_over", i64::from(sys::SCTP_ADDR_OVER)),
+            ("abort", i64::from(sys::SCTP_ABORT)),
+            // prim_inet's option grammar uses its own compact flag bit.
+            // The native send path translates this to Linux SCTP_EOF.
+            ("eof", 8),
+        ] {
+            let name = native_sctp_atom(builder, name)?;
+            let value = builder.small(value)?;
+            enum_pairs.push(builder.tuple(&[name, value])?);
+        }
+        let enum_pairs = native_sctp_list(builder, &enum_pairs)?;
+        let bitenum = native_sctp_atom(builder, "bitenumlist")?;
+        let bitenum_type = builder.tuple(&[bitenum, enum_pairs, uint16])?;
+        let flags_type = native_sctp_list(builder, &[bitenum_type, empty])?;
+        let assoc = native_sctp_atom(builder, "sctp_assoc_id")?;
+        let assoc_default = native_sctp_list(builder, &[assoc, zero])?;
+        let assoc_type = native_sctp_list(builder, &[assoc_default])?;
+        let tag = native_sctp_atom(builder, "sctp_sndrcvinfo")?;
+        let types = builder.tuple(&[
+            tag,
+            uint16_default,
+            empty,
+            flags_type,
+            uint32_default,
+            uint32_default,
+            uint32_default,
+            empty,
+            empty,
+            assoc_type,
+        ])?;
+        let record = native_sctp_atom(builder, "record")?;
+        let set = native_sctp_atom(builder, "set")?;
+        let values = builder.argument(0)?;
+        let field = builder.small(field as i64)?;
+        let detail = builder.tuple(&[record, set, types, values, field])?;
+        let type_atom = native_sctp_atom(builder, "type")?;
+        let reason = builder.tuple(&[type_atom, detail])?;
+        let error = native_sctp_atom(builder, "error")?;
+        let result = builder.tuple(&[error, reason])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_open_raise(call, selected_sctp_error_install_failure(failure))
+    })
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_sctp_send_terminal<'call>(
     call: &mut NativeCall<'call>,
@@ -3150,9 +3348,14 @@ pub fn bif_sctp_send_3_selected<'call>(
         Ok(resource) => resource,
         Err(exception) => return selected_open_raise(call, exception),
     };
-    let info = match args.with_term_ref(1, selected_sndrcvinfo) {
+    let info = match args.with_term_ref(1, selected_sctp_send_info) {
         Ok(Ok(info)) => info,
-        Ok(Err(exception)) => return selected_open_raise(call, exception),
+        Ok(Err(SelectedSctpInfoFailure::Exception(exception))) => {
+            return selected_open_raise(call, exception);
+        }
+        Ok(Err(SelectedSctpInfoFailure::RecordField(field))) => {
+            return selected_sctp_type_error_terminal(call, args, field);
+        }
         Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_open_raise(call, ExceptionSpec::SystemLimit);
         }

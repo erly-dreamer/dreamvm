@@ -485,7 +485,9 @@ providers before the inverse callbacks can be deleted.
 The selected `send/3,4`, `eof/2`, and `abort/2` paths project payload and
 association fields before a cancellable host send trap. Their outer guards
 match OTP's distinct record-or-integer send and record-only EOF/abort forms.
-Invalid record-field diagnostics still need the exact `prim_inet` error tuple.
+Invalid send-record fields follow `prim_inet:type_value_record` checks and
+return its nested `{type,{record,set,Types,Values,N}}` reason, retaining the
+original record only as a selected destination root.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
