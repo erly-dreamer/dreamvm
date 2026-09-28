@@ -22,7 +22,7 @@ The crate owns:
 - native dispatch for the `ssl` operations that cannot run as ordinary OTP
   bytecode over DREAM's socket substrate.
 
-The current native surface includes:
+The inverse-gated rustls surface includes:
 
 - connection lifecycle: `listen/2`, `transport_accept/1,2`, `accept/1,2`,
   `connect/3,4`, `handshake/1,2,3`, `close/1,2`, and `shutdown/2`;
@@ -44,6 +44,10 @@ state or option. The confirmed gaps are listed below.
 
 ## Runtime model
 
+The rustls socket model in this section belongs to the inverse-gated native
+implementation. The selected composition executes OTP `ssl.beam` over the
+selected transport and process substrates, as described below.
+
 `TlsRegistry` is VM-owned. It stores listeners, accepted sockets across their
 paused and connected states, and bounded client resumption state. Accept and
 connect operations capture that registry before moving to an asynchronous
@@ -54,19 +58,6 @@ scheduler parks the BEAM process while Tokio drives the handshake, read, write,
 accept, or connect. Socket metadata and ordinary `getsockopt` or `setsockopt`
 calls stay synchronous and do not block on a Tokio runtime.
 
-Under the selected term kernel, those futures carry a closed, host-owned SSL
-reply description containing atoms, bytes, resources, tuples, and lists. The
-destination recipe builds the BEAM graph only after the exact process is
-reinstalled. No `Term`, detached term, or process arena handle crosses the
-Tokio or blocking-worker boundary. The default heap mode preserves the same
-public BIF ABI and renders the same reply description through its existing
-trap adapter.
-
-Selected `verify_fun` callbacks receive the deep `'OTPCertificate'` value
-produced by the crypto crate's typed DER walker. It renders the callback
-argument directly as host ETF on the SSL worker, with the OTP record shape
-and extension values intact. No process term is constructed on that worker.
-
 File-backed `ssl:listen/2` configuration also parks the caller. Option-shape
 validation remains synchronous, but CA, certificate, and key file reads, PEM
 parsing, trust-store construction, signing-key validation, and rustls
@@ -76,14 +67,6 @@ listener in its captured VM registry. If the caller exits first, cancellation
 may not interrupt a file syscall already in progress, but its result is
 discarded and no listener is bound or registered. Saturated blocking-work
 admission raises `system_limit`.
-
-Selected listener resume prepares an unregistered listener, reserves its
-registry slot while holding the registry lock, commits `{ok, Listener}` to the
-destination, and then performs the capacity-reserved insert before returning
-the resume disposition. A destination build failure drops the prepared
-listener, and a collision or capacity failure raises `system_limit` without
-publishing it. Worker death follows the same destination-scoped exception
-recipe.
 
 Each connected socket splits its TLS stream into independently lockable read
 and write halves. A parked receive therefore does not prevent a concurrent
@@ -142,47 +125,36 @@ integration hook. It observes whether a live listener or socket is currently
 attributed to one pid without removing the entry, changing its owner, closing
 it, or retaining cleanup authority. The selected scheduler uses that answer
 only to classify whether its prepared owner-exit transaction belongs to the
-cohort that still requires an entered Tokio handle. The consuming close remains
+cohort that still requires an entered Tokio handle. No selected native producer
+currently populates this registry. The consuming close remains
 `close_owned_sockets_for_owner`.
 
 The process-aware BIF registration enforces the listener rule. A shared
 inventory collects that entry into the scheduler's `ProcessBifTable`; there is
 no crate-specific registry wiring step.
 
-The selected stateless surface is collected from the canonical `#[bif]`
-inventory. Its obsolete `BifFn` shim table is absent in that composition. The
-old higher-order `SslHoBifTable` is also absent in the selected composition.
+The selected composition has no SSL BIF registration. Its obsolete `BifFn`
+shim table and old higher-order `SslHoBifTable` are absent.
 Pinned OTP `ssl.erl` exports `filter_cipher_suites/2` with its full closure
 logic. Selected interpreter dispatch already omits the raw higher-order
 fallback, so the BEAM body remains the producer and consumer for user filters.
 The raw table and its staged callback continuation remain only in the old
 inverse-gated composition until that compilation is retired.
 
-`ssl:clear_pem_cache/0` has a selected lexical terminal. DREAM reparses PEM
-files for every TLS configuration, so it returns `ok` without retaining or
-building an owning term. `ssl:groups/0,1` builds its fixed provider group list
-in the destination process and validates the `default` argument lexically.
-`ssl:tls_version/1` returns an already rooted TLS version tuple unchanged or
-builds the corresponding DTLS result in the destination process. Its selected
-guard follows OTP's first-element test, including unusual tuples that begin
-with `3`. The selected metadata queries `sockname/1`, `peername/1`,
-`negotiated_protocol/1`, and `peercert/1` retain the resource identity, read
-the VM-owned registry, and build the reply in the caller's destination. A
-non-resource argument falls through to the pinned `ssl.beam` clauses, including
-ordinary `#sslsocket{}` values; native listener results follow the matching
-`ssl.erl` clauses. The inverse-gated owning-term callbacks for these queries
-are not selected. The selected module retains one VM-owned TLS registry, its
-verifier cache, resource lookup, and owner-exit terminal, together with the
-selected capability and metadata providers. Pinned OTP `ssl.beam` handles
-native-table misses. The first missing native socket boundary exercised by the
-existing TLS differentials is `ssl:listen/2`, which must capture options,
-prepare a listener off-slot, and publish the resource in one destination-owned
-terminal before the corresponding accept path can be enabled. Connect,
-handshake, send, receive, close, and control operations still need complete
-selected producers and consumers. This module split is a recoverable
-structural checkpoint, not TLS acceptance parity. The old direct `sni_fun`
-integration helper and raw pending-connect active arm remain in the
-inverse-only socket implementation until their selected producers exist.
+The selected composition registers no native `ssl:*` override. Pinned OTP
+`ssl.beam` implements `listen/2`, `transport_accept/1,2`, connect, handshake,
+send, receive, close, socket metadata, `groups/0,1`, `tls_version/1`, and
+`clear_pem_cache/0`. Its listener and connection paths use the selected
+`gen_tcp` and `inet` transport; its PEM cache clear calls the OTP cache owner.
+The former selected `groups/0,1` rustls subset and no-op PEM cache terminal
+would bypass those bodies, so they are removed along with the selected
+metadata and version overrides. The selected TLS registry, verifier cache,
+resource lookups, and owner-exit terminal remain source-shared with the
+inverse implementation, but no selected native socket producer currently
+publishes into that registry. A real BEAM SSL differential must establish
+whether the complete OTP path works before this retained native substrate is
+either removed or given a justified producer. The old direct `sni_fun`
+integration helper and raw pending-connect active arm remain inverse-only.
 
 ## TLS configuration
 
