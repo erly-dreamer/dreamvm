@@ -24,6 +24,9 @@ heap is owned by `dreamvm-gc`, and ETF encoding belongs to `dreamvm-etf`.
   remain private.
 - Fragment roots and `OwnedTerm` retain complete detached values. A public
   owned value never borrows a process heap or a running execution word.
+- A bounded map-pair projection visits Flat and Hybrid maps under one owner
+  borrow. It returns only copied atom, integer, small-tuple, and short binary
+  fields for lexical consumers; neither resident words nor Store roots escape.
 - `AtomIndex`, `Pid`, `Port`, `Ref`, and `NodeName` wrap or re-export the
   canonical identities from `erly-symbols`. `VmIdentityDomain` validates
   local authority and node incarnation; compact indices never replace the

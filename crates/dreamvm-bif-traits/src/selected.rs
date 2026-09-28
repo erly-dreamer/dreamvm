@@ -18,6 +18,8 @@ use dreamvm_term::{
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 
+pub use dreamvm_term::{LexicalBoundedMapField, RegionSetBoundedMapProjection};
+
 /// Why one lexical BIF argument could not be projected.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArgAccessRejection {
@@ -370,6 +372,17 @@ impl<'view> TermRef<'view> {
         pair_limit: usize,
     ) -> Result<Option<(Option<Atom>, Option<i64>)>, RegionSetTermProjectionRejection> {
         self.joined.atom_map_scalar(key, pair_limit)
+    }
+
+    /// Project one bounded map into source-free scalar and small-tuple roles.
+    /// Hybrid Store entries and resident overlay entries are joined by the
+    /// term owner; this lexical handle never exports a word or Fragment root.
+    pub fn bounded_map_pairs(
+        self,
+        pair_limit: usize,
+        tuple_small_limit: usize,
+    ) -> Result<RegionSetBoundedMapProjection, RegionSetTermProjectionRejection> {
+        self.joined.bounded_map_pairs(pair_limit, tuple_small_limit)
     }
 
     /// Project a signed small integer.

@@ -2665,6 +2665,80 @@ where
     Ok(None)
 }
 
+/// Source-free lexical roles of a bounded map pair. A caller may inspect
+/// these after the owner read ends without retaining a Fragment or a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LexicalBoundedMapField {
+    Atom(Atom),
+    Small(i64),
+    SmallTuple(Box<[i64]>),
+    Binary(Box<[u8]>),
+    Other,
+}
+
+pub(super) fn lexical_bounded_map_field<Source>(
+    source: &Source,
+    value: SemanticValue<'_, Source::Object>,
+    tuple_limit: usize,
+) -> Result<LexicalBoundedMapField, PersistentMapRejection>
+where
+    Source: ExactMapKeySemanticSource,
+{
+    match value {
+        SemanticValue::Scalar(SemanticScalar::Atom(name)) => Ok(LexicalBoundedMapField::Atom(
+            Atom::from_utf8(name.as_bytes())
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?,
+        )),
+        SemanticValue::Scalar(SemanticScalar::Small(value)) => {
+            Ok(LexicalBoundedMapField::Small(value.value()))
+        }
+        SemanticValue::Scalar(SemanticScalar::Binary(binary)) => {
+            // The ioctl sockaddr maps use binary path/native data of at most
+            // 255 bytes. Larger binaries cannot be consumed by that boundary.
+            if binary.bit_len() % 8 != 0 || binary.bit_len() > 255 * 8 {
+                return Ok(LexicalBoundedMapField::Other);
+            }
+            let (bytes, _) = copy_semantic_binary(binary)?;
+            Ok(LexicalBoundedMapField::Binary(bytes.into_boxed_slice()))
+        }
+        SemanticValue::Object(object) => {
+            let SemanticObjectHeader::Tuple { arity } = source.object_header(object)? else {
+                return Ok(LexicalBoundedMapField::Other);
+            };
+            if arity > tuple_limit {
+                return Ok(LexicalBoundedMapField::Other);
+            }
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(arity)
+                .map_err(|_| PersistentMapRejection::Storage {
+                    stage: "bounded lexical map tuple",
+                })?;
+            for index in 0..arity {
+                let SemanticValue::Scalar(SemanticScalar::Small(value)) =
+                    source.object_field_value(object, index)?
+                else {
+                    return Ok(LexicalBoundedMapField::Other);
+                };
+                fields.push(value.value());
+            }
+            Ok(LexicalBoundedMapField::SmallTuple(fields.into_boxed_slice()))
+        }
+        SemanticValue::Scalar(_) => Ok(LexicalBoundedMapField::Other),
+    }
+}
+
+pub(super) fn lexical_bounded_persistent_root(
+    root: &PersistentRoot,
+    tuple_limit: usize,
+) -> Result<LexicalBoundedMapField, PersistentMapRejection> {
+    if matches!(root.project(), Ok(PersistentRootProjection::NestedMap)) {
+        return Ok(LexicalBoundedMapField::Other);
+    }
+    let source = PersistentRootSemanticSource::new(root)?;
+    lexical_bounded_map_field(&source, source.root_value()?, tuple_limit)
+}
+
 pub(super) fn lexical_is_tagged_tuple<Source>(
     source: &Source,
     expected_arity: usize,

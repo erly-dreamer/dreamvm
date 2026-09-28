@@ -74,8 +74,8 @@ use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
-    TermRefListVisit,
+    NativeCallInstallRejection, LexicalBoundedMapField, RegionSetBoundedMapProjection,
+    TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
@@ -7348,136 +7348,6 @@ pub fn bif_ps_is_supported_2_selected<'call>(
 // prim_socket:ioctl/2,3,4
 // ---------------------------------------------------------------------------
 
-/// Borrow the live descriptor for a synchronous device-control call.
-///
-/// A closed slot reports OTP's `{error, closed}` before the syscall; anything
-/// else surfaces the host errno.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn with_ioctl_fd(slot: &Arc<Slot>, operation: impl FnOnce(BorrowedFd<'_>) -> Term) -> Term {
-    let state = slot.state.lock().expect("slot");
-    if matches!(&*state, SockState::Closed) {
-        return err_atom("closed");
-    }
-    match with_host_socket(&state, |socket| Ok(operation(socket.as_fd()))) {
-        Ok(term) => term,
-        Err(error) => io_err(&error),
-    }
-}
-
-/// `{error, {invalid, {ioctl_request, Request}}}` -- `prim_socket.erl`'s
-/// `enc_ioctl_request` failure, which DREAM produces itself because it
-/// intercepts the public `ioctl/2,3,4` ahead of that encoder.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn invalid_ioctl_request(request: Term) -> Term {
-    err_invalid(Term::tuple(vec![atom("ioctl_request"), request]))
-}
-
-/// Resolve a request name for the arity that is calling, rejecting a name that
-/// exists but belongs to a different argument shape.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ioctl_lookup(request: &Term, shapes: &[IoctlShape]) -> Result<libc::c_ulong, Term> {
-    let name = atom_name(request).ok_or_else(|| invalid_ioctl_request(request.clone()))?;
-    match socket_ioctl::ioctl_request(name) {
-        Some((code, shape)) if shapes.contains(&shape) => Ok(code),
-        _ => Err(invalid_ioctl_request(request.clone())),
-    }
-}
-
-/// An interface name: a charlist, as `socket.erl`'s `is_list(Name)` guard
-/// admits and `esock_decode_string` consumes.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ioctl_interface_name(name: &Term) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    for element in list_elements(name)? {
-        match element.view() {
-            ReprView::Int(byte) if (0..=255).contains(&byte) => out.push(byte as u8),
-            _ => return None,
-        }
-    }
-    Some(out)
-}
-
-/// Flatten a `sockaddr()` map into the 16-byte `struct sockaddr` an interface
-/// set request writes into `ifr_addr`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ioctl_sockaddr_bytes(value: &Term) -> Option<[u8; 16]> {
-    let mut raw = [0u8; 16];
-    match parse_socket_endpoint(value).ok()? {
-        SocketEndpoint::Inet(SocketAddr::V4(addr)) => {
-            raw[..2].copy_from_slice(&(libc::AF_INET as u16).to_ne_bytes());
-            raw[2..4].copy_from_slice(&addr.port().to_be_bytes());
-            raw[4..8].copy_from_slice(&addr.ip().octets());
-            Some(raw)
-        }
-        // `struct sockaddr` cannot carry an IPv6 or Unix-domain address, and
-        // the interface set requests take nothing else.
-        _ => None,
-    }
-}
-
-/// Split a `sifflags` argument map into `(flag, requested, raw)` triples. A
-/// non-boolean value keeps its raw term so the caller can name it in OTP's
-/// `{ioctl_flag, {Flag, Bad}}` error.
-#[allow(clippy::type_complexity)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn ioctl_flag_pairs(value: &Term) -> Option<Vec<(String, Option<bool>, Term)>> {
-    Some(
-        map_pairs(value)?
-            .into_iter()
-            .map(|(key, requested)| {
-                let name = atom_name(&key).unwrap_or_default().to_string();
-                let set = match atom_name(&requested) {
-                    Some("true") => Some(true),
-                    Some("false") => Some(false),
-                    _ => None,
-                };
-                (name, set, requested)
-            })
-            .collect(),
-    )
-}
-
-/// `prim_socket:ioctl(SockRef, Request, Name, Value) -> ok | {error, _}`
-///
-/// The interface set requests. These need `CAP_NET_ADMIN`, so an ordinary
-/// process sees the host's `eperm` -- which is the point: the call reaches the
-/// kernel rather than being accepted and dropped.
-///
-/// OTP: `prim_socket.erl` `ioctl/4` -> `enc_ioctl_flags` + `nif_ioctl/4`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_socket", name = "ioctl", arity = 4, cost = 10)]
-pub fn bif_ps_ioctl_4(
-    sref: Term,
-    request: Term,
-    name: Term,
-    value: Term,
-) -> Result<Term, Exception> {
-    let code = match ioctl_lookup(&request, &[IoctlShape::Set]) {
-        Ok(code) => code,
-        Err(error) => return Ok(error),
-    };
-    let request_name = atom_name(&request)
-        .expect("checked by ioctl_lookup")
-        .to_string();
-    let Some(interface) = ioctl_interface_name(&name) else {
-        return Err(Exception::badarg());
-    };
-    let Some(slot) = get_slot(&sref) else {
-        return Ok(err_atom("closed"));
-    };
-    Ok(with_ioctl_fd(&slot, |fd| {
-        socket_ioctl::ioctl_set(
-            fd,
-            &request_name,
-            code,
-            &interface,
-            &value,
-            ioctl_sockaddr_bytes,
-            ioctl_flag_pairs,
-        )
-    }))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedIoctlRequest {
@@ -7607,6 +7477,185 @@ fn selected_ioctl_read_terminal<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_map(
+    args: BifArgs<'_>,
+) -> Result<RegionSetBoundedMapProjection, ExceptionSpec> {
+    match args.with_term_ref(3, |value| value.bounded_map_pairs(65_536, 8)) {
+        Ok(Ok(map)) => Ok(map),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_map_value<'a>(
+    pairs: &'a [(LexicalBoundedMapField, LexicalBoundedMapField)],
+    name: &str,
+) -> Option<&'a LexicalBoundedMapField> {
+    pairs.iter().find_map(|(key, value)| match key {
+        LexicalBoundedMapField::Atom(atom) if atom.as_str() == name => Some(value),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_sockaddr(
+    pairs: &[(LexicalBoundedMapField, LexicalBoundedMapField)],
+) -> Option<[u8; 16]> {
+    let family = selected_ioctl_map_value(pairs, "family")?;
+    let mut raw = [0_u8; 16];
+    let family_number = match family {
+        LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
+            "inet" => libc::AF_INET,
+            "inet6" => libc::AF_INET6,
+            "local" => libc::AF_UNIX,
+            "unspec" => libc::AF_UNSPEC,
+            _ => return None,
+        },
+        LexicalBoundedMapField::Small(number) => i32::try_from(*number).ok()?,
+        _ => return None,
+    };
+    raw[..2].copy_from_slice(&(family_number as u16).to_ne_bytes());
+    match family_number {
+        libc::AF_INET => {
+            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
+                return None;
+            };
+            raw[2..4].copy_from_slice(&(i32::try_from(*port).ok()? as u16).to_be_bytes());
+            let address = selected_ioctl_map_value(pairs, "addr")?;
+            match address {
+                LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
+                    "any" => {},
+                    "loopback" => raw[4..8].copy_from_slice(&[127, 0, 0, 1]),
+                    "broadcast" => raw[4..8].fill(255),
+                    _ => return None,
+                },
+                LexicalBoundedMapField::SmallTuple(octets) if octets.len() == 4 => {
+                    for (destination, octet) in raw[4..8].iter_mut().zip(octets.iter()) {
+                        *destination = u8::try_from(*octet).ok()?;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        libc::AF_INET6 => {
+            let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
+                return None;
+            };
+            raw[2..4].copy_from_slice(&(i32::try_from(*port).ok()? as u16).to_be_bytes());
+            let LexicalBoundedMapField::Small(flowinfo) = selected_ioctl_map_value(pairs, "flowinfo")? else {
+                return None;
+            };
+            raw[4..8].copy_from_slice(&u32::try_from(*flowinfo).ok()?.to_ne_bytes());
+            let LexicalBoundedMapField::Small(scope_id) = selected_ioctl_map_value(pairs, "scope_id")? else {
+                return None;
+            };
+            u32::try_from(*scope_id).ok()?;
+            match selected_ioctl_map_value(pairs, "addr")? {
+                LexicalBoundedMapField::Atom(atom) if matches!(atom.as_str(), "any" | "loopback") => {
+                    // The first half of both addresses is zero. The trailing
+                    // loopback byte falls outside Linux ifreq's sockaddr field.
+                }
+                LexicalBoundedMapField::SmallTuple(parts) if parts.len() == 8 => {
+                    for (index, part) in parts.iter().take(4).enumerate() {
+                        raw[8 + 2 * index..10 + 2 * index]
+                            .copy_from_slice(&u16::try_from(*part).ok()?.to_be_bytes());
+                    }
+                    if parts.iter().skip(4).any(|part| u16::try_from(*part).is_err()) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        libc::AF_UNIX => {
+            let LexicalBoundedMapField::Binary(path) = selected_ioctl_map_value(pairs, "path")? else {
+                return None;
+            };
+            if path.len() > 108 || path.is_empty() {
+                return None;
+            }
+            raw[2..2 + path.len().min(14)].copy_from_slice(&path[..path.len().min(14)]);
+        }
+        _ => {
+            let LexicalBoundedMapField::Binary(address) = selected_ioctl_map_value(pairs, "addr")? else {
+                return None;
+            };
+            // OTP's ESockAddress union is sockaddr_storage (128 bytes) on
+            // Linux, with a two-byte family before sa_data.
+            if address.len() > 126 {
+                return None;
+            }
+            raw[2..2 + address.len().min(14)]
+                .copy_from_slice(&address[..address.len().min(14)]);
+        }
+    }
+    Some(raw)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_flag_changes(
+    args: BifArgs<'_>,
+) -> Result<Vec<(i32, bool)>, ExceptionSpec> {
+    let RegionSetBoundedMapProjection::Pairs(mut pairs) = selected_ioctl_map(args)? else {
+        return Err(ExceptionSpec::Badarg);
+    };
+    // OTP's map iterator visits keys in term order. Flag masks can overlap,
+    // so applying them in insertion or HAMT order would change the result.
+    pairs.sort_by_key(|(key, _)| match key {
+        LexicalBoundedMapField::Small(number) => *number,
+        _ => i64::MIN,
+    });
+    let mut changes = Vec::new();
+    changes.try_reserve_exact(pairs.len()).map_err(|_| ExceptionSpec::SystemLimit)?;
+    for (key, value) in pairs {
+        let LexicalBoundedMapField::Small(mask) = key else {
+            return Err(ExceptionSpec::Badarg);
+        };
+        let mask = i32::try_from(mask).map_err(|_| ExceptionSpec::Badarg)?;
+        changes.push((mask, matches!(value, LexicalBoundedMapField::Atom(atom) if atom.as_str() == "true")));
+    }
+    Ok(changes)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIoctlWriteResult {
+    Ok,
+    Error(&'static str),
+    Invalid(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ioctl_write_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    result: SelectedIoctlWriteResult,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let result = match result {
+            SelectedIoctlWriteResult::Ok => builder.atom(Atom::known("ok"))?,
+            SelectedIoctlWriteResult::Error(reason) => {
+                let error = builder.atom(Atom::known("error"))?;
+                let reason = builder.atom(Atom::known(reason))?;
+                builder.tuple(&[error, reason])?
+            }
+            SelectedIoctlWriteResult::Invalid(kind) => {
+                let error = builder.atom(Atom::known("error"))?;
+                let invalid = builder.atom(Atom::known("invalid"))?;
+                let kind = builder.atom(Atom::known(kind))?;
+                let detail = builder.tuple(&[invalid, kind])?;
+                builder.tuple(&[error, detail])?
+            }
+        };
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 2, cost = 10)]
 pub fn bif_ps_nif_ioctl_2_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -7677,6 +7726,95 @@ pub fn bif_ps_nif_ioctl_3_selected<'call>(
         })
     };
     selected_ioctl_read_terminal(call, args, result)
+}
+
+/// OTP's public `prim_socket:ioctl/4` supplies a numeric request and, for
+/// `sifflags`, an already encoded numeric-key flag map to this private NIF.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_socket", name = "nif_ioctl", arity = 4, cost = 10)]
+pub fn bif_ps_nif_ioctl_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let request = match selected_ioctl_request(args, &[IoctlShape::Set]) {
+        Ok(request) => request,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let slot = match selected_ioctl_slot(args) {
+        Ok(Some(slot)) => slot,
+        Ok(None) => {
+            return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error("closed"));
+        }
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let (name, code) = match request {
+        SelectedIoctlRequest::Known(name, code) => (name, code),
+        SelectedIoctlRequest::Unsupported => {
+            return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error("enotsup"));
+        }
+    };
+    let interface = match args.with_term_ref(2, selected_ioctl_interface_name) {
+        Ok(Ok(interface)) => interface,
+        Ok(Err(exception)) => return selected_socket_raise(call, exception),
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+
+    if name == "sifflags" {
+        // Pinned OTP reads current flags before it inspects the flag map.
+        // The slot lock spans both syscalls and the lexical owner borrow.
+        let result = selected_ioctl_fd(&slot, |fd| {
+            socket_ioctl::selected_ioctl_set_flags(fd, code, &interface, || {
+                selected_ioctl_flag_changes(args)
+            })
+        });
+        return match result {
+            Ok(Ok(())) => selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Ok),
+            Ok(Err(exception)) => selected_socket_raise(call, exception),
+            Err(reason) => selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Error(reason)),
+        };
+    }
+
+    let value = match name {
+        "sifmtu" | "siftxqlen" => {
+            let integer = match args.with_term_ref(3, |value| value.as_small()) {
+                Ok(Some(integer)) => i32::try_from(integer).ok(),
+                Ok(None) => None,
+                Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+            };
+            let Some(integer) = integer else {
+                return selected_ioctl_write_terminal(
+                    call,
+                    args,
+                    SelectedIoctlWriteResult::Invalid(if name == "sifmtu" { "mtu" } else { "txqlen" }),
+                );
+            };
+            socket_ioctl::SelectedIoctlWrite::Integer(integer)
+        }
+        _ => {
+            let map = match selected_ioctl_map(args) {
+                Ok(map) => map,
+                Err(exception) => return selected_socket_raise(call, exception),
+            };
+            let Some(address) = (match map {
+                RegionSetBoundedMapProjection::Pairs(pairs) => selected_ioctl_sockaddr(&pairs),
+                RegionSetBoundedMapProjection::NotMap | RegionSetBoundedMapProjection::Limit { .. } => None,
+            }) else {
+                return selected_ioctl_write_terminal(call, args, SelectedIoctlWriteResult::Invalid("sockaddr"));
+            };
+            socket_ioctl::SelectedIoctlWrite::Sockaddr(address)
+        }
+    };
+    let result = selected_ioctl_fd(&slot, |fd| {
+        socket_ioctl::selected_ioctl_set(fd, code, &interface, value)
+    });
+    selected_ioctl_write_terminal(
+        call,
+        args,
+        match result {
+            Ok(()) => SelectedIoctlWriteResult::Ok,
+            Err(reason) => SelectedIoctlWriteResult::Error(reason),
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

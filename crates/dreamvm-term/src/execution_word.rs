@@ -22,6 +22,7 @@ mod persistent_map;
     reason = "the closed persistent store remains private until its B5 descriptor cutover"
 )]
 mod persistent_map_store;
+pub use persistent_map_store::LexicalBoundedMapField;
 mod persistent_term_store;
 mod portable_hash_stream;
 mod region_set;
@@ -170,7 +171,7 @@ pub use region_set::{
     PreparedResidentScalarOverlaySnapshotBatch, PreparedTermBuild, PreparedTermBuildPlan,
     RecoverableOwnedTermTermBuildPreparationFailure, RecoverablePreparedOwnedTermTermBuild,
     RegionRootLocus, RegionRootScanIdentity, RegionRootValidationRejection,
-    RegionSetBinarySizeInteger, RegionSetCollectionCommit, RegionSetCollectionExcludedReachability,
+    RegionSetBinarySizeInteger, RegionSetBoundedMapProjection, RegionSetCollectionCommit, RegionSetCollectionExcludedReachability,
     RegionSetCollectionKind, RegionSetCollectionRejection, RegionSetCollectionReport,
     RegionSetCollectionRootRange, RegionSetDetachedMailboxCohort,
     RegionSetDetachedMailboxInstallCommit, RegionSetDetachedMessageCommit,

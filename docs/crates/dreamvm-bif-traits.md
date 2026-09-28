@@ -68,6 +68,8 @@ visitors. The lexical `TermRef` handle is copyable during its callback but is
 neither `Send` nor `Sync`. It cannot reveal a raw word, owner coordinate, or
 root slot. Structured walks are iterative, reserve before mutation, and
 report typed storage or projection failures.
+`TermRef::bounded_map_pairs` returns a source-free bounded lexical view of
+Flat or Hybrid map pairs for selected NIF argument decoding.
 
 The runtime's `NativeCallBackend` joins the current process owner to the
 complete argument cohort. It prepares returns and exceptions under that

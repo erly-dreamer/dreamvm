@@ -118,7 +118,8 @@ use super::super::persistent_map_store::{
     ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
     SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
     SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
-    SemanticWorkspaceScratchBudget, compare_scalars, hash_scalar, lexical_atom_map_scalar,
+    SemanticWorkspaceScratchBudget, LexicalBoundedMapField, compare_scalars, hash_scalar,
+    lexical_atom_map_scalar, lexical_bounded_map_field, lexical_bounded_persistent_root,
     lexical_binary_bit_len, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
     lexical_function_arity_argument, lexical_is_tagged_tuple, lexical_otp_utf_sizing_role,
     scalar_equal_with, scalar_rank, semantic_compare_prepared_operation,
@@ -10313,6 +10314,16 @@ pub enum RegionSetPinnedTermBatchRejection {
     Allocation,
 }
 
+/// Source-free, bounded projection of one resident map. `Limit` is distinct
+/// from `NotMap`, so a lexical BIF cannot mistake an oversized valid map for
+/// a malformed argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionSetBoundedMapProjection {
+    NotMap,
+    Limit { pair_count: usize },
+    Pairs(Vec<(LexicalBoundedMapField, LexicalBoundedMapField)>),
+}
+
 impl RegionSetTermRef<'_> {
     /// Capture this value for one later terminal build in the same call.
     ///
@@ -10511,6 +10522,145 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)?;
         lexical_atom_map_scalar(&source, key.as_str(), pair_limit)
             .map_err(map_live_semantic_rejection)
+    }
+
+    /// Project at most `pair_limit` map pairs into source-free scalar roles.
+    ///
+    /// Hybrid maps are read from their immutable Store base and their
+    /// owner-qualified resident overlay under the same borrowed RegionSet.
+    /// Tuple fields are retained only when every element is a small integer
+    /// and the arity fits `tuple_small_limit`. All other values become `Other`.
+    /// No word, Fragment root, or owner reference leaves this call.
+    pub fn bounded_map_pairs(
+        &self,
+        pair_limit: usize,
+        tuple_small_limit: usize,
+    ) -> Result<RegionSetBoundedMapProjection, RegionSetTermProjectionRejection> {
+        let project_resident = |word| {
+            let source = LiveRegionSemanticSource::new(self.owner, word)
+                .map_err(map_live_semantic_rejection)?;
+            lexical_bounded_map_field(&source, source.root_value().map_err(map_live_semantic_rejection)?, tuple_small_limit)
+                .map_err(map_live_semantic_rejection)
+        };
+
+        if let DecodedExecutionWord::External(reference) = self
+            .word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            let live = LiveB5Source::open(self.owner)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            live.validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::HamtMap {
+                let descriptor = self
+                    .owner
+                    .project_hamt_descriptor(qualified)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                descriptor
+                    .validate_vm(live.marker())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                let pair_count = descriptor
+                    .logical_len()
+                    .map_err(map_live_semantic_rejection)?;
+                if pair_count > pair_limit {
+                    return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
+                }
+                let mut pairs = Vec::new();
+                pairs.try_reserve_exact(pair_count).map_err(|_| {
+                    RegionSetTermProjectionRejection::Allocation
+                })?;
+                let mut checkpoint = PersistentMapSnapshotCheckpoint::Initial;
+                loop {
+                    match descriptor
+                        .store
+                        .representation_snapshot_borrowed_entry(
+                            checkpoint,
+                            PersistentMapSnapshotDirection::Forward,
+                        )
+                        .map_err(map_live_semantic_rejection)?
+                    {
+                        PersistentMapSnapshotBorrowedSelection::End { .. } => break,
+                        PersistentMapSnapshotBorrowedSelection::Selected {
+                            key,
+                            value,
+                            next_checkpoint,
+                            ..
+                        } => {
+                            let key = lexical_bounded_persistent_root(key, tuple_small_limit)
+                                .map_err(map_live_semantic_rejection)?;
+                            let value = lexical_bounded_persistent_root(value, tuple_small_limit)
+                                .map_err(map_live_semantic_rejection)?;
+                            pairs.push((key, value));
+                            checkpoint = next_checkpoint;
+                        }
+                    }
+                }
+                for entry in descriptor.origins.entries() {
+                    let role_word = |token, role| {
+                        let qualified = live
+                            .qualify_resident_map_origin(
+                                descriptor,
+                                token,
+                                role,
+                                RelocationWordLocation::Root(0),
+                            )
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        qualified
+                            .descriptor
+                            .child(qualified.offset)
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    };
+                    let key = project_resident(role_word(*entry.key(), ResidentMapOriginRole::Key)?)?;
+                    let value = project_resident(role_word(*entry.value(), ResidentMapOriginRole::Value)?)?;
+                    pairs.push((key, value));
+                }
+                if pairs.len() != pair_count {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                return Ok(RegionSetBoundedMapProjection::Pairs(pairs));
+            }
+        }
+
+        let source = LiveRegionSemanticSource::new(self.owner, self.word)
+            .map_err(map_live_semantic_rejection)?;
+        let SemanticValue::Object(map) = source.root_value().map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(RegionSetBoundedMapProjection::NotMap);
+        };
+        let SemanticObjectHeader::Map { pair_count, .. } =
+            source.object_header(map).map_err(map_live_semantic_rejection)?
+        else {
+            return Ok(RegionSetBoundedMapProjection::NotMap);
+        };
+        if pair_count > pair_limit {
+            return Ok(RegionSetBoundedMapProjection::Limit { pair_count });
+        }
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(pair_count).map_err(|_| {
+            RegionSetTermProjectionRejection::Allocation
+        })?;
+        for index in 0..pair_count {
+            let key = source
+                .object_field_value(map, index)
+                .map_err(map_live_semantic_rejection)?;
+            let value = source
+                .object_field_value(map, pair_count + index)
+                .map_err(map_live_semantic_rejection)?;
+            pairs.push((
+                lexical_bounded_map_field(&source, key, tuple_small_limit)
+                    .map_err(map_live_semantic_rejection)?,
+                lexical_bounded_map_field(&source, value, tuple_small_limit)
+                    .map_err(map_live_semantic_rejection)?,
+            ));
+        }
+        Ok(RegionSetBoundedMapProjection::Pairs(pairs))
     }
 
     /// Lend one exact resident native-record layout without exposing words.

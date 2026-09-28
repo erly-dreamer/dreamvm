@@ -873,14 +873,15 @@ Host errors carry their own POSIX name. The errno-to-atom mapping is the full
 platform table rather than a curated subset, matching `erl_errno_id`, so
 `socket:ioctl(S, gifmtu, "nosuchif0")` reports `enodev` and `atmark` on a
 datagram socket reports `enotty` instead of both collapsing onto `einval`.
-Selected `prim_socket:nif_ioctl/2,3` reads receive numeric request codes from
+Selected `prim_socket:nif_ioctl/2,3,4` reads numeric request codes from
 OTP's public wrapper and its boot-time capability table. They retain only the
 socket slot and copied host results, then build the reply in the caller. The
 superseded selected public request parser and raw term encoders are removed.
-The selected write arity still
-requires a bounded owner projection of the `sifflags` and sockaddr maps; the
-raw `ioctl/4` callback remains confined to the inverse feature graph until
-that producer and terminal can be replaced together.
+The write arity reads bounded Flat or Hybrid maps under the lexical process
+owner and sends only copied scalar and sockaddr bytes to the host. For
+`sifflags`, it reads the current interface flags before validating the map,
+matching OTP's host-error precedence. The old public `ioctl/4` callback and
+its raw-term set path are deleted.
 
 On Linux, the public message-flag list is encoded before every hosted stream
 and datagram send or receive syscall. Named flags follow the live host mask,

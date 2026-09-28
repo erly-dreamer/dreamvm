@@ -24,8 +24,6 @@ use std::os::fd::{AsFd, AsRawFd};
 use dreamvm_bif_traits::{NativeBuild, NativeBuilt};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermBuildRejection;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use erly_symbols::Atom;
 
@@ -467,7 +465,6 @@ pub(crate) fn selected_ioctl_by_name(
 pub(crate) enum SelectedIoctlWrite {
     Integer(i32),
     Sockaddr([u8; 16]),
-    Flags(Vec<(i32, bool)>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -481,25 +478,41 @@ pub(crate) fn selected_ioctl_set(
     match value {
         SelectedIoctlWrite::Integer(value) => req.set_int(value),
         SelectedIoctlWrite::Sockaddr(value) => req.set_sockaddr(value),
-        SelectedIoctlWrite::Flags(changes) => {
-            let mut current = IfReq::named(interface);
-            ioctl_ifreq(
-                fd.as_fd(),
-                libc::SIOCGIFFLAGS as libc::c_ulong,
-                &mut current,
-            )?;
-            let mut flags = i32::from(current.short()) & 0xffff;
-            for (bit, set) in changes {
-                if set {
-                    flags |= bit;
-                } else {
-                    flags &= !bit;
-                }
-            }
-            req.set_short(flags as i16);
-        }
     }
     ioctl_ifreq(fd, request, &mut req)
+}
+
+/// Keep OTP's GET-before-flag-map-validation order within one descriptor lock.
+/// The caller's decoder borrows the lexical process argument only after the
+/// host has returned the current flags, and no process term enters this owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ioctl_set_flags<E>(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    interface: &[u8],
+    decode: impl FnOnce() -> Result<Vec<(i32, bool)>, E>,
+) -> io::Result<Result<(), E>> {
+    let mut req = IfReq::named(interface);
+    ioctl_ifreq(
+        fd.as_fd(),
+        libc::SIOCGIFFLAGS as libc::c_ulong,
+        &mut req,
+    )?;
+    let changes = match decode() {
+        Ok(changes) => changes,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut flags = i32::from(req.short()) & 0xffff;
+    for (bit, set) in changes {
+        if set {
+            flags |= bit;
+        } else {
+            flags &= !bit;
+        }
+    }
+    req.set_short(flags as i16);
+    ioctl_ifreq(fd, request, &mut req)?;
+    Ok(Ok(()))
 }
 
 // ---------------------------------------------------------------------------
@@ -722,89 +735,3 @@ pub(crate) const IOCTL_FLAGS: &[(&str, i32)] = &[
     ("dhcprunning", 0),
     ("private", 0),
 ];
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::socket_nif::{atom, err_invalid, io_err};
-
-/// `{error, {invalid, {ioctl_flag, Flag}}}` -- `prim_socket.erl`'s
-/// `invalid_ioctl_flag`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn invalid_ioctl_flag(flag: Term) -> Term {
-    err_invalid(Term::tuple(vec![atom("ioctl_flag"), flag]))
-}
-
-/// `ioctl/4`: the set requests. `value` is the already-decoded argument
-/// `socket.erl` passed through (a flag map, a `sockaddr()` map, or an integer).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn ioctl_set(
-    fd: impl AsFd,
-    name: &str,
-    request: libc::c_ulong,
-    interface: &[u8],
-    value: &Term,
-    decode_sockaddr: impl FnOnce(&Term) -> Option<[u8; 16]>,
-    flag_pairs: impl FnOnce(&Term) -> Option<Vec<(String, Option<bool>, Term)>>,
-) -> Term {
-    let mut req = IfReq::named(interface);
-    match name {
-        "sifmtu" | "siftxqlen" => {
-            let Some(int) = term_i32(value) else {
-                return err_invalid(Term::tuple(vec![atom("ioctl_value"), value.clone()]));
-            };
-            req.set_int(int);
-        }
-        "sifflags" => {
-            let Some(pairs) = flag_pairs(value) else {
-                return invalid_ioctl_flag(value.clone());
-            };
-            // OTP reads the live flags, applies the requested set/reset bits,
-            // and writes them back.
-            let mut current = IfReq::named(interface);
-            if let Err(error) = ioctl_ifreq(
-                fd.as_fd(),
-                libc::SIOCGIFFLAGS as libc::c_ulong,
-                &mut current,
-            ) {
-                return io_err(&error);
-            }
-            let mut flags = i32::from(current.short()) & 0xffff;
-            for (flag, set, raw) in pairs {
-                let Some(set) = set else {
-                    return invalid_ioctl_flag(Term::tuple(vec![atom(&flag), raw]));
-                };
-                let Some((_, bit)) = IOCTL_FLAGS
-                    .iter()
-                    .find(|(candidate, bit)| *candidate == flag && *bit != 0)
-                else {
-                    return invalid_ioctl_flag(atom(&flag));
-                };
-                if set {
-                    flags |= *bit;
-                } else {
-                    flags &= !*bit;
-                }
-            }
-            req.set_short(flags as i16);
-        }
-        _ => {
-            let Some(addr) = decode_sockaddr(value) else {
-                return err_invalid(Term::tuple(vec![atom("ioctl_value"), value.clone()]));
-            };
-            req.set_sockaddr(addr);
-        }
-    }
-    match ioctl_ifreq(fd, request, &mut req) {
-        Ok(()) => atom("ok"),
-        Err(error) => io_err(&error),
-    }
-}
-
-/// Read a plain `int` argument from an Erlang term.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn term_i32(value: &Term) -> Option<i32> {
-    use dreamvm_term::ReprView;
-    match value.view() {
-        ReprView::Int(n) => i32::try_from(n).ok(),
-        _ => None,
-    }
-}
