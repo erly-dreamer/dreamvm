@@ -97,6 +97,7 @@ mod certificate_result;
 mod cipher;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod exor;
 mod extensions;
 mod generate_key;
@@ -135,6 +136,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         streaming_selected::bif_hash_final_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_final_xof_nif_2_selected_shim as *const (),
         hash_equals::bif_hash_equals_nif_2_selected_shim as *const (),
+        exor::bif_do_exor_2_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

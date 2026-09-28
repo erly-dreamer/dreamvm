@@ -22,7 +22,6 @@ use crate::cipher::{
     bif_crypto_init_4_shim, bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim,
     bif_crypto_one_time_aead_6_shim, bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
-use crate::exor::bif_exor_2_shim;
 use crate::generate_key::{
     bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
 };
@@ -130,11 +129,6 @@ const CRYPTO_VERIFY_COST: u32 = 80;
 /// ML-DSA generation direct, while RSA parks on the bounded blocking pool for
 /// its prime search.
 const CRYPTO_GENERATE_KEY_COST: u32 = 200;
-
-/// Baseline cost for `exor/2`. Pure byte-level XOR; cost scales linearly with
-/// input size but is cheap per byte. Flat charge of 5 matches OTP's reduction
-/// accounting for similarly-priced NIF one-shots.
-const CRYPTO_EXOR_COST: u32 = 5;
 
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs (#pk-1 / #pk-2 / #pk-3)
@@ -627,18 +621,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: PK_SIGN_COST,
         func: bif_pk_sign_4_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // crypto:exor/2 -- pairwise XOR of two equal-length binaries.
-    // Used by WebSocket mask handling (RFC 6455 §5.3) and custom crypto wrapping.
-    // OTP source: lib/crypto/c_src/math.c:do_exor
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "crypto",
-        function: "exor",
-        arity: 2,
-        cost: CRYPTO_EXOR_COST,
-        func: bif_exor_2_shim,
     },
 ];
 

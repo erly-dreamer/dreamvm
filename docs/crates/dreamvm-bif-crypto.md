@@ -24,11 +24,13 @@ the four streaming-hash leaves behind `crypto.beam`'s local
 for local NIF interception; the public streaming MFAs remain BEAM wrappers.
 
 The selected composition registers those private streaming leaves through
-lexical macro inventory. It also registers `hash_equals_nif/2`, which OTP's
-ordinary `crypto.beam:hash_equals/2` wrapper invokes. The selected native leaf
-accepts only whole binaries, raises `badarg` for a size mismatch, and compares
-every byte before returning its boolean result. The retired raw public
-`hash_equals/2` callback does not shadow the OTP wrapper.
+lexical macro inventory. It also registers `hash_equals_nif/2` and
+`do_exor/2`, which OTP's ordinary `crypto.beam` wrappers invoke. The selected
+hash comparison accepts only whole binaries, raises `badarg` for a size
+mismatch, and compares every byte before returning its boolean result. The
+selected XOR leaf receives flattened, bounded chunks from OTP's `exor/2`
+wrapper, checks equal lengths, and returns their bytewise XOR. Retired raw
+public callbacks do not shadow the OTP wrappers.
 
 Most bodies use the workspace `#[bif]` macro, but the crate retains a small
 hand-built aggregate registry because several implementation modules predate
