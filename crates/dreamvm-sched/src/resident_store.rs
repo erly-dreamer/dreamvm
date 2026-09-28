@@ -613,6 +613,7 @@ impl ResidentExecution {
         if self.terminal_attachment() != expected {
             return Err(ResidentSeatError::AdmissionMismatch);
         }
+        #[cfg(feature = "beam")]
         if matches!(self, Self::Active(ActiveExecution::Beam(_))) {
             return Err(ResidentSeatError::AdmissionMismatch);
         }

@@ -47,13 +47,13 @@ pub(crate) enum SelectedHostServiceOutcome {
 }
 
 /// One exact Rust-host send source retained behind the ordered HostOp cutoff.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum PendingSelectedRustHostSendSource {
     Reply(dreamvm_messaging::SelectedNodeReplySource),
     Host(dreamvm_node_substrate::SelectedHostSendSource),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl PendingSelectedRustHostSendSource {
     fn retire_with_incident(self) -> Option<HostPanic> {
         match self {
@@ -64,7 +64,7 @@ impl PendingSelectedRustHostSendSource {
 }
 
 /// One exact Rust-host send retained behind the ordered HostOp cutoff.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum PendingSelectedRustHostSendState {
     Unprepared {
         target: crate::task::PendingResidentSendTarget,
@@ -94,7 +94,7 @@ pub(crate) enum PendingSelectedRustHostSendState {
 }
 
 /// Contained owner for a pending Rust-host send transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) struct PendingSelectedRustHostSend {
     state: Option<PendingSelectedRustHostSendState>,
 }
@@ -171,7 +171,7 @@ impl Drop for PendingSelectedHostedExit {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl PendingSelectedRustHostSend {
     pub(crate) fn unprepared_reply(
         target: dreamvm_messaging::runtime::ReplyTarget,
@@ -247,7 +247,7 @@ impl PendingSelectedRustHostSend {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl Drop for PendingSelectedRustHostSend {
     fn drop(&mut self) {
         let state = self.state.take();
@@ -511,7 +511,7 @@ struct HostAttachmentEntry {
     pending_receive_trace: Option<PendingSelectedNativeReceiveSettlement>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_exit: bool,
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pending_send: Option<PendingSelectedRustHostSend>,
     #[cfg(feature = "term-heap-kernel-migration")]
     pending_hosted_exit: Option<PendingSelectedHostedExit>,
@@ -855,7 +855,7 @@ impl HostAttachmentStore {
             pending_receive_trace: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_exit: false,
-            #[cfg(feature = "term-heap-kernel-migration")]
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_send: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_hosted_exit: None,
@@ -886,7 +886,7 @@ impl HostAttachmentStore {
             pending_receive_trace: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_exit: false,
-            #[cfg(feature = "term-heap-kernel-migration")]
+            #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
             pending_send: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             pending_hosted_exit: None,
@@ -1141,7 +1141,7 @@ impl HostAttachmentStore {
     }
 
     /// Whether the ordered HostOp lane is blocked by one Rust-host send.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn selected_send_pending(&self) -> bool {
         self.entries
             .iter()
@@ -1152,9 +1152,13 @@ impl HostAttachmentStore {
     /// lane.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn selected_operation_pending(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.pending_send.is_some() || entry.pending_hosted_exit.is_some())
+        self.entries.iter().any(|entry| {
+            #[cfg(feature = "beam")]
+            if entry.pending_send.is_some() {
+                return true;
+            }
+            entry.pending_hosted_exit.is_some()
+        })
     }
 
     /// Identify the selected hosted exit currently blocking later HostOps.
@@ -1174,7 +1178,7 @@ impl HostAttachmentStore {
     }
 
     /// Identify the sole Rust-host send blocking the ordered HostOp lane.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn selected_send_identity(
         &self,
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
@@ -1203,7 +1207,7 @@ impl HostAttachmentStore {
     }
 
     /// Install one exact-generation reply before later HostOps may advance.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn install_selected_send(
         &mut self,
         pid: &Pid,
@@ -1364,7 +1368,7 @@ impl HostAttachmentStore {
     }
 
     /// Withdraw the sole ordered Rust-host send for one settlement attempt.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn take_selected_send(
         &mut self,
     ) -> Option<(
@@ -1389,7 +1393,7 @@ impl HostAttachmentStore {
     }
 
     /// Restore one exact retry without accepting a later HostOp.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn restore_selected_send(
         &mut self,
         pid: &Pid,
@@ -1919,6 +1923,7 @@ impl HostAttachmentStore {
                 }
                 continue;
             }
+            #[cfg(feature = "beam")]
             if entry.pending_send.is_some() {
                 continue;
             }
@@ -2451,7 +2456,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(all(test, feature = "beam", feature = "term-heap-kernel-migration"))]
 mod selected_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

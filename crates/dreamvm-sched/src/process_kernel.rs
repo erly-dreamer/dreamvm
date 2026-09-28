@@ -124,7 +124,7 @@ fn take_test_selected_crypto_hash_nif_error_refusal() -> bool {
 }
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 use dreamvm_error::MailboxAwait;
 #[cfg(not(feature = "beam"))]
 use dreamvm_fiber::{Desire, TimerDeadline};
@@ -174,7 +174,7 @@ use dreamvm_process::{
     ProcessStatus, RegName, ResidentCloseClaim, ResidentMessageAdmission, ResidentOwner,
     ResidentRetirement, SignalDispatch, SpawnDefaultsStore, SpawnOpts,
 };
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 use dreamvm_process::{MailboxAwaitResolution, MailboxAwaitState};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_process::{
@@ -2018,7 +2018,7 @@ pub(crate) struct ResidentCallbackContext<'context, 'store> {
     current_disposition: Cell<CurrentLeaseDisposition>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) struct PreparedSelectedProcessBifEffect {
     request: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     failure_reply: Option<dreamvm_process::PreparedResidentSignalDelivery>,
@@ -2030,7 +2030,7 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
     relationship: Option<PreparedSelectedProcessBifRelationship>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessBifRelationship {
     Monitor {
         reference: DreamRef,
@@ -2043,7 +2043,7 @@ enum PreparedSelectedProcessBifRelationship {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 enum PreparedSelectedProcessFlag {
     Plain(dreamvm_process::SelectedProcessFlag),
     ErrorHandler(dreamvm_term::AtomIndex),
@@ -2063,26 +2063,26 @@ enum PreparedSelectedProcessFlag {
 /// Preparation performs every fallible seat and attachment check before the
 /// effect publishes. The carrier is rootless and is consumed only when a
 /// caught postpublication incident must terminate the caller.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) struct PreparedRunningProcessBifContainment {
     retry: PreparedPendingResident,
     terminal: PreparedResidentTerminal,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) struct PreparedSelectedProcessBifPublication {
     effect: PreparedSelectedProcessBifEffect,
     containment: PreparedRunningProcessBifContainment,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningSelectedProcessBifEffectCommit {
     Committed,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
     PostpublicationIncident(PreparedRunningProcessBifContainment),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningSelectedProcessBifSettlement {
     Continue,
     TraceDelivered(crate::io::SelectedTraceDeliveredStartBatch),
@@ -2110,7 +2110,7 @@ pub(crate) enum RunningSelectedProcessBifSettlement {
 }
 
 /// Scheduler disposition of one selected lexical port call.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum RunningSelectedPortSettlement {
     /// The synchronous terminal is installed and execution may continue.
     Continue,
@@ -2129,10 +2129,10 @@ pub(crate) enum RunningSelectedPortSettlement {
 
 /// Armed retirement for a decoded port request until one terminal or trap
 /// consumes its lexical coordinates.
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct PendingSelectedPortRequest(Option<dreamvm_interp::ResidentPortSettlementRequest>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl PendingSelectedPortRequest {
     fn new(request: dreamvm_interp::ResidentPortSettlementRequest) -> Self {
         Self(Some(request))
@@ -2151,7 +2151,7 @@ impl PendingSelectedPortRequest {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 impl Drop for PendingSelectedPortRequest {
     fn drop(&mut self) {
         let Some(request) = self.0.take() else {
@@ -10398,12 +10398,14 @@ impl PreparedSelectedResidentTerminal {
         self.owner_exit.take_exit_trace()
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn take_active_completion(
         &mut self,
     ) -> Option<crate::run_loop::PendingActiveBeamCompletion> {
         self.prepared.active_completion.take()
     }
 
+    #[cfg(feature = "beam")]
     pub(crate) fn active_completion_preserves_transient_route(&self) -> bool {
         self.prepared
             .active_completion
@@ -45191,7 +45193,7 @@ impl ProcessKernel {
     }
 
     /// Return the exact rootless identity of the retained HostOp FIFO head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn selected_rust_host_send_identity(
         &self,
     ) -> Option<(
@@ -45652,7 +45654,7 @@ impl ProcessKernel {
     }
 
     /// Install one exact-generation semantic reply at the HostOp FIFO head.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn accept_selected_rust_host_reply_source(
         &mut self,
         subject: DreamPid,
@@ -45686,7 +45688,7 @@ impl ProcessKernel {
     /// head. Registered-name resolution freezes the exact observed pid before
     /// any source plan is prepared; a missing name has ordinary silent-send
     /// semantics and retires the source without installing a holder.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn accept_selected_rust_host_send_source(
         &mut self,
         subject: DreamPid,
@@ -52638,6 +52640,7 @@ impl ProcessKernel {
             }
         }
 
+        #[cfg(feature = "beam")]
         if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
             match self.drive_rust_host_selected_send(&pid, directory, key) {
                 RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
