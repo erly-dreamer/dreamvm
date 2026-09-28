@@ -7896,6 +7896,108 @@ impl ActiveBeamResidentScope<'_> {
         Ok(Some(child))
     }
 
+    /// Join one already-reserved local BEAM child to its exact parent lease.
+    ///
+    /// The caller prepares its return value before entering this publication
+    /// tail. Every relationship and resident seat is reserved while the PID is
+    /// still private. A failed directory publication restores the parent
+    /// backlink and drops the installed private seat.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn admit_selected_local_beam_child(
+        &mut self,
+        state: &mut ProcessState,
+        reserved: dreamvm_process::ReservedProcess,
+        intent: SpawnIntent,
+        link: Option<dreamvm_process::SelectedLocalSpawnLink>,
+        monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
+        monitor_ref: Option<DreamRef>,
+        monitor_tag: Option<dreamvm_term::OwnedTerm>,
+    ) -> Result<Pid, SpawnLimitError> {
+        self.prevalidate().map_err(|_| SpawnLimitError)?;
+        let parent = self.process.pid.clone();
+        let group_leader = self
+            .process
+            .group_leader
+            .clone()
+            .unwrap_or_else(|| parent.clone());
+        let child = reserved.pid().clone();
+        let linked = link.is_some();
+        let priority_link = link.is_some_and(|link| link.priority);
+        let priority_monitor = monitor.is_some_and(|monitor| monitor.priority);
+        let alias = monitor.and_then(|monitor| monitor.alias);
+        self.process
+            .try_reserve_selected_local_spawn_parent(
+                linked,
+                priority_link,
+                monitor_ref.is_some(),
+                priority_monitor,
+                monitor_tag.is_some(),
+                alias.is_some(),
+            )
+            .map_err(|_| SpawnLimitError)?;
+        let alias_reservation = match (alias, monitor_ref.as_ref()) {
+            (Some(_), Some(reference)) => Some(
+                state
+                    .reserve_selected_process_alias(reference.clone(), parent.clone())
+                    .map_err(|_| SpawnLimitError)?,
+            ),
+            (None, _) => None,
+            (Some(_), None) => return Err(SpawnLimitError),
+        };
+        let (mut candidate, mut publication) = reserved
+            .into_runtime_admission()
+            .map_err(|_| SpawnLimitError)?;
+        candidate.prepare_selected_local_spawn_child(
+            parent,
+            group_leader,
+            linked,
+            priority_link,
+            monitor_ref.clone(),
+        )?;
+        let seat = self
+            .store
+            .prepare_runtime_seat(
+                candidate,
+                &publication,
+                ResidentExecution::PendingSpawn(PendingPlan::Beam(intent)),
+                InitialMembership::Parked,
+            )
+            .map_err(|_| SpawnLimitError)?;
+        let resident = seat.install();
+        let alias_mode = match alias {
+            Some(dreamvm_process::SelectedLocalSpawnAliasMode::Demonitor) => {
+                Some(dreamvm_process::AliasMonitorMode::Demonitor)
+            }
+            Some(dreamvm_process::SelectedLocalSpawnAliasMode::ReplyDemonitor) => {
+                Some(dreamvm_process::AliasMonitorMode::ReplyDemonitor)
+            }
+            Some(dreamvm_process::SelectedLocalSpawnAliasMode::ExplicitUnalias) | None => None,
+        };
+        self.process.commit_selected_local_spawn_parent(
+            child.clone(),
+            linked,
+            priority_link,
+            monitor_ref.clone(),
+            priority_monitor,
+            monitor_tag,
+            alias_mode,
+        );
+        if !publication.try_publish() {
+            self.process.rollback_selected_local_spawn_parent(
+                &child,
+                linked,
+                monitor_ref.as_ref(),
+            );
+            return Err(SpawnLimitError);
+        }
+        let _ = resident.commit();
+        if let Some(alias) = alias_reservation {
+            assert!(alias.commit(), "a leased local spawn retains its alias reservation");
+        }
+        Ok(child)
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn admit_boundary_beam_child(
         &mut self,

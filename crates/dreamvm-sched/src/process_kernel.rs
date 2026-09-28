@@ -29850,6 +29850,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 drop(ticket);
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
+            dreamvm_process::SelectedProcessBifEffect::LocalSpawn(_) => {
+                // The local-spawn transaction replaces the validated lexical
+                // placeholder in the direct settlement path before generic
+                // effect preparation.
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
         }
     }
 

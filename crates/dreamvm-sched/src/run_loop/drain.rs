@@ -657,6 +657,7 @@ fn selected_inbound_dist_spawn_options(
             max_heap_size: options.max_heap_size,
             max_heap_size_kill: options.max_heap_size_kill,
             max_heap_size_error_logger: options.max_heap_size_error_logger,
+            max_heap_size_include_shared_binaries: None,
             fullsweep_after: options.fullsweep_after,
             min_bin_vheap_size: options.min_bin_vheap_size,
             message_queue_data_off_heap: options.message_queue_data_off_heap,

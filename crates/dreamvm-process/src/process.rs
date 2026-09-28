@@ -3086,6 +3086,10 @@ pub struct SpawnOpts {
     /// Only relevant when `max_heap_size` is `Some`.
     pub max_heap_size_error_logger: Option<bool>,
 
+    /// Per-spawn shared-binary accounting for `{max_heap_size, #{...}}`.
+    /// Missing leaves the VM-wide setting in force.
+    pub max_heap_size_include_shared_binaries: Option<bool>,
+
     /// Per-spawn `fullsweep_after` limit -- major GC trigger after N minor GCs.
     ///
     /// OTP `spawn_opt` option `{fullsweep_after, N}`.
@@ -4168,6 +4172,14 @@ impl RefRegistrySet {
 
     fn domain(&self) -> &VmIdentityDomain {
         &self.domain
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(additional)
     }
 
     pub fn insert(&mut self, reference: DreamRef) -> bool {
@@ -8092,8 +8104,9 @@ impl Process {
                 max_heap_size_error_logger: opts
                     .max_heap_size_error_logger
                     .unwrap_or(defaults.max_heap_size_error_logger),
-                max_heap_size_include_shared_binaries: defaults
-                    .max_heap_size_include_shared_binaries,
+                max_heap_size_include_shared_binaries: opts
+                    .max_heap_size_include_shared_binaries
+                    .unwrap_or(defaults.max_heap_size_include_shared_binaries),
                 // Per-spawn message_queue_data: off_heap if explicitly requested.
                 message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
                 // Per-spawn async_dist: OTP's `SPO_ASYNC_DIST` spawn flag. The
@@ -9422,6 +9435,129 @@ impl Process {
             rare.monitors_in.try_reserve(1)?;
         }
         Ok(())
+    }
+
+    /// Retain every child-side local-spawn relationship seat while private.
+    ///
+    /// A local child is not published until its parent backlink and the
+    /// scheduler's pending execution seat are also prepared. Priority link
+    /// state is an overlay on the ordinary link and needs its own capacity.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_local_spawn_relationships(
+        &mut self,
+        link: bool,
+        priority_link: bool,
+        monitor: bool,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.try_reserve_selected_dist_spawn_relationships(link, monitor)?;
+        if priority_link {
+            self.rare_mut().priority_links.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
+    /// Reserve every parent-owned relationship seat before a local child is
+    /// installed. Spare capacity may remain on rejection; semantics do not
+    /// change until the caller's exact publication tail commits.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn try_reserve_selected_local_spawn_parent(
+        &mut self,
+        link: bool,
+        priority_link: bool,
+        monitor: bool,
+        priority_monitor: bool,
+        tagged_monitor: bool,
+        alias_monitor: bool,
+    ) -> Result<(), ()> {
+        if link {
+            self.try_reserve_selected_process_link().map_err(|_| ())?;
+        }
+        if monitor {
+            self.try_reserve_selected_process_monitor_origin()
+                .map_err(|_| ())?;
+        }
+        if tagged_monitor {
+            self.try_reserve_selected_monitor_tag()?;
+        }
+        if priority_link {
+            self.rare_mut().priority_links.try_reserve(1).map_err(|_| ())?;
+        }
+        if priority_monitor {
+            self.rare_mut()
+                .priority_monitors_out
+                .try_reserve(1)
+                .map_err(|_| ())?;
+        }
+        if alias_monitor {
+            self.rare_mut()
+                .alias_monitors_out
+                .try_reserve(1)
+                .map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
+    /// Publish the pre-reserved caller halves of one private local spawn.
+    /// The caller's resident lease excludes concurrent mutation until the
+    /// matching child directory row has committed or this state rolls back.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_selected_local_spawn_parent(
+        &mut self,
+        child: Pid,
+        link: bool,
+        priority_link: bool,
+        monitor_ref: Option<DreamRef>,
+        priority_monitor: bool,
+        monitor_tag: Option<OwnedTerm>,
+        alias_mode: Option<AliasMonitorMode>,
+    ) {
+        if link {
+            self.commit_selected_process_link(child.clone());
+            if priority_link {
+                self.rare_mut().priority_links.insert(child.clone());
+            }
+        }
+        if let Some(reference) = monitor_ref {
+            self.commit_selected_process_monitor_origin(reference.clone(), child);
+            let rare = self.rare_mut();
+            if priority_monitor {
+                rare.priority_monitors_out.insert(reference.clone());
+            }
+            if let Some(tag) = monitor_tag {
+                rare.selected_monitor_tags.insert(reference.clone(), tag);
+            }
+            if let Some(mode) = alias_mode {
+                rare.alias_monitors_out.insert(reference, mode);
+            }
+        }
+    }
+
+    /// Roll back caller relationships if the still-private child cannot
+    /// publish. All keys are fresh to this admission, so removal allocates no
+    /// storage and cannot erase a prior relationship.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn rollback_selected_local_spawn_parent(
+        &mut self,
+        child: &Pid,
+        link: bool,
+        monitor_ref: Option<&DreamRef>,
+    ) {
+        if link {
+            self.take_selected_process_link(child);
+        }
+        if let Some(reference) = monitor_ref {
+            self.take_selected_process_monitor_origin(reference);
+            if let Some(rare) = self.rare_opt_mut() {
+                rare.priority_monitors_out.remove(reference);
+                rare.selected_monitor_tags.remove(reference);
+                rare.alias_monitors_out.remove(reference);
+            }
+        }
     }
 
     /// Commit the pre-reserved child halves of one inbound distributed spawn.

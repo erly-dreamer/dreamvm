@@ -57,6 +57,8 @@ use dreamvm_error::{
 // process-BIF collection picks them up via `inventory` without this module
 // naming them. Only the six hand-written process shims below (`exit/2`,
 // `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) carry explicit submits.
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_process::process_bif::SelectedMonitorTarget;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::{
     ExitReason, MonitorRef, NameRegError, OutgoingMonitorTarget, ProcessBifFn,
@@ -69,8 +71,6 @@ use dreamvm_process::{
     SelectedIntrospectRequest, SelectedProcessBifFn, SelectedProcessBifRegistration,
     SelectedProcessFlag,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_process::process_bif::SelectedMonitorTarget;
 #[cfg(test)]
 use dreamvm_process::{ProcessTable, Signal};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2067,6 +2067,401 @@ fn bif_erts_internal_is_system_process(
 // erlang:spawn_opt/4
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedSpawnParseFailure {
+    Badarg,
+    SystemLimit,
+    Invariant,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_projection_failure(
+    rejection: dreamvm_term::RegionSetTermProjectionRejection,
+) -> SelectedSpawnParseFailure {
+    match rejection {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            SelectedSpawnParseFailure::SystemLimit
+        }
+        _ => SelectedSpawnParseFailure::Invariant,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_list_end(end: TermRefListVisit) -> Result<usize, SelectedSpawnParseFailure> {
+    match end {
+        TermRefListVisit::Proper { elements } => Ok(elements),
+        TermRefListVisit::Improper { .. }
+        | TermRefListVisit::Stopped { .. }
+        | TermRefListVisit::Limit { .. }
+        | TermRefListVisit::Cycle { .. } => Err(SelectedSpawnParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_atom(value: TermRef<'_>) -> Result<Option<Atom>, SelectedSpawnParseFailure> {
+    value.as_atom().map_err(selected_spawn_projection_failure)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_tuple_key(value: TermRef<'_>) -> Result<Option<Atom>, SelectedSpawnParseFailure> {
+    if value
+        .tuple_arity()
+        .map_err(selected_spawn_projection_failure)?
+        != Some(2)
+    {
+        return Ok(None);
+    }
+    value
+        .with_tuple_element(0, selected_spawn_atom)
+        .map_err(selected_spawn_projection_failure)?
+        .ok_or(SelectedSpawnParseFailure::Invariant)?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_small_nonnegative(
+    value: TermRef<'_>,
+) -> Result<usize, SelectedSpawnParseFailure> {
+    value
+        .as_small()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or(SelectedSpawnParseFailure::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_bool(value: TermRef<'_>) -> Result<bool, SelectedSpawnParseFailure> {
+    match selected_spawn_atom(value)?.as_ref().map(Atom::as_str) {
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(SelectedSpawnParseFailure::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_link_options(value: TermRef<'_>) -> Result<bool, SelectedSpawnParseFailure> {
+    let mut priority = false;
+    let mut failure = None;
+    let end = value
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(value) => {
+                match selected_spawn_atom(value) {
+                    Ok(Some(atom)) if atom.as_str() == "priority" => priority = true,
+                    Ok(_) => failure = Some(SelectedSpawnParseFailure::Badarg),
+                    Err(error) => failure = Some(error),
+                }
+                failure.is_none()
+            }
+            TermRefListItem::ImproperTail(_) => {
+                failure = Some(SelectedSpawnParseFailure::Badarg);
+                false
+            }
+        })
+        .map_err(selected_spawn_projection_failure)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    selected_spawn_list_end(end)?;
+    Ok(priority)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_monitor_options(
+    value: TermRef<'_>,
+    option_index: usize,
+) -> Result<dreamvm_process::SelectedLocalSpawnMonitor, SelectedSpawnParseFailure> {
+    use dreamvm_process::{SelectedLocalSpawnAliasMode as AliasMode, SelectedSpawnTagPath};
+
+    let mut monitor = dreamvm_process::SelectedLocalSpawnMonitor {
+        priority: false,
+        alias: None,
+        tag_path: None,
+    };
+    let mut failure = None;
+    let mut nested_index = 0usize;
+    let end = value
+        .visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(option) => {
+                let parsed = (|| {
+                    if let Some(atom) = selected_spawn_atom(option)? {
+                        return if atom.as_str() == "priority" {
+                            monitor.priority = true;
+                            Ok(())
+                        } else {
+                            Err(SelectedSpawnParseFailure::Badarg)
+                        };
+                    }
+                    let key = selected_spawn_tuple_key(option)?
+                        .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                    match key.as_str() {
+                        "tag" => {
+                            monitor.tag_path = Some(SelectedSpawnTagPath {
+                                option_index,
+                                monitor_option_index: nested_index,
+                            });
+                            Ok(())
+                        }
+                        "alias" => {
+                            let mode = option
+                                .with_tuple_element(1, selected_spawn_atom)
+                                .map_err(selected_spawn_projection_failure)?
+                                .ok_or(SelectedSpawnParseFailure::Invariant)??
+                                .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                            monitor.alias = Some(match mode.as_str() {
+                                "demonitor" => AliasMode::Demonitor,
+                                "reply_demonitor" => AliasMode::ReplyDemonitor,
+                                "explicit_unalias" => AliasMode::ExplicitUnalias,
+                                _ => return Err(SelectedSpawnParseFailure::Badarg),
+                            });
+                            Ok(())
+                        }
+                        _ => Err(SelectedSpawnParseFailure::Badarg),
+                    }
+                })();
+                if let Err(error) = parsed {
+                    failure = Some(error);
+                }
+                nested_index += 1;
+                failure.is_none()
+            }
+            TermRefListItem::ImproperTail(_) => {
+                failure = Some(SelectedSpawnParseFailure::Badarg);
+                false
+            }
+        })
+        .map_err(selected_spawn_projection_failure)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    selected_spawn_list_end(end)?;
+    Ok(monitor)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_spawn_option(
+    option: TermRef<'_>,
+    option_index: usize,
+    request: &mut dreamvm_process::SelectedLocalSpawnRequest,
+) -> Result<(), SelectedSpawnParseFailure> {
+    use dreamvm_process::SelectedLocalSpawnLink;
+
+    if let Some(atom) = selected_spawn_atom(option)? {
+        return match atom.as_str() {
+            "link" => {
+                // OTP's bare `link` sets SPO_LINK without clearing the
+                // link_oflags installed by an earlier tuple-form option.
+                request
+                    .link
+                    .get_or_insert(SelectedLocalSpawnLink { priority: false });
+                Ok(())
+            }
+            "monitor" => {
+                request.monitor = Some(dreamvm_process::SelectedLocalSpawnMonitor {
+                    priority: false,
+                    alias: None,
+                    tag_path: None,
+                });
+                Ok(())
+            }
+            _ => Err(SelectedSpawnParseFailure::Badarg),
+        };
+    }
+    let key = selected_spawn_tuple_key(option)?.ok_or(SelectedSpawnParseFailure::Badarg)?;
+    option
+        .with_tuple_element(1, |value| {
+            match key.as_str() {
+                "link" => {
+                    request.link = Some(SelectedLocalSpawnLink {
+                        priority: selected_spawn_link_options(value)?,
+                    });
+                }
+                "monitor" => {
+                    request.monitor = Some(selected_spawn_monitor_options(value, option_index)?);
+                }
+                "priority" => {
+                    let priority =
+                        selected_spawn_atom(value)?.ok_or(SelectedSpawnParseFailure::Badarg)?;
+                    request.opts.priority = Some(match priority.as_str() {
+                        "max" => ProcessPriority::Max,
+                        "high" => ProcessPriority::High,
+                        "normal" => ProcessPriority::Normal,
+                        "low" => ProcessPriority::Low,
+                        _ => return Err(SelectedSpawnParseFailure::Badarg),
+                    });
+                }
+                "min_heap_size" => {
+                    request.opts.min_heap_size = Some(selected_spawn_small_nonnegative(value)?);
+                }
+                "min_bin_vheap_size" => {
+                    request.opts.min_bin_vheap_size =
+                        Some(selected_spawn_small_nonnegative(value)?);
+                }
+                "fullsweep_after" => {
+                    request.opts.fullsweep_after =
+                        Some((selected_spawn_small_nonnegative(value)? as u16) as u32);
+                }
+                "max_heap_size" => {
+                    let parsed = selected_max_heap_size(value).map_err(|error| match error {
+                        SelectedProcessFlagParseFailure::Badarg
+                        | SelectedProcessFlagParseFailure::BadOption => {
+                            SelectedSpawnParseFailure::Badarg
+                        }
+                        SelectedProcessFlagParseFailure::SystemLimit => {
+                            SelectedSpawnParseFailure::SystemLimit
+                        }
+                        SelectedProcessFlagParseFailure::Invariant => {
+                            SelectedSpawnParseFailure::Invariant
+                        }
+                    })?;
+                    let SelectedProcessFlag::MaxHeapSize {
+                        size,
+                        kill,
+                        error_logger,
+                        include_shared_binaries,
+                    } = parsed
+                    else {
+                        unreachable!("the max-heap parser only returns max-heap plans")
+                    };
+                    request.opts.max_heap_size = size;
+                    request.opts.max_heap_size_kill = kill;
+                    request.opts.max_heap_size_error_logger = error_logger;
+                    request.opts.max_heap_size_include_shared_binaries = include_shared_binaries;
+                }
+                "message_queue_data" => {
+                    let atom =
+                        selected_spawn_atom(value)?.ok_or(SelectedSpawnParseFailure::Badarg)?;
+                    request.opts.message_queue_data_off_heap = Some(match atom.as_str() {
+                        "off_heap" => true,
+                        "on_heap" => false,
+                        _ => return Err(SelectedSpawnParseFailure::Badarg),
+                    });
+                }
+                "async_dist" => request.opts.async_dist = Some(selected_spawn_bool(value)?),
+                "scheduler" => {
+                    let scheduler = selected_spawn_small_nonnegative(value)?;
+                    let total = crate::vm_registries::current_or_fallback()
+                        .total_schedulers
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if scheduler > total {
+                        return Err(SelectedSpawnParseFailure::Badarg);
+                    }
+                    request.scheduler = Some(scheduler);
+                }
+                _ => return Err(SelectedSpawnParseFailure::Badarg),
+            }
+            Ok(())
+        })
+        .map_err(selected_spawn_projection_failure)?
+        .ok_or(SelectedSpawnParseFailure::Invariant)?
+}
+
+/// Select one local child admission while the lexical argument cohort still
+/// roots its exact MFA arguments and option terms. The scheduler replaces the
+/// private placeholder with the PID terminal before publishing the child.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "spawn_opt",
+    arity = 4,
+    cost = SPAWN_OPT4_COST,
+    wants_process = true
+)]
+fn bif_spawn_opt_4_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reject = |failure| match failure {
+        SelectedSpawnParseFailure::Badarg => ExceptionSpec::Badarg,
+        SelectedSpawnParseFailure::SystemLimit => ExceptionSpec::SystemLimit,
+        SelectedSpawnParseFailure::Invariant => ExceptionSpec::RustPanic,
+    };
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let module = match args.with_term_ref(0, selected_spawn_atom) {
+        Ok(Ok(Some(module))) => module,
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let function = match args.with_term_ref(1, selected_spawn_atom) {
+        Ok(Ok(Some(function))) => function,
+        Ok(Ok(None)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let arg_list = args.with_term_ref(2, |list| {
+        list.visit_list(usize::MAX, |_| true)
+            .map_err(selected_spawn_projection_failure)
+            .and_then(selected_spawn_list_end)
+    });
+    let arity = match arg_list {
+        Ok(Ok(arity)) => arity,
+        Ok(Err(failure)) => return selected_process_observation_raise(call, reject(failure)),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let mut request = dreamvm_process::SelectedLocalSpawnRequest {
+        module,
+        function,
+        args_argument: 2,
+        arity,
+        opts: SpawnOpts::default(),
+        scheduler: None,
+        link: None,
+        monitor: None,
+    };
+    let mut option_failure = None;
+    let mut option_index = 0usize;
+    let options = args.with_term_ref(3, |options| {
+        options.visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(option) => {
+                if let Err(failure) = selected_spawn_option(option, option_index, &mut request) {
+                    option_failure = Some(failure);
+                }
+                option_index += 1;
+                option_failure.is_none()
+            }
+            TermRefListItem::ImproperTail(_) => {
+                option_failure = Some(SelectedSpawnParseFailure::Badarg);
+                false
+            }
+        })
+    });
+    let option_end = match options {
+        Ok(Ok(end)) => end,
+        Ok(Err(rejection)) => {
+            return selected_process_observation_raise(
+                call,
+                reject(selected_spawn_projection_failure(rejection)),
+            );
+        }
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    if let Some(failure) = option_failure {
+        return selected_process_observation_raise(call, reject(failure));
+    }
+    if let Err(failure) = selected_spawn_list_end(option_end) {
+        return selected_process_observation_raise(call, reject(failure));
+    }
+    if request.opts.max_heap_size.is_some_and(|maximum| {
+        maximum > 0
+            && maximum < process.effective_local_spawn_min_heap_size(request.opts.min_heap_size)
+    }) {
+        return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+    }
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_local_spawn(request)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
 /// `erlang:spawn_opt/4` -- spawn a process with options.
 ///
 /// Parses the `SpawnOpts` list for the `link` and `monitor` atoms. Returns
@@ -3462,7 +3857,13 @@ fn selected_monitor_target(
 /// Lexical process-monitor producer. The scheduler commits the relation only
 /// after the reference build and exact source roots have passed validation.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "monitor", arity = 2, cost = 3, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "monitor",
+    arity = 2,
+    cost = 3,
+    wants_process = true
+)]
 fn bif_monitor_2_selected<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -4303,9 +4704,7 @@ fn bif_demonitor_1(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_demonitor_reference(
-    args: BifArgs<'_>,
-) -> Result<Ref, ExceptionSpec> {
+fn selected_demonitor_reference(args: BifArgs<'_>) -> Result<Ref, ExceptionSpec> {
     match args.with_term_ref(0, |value| value.with_ordinary_ref(Clone::clone)) {
         Ok(Ok(Some(reference))) => Ok(reference),
         Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
@@ -4382,7 +4781,13 @@ fn selected_demonitor<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "demonitor", arity = 1, cost = 2, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "demonitor",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
 fn bif_demonitor_1_selected<'call>(
     _caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -4443,7 +4848,13 @@ fn bif_demonitor_2(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "demonitor", arity = 2, cost = 2, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "demonitor",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
 fn bif_demonitor_2_selected<'call>(
     _caller: &Pid,
     call: &mut NativeCall<'call>,

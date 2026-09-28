@@ -326,7 +326,8 @@ pub use process_bif::{
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,
     SelectedIntrospectRequest, SelectedProcessBifEffect, SelectedProcessBifFn,
     SelectedProcessBifRegistration, SelectedProcessFlag, SelectedTraceDeliveredRequest,
-    SelectedTraceDeliveredTarget,
+    SelectedTraceDeliveredTarget, SelectedLocalSpawnAliasMode, SelectedLocalSpawnLink,
+    SelectedLocalSpawnMonitor, SelectedLocalSpawnRequest, SelectedSpawnTagPath,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 

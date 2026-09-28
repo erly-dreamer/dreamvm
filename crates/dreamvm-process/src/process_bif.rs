@@ -426,6 +426,64 @@ pub enum SelectedProcessBifEffect {
     /// Retain one move-only distributed-spawn ticket through a bounded
     /// yielding option traversal and publish it only after completion.
     DistSpawnRequest(SelectedDistSpawnTicket),
+    /// Admit one local BEAM child from the still-rooted caller arguments.
+    /// The lexical return is private until this owner effect replaces it with
+    /// the admitted PID and optional monitor reference.
+    LocalSpawn(SelectedLocalSpawnRequest),
+}
+
+/// Lexical path to a custom tag in `spawn_opt/4`'s option argument.
+///
+/// Both indexes count proper-list heads from zero. The owner projects the
+/// `option_index` head as `{monitor, MonitorOpts}`, then the nested
+/// `monitor_option_index` head as `{tag, Tag}` under the running root inventory.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedSpawnTagPath {
+    pub option_index: usize,
+    pub monitor_option_index: usize,
+}
+
+/// Local spawn link semantics retained from OTP's option parser.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedLocalSpawnLink {
+    pub priority: bool,
+}
+
+/// Alias lifetime selected by `{monitor, [{alias, Mode}]}`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedLocalSpawnAliasMode {
+    Demonitor,
+    ReplyDemonitor,
+    ExplicitUnalias,
+}
+
+/// Local spawn monitor semantics retained from OTP's option parser.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedLocalSpawnMonitor {
+    pub priority: bool,
+    pub alias: Option<SelectedLocalSpawnAliasMode>,
+    pub tag_path: Option<SelectedSpawnTagPath>,
+}
+
+/// Scalar admission recipe for `erlang:spawn_opt/4`.
+///
+/// `args_argument` names the caller-rooted proper list; its elements are
+/// detached only after the scheduler retains a private child seat. No PID or
+/// monitor reference is minted by the lexical BIF body.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub struct SelectedLocalSpawnRequest {
+    pub module: erly_symbols::Atom,
+    pub function: erly_symbols::Atom,
+    pub args_argument: usize,
+    pub arity: usize,
+    pub opts: crate::SpawnOpts,
+    pub scheduler: Option<usize>,
+    pub link: Option<SelectedLocalSpawnLink>,
+    pub monitor: Option<SelectedLocalSpawnMonitor>,
 }
 
 /// Canonical identity-only target of a lexical `erlang:monitor/2` call.
@@ -540,6 +598,7 @@ trait SelectedProcessBifResidents {
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
     fn mint_ref(&self) -> dreamvm_term::Ref;
+    fn default_min_heap_size(&self) -> usize;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
@@ -575,6 +634,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn mint_ref(&self) -> dreamvm_term::Ref {
         crate::process_services::mint_ref(ResidentOps::identity_domain(self))
+    }
+
+    fn default_min_heap_size(&self) -> usize {
+        ResidentOps::default_min_heap_size(self)
     }
 
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool {
@@ -933,6 +996,30 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Select one local child admission while retaining all lexical roots.
+    /// The scheduler replaces the private `ok` placeholder with the exact
+    /// `Pid | {Pid, Ref}` return only after admission preparation succeeds.
+    pub fn select_local_spawn(&mut self, request: SelectedLocalSpawnRequest) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::LocalSpawn(request));
+        Ok(())
+    }
+
+    /// Return OTP's table-ceiled effective minimum heap for one spawn.
+    ///
+    /// `erts_parse_spawn_opts` compares a finite max heap against this rounded
+    /// value after all options have been parsed. The lexical BIF makes that
+    /// `badarg` decision before selecting a child admission effect.
+    #[must_use]
+    pub fn effective_local_spawn_min_heap_size(&self, requested: Option<usize>) -> usize {
+        dreamvm_gc::next_bin_vheap_size_with_floor(
+            requested.unwrap_or(0).max(self.residents.default_min_heap_size()),
+            0,
+        )
+    }
+
     /// Arm one distributed-spawn ticket before the yielding option traversal.
     #[doc(hidden)]
     pub fn select_dist_spawn_request(
@@ -1002,7 +1089,8 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
-                    | SelectedProcessBifEffect::SystemTask { .. },
+                    | SelectedProcessBifEffect::SystemTask { .. }
+                    | SelectedProcessBifEffect::LocalSpawn(_),
                 ),
                 SelectedNativeOutcome::Return(_),
             ) => true,
@@ -1151,6 +1239,10 @@ mod selected_atom_intern_tests {
 
         fn mint_ref(&self) -> dreamvm_term::Ref {
             panic!("atom-intern tests do not mint references")
+        }
+
+        fn default_min_heap_size(&self) -> usize {
+            dreamvm_gc::INITIAL_HEAP_SIZE
         }
 
         fn is_local_node(&self, _node: &erly_symbols::Atom) -> bool {

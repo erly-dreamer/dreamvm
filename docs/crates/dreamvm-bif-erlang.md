@@ -137,6 +137,18 @@ its resolver reads those inventories. A linked crate therefore cannot restore
 the old callback ABI by contributing an inventory row. Process MFAs without a
 complete lexical producer and consumer boundary stay absent and fail closed.
 
+Selected `erlang:spawn_opt/4` validates the module and function atoms, proper
+argument list, and OTP's local spawn-option grammar through lexical term
+projections. The row retains only canonical atom identities, scalar process
+options, and the path to any custom monitor tag. Its `LocalSpawn` effect names
+the still-rooted argument list. Scheduler settlement detaches the arguments
+under the caller's complete root inventory, prepares the child seat and
+link/monitor relationships, replaces the private result with `Pid` or
+`{Pid, Ref}`, then publishes the child. The BIF never constructs an owning
+`Term` or exposes a PID before that transaction. Pinned OTP authority is
+`erts/emulator/beam/bif.c::spawn_opt_4` and
+`erts/emulator/beam/erl_process.c::erts_parse_spawn_opts`.
+
 The selected `monitor/2` and `demonitor/{1,2}` rows currently settle live
 local-PID relationships through the process-owned monitor maps. This enables
 the local `gen:do_call/4` monitor and `[flush]` demonitor transaction. Named,

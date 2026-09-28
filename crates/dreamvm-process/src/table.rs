@@ -12018,6 +12018,48 @@ impl RuntimeResidentCandidate {
         Ok(())
     }
 
+    /// Configure a still-private local BEAM child under its caller's identity.
+    ///
+    /// Only child-owned storage changes here. The caller backlink and return
+    /// terminal remain unpublished until the scheduler has a prepared resident
+    /// seat and an exact caller destination.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_local_spawn_child(
+        &mut self,
+        parent: Pid,
+        group_leader: Pid,
+        link: bool,
+        priority_link: bool,
+        monitor_ref: Option<DreamRef>,
+    ) -> Result<(), SpawnLimitError> {
+        assert_eq!(
+            self.phase,
+            RuntimeResidentPhase::PendingSpawn,
+            "a local BEAM child uses pending-spawn publication"
+        );
+        let process = stored_process_mut(&mut self.process);
+        process
+            .try_reserve_selected_local_spawn_relationships(
+                link,
+                priority_link,
+                monitor_ref.is_some(),
+            )
+            .map_err(|_| SpawnLimitError)?;
+        process.parent = Some(parent.clone());
+        process.group_leader = Some(group_leader);
+        if link {
+            process.commit_selected_process_link(parent.clone());
+            if priority_link {
+                process.rare_mut().priority_links.insert(parent.clone());
+            }
+        }
+        if let Some(reference) = monitor_ref {
+            process.record_incoming_monitor(reference, parent, None);
+        }
+        Ok(())
+    }
+
     /// Preflight and configure one concrete BEAM child admission.
     ///
     /// The child half stays private in this candidate. The returned parent
