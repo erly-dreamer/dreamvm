@@ -81,8 +81,8 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm::Vm;
-use dreamvm_term::Term;
+use dreamvm::{OwnedTerm, Vm};
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Vm setup (outside the timed region). One Vm per workload; both the interp and
@@ -155,7 +155,7 @@ fn build_slotcall_vm() -> Vm {
     vm
 }
 
-fn build_callext_bif_vm() -> Vm {
+fn build_callext_bif_vm() -> (Vm, OwnedTerm) {
     let mut vm = Vm::new();
     // `callext_bif_loop:run/2` is a self-tail loop whose body makes one
     // `call_ext erlang:++/2` (a BIF, NOT a gc_bif) per iteration. This is the
@@ -165,7 +165,26 @@ fn build_callext_bif_vm() -> Vm {
     // and (pre-cache) allocate two Strings + probe the HashMap every iteration.
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("callext_bif_loop"))
         .expect("callext_bif_loop.beam must load");
-    vm
+    // The zero-iteration fixture arm returns Acc unchanged. Build its [0]
+    // argument once outside both measured phases through the selected ETF
+    // entry, then reuse the owned result in each ordinary Vm::call iteration.
+    let singleton_zero = EtfTerm::List {
+        elements: vec![EtfTerm::SmallInteger(0)],
+        tail: Box::new(EtfTerm::Nil),
+    };
+    let accumulator = vm
+        .run_scheduled_etf(
+            "callext_bif_loop",
+            "run",
+            &[EtfTerm::SmallInteger(0), singleton_zero.clone()],
+        )
+        .expect("zero-iteration fixture returns its accumulator");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(accumulator.clone()).expect("portable accumulator"),
+        singleton_zero,
+        "zero-iteration fixture must preserve the single-cell list workload",
+    );
+    (vm, accumulator)
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +197,7 @@ fn bench_recursion(c: &mut Criterion, mode: &str, vm: &Vm) {
     // Self-recursion (fib): sizes kept moderate so the exponential call volume
     // stays in fixnum range and the bench wall-time is bounded.
     for &(n, label) in &[(30_i64, "fib_n30"), (32, "fib_n32")] {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("fib input is a portable small integer");
         group.bench_with_input(BenchmarkId::new("fib", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -186,7 +205,7 @@ fn bench_recursion(c: &mut Criterion, mode: &str, vm: &Vm) {
                     let r = vm
                         .call(black_box("fib"), black_box("fib"), black_box(slice(&arg)))
                         .expect("fib:fib/1 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -196,7 +215,7 @@ fn bench_recursion(c: &mut Criterion, mode: &str, vm: &Vm) {
     // Mutual recursion (ev/od): deep NON-tail SCC. ev(N) = N; the depth is N, so
     // n4000 exercises the burst-unwind/resume cadence many times.
     for &(n, label) in &[(1_000_i64, "ev_n1000"), (4_000, "ev_n4000")] {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("mutual recursion input is portable small");
         group.bench_with_input(BenchmarkId::new("mutual_ev", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -208,7 +227,7 @@ fn bench_recursion(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(slice(&arg)),
                         )
                         .expect("rec_mutual:ev/1 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -222,7 +241,7 @@ fn bench_tailchain(c: &mut Criterion, mode: &str, vm: &Vm) {
     let mut group = c.benchmark_group(format!("jit_tailchain/{mode}"));
 
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("tailchain input is portable small");
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -234,7 +253,7 @@ fn bench_tailchain(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(slice(&arg)),
                         )
                         .expect("jit_tailchain:run/1 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -249,7 +268,10 @@ fn bench_callext(c: &mut Criterion, mode: &str, vm: &Vm) {
 
     // run(N, 0) = sum(1..N); each iteration is one cross-module call_ext.
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
-        let args = [Term::from(n), Term::from(0_i64)];
+        let args = [
+            OwnedTerm::portable_small(n).expect("callext input is portable small"),
+            OwnedTerm::portable_small(0).expect("callext accumulator is portable small"),
+        ];
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -261,7 +283,7 @@ fn bench_callext(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(&args),
                         )
                         .expect("jit_callext_a:run/2 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -278,7 +300,7 @@ fn bench_callext_native(c: &mut Criterion, mode: &str, vm: &Vm) {
     // cross-module CallExts to b:add/2. N sweeps the per-invocation native
     // cross-module dispatch cost.
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("native callext input is portable small");
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -290,7 +312,7 @@ fn bench_callext_native(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(slice(&arg)),
                         )
                         .expect("jit_callext_native_drv:run/1 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -307,7 +329,7 @@ fn bench_slotcall(c: &mut Criterion, mode: &str, vm: &Vm) {
     // makes K=4 slot-resolved calls into the real leaf mix/2. N sweeps the
     // per-invocation dispatch cost.
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("slotcall input is portable small");
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -319,7 +341,7 @@ fn bench_slotcall(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(slice(&arg)),
                         )
                         .expect("jit_slot_drv:run/1 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -329,7 +351,7 @@ fn bench_slotcall(c: &mut Criterion, mode: &str, vm: &Vm) {
     group.finish();
 }
 
-fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
+fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm, accumulator: &OwnedTerm) {
     let mut group = c.benchmark_group(format!("jit_callext_bif/{mode}"));
 
     // run(N, [0]) loops N times; each iteration is one `call_ext erlang:++/2`
@@ -338,7 +360,10 @@ fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
     // (`Acc ++ []` is identity), so the per-iteration cost is dominated by the
     // call_ext BIF-resolution + the trivial `++` body, not list work.
     for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
-        let args = [Term::from(n), Term::cons(Term::from(0_i64), Term::nil())];
+        let args = [
+            OwnedTerm::portable_small(n).expect("BIF loop count is portable small"),
+            accumulator.clone(),
+        ];
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
@@ -350,7 +375,7 @@ fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
                             black_box(&args),
                         )
                         .expect("callext_bif_loop:run/2 must not fail");
-                    black_box(r);
+                    let _ = black_box(r);
                 },
                 BatchSize::SmallInput,
             );
@@ -361,7 +386,7 @@ fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
 }
 
 // Single-arg slice helper (mirrors the fib bench's `slice::from_ref`).
-fn slice(t: &Term) -> &[Term] {
+fn slice(t: &OwnedTerm) -> &[OwnedTerm] {
     std::slice::from_ref(t)
 }
 
@@ -375,7 +400,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     let callext_vm = build_callext_vm();
     let callext_native_vm = build_callext_native_vm();
     let slotcall_vm = build_slotcall_vm();
-    let callext_bif_vm = build_callext_bif_vm();
+    let (callext_bif_vm, callext_bif_accumulator) = build_callext_bif_vm();
 
     // ---- Phase 1: interpreter (no JIT factory registered) --------------------
     bench_recursion(c, "interp", &recursion_vm);
@@ -383,7 +408,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_callext(c, "interp", &callext_vm);
     bench_callext_native(c, "interp", &callext_native_vm);
     bench_slotcall(c, "interp", &slotcall_vm);
-    bench_callext_bif(c, "interp", &callext_bif_vm);
+    bench_callext_bif(c, "interp", &callext_bif_vm, &callext_bif_accumulator);
 
     // ---- Register the process-wide Cranelift leaf-JIT (permanent) ------------
     // Only under `--features unsafe-jit`; without it the JIT phase re-runs the
@@ -398,7 +423,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_callext(c, "jit", &callext_vm);
     bench_callext_native(c, "jit", &callext_native_vm);
     bench_slotcall(c, "jit", &slotcall_vm);
-    bench_callext_bif(c, "jit", &callext_bif_vm);
+    bench_callext_bif(c, "jit", &callext_bif_vm, &callext_bif_accumulator);
 }
 
 criterion_group!(benches, bench_jit_call_paths);

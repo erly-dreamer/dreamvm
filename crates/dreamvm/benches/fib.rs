@@ -23,8 +23,7 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm::Vm;
-use dreamvm_term::Term;
+use dreamvm::{OwnedTerm, Vm};
 
 // ---------------------------------------------------------------------------
 // Vm setup (outside the timed region)
@@ -49,7 +48,7 @@ fn bench_fib(c: &mut Criterion) {
     let sizes: &[(i64, &str)] = &[(25, "n25"), (30, "n30"), (35, "n35")];
 
     for &(n, label) in sizes {
-        let arg = Term::from(n);
+        let arg = OwnedTerm::portable_small(n).expect("fib input is a portable small integer");
         group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
             b.iter_batched(
                 || (),
