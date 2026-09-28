@@ -129,11 +129,10 @@ resident or collection, cross a thread, or outlive the call. Production binds
 those operations from the current `RunLease` and `ResidentStore`; a bare
 `ProcessTable` remains only the lower-layer reference backend.
 
-Selected execution retains one private legacy `ac_tab` read for refreshing
-`os_mon` configuration before its native callback. That compatibility effect
-is not an `EnvOps` or SDK app-env authority. The public selected surface stays
-closed until a bounded `ResidentEtsRegistry` lookup and typed decode
-continuation can own the complete read.
+Selected execution refreshes `os_mon` configuration from the resident ETS
+registry's immutable `ac_tab` host query before its native callback. This
+private compatibility effect supplies portable values to the `os_mon` parser;
+it is not an `EnvOps` or SDK app-env authority.
 
 The selected `ProcessBifCtx` carries the resident ETS registry and excludes
 the inverse `EtsRegistry` and ETS BIF tables. Remaining raw ETS call sites in

@@ -155,9 +155,10 @@ use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsError, EtsHoBifTable, EtsRegistry};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::{
-    ResidentEtsBinaryInfoCursor, ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection,
-    ResidentEtsCreateFailure, ResidentEtsCreateOptions, ResidentEtsCreateRequest,
-    ResidentEtsDeleteReceipt, ResidentEtsDirectorySnapshot, ResidentEtsHashTableQueryRoute,
+    ResidentAcTabHostKey, ResidentAcTabHostQueryStep, ResidentEtsBinaryInfoCursor,
+    ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection, ResidentEtsCreateFailure,
+    ResidentEtsCreateOptions, ResidentEtsCreateRequest, ResidentEtsDeleteReceipt,
+    ResidentEtsDirectorySnapshot, ResidentEtsHashTableQueryRoute,
     ResidentEtsHashTableSelectedRoute, ResidentEtsInfoItem, ResidentEtsInfoValue,
     ResidentEtsOrderedTableQueryStep, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
     ResidentEtsRegistry, ResidentEtsTable, ResidentEtsTableLookup, SelectedTraceBodyOutcome,
@@ -46338,12 +46339,9 @@ fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_trait
     }
 }
 
-/// Read legacy `ac_tab` state for default native accessors and selected
+/// Read legacy `ac_tab` state for inverse native application accessors and
 /// `os_mon` compatibility refreshes.
-///
-/// The selected call surface does not expose this owning-term helper as an
-/// application-environment authority. A public selected accessor needs a
-/// bounded `ResidentEtsRegistry` lookup and decode continuation.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn application_env_value(
     atom_table: &AtomTable,
     ets_registry: &Arc<RwLock<EtsRegistry>>,
@@ -46371,7 +46369,34 @@ fn application_env_value(
     }
 }
 
-#[cfg(test)]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_application_env_value(
+    registry: &ResidentEtsRegistry,
+    caller: &Pid,
+    app: &'static str,
+    key: &'static str,
+) -> Option<erly_etf::Term> {
+    let mut query = registry
+        .begin_ac_tab_host_query(
+            caller,
+            ResidentAcTabHostKey::Environment {
+                application: erly_symbols::Atom::known(app),
+                key: erly_symbols::Atom::known(key),
+            },
+        )
+        .ok()??;
+    loop {
+        match query.advance().ok()? {
+            ResidentAcTabHostQueryStep::Pending => {}
+            ResidentAcTabHostQueryStep::Found { value } => {
+                return value.and_then(|value| dreamvm_etf::owned_to_etf(value).ok());
+            }
+            ResidentAcTabHostQueryStep::Missing => return None,
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod application_env_tests {
     use super::*;
     use dreamvm_ets::{AccessMode, TableOptions};
@@ -62016,6 +62041,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn refresh_os_mon_config(&self, running: bool) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let env = self.proc_ctx.as_ref().and_then(|ctx| {
             let registry = ctx.ets_registry.as_ref()?;
             let caller = self.process.pid.clone();
@@ -62024,6 +62050,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .ok()
                     .flatten()
             };
+            Some(dreamvm_bif_os_mon::OsMonitorEnv {
+                start_cpu_sup: get("start_cpu_sup"),
+                start_memsup: get("start_memsup"),
+                start_disksup: get("start_disksup"),
+                memory_check_interval: get("memory_check_interval"),
+                memsup_helper_timeout: get("memsup_helper_timeout"),
+                system_memory_high_watermark: get("system_memory_high_watermark"),
+                process_memory_high_watermark: get("process_memory_high_watermark"),
+                memsup_system_only: get("memsup_system_only"),
+                disk_space_check_interval: get("disk_space_check_interval"),
+                disk_almost_full_threshold: get("disk_almost_full_threshold"),
+            })
+        });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let env = self.proc_ctx.as_ref().and_then(|ctx| {
+            let registry = ctx.resident_ets_registry.as_ref()?;
+            let caller = &self.process.pid;
+            let get =
+                |key: &'static str| selected_application_env_value(registry, caller, "os_mon", key);
             Some(dreamvm_bif_os_mon::OsMonitorEnv {
                 start_cpu_sup: get("start_cpu_sup"),
                 start_memsup: get("start_memsup"),
@@ -62428,6 +62473,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // Only intercept when ac_tab is NOT registered. When it is registered,
         // fall through to application_controller.beam for the real ETS lookup.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let ac_tab_absent = self
             .proc_ctx
             .as_ref()
@@ -62440,6 +62486,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             })
             .unwrap_or(true);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let ac_tab_absent = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.resident_ets_registry.as_ref())
+            .is_none_or(|ets| {
+                matches!(
+                    ets.resolve_name(&erly_symbols::Atom::known("ac_tab")),
+                    dreamvm_ets::ResidentEtsTableLookup::Missing
+                )
+            });
         if !ac_tab_absent {
             return None;
         }
