@@ -12563,25 +12563,25 @@ impl ResidentNifInitProcessEnv<'_, '_> {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-impl dreamvm_bif_traits::NifReferenceMint for ResidentNifInitProcessEnv<'_, '_> {
+impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         self.resident.services().mint_ref()
     }
-}
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-impl dreamvm_bif_traits::NifExternalTermDecoder for ResidentNifInitProcessEnv<'_, '_> {
-    fn decode_nif_external_term(
+    fn decode_nif_external_term_selected(
         &mut self,
-        _data: &[u8],
-        _safe: bool,
-    ) -> Option<(dreamvm_term::Term, usize)> {
-        None
+        data: &[u8],
+        safe: bool,
+    ) -> Option<(std::sync::Arc<dreamvm_bif_traits::NifCallTermDocument>, usize)> {
+        dreamvm_bif_erlang::decode_nif_external_term_selected(
+            data,
+            safe,
+            self.resident.context.state.atom_table(),
+            self.resident.context.state.export_lookup().map(std::sync::Arc::as_ref),
+            self.resident.context.state.identity_domain(),
+        )
     }
-}
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_> {
     fn self_pid(&self) -> dreamvm_term::Pid {
         self.caller.clone()
     }
@@ -12590,27 +12590,30 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
         self.resident.services().local_pid_domain()
     }
 
-    fn intern_atom(&mut self, name: &str) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         self.resident
             .context
             .state
             .atom_table()
             .intern(name)
-            .map(dreamvm_term::Term::atom_indexed)
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn intern_atom_latin1(
         &mut self,
         bytes: &[u8],
-    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
         self.resident
             .context
             .state
             .atom_table()
             .intern_latin1(bytes)
             .map(|atom| atom.atom().clone())
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
@@ -12643,10 +12646,6 @@ impl dreamvm_bif_traits::NifLoadProcessEnv for ResidentNifInitProcessEnv<'_, '_>
             }
             Some(dreamvm_process::RegName::Port(_)) | None => None,
         }
-    }
-
-    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: dreamvm_term::Term) -> bool {
-        false
     }
 
     fn nif_send_selected(
