@@ -34,7 +34,6 @@ use std::sync::Arc;
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::cacerts_cache::CaCertsCache;
 use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_resources::os_monitor::OsMonitorState;
 use dreamvm_resources::vm_services::VmServices;
@@ -155,7 +154,6 @@ fn install_extensions_vm(enabled: bool) {
     vm_settings::set_current(
         settings,
         Arc::new(VmServices::new()),
-        Arc::new(CaCertsCache::default()),
         Arc::new(OsMonitorState::default()),
         Arc::new(IoAccounting::new()),
     );

@@ -480,7 +480,6 @@ Independent or recreated VMs receive independent instances:
   error-logger policies, plus the `dream_extensions` capability flag (ADR 0037)
   the scheduler installs at construction and BEAM-visible extension paths (e.g.
   the `aes_ofb` cipher alias) read to stay OTP-faithful by default;
-- `cacerts_cache`: raw DER snapshots for `public_key:cacerts_*`;
 - `os_monitor`: CPU baseline generations, service start flags, and
   memsup/disksup configuration;
 - `io_accounting`: monotone host-I/O byte counts;
@@ -501,19 +500,6 @@ Independent or recreated VMs receive independent instances:
   scheduler layer; and
 - `build_info`: immutable assembled-executable provenance, including each
   native manifest entry's source spelling and explicit `rustler_shim` choice.
-
-`cacerts_cache` retains immutable raw-DER snapshots and issues move-only lazy
-fill or explicit-replacement intents before blocking-worker admission. An
-intent is a transaction capability, not an ordering claim. OTP's
-`pubkey_os_cacerts:store/1` performs `persistent_term:put/2` only for a
-successful nonempty load, so DREAM likewise linearizes only actual successful
-stores and clears under the cache lock. A later failed or cancelled reservation
-cannot suppress an earlier success. Clear/load and two-success overlaps resolve
-in actual cache-mutation order. Selected BIF completion consumes the intent only
-after the destination process accepts its prepared result, so destination
-rejection publishes neither a term nor a cache snapshot. The nonwrapping
-reservation counter turns exhaustion into a typed failure that the owning BIF
-reports as `error:system_limit`.
 
 The shared outbound-connect queue stores validated `NodeName` values. BEAM
 atoms and configuration text are parsed by their producers before entering the

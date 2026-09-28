@@ -9,7 +9,6 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallBackend, NativeCallBrand,
     RegionTermRefPairVisitor, RegionTermRefVisitor, TermScope, TermScopeBackend,
 };
-use dreamvm_resources::cacerts_cache::CaCertsCache;
 use dreamvm_resources::io_accounting::IoAccounting;
 use dreamvm_resources::os_monitor::OsMonitorState;
 use dreamvm_resources::vm_services::VmServices;
@@ -97,7 +96,6 @@ fn install_vm(encoding: NativeNameEncoding) {
     vm_settings::set_current(
         Arc::clone(&settings),
         Arc::new(VmServices::new()),
-        Arc::new(CaCertsCache::default()),
         Arc::new(OsMonitorState::default()),
         Arc::new(IoAccounting::new()),
     );

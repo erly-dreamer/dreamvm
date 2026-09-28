@@ -751,6 +751,8 @@ registries. The net-ticktime registry holds a live query snapshot and a
 request queue shared with the distribution owner; the internal query BIF is
 immediate, while mutation traps until that owner returns OTP's `unchanged`,
 `change_initiated`, or `ongoing_change_to` result.
+Certificate trust-store state follows OTP's `pubkey_os_cacerts.beam` through
+`persistent_term`, outside `VmRegistries`.
 Under the selected heap, the mutation future carries only `NetTicktimeReply`
 and the outbound-connect future carries only a boolean. Destination recipes
 construct the exact atoms or tuple after the caller is resident again. A

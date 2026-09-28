@@ -5410,7 +5410,6 @@ mod tests {
         dreamvm_resources::vm_settings::set_current(
             settings,
             Arc::new(dreamvm_resources::vm_services::VmServices::new()),
-            Arc::new(dreamvm_resources::cacerts_cache::CaCertsCache::default()),
             Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
             Arc::new(dreamvm_resources::io_accounting::IoAccounting::new()),
         );

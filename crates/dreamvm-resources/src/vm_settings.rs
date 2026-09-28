@@ -202,7 +202,6 @@ impl VmSettings {
 struct CurrentVm {
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
-    cacerts: Arc<crate::cacerts_cache::CaCertsCache>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
     io_accounting: Arc<crate::io_accounting::IoAccounting>,
 }
@@ -211,8 +210,6 @@ thread_local! {
     static CURRENT: RefCell<Option<CurrentVm>> = const { RefCell::new(None) };
     static STANDALONE_OS_MONITOR: crate::os_monitor::OsMonitorState =
         crate::os_monitor::OsMonitorState::default();
-    static STANDALONE_CACERTS: Arc<crate::cacerts_cache::CaCertsCache> =
-        Arc::new(crate::cacerts_cache::CaCertsCache::default());
 }
 
 // Compatibility state for direct synchronous-BIF tests that do not construct
@@ -221,13 +218,12 @@ static FALLBACK: OnceLock<Arc<VmSettings>> = OnceLock::new();
 
 /// Install the context for the VM currently executing on this thread.
 ///
-/// The context carries scalar settings, the logging bridge, the CA cache,
-/// typed OS-monitor state, and socket-wire accounting.
+/// The context carries scalar settings, the logging bridge, typed OS-monitor
+/// state, and socket-wire accounting.
 #[doc(hidden)]
 pub fn set_current(
     settings: Arc<VmSettings>,
     services: Arc<VmServices>,
-    cacerts: Arc<crate::cacerts_cache::CaCertsCache>,
     os_monitor: Arc<crate::os_monitor::OsMonitorState>,
     io_accounting: Arc<crate::io_accounting::IoAccounting>,
 ) {
@@ -235,7 +231,6 @@ pub fn set_current(
         *slot.borrow_mut() = Some(CurrentVm {
             settings,
             services,
-            cacerts,
             os_monitor,
             io_accounting,
         });
@@ -289,50 +284,6 @@ pub fn with_current_services<R>(f: impl FnOnce(Option<&VmServices>) -> R) -> R {
         let current = slot.borrow();
         f(current.as_ref().map(|current| current.services.as_ref()))
     })
-}
-
-/// Borrow the CA certificate cache installed for the current VM.
-///
-/// Direct synchronous-BIF tests without a scheduler use a per-thread cache.
-/// Production runtime state always comes from the installed VM context.
-///
-/// # Panics
-///
-/// Never panics. `f` is called from exactly one of the two mutually
-/// exclusive branches below (installed VM vs. standalone fallback), so each
-/// `.expect()` on `f.take()` observes `Some` the one time it runs.
-pub fn with_current_cacerts<R>(f: impl FnOnce(&crate::cacerts_cache::CaCertsCache) -> R) -> R {
-    let mut f = Some(f);
-    let current_result = CURRENT.with(|slot| {
-        let current = slot.borrow();
-        current
-            .as_ref()
-            .map(|current| f.take().expect("CA-cache callback consumed once")(&current.cacerts))
-    });
-    match current_result {
-        Some(result) => result,
-        None => STANDALONE_CACERTS.with(|cache| {
-            f.take()
-                .expect("CA-cache callback available for standalone call")(cache)
-        }),
-    }
-}
-
-/// Capture the exact CA cache installed for the current VM.
-///
-/// Direct BIF tests without a scheduler receive their exact per-thread cache.
-/// Selected trap producers call this before worker admission and carry the
-/// returned `Arc`; worker and resume paths never rediscover ambient VM state.
-#[doc(hidden)]
-#[must_use]
-pub fn current_or_standalone_cacerts() -> Arc<crate::cacerts_cache::CaCertsCache> {
-    CURRENT
-        .with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .map(|current| Arc::clone(&current.cacerts))
-        })
-        .unwrap_or_else(|| STANDALONE_CACERTS.with(Arc::clone))
 }
 
 /// Borrow the OS-monitor state installed for the current VM.
@@ -391,17 +342,6 @@ pub fn current_services() -> Option<Arc<VmServices>> {
         slot.borrow()
             .as_ref()
             .map(|current| Arc::clone(&current.services))
-    })
-}
-
-/// Return the installed CA certificate cache, if any.
-#[doc(hidden)]
-#[must_use]
-pub fn current_cacerts() -> Option<Arc<crate::cacerts_cache::CaCertsCache>> {
-    CURRENT.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|current| Arc::clone(&current.cacerts))
     })
 }
 
