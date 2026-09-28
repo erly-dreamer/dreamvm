@@ -4735,9 +4735,243 @@ pub(crate) fn append_lists_metered(
     Ok((acc, append_raw_cost(copied_len)))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
 pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
     append_lists(list1, list2)
+}
+
+/// Selected `erlang:'++'/2` entry. The continuation owns its source roots and
+/// copies only bounded chunks into the destination process heap.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "++",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_append_op_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(AppendSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const APPEND_ROOT_CHUNK: usize = 64;
+#[cfg(feature = "term-heap-kernel-migration")]
+const APPEND_CELLS_PER_SLICE: usize = 4_096;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct AppendSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for AppendSeed {
+    fn root_seed_count(&self) -> usize {
+        4
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        [
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(0),
+            YieldingRootSeed::Argument(1),
+            YieldingRootSeed::Nil,
+        ]
+        .get(index)
+        .copied()
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [left, cursor, right, reversed] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(AppendContinuation {
+            left: *left,
+            cursor: *cursor,
+            right: *right,
+            reversed: *reversed,
+            phase: AppendPhase::Left,
+            right_nil: None,
+            pending: [None; APPEND_ROOT_CHUNK],
+            pending_len: 0,
+            left_count: 0,
+            charged: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum AppendPhase {
+    Left,
+    Reverse,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct AppendContinuation {
+    left: YieldingRootId,
+    cursor: YieldingRootId,
+    right: YieldingRootId,
+    reversed: YieldingRootId,
+    phase: AppendPhase,
+    right_nil: Option<bool>,
+    pending: [Option<YieldingRootId>; APPEND_ROOT_CHUNK],
+    pending_len: usize,
+    left_count: u64,
+    charged: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl AppendContinuation {
+    fn flush(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        target: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        if self.pending_len == 0 {
+            return Ok(());
+        }
+        let len = self.pending_len;
+        let mut roots = [target; APPEND_ROOT_CHUNK + 1];
+        for (index, root) in self.pending[..len].iter().enumerate() {
+            roots[index + 1] = root.ok_or(YieldingResumeFailure::InvalidRoot)?;
+        }
+        context.replace_root(target, &roots[..len + 1], move |builder, cohort| {
+            let tail = cohort
+                .get(0)
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            let mut result = builder.existing(tail)?;
+            for index in 1..=len {
+                let head = cohort
+                    .get(index)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let head = builder.existing(head)?;
+                result = builder.cons(head, result)?;
+            }
+            builder.select_result(result)
+        })?;
+        for root in &mut self.pending[..len] {
+            context.release_root(root.take().ok_or(YieldingResumeFailure::InvalidRoot)?)?;
+        }
+        self.pending_len = 0;
+        Ok(())
+    }
+
+    fn retain_head(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        head: YieldingRootId,
+        target: YieldingRootId,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.pending[self.pending_len] = Some(head);
+        self.pending_len += 1;
+        if self.pending_len == APPEND_ROOT_CHUNK {
+            self.flush(context, target)?;
+        }
+        Ok(())
+    }
+
+    fn reductions(&self) -> u64 {
+        // OTP's nil-RHS validation uses 32 cells per reduction. The copy
+        // branch chooses 60 or 40 based on heap free words; the selected
+        // yielding destination has no such query yet, so 60 is provisional.
+        self.left_count / if self.right_nil == Some(true) { 32 } else { 60 }
+    }
+
+    fn charged_step(&mut self, completed: bool) -> YieldingBifStep {
+        let total = self.reductions();
+        let delta = u32::try_from(total - self.charged).expect("one append slice is bounded");
+        self.charged = total;
+        if completed {
+            YieldingBifStep::Complete { reductions: delta }
+        } else {
+            YieldingBifStep::Yielded { reductions: delta }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for AppendContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.right_nil.is_none() {
+            self.right_nil = Some(matches!(
+                context.etf_term_class(self.right)?,
+                LexicalTermClass::Nil
+            ));
+        }
+        let mut visited = 0;
+        while visited < APPEND_CELLS_PER_SLICE {
+            match self.phase {
+                AppendPhase::Left => {
+                    if self.pending_len == APPEND_ROOT_CHUNK {
+                        self.flush(context, self.reversed)?;
+                    }
+                    match context.pop_list_root(self.cursor)? {
+                        YieldingListCell::Cons { head } => {
+                            self.left_count = self
+                                .left_count
+                                .checked_add(1)
+                                .ok_or(YieldingResumeFailure::Build)?;
+                            if self.right_nil == Some(true) {
+                                context.release_root(head)?;
+                            } else {
+                                self.retain_head(context, head, self.reversed)?;
+                            }
+                            visited += 1;
+                        }
+                        YieldingListCell::Nil => {
+                            if self.right_nil == Some(true) {
+                                context.return_root(self.left)?;
+                                return Ok(self.charged_step(true));
+                            }
+                            self.flush(context, self.reversed)?;
+                            if self.left_count == 0 {
+                                context.return_root(self.right)?;
+                                return Ok(self.charged_step(true));
+                            }
+                            self.phase = AppendPhase::Reverse;
+                        }
+                        YieldingListCell::Improper => {
+                            context.raise_badarg()?;
+                            return Ok(self.charged_step(true));
+                        }
+                    }
+                }
+                AppendPhase::Reverse => {
+                    if self.pending_len == APPEND_ROOT_CHUNK {
+                        self.flush(context, self.right)?;
+                    }
+                    match context.pop_list_root(self.reversed)? {
+                        YieldingListCell::Cons { head } => {
+                            self.retain_head(context, head, self.right)?;
+                            visited += 1;
+                        }
+                        YieldingListCell::Nil => {
+                            self.flush(context, self.right)?;
+                            context.return_root(self.right)?;
+                            return Ok(self.charged_step(true));
+                        }
+                        YieldingListCell::Improper => {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(self.charged_step(false))
+    }
 }
 
 /// `erlang:--/2` -- list subtraction operator.

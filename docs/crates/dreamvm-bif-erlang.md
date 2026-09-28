@@ -1152,6 +1152,21 @@ is zero and the continuation charges `count / 16` cumulatively, so a list of
 length N is still charged exactly `N / 16` however many slices it took, and the
 spine is walked once rather than once to price the call and once to answer it.
 
+Selected `erlang:'++'/2` retains the original left root, a left cursor, the
+right root, and a private reversed accumulator. It validates the left spine
+in bounded slices and builds bounded chunks through the resident destination.
+An empty left side returns the right root even when the right side is not a
+list; an empty right side returns the original left root after full proper-list
+validation. A nonempty proper left side copies only its cells and may return
+an improper list when the right side is not a list. An improper left side
+raises `badarg`, including when the malformed tail is found in a later slice.
+OTP's `erl_bif_lists.c` charges 32 cells per reduction for the empty-right
+validation path. The copying path charges 60 cells per reduction while using
+free young-heap words and 40 cells per reduction on its allocation path. The
+selected continuation currently charges the former copying rate; its yielding
+destination has no heap free-word query, so the allocation-path charge remains
+a correctness gap before this provider can be accepted as BEAM-compatible.
+
 ## Verification
 
 Run the crate suite and strict rustdoc:
