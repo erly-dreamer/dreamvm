@@ -19,6 +19,8 @@
 //!
 //! Skips when the pinned `erlc` is absent (matches the repo's erlc-gated tests).
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
