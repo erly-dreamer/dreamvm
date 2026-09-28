@@ -3762,7 +3762,8 @@ fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, E
     };
     if pairs.iter().any(|(key, _)| match key {
         Field::Atom(key) => !matches!(
-            key.as_str(), "family" | "addr" | "port" | "flowinfo" | "scope_id"
+            key.as_str(),
+            "family" | "addr" | "port" | "flowinfo" | "scope_id"
         ),
         _ => true,
     }) {
@@ -3811,18 +3812,15 @@ fn selected_tcp_sockaddr_map(value: TermRef<'_>) -> Result<Option<SocketAddr>, E
     };
     if let IpAddr::V6(address) = address {
         let scalar = |name: &str| match field(name) {
-                Some(Field::Small(value)) => u32::try_from(*value).ok(),
-                None => Some(0),
-                _ => None,
-            };
+            Some(Field::Small(value)) => u32::try_from(*value).ok(),
+            None => Some(0),
+            _ => None,
+        };
         let (Some(flowinfo), Some(scope_id)) = (scalar("flowinfo"), scalar("scope_id")) else {
             return Ok(None);
         };
         return Ok(Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-            address,
-            port,
-            flowinfo,
-            scope_id,
+            address, port, flowinfo, scope_id,
         ))));
     }
     Ok(Some(SocketAddr::new(address, port)))
