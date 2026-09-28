@@ -24,6 +24,7 @@ use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_ets::ResidentEtsRegistry;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_nif::imports::NativeImportState;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
@@ -249,9 +250,11 @@ pub struct BifDispatch {
     /// Routes `ets:*` external calls (new, insert, lookup, ...) through the
     /// `EtsRegistry` at execution time. Shared read-only; each slot's
     /// `ProcessBifCtx` borrows from this.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_bif_table: EtsBifTable,
 
     /// ETS higher-order BIF dispatch table (`ets:foldl/3`, `ets:foldr/3`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_ho_bif_table: EtsHoBifTable,
 
     /// Higher-order `ssl:*` BIF dispatch table.
@@ -286,9 +289,11 @@ impl BifDispatch {
         for (module, function, arity) in self.bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         for (module, function, arity) in self.ets_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         for (module, function, arity) in self.ets_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
@@ -526,6 +531,7 @@ pub struct Environment {
     ///
     /// The inner `Arc` lets a slot own the registry handle without retaining an
     /// `Environment` borrow.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_registry: Arc<RwLock<EtsRegistry>>,
 
     /// VM-qualified selected ETS owner.
@@ -970,6 +976,7 @@ impl Environment {
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         modules: ModuleRegistry,
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ets_registry: EtsRegistry,
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
@@ -996,7 +1003,9 @@ impl Environment {
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),
             process_bif_table,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_bif_table: EtsBifTable::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: EtsHoBifTable::new(),
             ssl_ho_bif_table: SslHoBifTable::new(),
         });
@@ -1028,6 +1037,7 @@ impl Environment {
             native_code_service: NativeCodeServiceShutdown::new(native_code_service),
             atom_table,
             bifs,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_registry: Arc::new(RwLock::new(ets_registry)),
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_ets_registry: Arc::new(ResidentEtsRegistry::new(identity_domain.clone())),

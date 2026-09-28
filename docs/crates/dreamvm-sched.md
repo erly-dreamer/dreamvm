@@ -29,6 +29,12 @@ with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
 
+The selected scheduler constructor does not create the retired `EtsRegistry`
+or expose its direct accessor. `ResidentEtsRegistry` is the selected table
+directory. The scheduler's application status, kernel environment, synthetic
+logger and `ac_tab`, and crashdump helpers still require a resident table
+query or publication boundary before their old term-based paths can be removed.
+
 Selected crypto private-NIF errors use one scheduler-owned exception
 transaction for stateless pkey calls and yielding hash calls. It retains the
 original arguments and installs pinned C source reason metadata with the

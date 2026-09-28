@@ -117,6 +117,7 @@ use dreamvm_code_server::{
     StageModuleInvariantError,
 };
 use dreamvm_config::BootMode;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::EtsRegistry;
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
@@ -1877,6 +1878,7 @@ impl Scheduler {
             Arc::clone(&atom_table),
             bif_table,
             module_registry,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             EtsRegistry::new(kernel.state().identity_domain().clone()),
             vm_registries,
             logging_backend.unwrap_or_else(|| Arc::new(dreamvm_logging::Backend::default())),
@@ -4697,6 +4699,7 @@ impl Scheduler {
     /// Callers that mutate the directory (e.g. `set_max_tables`) must acquire
     /// a write lock; callers that only read (e.g. `get_by_name`) must acquire
     /// a read lock.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn ets_registry(&self) -> &RwLock<EtsRegistry> {
         &self.env.ets_registry
     }
