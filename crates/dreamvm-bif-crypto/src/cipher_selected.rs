@@ -13,9 +13,12 @@ use dreamvm_bif_traits::{
     NativeOutcome, TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
     TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
 use dreamvm_term::{ErasedResource, ResourceRef};
 use dreamvm_term::{
-    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    LexicalTermClass, OwnedBinaryBytes, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection,
 };
 use erly_symbols::Atom;
 
@@ -1943,6 +1946,99 @@ fn return_binary<'call>(
     }
 }
 
+const DIRECT_CIPHER_BYTES_MAX: usize = 20_000;
+
+struct CipherTrapResumeRecipe {
+    result: Result<Vec<u8>, CipherFailure>,
+}
+
+impl ResumeRecipe for CipherTrapResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.result {
+            Ok(bytes) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                builder.select_result(binary)
+            }),
+            Err(failure) => raise_cipher_trap_failure(context, failure),
+        }
+    }
+}
+
+fn cipher_error_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    text: &'static str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in text.bytes().rev() {
+        let byte = builder.small(i64::from(byte))?;
+        list = builder.cons(byte, list)?;
+    }
+    Ok(list)
+}
+
+fn raise_cipher_trap_failure(
+    context: &mut ResumeContext<'_>,
+    failure: CipherFailure,
+) -> Result<ResumeDisposition, ResumeFailure> {
+    match failure {
+        CipherFailure::Api {
+            file,
+            kind,
+            line,
+            argument,
+            message,
+        } => context.raise_term(Class::Error, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let kind = builder.atom(Atom::known(kind))?;
+            let file = cipher_error_charlist(builder, file)?;
+            let line = builder.small(line)?;
+            let argument = builder.small(argument)?;
+            let details = builder.ordered_atom_map(&[
+                (Atom::known("c_file_line_num"), line),
+                (Atom::known("c_file_name"), file),
+                (Atom::known("c_function_arg_num"), argument),
+            ])?;
+            let message = cipher_error_charlist(builder, message)?;
+            let reason = builder.tuple(&[kind, details, message])?;
+            builder.select_result(reason)
+        }),
+        CipherFailure::Badarg => context.raise_term(Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(Atom::known("badarg"))?;
+            builder.select_result(reason)
+        }),
+        CipherFailure::Notsup => context.raise_term(Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(Atom::known("notsup"))?;
+            builder.select_result(reason)
+        }),
+        CipherFailure::Allocation => context.raise_term(Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(Atom::known("system_limit"))?;
+            builder.select_result(reason)
+        }),
+        CipherFailure::Invariant => context.raise_term(Class::Error, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let reason = builder.atom(Atom::known("rust_panic"))?;
+            builder.select_result(reason)
+        }),
+    }
+}
+
+fn run_one_time_cipher(mut state: StreamState, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+    let mut output = state.update(data)?;
+    let final_output = state.finalize()?;
+    output
+        .try_reserve(final_output.len())
+        .map_err(|_| CipherFailure::Allocation)?;
+    output.extend(final_output);
+    Ok(output)
+}
+
 fn installed_resource<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -2314,19 +2410,38 @@ pub fn bif_ng_crypto_one_time_nif_5_selected<'call>(
             );
         }
     };
-    let mut state = StreamState::new(inner, options);
-    let mut output = match state.update(&data) {
-        Ok(output) => output,
-        Err(failure) => return raise(call, failure),
-    };
-    let final_output = match state.finalize() {
-        Ok(output) => output,
-        Err(failure) => return raise(call, failure),
-    };
-    if output.try_reserve(final_output.len()).is_err() {
-        return raise(call, CipherFailure::Allocation);
+    let state = StreamState::new(inner, options);
+    if data.len() > DIRECT_CIPHER_BYTES_MAX {
+        let work = move |cancel: dreamvm_resources::CancelToken| {
+            if cancel.is_cancelled() {
+                return Err(CipherFailure::Invariant);
+            }
+            let result = run_one_time_cipher(state, &data);
+            if cancel.is_cancelled() {
+                Err(CipherFailure::Invariant)
+            } else {
+                result
+            }
+        };
+        return match trap_blocking_resume_future_with(
+            work,
+            |result| -> Box<dyn ResumeRecipe + Send> {
+                Box::new(CipherTrapResumeRecipe { result })
+            },
+            || -> Box<dyn ResumeRecipe + Send> {
+                Box::new(CipherTrapResumeRecipe {
+                    result: Err(CipherFailure::Invariant),
+                })
+            },
+        ) {
+            Ok(future) => NativeOutcome::TrapFuture(future),
+            Err(_) => raise(call, CipherFailure::Allocation),
+        };
     }
-    output.extend(final_output);
+    let output = match run_one_time_cipher(state, &data) {
+        Ok(output) => output,
+        Err(failure) => return raise(call, failure),
+    };
     return_binary(call, args, output)
 }
 
@@ -2359,8 +2474,8 @@ where
     F: Fn(&[u8; 16]) -> [u8; 16],
 {
     use aes::cipher::generic_array::GenericArray;
-    use ghash::GHash;
     use ghash::universal_hash::{KeyInit, UniversalHash};
+    use ghash::GHash;
 
     if iv.is_empty() {
         return Err(aead_badarg(281, 2, "Bad IV length"));

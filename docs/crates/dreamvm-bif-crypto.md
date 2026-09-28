@@ -270,7 +270,10 @@ resource and inspect iodata and options through resident term references.
 Update and finalization calculate on a private state copy, then commit the
 new state only after the selected result installs. The selected one-shot leaf
 reuses that engine and keeps its result under the destination owner. Exact
-native error metadata and dirty-work scheduling remain before final parity.
+native error metadata and streaming-update dirty work remain before final
+parity. One-shot cipher input above 20,000 bytes runs on a bounded host worker
+and installs its binary or exception only on the resumed destination owner,
+following OTP's direct versus dirty CPU split.
 The selected AEAD leaves own the AES and SM4 GCM and CCM families and
 ChaCha20-Poly1305 in typed state. They construct ciphertext and tags under the
 destination owner and discard plaintext when authentication fails. The raw
