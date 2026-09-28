@@ -852,13 +852,13 @@ enum RustHostExitSourceBuildPass {
     Fatal,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 enum RunningNativeEncodeBuild {
     Ready {
         source: dreamvm_term::OwnedTerm,
         retirement_incident: bool,
     },
-    Retry(crate::task::PendingNativeResidentSendSource),
+    Retry(crate::selected_timer_arm::PendingNativeResidentSendSource),
     Fatal,
 }
 
@@ -8054,7 +8054,7 @@ pub(crate) enum SelectedInboundExitTargetKind {
 }
 
 /// Result of one selected inbound pid-targeted `EXIT` or `EXIT2` publication.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum SelectedInboundExitPublication {
     /// The destination disappeared or the complete signal was published.
     Settled {
@@ -11708,6 +11708,21 @@ enum NativeFiberPark {
         refs: Vec<DreamRef>,
         deadline: Option<u64>,
     },
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    Send(PendingNativeFiberSend),
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    Exit(PendingNativeFiberExit),
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    SelfExitAwaitSignal,
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    RelationshipAck {
+        effect: NativeFiberRelationshipEffect,
+        receiver: tokio::sync::oneshot::Receiver<
+            Result<ProcessEffectOutcome, ProcessEffectError>,
+        >,
+    },
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    TimerArm(crate::selected_timer_arm::PendingResidentFiberTimerArm),
     #[cfg(not(feature = "beam"))]
     GenCall {
         reply_ref: DreamRef,
@@ -11901,6 +11916,54 @@ struct PendingNativeGenCallAdmission {
 }
 
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct PendingNativeFiberSend {
+    dest: dreamvm_messaging::Dest,
+    source: Option<PendingNativeFiberSendSource>,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct PendingNativeFiberExit {
+    target: DreamPid,
+    source: Option<PendingNativeFiberSendSource>,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for PendingNativeFiberExit {
+    fn drop(&mut self) {
+        if let Some(incident) = retire_selected_send_values(self.source.take()) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for PendingNativeFiberSend {
+    fn drop(&mut self) {
+        if let Some(incident) = retire_selected_send_values(self.source.take()) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum PendingNativeFiberSendSource {
+    Recipe(dreamvm_nif::SelectedEncodeRecipe),
+    Build {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
+    Owned(OwnedTerm),
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum NativeFiberRelationshipEffect {
+    Link,
+    Unlink,
+    Monitor,
+    Demonitor,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
 enum PendingNativeGenCallSource {
     Empty,
     Request(dreamvm_nif::SelectedEncodeRecipe),
@@ -12073,6 +12136,29 @@ impl NativeFiberPark {
             Self::RecvRefs { refs, deadline } => {
                 let _: &Vec<DreamRef> = refs;
                 let _: &Option<u64> = deadline;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::Send(pending) => {
+                let _: &dreamvm_messaging::Dest = &pending.dest;
+                let _: &Option<PendingNativeFiberSendSource> = &pending.source;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::Exit(pending) => {
+                let _: &DreamPid = &pending.target;
+                let _: &Option<PendingNativeFiberSendSource> = &pending.source;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::SelfExitAwaitSignal => {}
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::RelationshipAck { effect, receiver } => {
+                let _: &NativeFiberRelationshipEffect = effect;
+                let _: &tokio::sync::oneshot::Receiver<
+                    Result<ProcessEffectOutcome, ProcessEffectError>,
+                > = receiver;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::TimerArm(pending) => {
+                let _: &crate::selected_timer_arm::PendingResidentFiberTimerArm = pending;
             }
             #[cfg(not(feature = "beam"))]
             Self::Sleep(_) | Self::RecvAny(_) => {}
@@ -33833,6 +33919,13 @@ impl Drop for PreparedSelectedNativeTimer {
 struct PendingSelectedHostRelationship(Option<HostOp>);
 
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum SelectedNativeHostLinkOutcome {
+    Linked,
+    Missing,
+    Contained,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
 impl PendingSelectedHostRelationship {
     fn take(mut self) -> HostOp {
         self.0.take().expect("one retained host relationship is consumed once")
@@ -33845,12 +33938,17 @@ impl Drop for PendingSelectedHostRelationship {
         let Some(op) = self.0.take() else { return };
         match op {
             HostOp::Monitor { ack: Some(ack), .. }
-            | HostOp::Demonitor { ack: Some(ack), .. } => {
+            | HostOp::Demonitor { ack: Some(ack), .. }
+            | HostOp::Link { ack: Some(ack), .. }
+            | HostOp::Unlink { ack: Some(ack), .. } => {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
             }
             HostOp::Monitor { ack: None, .. }
             | HostOp::Demonitor { ack: None, .. }
-            | HostOp::CommitMonitor { .. } => {}
+            | HostOp::Link { ack: None, .. }
+            | HostOp::Unlink { ack: None, .. }
+            | HostOp::CommitMonitor { .. }
+            | HostOp::CommitLink { .. } => {}
             _ => unreachable!("a retained host relationship has one classified variant"),
         }
     }
@@ -36763,7 +36861,7 @@ impl ProcessKernel {
     /// capacity rejection therefore precedes publication and can retry the
     /// same FIFO head. Scalar `normal` and `kill` reasons need no root role;
     /// every other reason enters the destination inventory exactly once.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn publish_selected_host_exit(
         &mut self,
         target: &DreamPid,
@@ -36789,7 +36887,7 @@ impl ProcessKernel {
         if roots.try_reserve_exact(role_count).is_err() || roots.capacity() < role_count {
             return SelectedInboundExitPublication::Retry;
         }
-        let recipe = ResidentOwnedSendPayload::from_owned_message(reason)
+        let recipe = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(reason)
             .into_exit_signal_with_storage(from.clone(), normal_kills, roots);
         let delivery = match route.prepare_signal_recipe_recover(recipe) {
             Ok(delivery) => delivery,
@@ -48175,6 +48273,11 @@ impl ProcessKernel {
                 let mut round_progressed = false;
                 if let Some(pending) = self.pending_selected_host_relationship.take() {
                     self.apply_host_op(pending.take());
+                    if self.pending_selected_host_relationship.is_some() {
+                        // The same FIFO head still owns its source and ack. A
+                        // capacity refusal cannot count as drain progress.
+                        break;
+                    }
                     progressed = true;
                     round_progressed = true;
                 }
@@ -48250,7 +48353,11 @@ impl ProcessKernel {
                         HostMonitorTarget::Pid(pid)
                             if pid.local_parts(self.state.identity_domain()).is_none() =>
                         {
-                            erly_symbols::Atom::known("noconnection")
+                            if pid.node_atom() == self.state.local_node() {
+                                erly_symbols::Atom::known("noproc")
+                            } else {
+                                erly_symbols::Atom::known("noconnection")
+                            }
                         }
                         _ => erly_symbols::Atom::known("noproc"),
                     };
@@ -48314,6 +48421,97 @@ impl ProcessKernel {
                                     from,
                                     ref_,
                                     ack,
+                                })));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::Link { from, to, deferred, ack } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.local_parts(self.state.identity_domain()).is_none() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else if deferred {
+                    if self.resident_is_alive_observed(&to) {
+                        let commit = from != to
+                            && self
+                                .with_resident(&from, |process| {
+                                    !process.selected_process_link_state(&to).0
+                                })
+                                .unwrap_or(false);
+                        Ok(ProcessEffectOutcome::LinkPrepared { commit })
+                    } else {
+                        Err(ProcessEffectError::NoProcess)
+                    }
+                } else {
+                    match self.commit_selected_native_host_link(&from, &to) {
+                        Ok(SelectedNativeHostLinkOutcome::Linked) =>
+                            Ok(ProcessEffectOutcome::Done),
+                        Ok(SelectedNativeHostLinkOutcome::Missing) =>
+                            Err(ProcessEffectError::NoProcess),
+                        Ok(SelectedNativeHostLinkOutcome::Contained) =>
+                            Err(ProcessEffectError::ProcessGone),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship(Some(HostOp::Link {
+                                    from, to, deferred, ack,
+                                })));
+                            return None;
+                        }
+                    }
+                };
+                if let Some(ack) = ack {
+                    ack.complete(outcome);
+                }
+                None
+            }
+            HostOp::CommitLink { from, to } => {
+                if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                    || to.local_parts(self.state.identity_domain()).is_none()
+                {
+                    return None;
+                }
+                let attempt = match self.commit_selected_native_host_link(&from, &to) {
+                    Ok(SelectedNativeHostLinkOutcome::Missing) => {
+                        self.publish_selected_native_host_link_noproc(&from, &to)
+                    }
+                    attempt => attempt,
+                };
+                if attempt.is_err() {
+                    assert!(self.pending_selected_host_relationship.is_none());
+                    self.pending_selected_host_relationship =
+                        Some(PendingSelectedHostRelationship(Some(HostOp::CommitLink {
+                            from, to,
+                        })));
+                }
+                None
+            }
+            HostOp::Unlink { from, to, ack } => {
+                let outcome = if from.local_parts(self.state.identity_domain()).is_none()
+                    || !self.resident_is_alive(&from)
+                {
+                    Err(ProcessEffectError::ProcessGone)
+                } else if to.local_parts(self.state.identity_domain()).is_none() {
+                    Err(ProcessEffectError::RemoteUnsupported)
+                } else {
+                    match self.commit_selected_native_host_unlink(&from, &to) {
+                        Ok(SelectedNativeHostLinkOutcome::Contained) =>
+                            Err(ProcessEffectError::ProcessGone),
+                        Ok(_) => Ok(ProcessEffectOutcome::Done),
+                        Err(()) => {
+                            assert!(self.pending_selected_host_relationship.is_none());
+                            self.pending_selected_host_relationship =
+                                Some(PendingSelectedHostRelationship(Some(HostOp::Unlink {
+                                    from, to, ack,
                                 })));
                             return None;
                         }
@@ -48547,6 +48745,19 @@ impl ProcessKernel {
                     }
                 }
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            HostOp::BeginHostedExitSource { source, ack, .. } => {
+                // Selected hosted exits enter with an exact resident
+                // generation and settle in the Resident arm above. The
+                // generation-free direct form cannot safely attach an exit
+                // source to a recycled resident.
+                if let Some(ack) = ack {
+                    ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected);
+                }
+                if let Some(incident) = source.retire_with_incident() {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+            }
             HostOp::SupervisedHostTaskStopped { pid, role, outcome } => {
                 if pid.local_parts(self.state().identity_domain()).is_none() {
                     return;
@@ -48569,7 +48780,10 @@ impl ProcessKernel {
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
             HostOp::Monitor { .. }
             | HostOp::CommitMonitor { .. }
-            | HostOp::Demonitor { .. } => {
+            | HostOp::Demonitor { .. }
+            | HostOp::Link { .. }
+            | HostOp::CommitLink { .. }
+            | HostOp::Unlink { .. } => {
                 unreachable!("selected native relationships settle at the HostOp FIFO cutoff")
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -48713,6 +48927,7 @@ impl ProcessKernel {
                     ack.complete(Ok(ProcessEffectOutcome::Demonitored(active)));
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Link {
                 from,
                 to,
@@ -48756,6 +48971,7 @@ impl ProcessKernel {
                     ack.complete(outcome);
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::CommitLink { from, to } => {
                 let (Some(from_key), Some(to_key)) =
                     (self.local_pid_key(&from), self.local_pid_key(&to))
@@ -48790,6 +49006,7 @@ impl ProcessKernel {
                     });
                 });
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             HostOp::Unlink { from, to, ack } => {
                 if from.local_parts(self.state().identity_domain()).is_none() {
                     if let Some(ack) = ack {
@@ -53994,6 +54211,252 @@ impl ProcessKernel {
         }))
     }
 
+    /// Publish both halves of a native host link, or preserve the source for
+    /// retry before either half becomes visible.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn commit_selected_native_host_link(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        if observer == target {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if !self.resident_is_alive_observed(target) {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        }
+        if self
+            .with_resident(observer, |process| process.selected_process_link_state(target).0)
+            .unwrap_or(false)
+        {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if self.home_is_local(target) {
+            let origin_ready = self
+                .with_resident_mut(observer, |process| {
+                    process.try_reserve_selected_process_link().is_ok()
+                })
+                .unwrap_or(false);
+            if !origin_ready {
+                return Err(());
+            }
+            let target_ready = self
+                .with_resident_mut(target, |process| {
+                    process.try_reserve_selected_process_link().is_ok()
+                })
+                .unwrap_or(false);
+            if !target_ready {
+                return Err(());
+            }
+            return Ok(if self.with_resident_owner(|owner| {
+                ResidentCallbackContext::link(owner, observer, target)
+            }) {
+                SelectedNativeHostLinkOutcome::Linked
+            } else {
+                SelectedNativeHostLinkOutcome::Missing
+            });
+        }
+        let Some(route) = self.state.prepare_resident_delivery_route(target)? else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let delivery = route.prepare_dist_link(observer.clone()).map_err(|_| ())?;
+        let origin_ready = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_link().is_ok()
+            })
+            .unwrap_or(false);
+        if !origin_ready {
+            drop(delivery);
+            return Err(());
+        }
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_link(target.clone());
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Missing)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
+    /// Complete a previously acknowledged deferred link whose target has
+    /// disappeared. The selected fold applies the linked noproc exit only
+    /// after this source half and its signal carrier are published together.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn publish_selected_native_host_link_noproc(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        let Some(route) = self.state.prepare_resident_delivery_route(observer)? else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(1).map_err(|_| ())?;
+        roots.push(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+        let recipe = dreamvm_process::ResidentSignalPublicationRecipe::selected_local_exit(
+            target.clone(),
+            dreamvm_process::SelectedInboundDistExitReasonKind::Abnormal,
+            roots,
+            None,
+            true,
+        )
+        .expect("a linked noproc exit retains exactly one owned reason");
+        let delivery = match route.prepare_signal_recipe_recover(recipe) {
+            Ok(delivery) => delivery,
+            Err((route, recipe)) => {
+                let incident = retire_selected_send_values((route, recipe));
+                if let Some(incident) = incident {
+                    self.exit_process_with_contained_incident(
+                        observer,
+                        ExitReason::SystemLimit,
+                        incident,
+                    );
+                    return Ok(SelectedNativeHostLinkOutcome::Contained);
+                }
+                return Err(());
+            }
+        };
+        let reserved = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_link().is_ok()
+            })
+            .unwrap_or(false);
+        if !reserved {
+            if let Some(incident) = retire_selected_send_values(delivery) {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                return Ok(SelectedNativeHostLinkOutcome::Contained);
+            }
+            return Err(());
+        }
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_link(target.clone());
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Missing)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
+    /// Settle a selected unlink locally or publish its correlated target
+    /// signal before acknowledging the native host operation.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn commit_selected_native_host_unlink(
+        &mut self,
+        observer: &DreamPid,
+        target: &DreamPid,
+    ) -> Result<SelectedNativeHostLinkOutcome, ()> {
+        if observer == target {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        let (linked, unlinking) = self
+            .with_resident(observer, |process| process.selected_process_link_state(target))
+            .unwrap_or((false, false));
+        if !linked || unlinking {
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        if self.home_is_local(target) {
+            self.with_resident_owner(|owner| {
+                ResidentCallbackContext::unlink(owner, observer, target)
+            });
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        }
+        let Some(route) = self.state.prepare_resident_delivery_route(target)? else {
+            self.with_resident_mut(observer, |process| {
+                process.take_selected_process_link(target)
+            });
+            return Ok(SelectedNativeHostLinkOutcome::Linked);
+        };
+        let reserved = self
+            .with_resident_mut(observer, |process| {
+                process.try_reserve_selected_process_unlink().is_ok()
+            })
+            .unwrap_or(false);
+        if !reserved {
+            drop(route);
+            return Err(());
+        }
+        let Some(id) = self.with_resident(observer, dreamvm_process::Process::next_unlink_id) else {
+            return Ok(SelectedNativeHostLinkOutcome::Missing);
+        };
+        let delivery = route
+            .prepare_dist_unlink(observer.clone(), id)
+            .map_err(|_| ())?;
+        self.with_resident_mut(observer, |process| {
+            process.commit_selected_process_unlink(target.clone(), id);
+        });
+        let published = {
+            let mut context = ResidentCallbackContext {
+                state: &mut self.state,
+                residents: ResidentAccess::Unleased(&mut self.residents),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, delivery)
+        };
+        match published {
+            Ok(true) => Ok(SelectedNativeHostLinkOutcome::Linked),
+            Ok(false) => {
+                self.with_resident_mut(observer, |process| {
+                    process.take_selected_process_link(target)
+                });
+                Ok(SelectedNativeHostLinkOutcome::Linked)
+            }
+            Err(incident) => {
+                self.exit_process_with_contained_incident(
+                    observer,
+                    ExitReason::SystemLimit,
+                    incident,
+                );
+                Ok(SelectedNativeHostLinkOutcome::Contained)
+            }
+        }
+    }
+
     /// Apply one inbound `SPAWN_REQUEST` from a peer node.
     ///
     /// The arity mirrors the wire request's own fields; grouping them into a
@@ -56030,6 +56493,12 @@ impl ProcessKernel {
                                 unreachable!("BEAM fibers use the scheduler task path")
                             }
                         }
+                        #[cfg(feature = "term-heap-kernel-migration")]
+                        Desire::DecodeYield => {
+                            self.fibers.get_mut(&pid).expect("pending fiber exists").resume =
+                                Resume::EffectDone;
+                            NativeFiberPark::Ready
+                        }
                         Desire::MailboxAny { deadline_ms } => {
                             NativeFiberPark::RecvAny(deadline_ms.map(|ms| now.saturating_add(ms)))
                         }
@@ -56082,12 +56551,22 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Send { dest, msg } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let _ = self.with_resident_ops(|residents| {
                                 residents.deliver_send(&pid_key, &dest, &msg, true)
                             });
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectDone;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                NativeFiberPark::Send(PendingNativeFiberSend {
+                                    dest,
+                                    source: Some(PendingNativeFiberSendSource::Recipe(msg)),
+                                })
+                            }
                         }
                         Desire::ResolveSend { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
@@ -56095,6 +56574,8 @@ impl ProcessKernel {
                             NativeFiberPark::Ready
                         }
                         Desire::Link { target } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let resume = if let Some(target) = self.local_pid_key(&target) {
                                 if self.with_resident_ops(|residents| {
                                     residents.link(&pid_key, &target)
@@ -56111,8 +56592,21 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = resume;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                let (ack, receiver) = ProcessEffectAck::channel();
+                                self.apply_host_op(HostOp::Link {
+                                    from: pid.clone(), to: target, deferred: false, ack: Some(ack),
+                                });
+                                NativeFiberPark::RelationshipAck {
+                                    effect: NativeFiberRelationshipEffect::Link, receiver,
+                                }
+                            }
                         }
                         Desire::Unlink { target } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let resume =
                                 if target.local_parts(self.state().identity_domain()).is_some() {
                                     let _ = self.with_resident_ops(|residents| {
@@ -56127,8 +56621,21 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = resume;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                let (ack, receiver) = ProcessEffectAck::channel();
+                                self.apply_host_op(HostOp::Unlink {
+                                    from: pid.clone(), to: target, ack: Some(ack),
+                                });
+                                NativeFiberPark::RelationshipAck {
+                                    effect: NativeFiberRelationshipEffect::Unlink, receiver,
+                                }
+                            }
                         }
                         Desire::Exit { target, reason } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let resume = if let Some(target_key) = self.local_pid_key(&target) {
                                 let normal_kills = pid == target;
                                 if self.resident_is_alive(&target)
@@ -56156,8 +56663,24 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = resume;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                if target.local_parts(self.state.identity_domain()).is_none() {
+                                    self.fibers.get_mut(&pid).expect("pending fiber exists").resume =
+                                        Resume::EffectRemoteUnsupported;
+                                    NativeFiberPark::Ready
+                                } else {
+                                    NativeFiberPark::Exit(PendingNativeFiberExit {
+                                        target,
+                                        source: Some(PendingNativeFiberSendSource::Recipe(reason)),
+                                    })
+                                }
+                            }
                         }
                         Desire::Monitor { target, ref_ } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let resume = if target
                                 .local_parts(self.state().identity_domain())
                                 .is_some()
@@ -56180,8 +56703,23 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = resume;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                let (ack, receiver) = ProcessEffectAck::channel();
+                                self.apply_host_op(HostOp::Monitor {
+                                    from: pid.clone(),
+                                    target: HostMonitorTarget::Pid(target),
+                                    ref_, deferred: false, ack: Some(ack),
+                                });
+                                NativeFiberPark::RelationshipAck {
+                                    effect: NativeFiberRelationshipEffect::Monitor, receiver,
+                                }
+                            }
                         }
                         Desire::Demonitor { ref_ } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let target = self
                                 .with_resident(&pid_key, |process| {
                                     process
@@ -56205,6 +56743,17 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = Resume::Demonitored(active);
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                let (ack, receiver) = ProcessEffectAck::channel();
+                                self.apply_host_op(HostOp::Demonitor {
+                                    from: pid.clone(), ref_, ack: Some(ack),
+                                });
+                                NativeFiberPark::RelationshipAck {
+                                    effect: NativeFiberRelationshipEffect::Demonitor, receiver,
+                                }
+                            }
                         }
                         Desire::ArmTimer {
                             dest,
@@ -56212,6 +56761,8 @@ impl ProcessKernel {
                             msg,
                             wrapped,
                         } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             let outcome = match self.state().normalize_fiber_timer_dest(&dest) {
                                 Ok(dest) => {
                                     // The wheel mints the ref so it carries this
@@ -56234,9 +56785,20 @@ impl ProcessKernel {
                                 .expect("pending fiber exists")
                                 .resume = outcome;
                             NativeFiberPark::Ready
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                self.start_selected_native_fiber_timer_arm(
+                                    &pid, now, dest, when, msg, wrapped,
+                                )
+                            }
                         }
                         Desire::AccessTimer { ref_, cancel } => {
                             let remaining = self.state_mut().access_native_timer(&ref_, cancel);
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            if cancel && remaining.is_some() {
+                                self.forget_selected_native_timer_owner(&ref_);
+                            }
                             self.fibers
                                 .get_mut(&pid)
                                 .expect("pending fiber exists")
@@ -56829,6 +57391,295 @@ impl ProcessKernel {
         }
     }
 
+    /// Publish a native fiber's exit/2 signal through the selected destination
+    /// route. The parked recipe remains owned until its exact reason is built
+    /// and the signal terminal has either published or refused for retry.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_fiber_exit(
+        &mut self,
+        pid: &DreamPid,
+        mut pending: PendingNativeFiberExit,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+
+        let source = pending
+            .source
+            .take()
+            .expect("one parked fiber exit retains its exact source");
+        let reason = match source {
+            PendingNativeFiberSendSource::Recipe(recipe) => {
+                let (owned, plan) = recipe.into_parts();
+                pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
+                *progressed = true;
+                self.restore_fiber_park(pid, NativeFiberPark::Exit(pending));
+                return None;
+            }
+            PendingNativeFiberSendSource::Build { owned, plan } => {
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((reason, false)) => reason,
+                    Ok((reason, true)) => {
+                        if let Some(incident) = retire_selected_send_values(reason) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                        pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
+                        *progressed = true;
+                        self.restore_fiber_park(pid, NativeFiberPark::Exit(pending));
+                        return None;
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                }
+            }
+            PendingNativeFiberSendSource::Owned(reason) => reason,
+        };
+        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token()) != Some(false) {
+            if let Some(incident) = retire_selected_send_values(reason) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.terminate_process(pid, ExitReason::SystemLimit);
+            return None;
+        }
+        match self.publish_selected_host_exit(&pending.target, pid, reason.clone(), pending.target == *pid) {
+            SelectedInboundExitPublication::Retry => {
+                pending.source = Some(PendingNativeFiberSendSource::Owned(reason));
+                *progressed = true;
+                self.restore_fiber_park(pid, NativeFiberPark::Exit(pending));
+                None
+            }
+            SelectedInboundExitPublication::Settled {
+                retirement_incident: false,
+                incident: None,
+            } => {
+                if let Some(incident) = retire_selected_send_values(reason) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    self.terminate_process(pid, ExitReason::SystemLimit);
+                    return None;
+                }
+                if pending.target == *pid {
+                    self.restore_fiber_park(pid, NativeFiberPark::SelfExitAwaitSignal);
+                    None
+                } else {
+                    Some(Some(Resume::EffectDone))
+                }
+            }
+            SelectedInboundExitPublication::Settled { incident, .. }
+            | SelectedInboundExitPublication::Fatal { incident, .. } => {
+                if let Some(incident) = incident {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                if let Some(incident) = retire_selected_send_values(reason) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                None
+            }
+        }
+    }
+
+    /// Advance a native fiber send without releasing its source before the
+    /// selected destination publication has crossed the allocation gates.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_fiber_send(
+        &mut self,
+        pid: &DreamPid,
+        mut pending: PendingNativeFiberSend,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+        use dreamvm_messaging::Dest;
+
+        let source = pending
+            .source
+            .take()
+            .expect("one parked fiber send retains its exact source");
+        let message = match source {
+            PendingNativeFiberSendSource::Recipe(recipe) => {
+                let (owned, plan) = recipe.into_parts();
+                pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
+                *progressed = true;
+                self.restore_fiber_park(pid, NativeFiberPark::Send(pending));
+                return None;
+            }
+            PendingNativeFiberSendSource::Build { owned, plan } => {
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((message, false)) => message,
+                    Ok((message, true)) => {
+                        if let Some(incident) = retire_selected_send_values(message) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                        pending.source = Some(PendingNativeFiberSendSource::Build { owned, plan });
+                        *progressed = true;
+                        self.restore_fiber_park(pid, NativeFiberPark::Send(pending));
+                        return None;
+                    }
+                    Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                }
+            }
+            PendingNativeFiberSendSource::Owned(message) => message,
+        };
+        let retry = |this: &mut Self, mut pending: PendingNativeFiberSend, message, progressed: &mut bool| {
+            pending.source = Some(PendingNativeFiberSendSource::Owned(message));
+            *progressed = true;
+            this.restore_fiber_park(pid, NativeFiberPark::Send(pending));
+            None
+        };
+        let target = match &pending.dest {
+            Dest::Pid(target) if target.local_parts(self.state.identity_domain()).is_some() => {
+                Some((target.clone(), None))
+            }
+            Dest::Name(name) => self
+                .state
+                .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                .and_then(|entry| match entry {
+                    RegName::Pid(target) => Some((target, None)),
+                    RegName::Port(_) => None,
+                }),
+            Dest::NameOnNode(name, node) if self.state.is_local_node(node.as_atom()) => self
+                .state
+                .whereis_name(&AtomIndex::pack(name.clone(), 0, 0))
+                .and_then(|entry| match entry {
+                    RegName::Pid(target) => Some((target, None)),
+                    RegName::Port(_) => None,
+                }),
+            Dest::Alias(alias) if alias.local_parts(self.state.identity_domain()).is_some() => {
+                if let Some(target) = self.state.resolve_alias(alias) {
+                    Some((target, Some(alias.clone())))
+                } else {
+                    let reservation = match self.state.reserve_selected_channel_alias(alias) {
+                        Ok(reservation) => reservation,
+                        Err(()) => return retry(self, pending, message, progressed),
+                    };
+                    let callback_incident =
+                        if let Some(sender) = reservation.and_then(|reservation| reservation.commit()) {
+                            std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| sender.send_owned(message.clone())),
+                            ).err()
+                        } else {
+                            None
+                        };
+                    let retirement_incident = retire_selected_send_values(message);
+                    let failed = callback_incident.is_some() || retirement_incident.is_some();
+                    if let Some(incident) = callback_incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if let Some(incident) = retirement_incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if failed {
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    return Some(Some(Resume::EffectDone));
+                }
+            }
+            Dest::Pid(_) | Dest::NameOnNode(_, _) | Dest::Alias(_)
+            | Dest::Global(_) | Dest::Via(_, _) => None,
+        };
+        let Some((target, alias)) = target else {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return None;
+            }
+            return Some(Some(Resume::EffectDone));
+        };
+        if self.with_resident_mut(pid, |process| process.has_selected_seq_trace_token()) != Some(false) {
+            if let Some(incident) = retire_selected_send_values(message) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.terminate_process(pid, ExitReason::SystemLimit);
+            return None;
+        }
+        let route = match self.state.prepare_resident_delivery_route(&target) {
+            Ok(Some(route)) => route,
+            Ok(None) => {
+                if let Some(incident) = retire_selected_send_values(message) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    self.terminate_process(pid, ExitReason::SystemLimit);
+                    return None;
+                }
+                return Some(Some(Resume::EffectDone));
+            }
+            Err(()) => return retry(self, pending, message, progressed),
+        };
+        let mut roles = Vec::new();
+        if roles.try_reserve_exact(1).is_err() {
+            return retry(self, pending, message, progressed);
+        }
+        let payload = dreamvm_process::ResidentOwnedSendPayload::from_owned_message(message.clone());
+        let delivery = if let Some(alias) = alias {
+            match route.prepare_signal_recipe_recover(
+                payload.into_alias_signal_with_storage(alias, false, roles),
+            ) {
+                Ok(delivery) => delivery,
+                Err((route, recipe)) => {
+                    if let Some(incident) = retire_selected_send_values((route, recipe)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    return retry(self, pending, message, progressed);
+                }
+            }
+        } else {
+            match route.prepare_user_message_recover(
+                payload.into_local_message_with_storage(false, roles),
+            ) {
+                Ok(delivery) => delivery,
+                Err((route, staged)) => {
+                    if let Some(incident) = retire_selected_send_values((route, staged)) {
+                        crate::host_attachment::retire_panic_contained(incident);
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    return retry(self, pending, message, progressed);
+                }
+            }
+        };
+        let publication = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        });
+        let retirement = retire_selected_send_values(message);
+        if let Err(incident) = publication {
+            crate::host_attachment::retire_panic_contained(incident);
+            if let Some(later) = retirement {
+                crate::host_attachment::retire_panic_contained(later);
+            }
+            self.terminate_process(pid, ExitReason::SystemLimit);
+            return None;
+        }
+        if let Some(incident) = retirement {
+            crate::host_attachment::retire_panic_contained(incident);
+            self.terminate_process(pid, ExitReason::SystemLimit);
+            return None;
+        }
+        Some(Some(Resume::EffectDone))
+    }
+
     #[cfg(not(feature = "beam"))]
     fn resolve_fiber_wake(
         &mut self,
@@ -56935,6 +57786,58 @@ impl ProcessKernel {
                         panic!("a selected native ref candidate retains a valid resident term");
                     }
                 }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::Send(pending) => {
+                self.advance_selected_native_fiber_send(pid, pending, progressed)
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::Exit(pending) => {
+                self.advance_selected_native_fiber_exit(pid, pending, progressed)
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::SelfExitAwaitSignal => {
+                if self.with_resident(pid, |process| process.has_pending_signals()) == Some(true) {
+                    self.restore_fiber_park(pid, NativeFiberPark::SelfExitAwaitSignal);
+                    None
+                } else if self.resident_is_alive(pid) {
+                    Some(Some(Resume::EffectDone))
+                } else {
+                    None
+                }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::RelationshipAck { effect, mut receiver } => {
+                match receiver.try_recv() {
+                    Ok(Ok(ProcessEffectOutcome::Demonitored(active)))
+                        if matches!(effect, NativeFiberRelationshipEffect::Demonitor) =>
+                    {
+                        Some(Some(Resume::Demonitored(active)))
+                    }
+                    Ok(Ok(ProcessEffectOutcome::Done)) => Some(Some(Resume::EffectDone)),
+                    Ok(Err(ProcessEffectError::NoProcess)) => {
+                        Some(Some(Resume::EffectNoProcess))
+                    }
+                    Ok(Err(ProcessEffectError::RemoteUnsupported)) => {
+                        Some(Some(Resume::EffectRemoteUnsupported))
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        self.restore_fiber_park(
+                            pid,
+                            NativeFiberPark::RelationshipAck { effect, receiver },
+                        );
+                        None
+                    }
+                    Ok(Ok(_)) | Ok(Err(_))
+                    | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        None
+                    }
+                }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::TimerArm(pending) => {
+                self.advance_selected_native_fiber_timer_arm(pid, pending, progressed)
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeFiberPark::GenCall { reply_ref, server } => {
@@ -57161,6 +58064,360 @@ impl ProcessKernel {
     fn restore_fiber_park(&mut self, pid: &DreamPid, park: NativeFiberPark) {
         if let Some(fiber) = self.fibers.get_mut(pid) {
             fiber.park = park;
+        }
+    }
+
+    /// Freeze a selected native timer's local route and deadline before any
+    /// payload build. The pending source stays on the fiber until publication.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn start_selected_native_fiber_timer_arm(
+        &mut self,
+        pid: &DreamPid,
+        now: u64,
+        dest: dreamvm_messaging::Dest,
+        when: TimerDeadline,
+        message: dreamvm_nif::SelectedEncodeRecipe,
+        wrapped: bool,
+    ) -> NativeFiberPark {
+        use dreamvm_messaging::Dest;
+
+        let destination = match dest {
+            Dest::Pid(target) if target.local_parts(self.state().identity_domain()).is_some() => {
+                dreamvm_timer::SelectedTimerDestination::Pid(target)
+            }
+            Dest::Name(name) => dreamvm_timer::SelectedTimerDestination::Name(name),
+            Dest::NameOnNode(name, node) if self.state().is_local_node(node.as_atom()) => {
+                dreamvm_timer::SelectedTimerDestination::Name(name)
+            }
+            rejected => {
+                if let Some(incident) = retire_selected_send_values((rejected, message)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.fibers
+                    .get_mut(pid)
+                    .expect("the requesting native fiber remains installed")
+                    .resume = Resume::EffectRemoteUnsupported;
+                return NativeFiberPark::Ready;
+            }
+        };
+        let deadline = match when {
+            TimerDeadline::After(delay_ms) => now.saturating_add(delay_ms),
+            TimerDeadline::At(deadline_ms) => deadline_ms,
+        };
+        let timer_ref = self.state().reserve_selected_timer_ref();
+        let kind = if wrapped {
+            dreamvm_timer::DeliveryKind::Wrapped
+        } else {
+            dreamvm_timer::DeliveryKind::Bare
+        };
+        NativeFiberPark::TimerArm(crate::selected_timer_arm::PendingResidentFiberTimerArm::new(
+            destination,
+            deadline,
+            timer_ref,
+            kind,
+            message,
+        ))
+    }
+
+    /// Build one timer payload under the exact native resident and its full
+    /// selected root inventory. An allocation refusal returns the original
+    /// owned roles and plan to the parked fiber without publishing a timer.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn build_selected_native_fiber_timer_source(
+        &mut self,
+        pid: &DreamPid,
+        source: crate::selected_timer_arm::PendingNativeResidentSendSource,
+    ) -> RunningNativeEncodeBuild {
+        use crate::selected_timer_arm::PendingNativeResidentSendSource;
+        use dreamvm_gc::{
+            ProcessRecoverableOwnedTermBuildFailure,
+            ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
+        };
+
+        let (owned, plan) = match source {
+            PendingNativeResidentSendSource::Encode(recipe) => recipe.into_parts(),
+            PendingNativeResidentSendSource::Build { owned, plan } => (owned, plan),
+            PendingNativeResidentSendSource::Owned(source) => {
+                return RunningNativeEncodeBuild::Ready {
+                    source,
+                    retirement_incident: false,
+                };
+            }
+        };
+        let mut owned = Some(owned);
+        let mut plan = Some(plan);
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
+            if let Some(incident) = retire_selected_send_values((owned.take(), plan.take())) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return RunningNativeEncodeBuild::Fatal;
+        };
+        if lease.execution_kind() != ResidentExecutionKind::Fiber {
+            let _ = lease.restore_origin();
+            if let Some(incident) = retire_selected_send_values((owned.take(), plan.take())) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            return RunningNativeEncodeBuild::Fatal;
+        }
+        let holder = native_selected_holder_root_authority(
+            ResidentExecutionKind::Fiber,
+            pid,
+            lease.address().directory_generation(),
+            host_attachments,
+            fibers,
+        )
+        .expect("a parked selected fiber retains its exact holder root proof");
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.arc_atom_table();
+        let state_roots = state.gc_root_authorities();
+        let built = lease.with_native_selected_action_gc_scope(
+            |process, mut heap_scope, store_roots, _action| {
+                let mut retained_zero_roots = None;
+                let installer = heap_scope.prepare_guarded_owned_term_term_build(
+                    term_lease,
+                    &mut owned,
+                    &mut plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |admission| {
+                        let (roots, zero) = admit_native_selected_process_roots(
+                            process,
+                            state_roots,
+                            store_roots,
+                            holder,
+                            admission,
+                        )?;
+                        retained_zero_roots = Some(zero);
+                        Ok::<_, ()>(roots)
+                    },
+                );
+                let installer = match installer {
+                    Ok(installer) => installer,
+                    Err(
+                        PreparationFailure::Inventory(_)
+                        | PreparationFailure::RootScratchAllocationFailure,
+                    ) => {
+                        return RunningNativeEncodeBuild::Retry(
+                            PendingNativeResidentSendSource::Build {
+                                owned: owned.take().expect("a refused build retains its roles"),
+                                plan: plan.take().expect("a refused build retains its plan"),
+                            },
+                        );
+                    }
+                    Err(PreparationFailure::TermDomain(_) | PreparationFailure::Build(_)) => {
+                        return RunningNativeEncodeBuild::Fatal;
+                    }
+                };
+                let zero = retained_zero_roots
+                    .expect("a native timer build admits the complete resident inventory");
+                let result = match installer.build_owned() {
+                    Ok((source, _objects, _words, retirement_incident)) => {
+                        RunningNativeEncodeBuild::Ready {
+                            source,
+                            retirement_incident,
+                        }
+                    }
+                    Err(ProcessRecoverableOwnedTermBuildFailure::Install {
+                        owned, plan, ..
+                    }) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
+                        owned,
+                        plan,
+                    }),
+                    Err(
+                        ProcessRecoverableOwnedTermBuildFailure::Detach { .. }
+                        | ProcessRecoverableOwnedTermBuildFailure::Publication { .. },
+                    ) => RunningNativeEncodeBuild::Fatal,
+                };
+                drop(zero);
+                result
+            },
+        );
+        lease.finish_parked();
+        match built {
+            Ok(result) => {
+                if matches!(&result, RunningNativeEncodeBuild::Fatal)
+                    && let Some(incident) = retire_selected_send_values((owned.take(), plan.take()))
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                result
+            }
+            Err(_) => RunningNativeEncodeBuild::Retry(PendingNativeResidentSendSource::Build {
+                owned: owned.take().expect("a refused scope retains its roles"),
+                plan: plan.take().expect("a refused scope retains its plan"),
+            }),
+        }
+    }
+
+    /// Advance one selected native-only timer arm without replaying an owned
+    /// payload or exposing the wheel entry before the final build commits.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_fiber_timer_arm(
+        &mut self,
+        pid: &DreamPid,
+        pending: crate::selected_timer_arm::PendingResidentFiberTimerArm,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use crate::selected_timer_arm::{
+            PendingNativeResidentSendSource, PendingResidentFiberTimerArm,
+            PendingResidentFiberTimerSource,
+        };
+        use dreamvm_nif::{SelectedEncodeRecipe, SelectedEncodeRejection};
+
+        let (destination, deadline, timer_ref, kind, source) = pending.into_parts();
+        if let PendingResidentFiberTimerSource::Wrap(payload) = source {
+            let encoded = SelectedEncodeRecipe::try_from_owned((
+                erly_symbols::Atom::known("timeout"),
+                timer_ref.clone(),
+                payload,
+            ));
+            let source = match encoded {
+                Ok(recipe) => PendingResidentFiberTimerSource::Final(
+                    PendingNativeResidentSendSource::Encode(recipe),
+                ),
+                Err(failure) => {
+                    let dreamvm_nif::SelectedEncodeFailure {
+                        source: (_, _, payload),
+                        owned_roles,
+                        rejection,
+                    } = failure;
+                    let incident = retire_selected_send_values(owned_roles);
+                    let retirement_failed = incident.is_some();
+                    if let Some(incident) = incident {
+                        crate::host_attachment::retire_panic_contained(incident);
+                    }
+                    if matches!(rejection, SelectedEncodeRejection::Storage) && !retirement_failed {
+                        PendingResidentFiberTimerSource::Wrap(payload)
+                    } else {
+                        if let Some(incident) = retire_selected_send_values(payload) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.terminate_process(pid, ExitReason::SystemLimit);
+                        return None;
+                    }
+                }
+            };
+            *progressed = true;
+            self.restore_fiber_park(
+                pid,
+                NativeFiberPark::TimerArm(PendingResidentFiberTimerArm::from_parts(
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    source,
+                )),
+            );
+            return None;
+        }
+
+        let (source, final_payload) = match source {
+            PendingResidentFiberTimerSource::Payload(source) => {
+                (source, matches!(kind, dreamvm_timer::DeliveryKind::Bare))
+            }
+            PendingResidentFiberTimerSource::Final(source) => (source, true),
+            PendingResidentFiberTimerSource::Wrap(_) => unreachable!("handled above"),
+        };
+        if final_payload && self.state_mut().reserve_selected_timer_insertion().is_err() {
+            let source = if matches!(kind, dreamvm_timer::DeliveryKind::Bare) {
+                PendingResidentFiberTimerSource::Payload(source)
+            } else {
+                PendingResidentFiberTimerSource::Final(source)
+            };
+            *progressed = true;
+            self.restore_fiber_park(
+                pid,
+                NativeFiberPark::TimerArm(PendingResidentFiberTimerArm::from_parts(
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    source,
+                )),
+            );
+            return None;
+        }
+        let payload = match self.build_selected_native_fiber_timer_source(pid, source) {
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: false,
+            } => source,
+            RunningNativeEncodeBuild::Ready {
+                source,
+                retirement_incident: true,
+            } => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return None;
+            }
+            RunningNativeEncodeBuild::Retry(source) => {
+                let source = if final_payload {
+                    if matches!(kind, dreamvm_timer::DeliveryKind::Bare) {
+                        PendingResidentFiberTimerSource::Payload(source)
+                    } else {
+                        PendingResidentFiberTimerSource::Final(source)
+                    }
+                } else {
+                    PendingResidentFiberTimerSource::Payload(source)
+                };
+                *progressed = true;
+                self.restore_fiber_park(
+                    pid,
+                    NativeFiberPark::TimerArm(PendingResidentFiberTimerArm::from_parts(
+                        destination,
+                        deadline,
+                        timer_ref,
+                        kind,
+                        source,
+                    )),
+                );
+                return None;
+            }
+            RunningNativeEncodeBuild::Fatal => {
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                return None;
+            }
+        };
+        if !final_payload {
+            *progressed = true;
+            self.restore_fiber_park(
+                pid,
+                NativeFiberPark::TimerArm(PendingResidentFiberTimerArm::from_parts(
+                    destination,
+                    deadline,
+                    timer_ref,
+                    kind,
+                    PendingResidentFiberTimerSource::Wrap(payload),
+                )),
+            );
+            return None;
+        }
+        match self.state_mut().commit_selected_timer(
+            timer_ref.clone(),
+            deadline,
+            destination,
+            payload,
+            kind,
+        ) {
+            Ok(()) => {
+                *progressed = true;
+                Some(Some(Resume::TimerArmed(timer_ref)))
+            }
+            Err((_timer_ref, _destination, payload)) => {
+                if let Some(incident) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                self.terminate_process(pid, ExitReason::SystemLimit);
+                None
+            }
         }
     }
 

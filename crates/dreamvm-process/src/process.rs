@@ -4576,6 +4576,7 @@ pub enum ResidentSignalFoldReason {
     Normal,
     SystemLimit,
     Kill,
+    Killed,
     Abnormal,
 }
 
@@ -7252,6 +7253,7 @@ impl Process {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
                     ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Killed => ResidentSignalFoldReason::Killed,
                     ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
                 },
                 link_exit: *link_exit,
@@ -7265,6 +7267,7 @@ impl Process {
                     ExitReason::Normal => ResidentSignalFoldReason::Normal,
                     ExitReason::SystemLimit => ResidentSignalFoldReason::SystemLimit,
                     ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalFoldReason::Kill,
+                    ExitReason::Killed => ResidentSignalFoldReason::Killed,
                     ExitReason::Abnormal(_) => ResidentSignalFoldReason::Abnormal,
                 },
             },
@@ -7356,6 +7359,9 @@ impl Process {
                         ResidentSignalFoldReason::Kill => {
                             builder.atom(erly_symbols::Atom::known("kill"))?
                         }
+                        ResidentSignalFoldReason::Killed => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
                         ResidentSignalFoldReason::Abnormal => builder.existing(
                             roots
                                 .get(0)
@@ -7382,6 +7388,9 @@ impl Process {
                             builder.atom(erly_symbols::Atom::known("system_limit"))?
                         }
                         ResidentSignalFoldReason::Kill => {
+                            builder.atom(erly_symbols::Atom::known("killed"))?
+                        }
+                        ResidentSignalFoldReason::Killed => {
                             builder.atom(erly_symbols::Atom::known("killed"))?
                         }
                         ResidentSignalFoldReason::Abnormal => builder.existing(

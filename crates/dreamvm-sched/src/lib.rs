@@ -122,6 +122,8 @@ mod process_kernel;
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.
 mod resident_store;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod selected_timer_arm;
 mod spawn_child;
 
 #[cfg(feature = "beam")]

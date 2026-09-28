@@ -197,6 +197,32 @@ fn selected_bif_table() -> BifTable {
     table
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_link_residents(
+    scheduler: &mut Scheduler,
+    left: &dreamvm_term::Pid,
+    right: &dreamvm_term::Pid,
+) {
+    for (owner, peer) in [(left, right), (right, left)] {
+        scheduler
+            .test_with_resident_mut_preserving_membership(owner, |process| {
+                process
+                    .try_reserve_selected_process_link()
+                    .expect("the selected link half reserves storage");
+                process.commit_selected_process_link(peer.clone());
+            })
+            .expect("both selected link peers remain resident");
+    }
+    assert_eq!(
+        scheduler.test_with_resident(left, |process| process.selected_process_link_state(right)),
+        Some((true, false)),
+    );
+    assert_eq!(
+        scheduler.test_with_resident(right, |process| process.selected_process_link_state(left)),
+        Some((true, false)),
+    );
+}
+
 /// Spawn a receive-any process and run it until it parks (Waiting).
 /// Returns the PID.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -296,10 +322,7 @@ fn selected_process_flag_trap_exit_converts_linked_abnormal_exit() {
     );
 
     let source = scheduler.test_admit_resident(SpawnOpts::default());
-    assert!(
-        scheduler.test_with_resident_ops(|residents| residents.link(&target, &source)),
-        "the live source links to the real BEAM target",
-    );
+    selected_link_residents(&mut scheduler, &target, &source);
     scheduler
         .cross_sched_inbox_sender()
         .send(CrossSchedSignal::Exit {
@@ -331,6 +354,150 @@ fn selected_process_flag_trap_exit_converts_linked_abnormal_exit() {
         }
         other => panic!("selected trap_exit consumer did not exit normally: {other:?}"),
     }
+}
+
+/// OTP `handle_exit_signal` removes the link even when a nontrapping receiver
+/// ignores `normal`. A later linked `kill` remains `kill` at that receiver's
+/// terminal; only a direct `exit/2` kill is rewritten to `killed`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_nontrapping_linked_exit_cleans_link_and_preserves_kill() {
+    let bifs = selected_bif_table();
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+        "process_flag_selected",
+    ))
+    .expect("parse selected process_flag fixture");
+    let module = lower(&repr, &bifs).expect("lower selected trap_exit fixture");
+    let mut scheduler = Scheduler::new(AtomTable::default(), bifs);
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate selected trap_exit fixture");
+    let function = scheduler
+        .atom_table()
+        .intern("trap_exit_consumer")
+        .expect("intern selected trap_exit entry");
+    let target = scheduler.spawn_activated_module(
+        module,
+        EntryPoint {
+            function,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..100 {
+        match scheduler.run_one() {
+            RunResult::Waiting(pid) if pid == target => break,
+            RunResult::Exited(pid, reason, value) if pid == target => {
+                panic!("the receive fixture exited before its wait: {reason:?} {value:?}")
+            }
+            RunResult::Exception(pid, error) if pid == target => {
+                panic!("the receive fixture raised before its wait: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        scheduler.test_with_resident(&target, |process| process.flags.trap_exit),
+        Some(true),
+        "the real BEAM caller reaches the receive after process_flag/2",
+    );
+    scheduler
+        .test_with_resident_mut_preserving_membership(&target, |process| {
+            process.flags.trap_exit = false;
+        })
+        .expect("the parked fixture remains resident");
+    let source = scheduler.test_admit_resident(SpawnOpts::default());
+    selected_link_residents(&mut scheduler, &target, &source);
+
+    scheduler
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Exit {
+            target: target.clone(),
+            from: source.clone(),
+            reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+            link_exit: true,
+            priority: false,
+        });
+    for _ in 0..100 {
+        let _ = scheduler.run_one();
+        if scheduler.test_with_resident(&target, |process| {
+            process.selected_process_link_state(&source)
+        }) == Some((false, false))
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        scheduler.test_with_resident(&target, |process| {
+            process.selected_process_link_state(&source)
+        }),
+        Some((false, false)),
+        "the ignored normal exit removes the selected link",
+    );
+    selected_link_residents(&mut scheduler, &target, &source);
+    scheduler
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Exit {
+            target: target.clone(),
+            from: source,
+            reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("kill")),
+            link_exit: true,
+            priority: false,
+        });
+    let terminal = (0..100)
+        .map(|_| scheduler.run_one())
+        .find(|result| {
+            matches!(
+                result,
+                RunResult::Exited(pid, ..) | RunResult::Exception(pid, ..) if pid == &target
+            )
+        })
+        .expect("linked kill reaches the receiver terminal");
+    match terminal {
+        RunResult::Exited(pid, SchedulerExitReason::Abnormal(reason), _) if pid == target => {
+            assert_eq!(
+                reason.as_portable_atom().map(|atom| atom.as_str()),
+                Some("kill"),
+                "a linked kill stays kill at the nontrapping terminal",
+            );
+        }
+        other => panic!("linked kill did not keep its reason: {other:?}"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[test]
+fn selected_direct_kill_owner_exit_publishes_linked_killed() {
+    let mut scheduler = Scheduler::new(AtomTable::default(), selected_bif_table());
+    let target = scheduler.test_admit_resident(SpawnOpts::default());
+    let source = scheduler.test_admit_resident(SpawnOpts::default());
+    selected_link_residents(&mut scheduler, &target, &source);
+
+    scheduler.terminate_process(&source, dreamvm_process::ExitReason::Kill);
+    let reason = scheduler
+        .test_with_resident(&target, |process| {
+            process.inbox.signal_iter().find_map(|signal| {
+                let dreamvm_process::Signal::Exit {
+                    reason, link_exit, ..
+                } = signal
+                else {
+                    return None;
+                };
+                (*link_exit).then(|| {
+                    reason
+                        .selected_scalar_atom()
+                        .expect("owner exit publishes a scalar reason")
+                        .as_str()
+                        .to_owned()
+                })
+            })
+        })
+        .flatten();
+    assert_eq!(
+        reason.as_deref(),
+        Some("killed"),
+        "direct kill is rewritten once before link propagation",
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -588,7 +588,7 @@ of a raw resident backend. Storage stays encapsulated by the
 kernel's reservations, visitors, host-drive compositions, and spawn
 transactions.
 
-Selected standalone fiber links, unlinks, monitors, and demonitors use a
+Selected BEAM-backed fiber links, unlinks, monitors, and demonitors use a
 task-private scalar relationship cutoff. The cutoff retains only exact pids,
 references, and an optional unlink correlation ID, so it is explicitly
 zero-root in the Task inventory. Link preparation reserves both local halves,
@@ -603,6 +603,11 @@ Capacity refusal restores the same cutoff and blocks the next fiber poll;
 success installs one `FiberDeliver` and republishes the trap for a later pass.
 The selected path therefore never enters the legacy immediate fiber
 relationship helpers.
+
+Native-only selected fibers submit those relationship effects to the same
+selected HostOp relationship owner as native hosts. Their parked acknowledgement
+keeps the fiber from resuming before the local or sibling process relationship
+and any immediate DOWN have crossed that owner's publication boundary.
 
 The resident half is an enum, because a scheduler reaches its residents in two
 structurally different situations and both have to answer the same callbacks.
@@ -1373,6 +1378,16 @@ while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.
 
+A native-only selected fiber retains a send or direct-exit encode recipe in its
+park holder until it becomes one owned value. The destination route prepares
+the resident delivery before publication; allocation refusal keeps that same
+value and fiber continuation for a later pass. A channel alias consumes its
+one-shot completion route. The fiber resumes only after the selected delivery
+settles, and a source retirement or publication failure selects its owner exit.
+Self-directed direct exits retain a source-free wait until the selected signal
+fold has either closed the owner or converted a trapped exit to a message; the
+fiber cannot run user code after publishing a fatal self-exit.
+
 Native-only host monitor operations settle at that ordered HostOp cutoff. The
 selected relationship owner reserves both local process halves, or a target
 signal route and observer origin, before publication. A missing target
@@ -1380,6 +1395,13 @@ publishes an immediate DOWN through the arrival-ordered signal fold. Capacity
 refusal retains the whole HostOp and its acknowledgement ahead of later
 ingress; demonitor removes the target half before retiring the observer origin
 and any automatic alias.
+
+Native-only host link and unlink operations use the same cutoff. Deferred link
+validation observes target liveness without publishing a relationship; commit
+publishes both halves or an ordered linked `noproc` exit after a target-loss
+race. Cross-home unlink carries its correlation id through the selected signal
+route. A capacity refusal keeps the exact HostOp at the FIFO head and ends that
+drain pass so it cannot spin or overtake later ingress.
 
 Selected native signal drains retain each converting exit, DOWN, or alias
 signal at its arrival marker while its owner builds the mailbox term. The
@@ -2153,6 +2175,9 @@ metadata plus a destination-owned encode recipe until the running process
 builds its canonical payload. Wrapped timers build the application value and
 the `{timeout, Ref, Value}` envelope in separate bounded passes, and wheel
 storage is reserved before the final build so publication is allocation-free.
+The native-only fiber poller retains that same timer source in its park holder
+and admits the exact process and Store roots for each recoverable build pass.
+It resumes the fiber with the selected reference only after wheel publication.
 Expiry removes only the next due entry. That exact entry remains the
 scheduler-owned FIFO head across route or mailbox-capacity retries, freezes a
 registered name at its first fire-time lookup, and commits through the same

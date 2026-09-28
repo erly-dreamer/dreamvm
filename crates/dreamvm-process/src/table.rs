@@ -5109,9 +5109,14 @@ fn selected_link_exit_recipe(
                 from, roots, trace, true, false, false,
             )
         }
-        SelectedOwnerExitReasonKind::Kill | SelectedOwnerExitReasonKind::LinkedKill => crate::ResidentSignalPublicationRecipe::kill_exit(
+        SelectedOwnerExitReasonKind::Kill => crate::ResidentSignalPublicationRecipe::killed_exit(
             from, roots, trace, true, false, false,
         ),
+        SelectedOwnerExitReasonKind::LinkedKill => {
+            crate::ResidentSignalPublicationRecipe::kill_exit(
+                from, roots, trace, true, false, false,
+            )
+        }
         SelectedOwnerExitReasonKind::Abnormal => {
             crate::ResidentSignalPublicationRecipe::abnormal_exit(
                 from,
@@ -5174,7 +5179,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
     let (kind, abnormal_reason) = match &reason {
         ExitReason::Normal => (SelectedOwnerExitReasonKind::Normal, None),
         ExitReason::SystemLimit => (SelectedOwnerExitReasonKind::SystemLimit, None),
-        ExitReason::Kill => (SelectedOwnerExitReasonKind::Kill, None),
+        ExitReason::Kill | ExitReason::Killed => (SelectedOwnerExitReasonKind::Kill, None),
         ExitReason::LinkedKill => (SelectedOwnerExitReasonKind::LinkedKill, None),
         ExitReason::Abnormal(reason) => {
             (SelectedOwnerExitReasonKind::Abnormal, Some(reason.word()))

@@ -2418,6 +2418,7 @@ enum ResidentSignalExitKind {
     Normal,
     SystemLimit,
     Kill,
+    Killed,
     Abnormal,
 }
 
@@ -2529,6 +2530,7 @@ enum PreparedScalarExitReason {
     Normal,
     SystemLimit,
     Kill,
+    Killed,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2620,6 +2622,7 @@ impl PreparedSignalTarget {
                         ExitReason::Normal => ResidentSignalExitKind::Normal,
                         ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
                         ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalExitKind::Kill,
+                        ExitReason::Killed => ResidentSignalExitKind::Killed,
                         ExitReason::Abnormal(_) => {
                             unreachable!("a zero-root exit cannot retain an abnormal reason")
                         }
@@ -2635,6 +2638,7 @@ impl PreparedSignalTarget {
                         ExitReason::Normal => ResidentSignalExitKind::Normal,
                         ExitReason::SystemLimit => ResidentSignalExitKind::SystemLimit,
                         ExitReason::Kill | ExitReason::LinkedKill => ResidentSignalExitKind::Kill,
+                        ExitReason::Killed => ResidentSignalExitKind::Killed,
                         ExitReason::Abnormal(_) => {
                             unreachable!("a zero-root port exit cannot retain an abnormal reason")
                         }
@@ -2678,6 +2682,7 @@ impl PreparedSignalTarget {
                             ResidentSignalExitKind::SystemLimit
                         }
                         PreparedScalarExitReason::Kill => ResidentSignalExitKind::Kill,
+                        PreparedScalarExitReason::Killed => ResidentSignalExitKind::Killed,
                     },
                     link_exit,
                     normal_kills,
@@ -2788,6 +2793,7 @@ impl PreparedOneRootSignal {
                     PreparedScalarExitReason::Normal => ExitReason::Normal,
                     PreparedScalarExitReason::SystemLimit => ExitReason::SystemLimit,
                     PreparedScalarExitReason::Kill => ExitReason::Kill,
+                    PreparedScalarExitReason::Killed => ExitReason::Killed,
                 },
                 link_exit,
                 normal_kills,
@@ -3035,6 +3041,27 @@ impl ResidentSignalPublicationRecipe {
             from,
             trace_roots,
             ResidentSignalExitKind::Kill,
+            trace,
+            link_exit,
+            normal_kills,
+            priority,
+        )
+    }
+
+    /// Publish a scalar `killed` reason from a direct-kill owner terminal.
+    /// The linked recipient may trap it and must not treat it as a new kill.
+    pub(crate) fn killed_exit(
+        from: dreamvm_term::Pid,
+        trace_roots: Option<OwnedTermCohort>,
+        trace: Option<ResidentSeqTraceMetadata>,
+        link_exit: bool,
+        normal_kills: bool,
+        priority: bool,
+    ) -> Result<Self, ResidentSignalRecipeRejection> {
+        Self::exit(
+            from,
+            trace_roots,
+            ResidentSignalExitKind::Killed,
             trace,
             link_exit,
             normal_kills,
@@ -3492,6 +3519,18 @@ impl ResidentSignalPublicationRecipe {
                         priority,
                     },
                 },
+                (ResidentSignalExitKind::Killed, None) => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::Exit {
+                        from,
+                        origin,
+                        reason: ExitReason::Killed,
+                        link_exit,
+                        normal_kills,
+                        trace_token: None,
+                        priority,
+                    },
+                },
                 (ResidentSignalExitKind::Abnormal, None) => PreparedSignalTarget::One {
                     storage,
                     purpose: PreparedOneRootSignal::ExitReason {
@@ -3540,6 +3579,18 @@ impl ResidentSignalPublicationRecipe {
                         priority,
                     },
                 },
+                (ResidentSignalExitKind::Killed, Some(metadata)) => PreparedSignalTarget::One {
+                    storage,
+                    purpose: PreparedOneRootSignal::ExitTrace {
+                        from,
+                        origin,
+                        reason: PreparedScalarExitReason::Killed,
+                        link_exit,
+                        normal_kills,
+                        metadata,
+                        priority,
+                    },
+                },
                 (ResidentSignalExitKind::Abnormal, Some(metadata)) => PreparedSignalTarget::Two {
                     storage,
                     purpose: PreparedTwoRootSignal::ExitReasonAndTrace {
@@ -3572,6 +3623,13 @@ impl ResidentSignalPublicationRecipe {
                     signal: Signal::PortExit {
                         from,
                         reason: ExitReason::Kill,
+                    },
+                },
+                ResidentSignalExitKind::Killed => PreparedSignalTarget::Zero {
+                    storage,
+                    signal: Signal::PortExit {
+                        from,
+                        reason: ExitReason::Killed,
                     },
                 },
                 ResidentSignalExitKind::Abnormal => PreparedSignalTarget::One {

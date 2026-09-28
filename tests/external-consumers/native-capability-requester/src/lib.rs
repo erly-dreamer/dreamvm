@@ -263,6 +263,58 @@ mod tests {
         assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
     }
 
+    #[test]
+    fn native_only_fiber_arms_reads_and_cancels_bare_and_wrapped_timers() {
+        let vm = Vm::start_blocking(VmConfig::new()).expect("start native VM");
+        let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+        vm.node()
+            .spawn_process_blocking(
+                ProcessSpec::fiber(move |fiber| {
+                    let own = fiber.self_pid();
+                    let bare = fiber
+                        .send_after(own.clone(), Duration::from_secs(60), 17_i64)
+                        .expect("the local bare timer arms");
+                    assert!(fiber.read_timer(&bare).expect("timer read completes").is_some());
+                    assert!(
+                        fiber
+                            .cancel_timer(&bare)
+                            .expect("timer cancellation completes")
+                            .is_some()
+                    );
+                    assert!(
+                        fiber
+                            .read_timer(&bare)
+                            .expect("cancelled timer read completes")
+                            .is_none()
+                    );
+
+                    let wrapped = fiber
+                        .start_timer(own, Duration::from_secs(60), 29_i64)
+                        .expect("the local wrapped timer arms");
+                    assert!(
+                        fiber
+                            .read_timer(&wrapped)
+                            .expect("wrapped timer read completes")
+                            .is_some()
+                    );
+                    assert!(
+                        fiber
+                            .cancel_timer(&wrapped)
+                            .expect("wrapped timer cancellation completes")
+                            .is_some()
+                    );
+                    completed_tx.send(()).expect("report fiber timer completion");
+                    Ok(())
+                })
+                .stack_size(64 * 1024),
+            )
+            .expect("spawn native fiber timer fixture");
+        completed_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("native fiber timer protocol completes");
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+
     #[derive(Clone, Debug, Decode, Encode, Request)]
     #[term(tuple)]
     #[reply(u64)]

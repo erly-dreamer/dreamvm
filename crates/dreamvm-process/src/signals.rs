@@ -110,6 +110,12 @@ pub enum ExitReason {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     LinkedKill,
+
+    /// The scalar `killed` reason propagated after a direct `kill` terminal.
+    /// It is an ordinary, trappable linked exit on the receiving process.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    Killed,
 }
 
 impl ExitReason {
@@ -134,7 +140,7 @@ impl ExitReason {
     pub(crate) fn selected_root_mut(&mut self) -> Option<&mut dreamvm_term::ExecutionWord> {
         match self {
             Self::Abnormal(reason) => Some(reason.word_mut()),
-            Self::Normal | Self::SystemLimit | Self::Kill | Self::LinkedKill => None,
+            Self::Normal | Self::SystemLimit | Self::Kill | Self::LinkedKill | Self::Killed => None,
         }
     }
 
@@ -149,7 +155,7 @@ impl ExitReason {
         match self {
             Self::Normal => Some(erly_symbols::Atom::known("normal")),
             Self::SystemLimit => Some(erly_symbols::Atom::known("system_limit")),
-            Self::Kill => Some(erly_symbols::Atom::known("killed")),
+            Self::Kill | Self::Killed => Some(erly_symbols::Atom::known("killed")),
             Self::LinkedKill => Some(erly_symbols::Atom::known("kill")),
             Self::Abnormal(_) => None,
         }
@@ -162,7 +168,7 @@ impl ExitReason {
         match self {
             Self::Normal | Self::Kill => {}
             #[cfg(feature = "term-heap-kernel-migration")]
-            Self::SystemLimit | Self::LinkedKill => {}
+            Self::SystemLimit | Self::LinkedKill | Self::Killed => {}
             Self::Abnormal(reason) => {
                 #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let _: &Term = reason;

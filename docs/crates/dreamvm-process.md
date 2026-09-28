@@ -629,6 +629,13 @@ Direct untrappable `kill` uses a small high-priority lane because it may preempt
 the ordinary arrival stream. Other signals do not bypass older messages simply
 because they are control operations.
 
+Selected owner exit keeps direct `kill` and linked `kill` distinct. A direct
+`kill` terminates its target with `killed`, which is the scalar reason sent to
+its links and monitors. A nontrapping linked `kill` terminates with `kill`;
+the link is removed during signal folding, including when a linked `normal`
+exit is ignored. The scalar `killed` link signal stays in the ordinary lane
+and remains trappable. These reason classes need no detached term owner.
+
 Priority messages are the one deliberate exception, and they are additive: an
 entry delivered under EEP-76 priority is inserted at the tail of the priority
 prefix, ahead of ordinary traffic, while ordinary FIFO order is untouched. A
