@@ -19,8 +19,6 @@
 //! - `crypto:mod_pow/3` -- zero-result encodes as `<<>>` (not `<<0>>`), and a
 //!   zero modulus raises `error:badarg` (not the atom `error`). Both probed
 //!   live against OTP 29.0.5.
-//! - `crypto:rand_uniform/2` accepts mixed small-integer and bignum bounds
-//!   without narrowing either endpoint.
 //! - AEAD decrypt tag mismatch returns the atom `error` as a value (the
 //!   `DecryptResult :: OutPlainText | error` contract) -- the GCM/ChaCha20-
 //!   Poly1305 bad-tag value cases live in `cipher_oracle.rs` / `oracle.rs`.
@@ -29,7 +27,6 @@ use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-use num_bigint::BigInt;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -486,143 +483,4 @@ fn mod_pow_binary_key_integer_form_matches_otp() {
         "18",
         "mod_pow binary form 2^10 mod 1000 expected 24 (0x18)"
     );
-}
-
-// ---------------------------------------------------------------------------
-// rand_uniform/2 and strong_rand_range/1 -- contract battery
-//
-// These are non-deterministic so we assert the distribution contract rather
-// than byte-exact output. Probed against OTP 29.0.5 for error shape.
-// ---------------------------------------------------------------------------
-
-/// `crypto:strong_rand_range(N)` returns a non-negative integer in [0, N).
-/// The result is always an integer (not a binary) when the input is an integer.
-/// Contract probed against OTP 29.0.5.
-#[test]
-fn strong_rand_range_contract_matches_otp() {
-    let table = BifTable::new();
-    let srr = table
-        .lookup("crypto", "strong_rand_range", 1)
-        .expect("strong_rand_range/1 must be registered");
-
-    // OTP: strong_rand_range(N) -> 0 <= X < N, for any pos_integer() N.
-    for n in [1i64, 2, 10, 100, 1_000_000] {
-        let result = table.dispatch(srr, &[Term::int(n)]).expect("dispatch ok");
-        let v = match result {
-            dreamvm_error::NativeOutcome::Return(t) => t,
-            _ => panic!("expected Term"),
-        };
-        let x = match v.view() {
-            ReprView::Int(i) => i,
-            ReprView::BigInt(b) => {
-                use num_traits::ToPrimitive;
-                b.to_i64().unwrap()
-            }
-            other => panic!("expected integer, got {other:?}"),
-        };
-        assert!(
-            x >= 0 && x < n,
-            "strong_rand_range({n}) = {x}, expected [0,{n})"
-        );
-    }
-
-    // Range=0 -> badarg (OTP: error(badarg, [Range])).
-    let err = table
-        .dispatch(srr, &[Term::int(0)])
-        .expect_err("range 0 must fail");
-    assert_eq!(
-        error_reason(&err),
-        "badarg",
-        "strong_rand_range(0) must be error:badarg"
-    );
-
-    // Negative -> badarg.
-    let err2 = table
-        .dispatch(srr, &[Term::int(-1)])
-        .expect_err("negative range must fail");
-    assert_eq!(error_reason(&err2), "badarg");
-}
-
-/// `crypto:rand_uniform(Lo, Hi)` returns an integer in [Lo, Hi).
-/// Raises error:badarg when Lo >= Hi. Probed against OTP 29.0.5.
-#[test]
-fn rand_uniform_contract_matches_otp() {
-    let table = BifTable::new();
-    let ru = table
-        .lookup("crypto", "rand_uniform", 2)
-        .expect("rand_uniform/2 must be registered");
-
-    // OTP: rand_uniform(Lo, Hi) -> Lo <= X < Hi.
-    for (lo, hi) in [(0i64, 1), (0, 100), (5, 15), (-10, 10)] {
-        let result = table
-            .dispatch(ru, &[Term::int(lo), Term::int(hi)])
-            .expect("dispatch ok");
-        let v = match result {
-            dreamvm_error::NativeOutcome::Return(t) => t,
-            _ => panic!("expected Term"),
-        };
-        let x = match v.view() {
-            ReprView::Int(i) => i,
-            ReprView::BigInt(b) => {
-                use num_traits::ToPrimitive;
-                b.to_i64().unwrap()
-            }
-            other => panic!("expected integer, got {other:?}"),
-        };
-        assert!(
-            x >= lo && x < hi,
-            "rand_uniform({lo},{hi}) = {x}, expected [{lo},{hi})"
-        );
-    }
-
-    // Lo >= Hi -> badarg. OTP: rand_uniform_pos(From, To) when From >= To -> error(badarg).
-    let err = table
-        .dispatch(ru, &[Term::int(10), Term::int(5)])
-        .expect_err("lo > hi must fail");
-    assert_eq!(error_reason(&err), "badarg", "lo > hi must be error:badarg");
-
-    let err2 = table
-        .dispatch(ru, &[Term::int(7), Term::int(7)])
-        .expect_err("lo == hi must fail");
-    assert_eq!(
-        error_reason(&err2),
-        "badarg",
-        "lo == hi must be error:badarg"
-    );
-}
-
-/// OTP 29.0.5 treats small integers and bignums as the same integer domain.
-/// These mixed bounds were probed live against the pinned runtime.
-#[test]
-fn rand_uniform_mixed_full_width_bounds_match_otp() {
-    let table = BifTable::new();
-    let hi: BigInt = BigInt::from(1u8) << 256usize;
-    let positive = call(
-        &table,
-        "rand_uniform",
-        &[Term::int(0), Term::bigint_or_int(hi.clone())],
-    )
-    .expect("mixed smallint/bignum range");
-    let positive = match positive.view() {
-        ReprView::Int(value) => BigInt::from(value),
-        ReprView::BigInt(value) => value.clone(),
-        other => panic!("expected integer, got {other:?}"),
-    };
-    assert!(positive >= BigInt::from(0));
-    assert!(positive < hi);
-
-    let lo: BigInt = -(BigInt::from(1u8) << 192usize);
-    let negative = call(
-        &table,
-        "rand_uniform",
-        &[Term::bigint_or_int(lo.clone()), Term::int(1)],
-    )
-    .expect("mixed bignum/smallint range");
-    let negative = match negative.view() {
-        ReprView::Int(value) => BigInt::from(value),
-        ReprView::BigInt(value) => value.clone(),
-        other => panic!("expected integer, got {other:?}"),
-    };
-    assert!(negative >= lo);
-    assert!(negative < BigInt::from(1));
 }

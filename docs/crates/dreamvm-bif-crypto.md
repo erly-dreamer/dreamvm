@@ -25,8 +25,9 @@ for local NIF interception; the public streaming MFAs remain BEAM wrappers.
 
 The selected composition registers those private streaming leaves through
 lexical macro inventory. It also registers `hash_equals_nif/2`,
-`do_exor/2`, and `strong_rand_bytes_nif/1`, which OTP's ordinary `crypto.beam`
-wrappers invoke. The selected hash comparison accepts only whole binaries,
+`do_exor/2`, `strong_rand_bytes_nif/1`, `strong_rand_range_nif/1`, and
+`rand_uniform_nif/2`, which OTP's ordinary `crypto.beam` wrappers invoke. The
+selected hash comparison accepts only whole binaries,
 raises `badarg` for a size mismatch, and compares every byte before returning
 its boolean result. The selected XOR leaf receives flattened, bounded chunks
 from OTP's `exor/2` wrapper, checks equal lengths, and returns their bytewise
@@ -37,6 +38,15 @@ as OTP's `rand.c` does. It returns `false` if allocation or the entropy source
 fails, letting `crypto.beam:strong_rand_bytes/1` raise `low_entropy`. Invalid
 counts raise `badarg` from the private leaf. Existing real BEAM crypto probes
 exercise the public wrapper and result length.
+
+The selected range leaf samples an unsigned binary bound and returns a minimal
+binary representation. The public `strong_rand_range/1` wrapper converts that
+result to an integer for integer input and distinguishes `badarg` for a zero
+range from `low_entropy` for random failure. The selected uniform leaf accepts
+OTP's unsigned mpint binaries, emits an mpint result, and raises `badarg` for
+invalid bounds or provider failure. OTP's `rand_uniform/2` wrapper owns signed
+integer normalization and binary sign extension. The retired raw public random
+callbacks no longer bypass those wrappers.
 
 OTP also implements `crypto:bytes_to_integer/1` entirely in BEAM through
 `bin_to_int/1`. No native callback is registered for it; this preserves OTP's
@@ -63,7 +73,8 @@ The source is split by cryptographic contract:
   extendable-output hashes, streaming state, HMAC/CMAC/Poly1305, and
   constant-time comparison;
 - `cipher` implements streaming and one-shot block, stream, and AEAD ciphers;
-- `rand`, `pbkdf2`, and `exor` implement random bytes/ranges, PBKDF2, and XOR;
+- `rand_selected`, `pbkdf2`, and `exor` implement random NIF leaves, PBKDF2,
+  and XOR;
 - `pubkey`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
