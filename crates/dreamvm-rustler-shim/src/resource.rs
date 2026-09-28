@@ -1,7 +1,6 @@
 //! Rustler resource values backed by DREAM's immutable native allocations.
 
 use std::ops::Deref;
-#[cfg(test)]
 use std::sync::Arc;
 
 use dreamvm_resources::{
@@ -105,9 +104,7 @@ where
     /// minting the magic reference fails; or when the underlying allocation
     /// fails because the VM is stopping or its finalizer admission bound
     /// (1,048,576 permits) is exhausted. See the type-level `# Panics`
-    /// section above for the full scoping contract. Encoding or decoding a
-    /// `ResourceArc` in a selected resource callback panics before a legacy raw
-    /// term can enter that callback's semantic document arena.
+    /// section above for the full scoping contract.
     pub fn new(data: T) -> Self {
         if crate::init_resource_allocation::mark_attempt() {
             panic!("rustler::ResourceArc::new is not allowed during a NIF load callback");
@@ -247,13 +244,22 @@ where
             "rustler::ResourceArc cannot be encoded into another DREAM VM"
         );
         let resource = self.allocation.erase();
-        Term::from_raw(
-            env,
-            RawTerm::magic_reference(
-                self.allocation.reference().clone(),
-                resource.magic_payload(),
+        match env.term_backend {
+            crate::CallTermBackend::Legacy => Term::from_raw(
+                env,
+                RawTerm::magic_reference(
+                    self.allocation.reference().clone(),
+                    resource.magic_payload(),
+                ),
             ),
-        )
+            crate::CallTermBackend::Selected => Term::from_selected(
+                env,
+                Arc::new(crate::SelectedCallTerm::MagicReference {
+                    identity: self.allocation.reference().clone(),
+                    payload: resource.magic_payload(),
+                }),
+            ),
+        }
     }
 
     /// Monitor one live local process on behalf of this resource.
@@ -412,6 +418,9 @@ where
             .flatten();
     }
 
+    if term.selected().is_some() {
+        return None;
+    }
     let lease = ErasedNativeResource::binary_type_lease(term.raw())?;
     if !expected.same_type(lease) {
         return None;
@@ -424,9 +433,13 @@ where
     T: Resource,
 {
     let expected = expected_resource_lease::<T>()?;
-    let allocation = magic_resource(term)
-        .cloned()
-        .or_else(|| ErasedNativeResource::from_binary(term.raw()))?;
+    let allocation = magic_resource(term).cloned().or_else(|| {
+        if term.selected().is_some() {
+            None
+        } else {
+            ErasedNativeResource::from_binary(term.raw())
+        }
+    })?;
     expected.same_type(allocation.lease()).then_some(allocation)
 }
 
@@ -435,9 +448,18 @@ fn expected_resource_lease<T: Resource>() -> Option<dreamvm_resources::NativeRes
 }
 
 fn magic_resource(term: Term<'_>) -> Option<&ErasedNativeResource> {
-    term.raw()
-        .magic_payload()?
-        .downcast_ref::<ErasedNativeResource>()
+    match term.selected() {
+        Some(document) => match document.as_ref() {
+            crate::SelectedCallTerm::MagicReference { payload, .. } => {
+                payload.downcast_ref::<ErasedNativeResource>()
+            }
+            _ => None,
+        },
+        None => term
+            .raw()
+            .magic_payload()?
+            .downcast_ref::<ErasedNativeResource>(),
+    }
 }
 
 fn current_capability(operation: &str) -> LoadedResourceCallCapability {
@@ -812,6 +834,47 @@ mod tests {
         })
     }
 
+    fn encode_selected<T: Resource>(
+        capability: &LoadedResourceCallCapability,
+        resource: &ResourceArc<T>,
+    ) -> Arc<crate::SelectedCallTerm> {
+        with_loaded_resource_call(Some(capability.clone()), || {
+            let timeslice = &TestTimeslice as &dyn TimesliceCapability;
+            let outcome = crate::call_arena::with_call_scope_and::<_, crate::CallTerm, _>(
+                timeslice,
+                |timeslice, scope, completion| {
+                    let env = crate::Env {
+                        timeslice,
+                        registration: None,
+                        reference: None,
+                        vm: None,
+                        process: None,
+                        send: None,
+                        resource_binary_domain: None,
+                        scope: Some(scope),
+                        term_backend: crate::CallTermBackend::Selected,
+                        process_caller: false,
+                        call_id: std::marker::PhantomData,
+                    };
+                    let term = resource.as_term(env);
+                    assert_eq!(
+                        term.try_get_resource::<T>().map(std::ptr::from_ref),
+                        Some(std::ptr::from_ref(&**resource)),
+                    );
+                    let decoded = ResourceArc::<T>::decode(term).expect("same resource type");
+                    assert!(decoded.allocation.same_allocation(&resource.allocation));
+                    completion
+                        .promote(term.root)
+                        .expect("one selected return root");
+                },
+            );
+            match outcome.promoted.expect("selected resource return") {
+                crate::CallTerm::Selected(document) => document,
+                crate::CallTerm::Legacy(_) => panic!("resource encoded through old term owner"),
+            }
+        })
+    }
+
     fn make_binary<T: Resource, F>(
         capability: &LoadedResourceCallCapability,
         resource: &ResourceArc<T>,
@@ -917,6 +980,29 @@ mod tests {
                 11
             );
         });
+    }
+
+    #[test]
+    fn selected_resource_term_retains_exact_allocation_and_reference_identity() {
+        let domain = Arc::new(NativeResourceDomain::new());
+        let call = capability(
+            "resource_mod",
+            bound_set::<Counter>(&domain, "resource_mod", "counter"),
+        );
+        let resource = with_loaded_resource_call(Some(call.clone()), || {
+            ResourceArc::new(Counter {
+                value: AtomicUsize::new(17),
+            })
+        });
+        let document = encode_selected(&call, &resource);
+        assert_eq!(document.reference(), Some(resource.allocation.reference()));
+        let crate::SelectedCallTerm::MagicReference { payload, .. } = document.as_ref() else {
+            panic!("selected resource term must retain one magic payload")
+        };
+        let retained = payload
+            .downcast_ref::<ErasedNativeResource>()
+            .expect("selected payload retains the allocation");
+        assert!(retained.same_allocation(&resource.allocation.erase()));
     }
 
     #[test]

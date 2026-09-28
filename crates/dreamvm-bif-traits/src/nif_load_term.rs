@@ -1,6 +1,6 @@
 //! Canonical source-free semantic terms for Rustler module-load callbacks.
 
-use dreamvm_term::{NativeResourceBinaryLease, Pid, Port, Ref};
+use dreamvm_term::{MagicPayload, NativeResourceBinaryLease, Pid, Port, Ref};
 use dreamvm_term::{
     OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor, OwnedTermVisitCursor,
     OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -594,6 +594,13 @@ pub enum NifCallTermDocument {
     Pid(Pid),
     /// Canonical ordinary reference identity.
     Reference(Ref),
+    /// Canonical reference identity retaining one exact native resource edge.
+    MagicReference {
+        /// Identity compared with ordinary BEAM references.
+        identity: Ref,
+        /// Resource edge retained until selected destination installation.
+        payload: MagicPayload,
+    },
     /// Tuple fields in source order.
     Tuple(Vec<Arc<Self>>),
     /// One list cell with its exact head and tail.
@@ -645,7 +652,7 @@ impl NifCallTermDocument {
             Self::Float(_) => "float",
             Self::Binary(_) | Self::NativeResourceBinary(_) => "binary",
             Self::Pid(_) => "pid",
-            Self::Reference(_) => "reference",
+            Self::Reference(_) | Self::MagicReference { .. } => "reference",
             Self::Tuple(_) => "tuple",
             Self::Cons(_, _) => "cons",
             Self::Map(_) => "map",
@@ -724,6 +731,7 @@ impl NifCallTermDocument {
     pub fn reference(&self) -> Option<&Ref> {
         match self {
             Self::Reference(reference) => Some(reference),
+            Self::MagicReference { identity, .. } => Some(identity),
             Self::Bounded { document, node } => match document.kind(*node)? {
                 NifLoadTermNodeKind::Reference(reference) => Some(reference),
                 _ => None,
@@ -885,6 +893,9 @@ impl<'a> NifCallSemanticRef<'a> {
                 NifCallTermDocument::Pid(pid) => NifCallSemanticKind::Pid(pid),
                 NifCallTermDocument::Reference(reference) => {
                     NifCallSemanticKind::Reference(reference)
+                }
+                NifCallTermDocument::MagicReference { identity, .. } => {
+                    NifCallSemanticKind::Reference(identity)
                 }
                 NifCallTermDocument::Tuple(fields) => NifCallSemanticKind::Tuple(fields.len()),
                 NifCallTermDocument::Cons(_, _) => NifCallSemanticKind::Cons,
@@ -2028,6 +2039,28 @@ mod call_document_tests {
         assert_eq!(semantic_hash(&first), semantic_hash(&reordered));
         assert_eq!(first, duplicates);
         assert_eq!(semantic_hash(&first), semantic_hash(&duplicates));
+    }
+
+    #[test]
+    fn magic_reference_keeps_payload_but_compares_by_reference_identity() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let identity = domain.mint_ref([13, 0, 0]).expect("local reference");
+        let program = Arc::new(29_u8);
+        let observer = Arc::downgrade(&program);
+        let magic = NifCallTermDocument::MagicReference {
+            identity: identity.clone(),
+            payload: MagicPayload::new(program),
+        };
+        let ordinary = NifCallTermDocument::Reference(identity.clone());
+        assert_eq!(magic.reference(), Some(&identity));
+        assert_eq!(magic.kind_name(), "reference");
+        assert_eq!(magic, ordinary);
+        assert_eq!(semantic_hash(&magic), semantic_hash(&ordinary));
+        let retained = magic.clone();
+        drop(magic);
+        assert!(observer.upgrade().is_some());
+        drop(retained);
+        assert!(observer.upgrade().is_none());
     }
 
     #[test]

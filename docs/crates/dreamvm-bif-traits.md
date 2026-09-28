@@ -33,7 +33,9 @@ a named process or runtime operation with its own holder and terminal.
   by the selected Rustler bridge. Its bounded builder visits `OwnedTerm`
   without materializing the retired owning `Term` representation. Constructed
   list cells and maps retain immutable child documents; map construction
-  applies exact duplicate-key replacement before destination encoding.
+  applies exact duplicate-key replacement before destination encoding. A
+  constructed magic reference retains its resource payload shell while
+  comparing by canonical reference identity.
 - `NifLoadProcessEnv` lends module-load callbacks process identity, atom
   admission, source-free ETF decoding, and staged sends without exposing a
   resident word or process table.

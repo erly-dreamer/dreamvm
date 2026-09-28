@@ -88,11 +88,11 @@
 //! `term-heap-kernel-migration`, that profile roots immutable semantic
 //! documents for atoms, booleans, integers, finite floats, unit and tuples,
 //! UTF-8 strings and whole binaries, local pids, references, decoded ETF
-//! subtrees, and resource-backed binaries. Dynamic predicates and typed
-//! projection over those values are supported. Legacy-only list, map, tuple
-//! helper, resource-term, serialization, Rustler term-hash, and sub-binary
-//! operations panic
-//! before they can create or inspect a mixed-backend term. The default backend
+//! subtrees, resource references, and resource-backed binaries. Dynamic
+//! predicates and typed projection over those values are supported.
+//! Legacy-only list, map, tuple-helper, serialization, Rustler term-hash,
+//! and sub-binary operations panic before they can create or inspect a
+//! mixed-backend term. The default backend
 //! retains its existing legacy term behavior.
 //! Linking these functions is not activation authority. Before a local call,
 //! ordinary MFA dispatch, or synchronous external-fun re-entry can decode
@@ -286,9 +286,10 @@ pub use types::{ErlOption, ListIterator, MapIterator};
 /// [`Env::binary_to_term`] and a resource-backed binary returned by
 /// [`ResourceArc::make_binary`]. Dynamic term predicates, direct whole-binary
 /// inspection, semantic equality, ordering, and Rust [`Hash`] work for these
-/// selected documents. List and map codecs and helpers, the raw tuple-helper
-/// module, resource-term codecs, [`to_binary`](Self::to_binary),
-/// [`hash_internal`](Self::hash_internal),
+/// selected documents. Resource references retain the exact loaded module
+/// generation and decode only through that generation's resource lease. List
+/// and map codecs and helpers, the raw tuple-helper module,
+/// [`to_binary`](Self::to_binary), [`hash_internal`](Self::hash_internal),
 /// [`hash_phash2`](Self::hash_phash2), and checked sub-binaries remain
 /// legacy-only. They panic before creating or inspecting a mixed-backend term.
 /// Dirty calls construct the arena on their worker after detached argv
@@ -439,14 +440,9 @@ impl<'call> Term<'call> {
     /// The borrow remains valid for this normal NIF call because the call arena
     /// roots the term and therefore retains its erased resource owner. A term
     /// from another VM, module generation, or registered Rust type returns
-    /// `None`. Resource-term decoding is a legacy-backend operation; selected
-    /// resource callbacks may use [`ResourceArc::make_binary`] but cannot
-    /// decode the resource reference itself through this method.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a selected callback term, before attempting a raw-term
-    /// projection.
+    /// `None`. A selected resource reference retains the same exact allocation
+    /// in its source-free call document. Non-resource selected values return
+    /// `None` without entering the retired raw-term projection.
     #[inline]
     pub fn try_get_resource<T: Resource>(&self) -> Option<&'call T> {
         resource::borrow_resource(*self)

@@ -78,9 +78,10 @@ Each destructor and `down` callback receives a fresh no-caller `Env` with one
 immutable semantic document arena. The callback profile supports atoms, booleans,
 integers, finite floats, unit and typed tuples, UTF-8 strings, whole binaries,
 local pids, references, decoded ETF subtrees, dynamic predicates, semantic
-comparison and Rust hashing, and resource-backed binaries. It also supports
+comparison and Rust hashing, resource references, and resource-backed
+binaries. It also supports
 same-VM local-pid lookup, liveness, and delivery. List and map codecs and
-helpers, raw tuple helpers, resource-reference codecs, `Term::to_binary`, the
+helpers, raw tuple helpers, `Term::to_binary`, the
 Rustler term-hash methods, and checked sub-binary construction are outside the
 callback profile and reject before a second term owner can be created.
 The callback has no caller identity or timeslice authority.

@@ -459,6 +459,9 @@ fn encode_nif_call_term<'build>(
                         CallDocument::Reference(reference) => {
                             context.reference(reference.clone())?
                         }
+                        CallDocument::MagicReference { identity, payload } => {
+                            context.magic_reference(identity.clone(), payload.clone())?
+                        }
                         CallDocument::Nil => context.nil()?,
                         CallDocument::Tuple(_)
                         | CallDocument::Cons(_, _)
@@ -3916,6 +3919,34 @@ mod tests {
             document.kind(document.child_at(list, 1).expect("list tail")),
             Some(NifLoadTermNodeKind::Nil)
         ));
+    }
+
+    #[test]
+    fn constructed_callback_magic_reference_retains_payload_at_destination() {
+        let identity_domain = VmIdentityDomain::new();
+        let identity = identity_domain
+            .mint_ref([31, 0, 0])
+            .expect("one resource reference identity");
+        let program = Arc::new(41_u8);
+        let observer = Arc::downgrade(&program);
+        let source = Arc::new(NifCallTermDocument::MagicReference {
+            identity: identity.clone(),
+            payload: MagicPayload::new(program),
+        });
+        let recipe = SelectedEncodeRecipe::try_from_owned(source)
+            .unwrap_or_else(|failure| panic!("magic callback recipe: {:?}", failure.rejection));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (owned, fixture) = materialize_in_domain(plan, identity_domain, None);
+        assert!(observer.upgrade().is_some());
+        let (owned, projected) = project_document(OwnedTermDocumentSession::new(owned));
+        assert_eq!(
+            projected.kind(projected.root()),
+            Some(&SelectedNodeKind::Reference(identity))
+        );
+        drop(owned);
+        drop(fixture);
+        assert!(observer.upgrade().is_none());
     }
 
     #[test]
