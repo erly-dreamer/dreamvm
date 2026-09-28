@@ -30,9 +30,10 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
+use erly_symbols::Atom;
 
 fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
     let erl = dir.join(format!("{name}.erl"));
@@ -47,7 +48,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Drive a single `caller:f/1` arm and return its exit value.
-fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
+fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> EtfTerm {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     for ebin in extra_ebins {
         sched.code_path_mut().add_pathz(ebin.clone());
@@ -62,20 +63,18 @@ fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
         .expect("portable test module activates");
 
     let f = sched.atom_table().intern("f").expect("intern f");
-    let arg = Term::atom(erly_symbols::Atom::from_utf8(arm.as_bytes()).expect("atom"));
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: f,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    let arg = EtfTerm::Atom(Atom::from_utf8(arm.as_bytes()).expect("atom"));
+    let entry_point = sched
+        .prepare_selected_direct_entry(f, &[arg])
+        .expect("prepare selected code probe");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if pid == entry => return value,
+            RunResult::Exited(pid, _, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable code probe result");
+            }
             RunResult::Exception(pid, exc) if pid == entry => {
                 panic!("arm {arm} raised: {exc:?}")
             }
@@ -89,22 +88,16 @@ fn run_arm(fixture_dir: &Path, extra_ebins: &[PathBuf], arm: &str) -> Term {
     panic!("arm {arm} did not reach a terminal state within 5 seconds")
 }
 
-fn as_atom(term: &Term) -> Option<String> {
-    match term.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+fn as_atom(term: &EtfTerm) -> Option<String> {
+    match term {
+        EtfTerm::Atom(a) => Some(a.as_str().to_owned()),
         _ => None,
     }
 }
 
-fn is_proper_list(term: &Term) -> bool {
-    let mut cur = term.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return true,
-            ReprView::Cons(_, t) => cur = t.clone(),
-            _ => return false,
-        }
-    }
+fn is_proper_list(term: &EtfTerm) -> bool {
+    matches!(term, EtfTerm::Nil)
+        || matches!(term, EtfTerm::List { tail, .. } if is_proper_list(tail))
 }
 
 #[test]
@@ -183,8 +176,8 @@ fn code_module_management_ops_match_otp_contracts() {
 
     // del_path on a directory on the path: {true, false} -- removed and gone.
     let r = run_arm(dir, &stdlib_ebins, "del_path_present");
-    match r.view() {
-        ReprView::Tuple(es) if es.len() == 2 => {
+    match &r {
+        EtfTerm::Tuple(es) if es.len() == 2 => {
             assert_eq!(
                 as_atom(&es[0]).as_deref(),
                 Some("true"),
@@ -208,8 +201,8 @@ fn code_module_management_ops_match_otp_contracts() {
 
     // set_path with a non-path element: {error, bad_directory}.
     let bad = run_arm(dir, &stdlib_ebins, "set_path_bad");
-    match bad.view() {
-        ReprView::Tuple(es) if es.len() == 2 => {
+    match &bad {
+        EtfTerm::Tuple(es) if es.len() == 2 => {
             assert_eq!(as_atom(&es[0]).as_deref(), Some("error"));
             assert_eq!(
                 as_atom(&es[1]).as_deref(),
@@ -223,9 +216,9 @@ fn code_module_management_ops_match_otp_contracts() {
     // modified_modules with no drift: [].
     let mm = run_arm(dir, &stdlib_ebins, "modified_modules");
     assert!(
-        matches!(mm.view(), ReprView::Nil),
+        matches!(mm, EtfTerm::Nil),
         "code:modified_modules/0 with no on-disk drift must be the empty list, got {:?}",
-        mm.view()
+        mm
     );
 
     // compiler_dir: a charlist when the compiler app is on the path; the empty

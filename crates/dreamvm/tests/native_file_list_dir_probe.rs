@@ -4,10 +4,9 @@
 //! `check_and_call/2` issues `gen_server:call(file_server_2,
 //! {list_dir, Name})`. This test drives that exact registered-service request
 //! from committed BEAM bytecode through the installed native FileHost and the
-//! scheduler's HostOp reply path. The selected interpreter source guard joins
-//! this terminal proof to the wrapper's intercept fallthrough.
+//! scheduler's HostOp reply path, then compares it with the public wrapper.
 
-#![cfg(not(feature = "term-heap-kernel-migration"))]
+#![cfg(feature = "term-heap-kernel-migration")]
 
 mod support;
 
@@ -18,9 +17,10 @@ use std::time::Duration;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_host_runtime::install_file_server_2;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{AtomIndex, NodeIdentityReservation, ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+use dreamvm_term::{AtomIndex, NodeIdentityReservation};
+use erly_etf::Term as EtfTerm;
 use erly_file_host_core::{FileHostConfig, FileRoot};
 use erly_symbols::{Atom, NodeName};
 
@@ -31,12 +31,11 @@ fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("valid atom")
 }
 
-fn charlist(value: &str) -> Term {
-    let mut result = Term::nil();
-    for byte in value.bytes().rev() {
-        result = Term::cons(Term::int(i64::from(byte)), result);
+fn charlist(value: &str) -> EtfTerm {
+    EtfTerm::List {
+        elements: value.bytes().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    result
 }
 
 fn activate_test_node(scheduler: &Scheduler) {
@@ -57,23 +56,21 @@ fn drive_call(
     owner: Arc<dreamvm_code_server::ActivatedExecutionModule>,
     function: &str,
     path: &str,
-) -> Term {
+) -> EtfTerm {
     let function = scheduler
         .atom_table()
         .intern(function)
         .expect("intern fixture entry");
-    let entry = scheduler.spawn_activated_module(
-        owner,
-        EntryPoint {
-            function,
-            args: vec![charlist(path)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = scheduler
+        .prepare_selected_direct_entry(function, &[charlist(path)])
+        .expect("prepare selected file path");
+    let entry = scheduler.spawn_activated_module(owner, entry_point, SpawnOpts::default());
 
     for _ in 0..SLOT_BUDGET {
         match scheduler.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if pid == entry => return value,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable list_dir reply");
+            }
             RunResult::Exited(pid, reason, _) if pid == entry => {
                 panic!("file list fixture exited abnormally: {reason:?}")
             }
@@ -90,49 +87,44 @@ fn drive_call(
     panic!("file list fixture exceeded its scheduler budget")
 }
 
-fn tuple_atom(term: &Term, tag: &str, value: &str) -> bool {
-    matches!(term.view(), ReprView::Tuple(fields)
-        if fields.len() == 2
-            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == tag)
-            && matches!(fields[1].view(), ReprView::Atom(atom) if atom.atom().as_str() == value))
+fn is_atom(term: &EtfTerm, name: &str) -> bool {
+    matches!(term, EtfTerm::Atom(atom) if atom.as_str() == name)
 }
 
-fn ok_names(term: &Term) -> Vec<String> {
-    let ReprView::Tuple(fields) = term.view() else {
+fn tuple_atom(term: &EtfTerm, tag: &str, value: &str) -> bool {
+    matches!(term, EtfTerm::Tuple(fields)
+        if fields.len() == 2
+            && is_atom(&fields[0], tag)
+            && is_atom(&fields[1], value))
+}
+
+fn ok_names(term: &EtfTerm) -> Vec<String> {
+    let EtfTerm::Tuple(fields) = term else {
         panic!("list_dir reply must be a tuple: {term:?}");
     };
     assert!(
-        fields.len() == 2
-            && matches!(fields[0].view(), ReprView::Atom(atom) if atom.atom().as_str() == "ok"),
+        fields.len() == 2 && is_atom(&fields[0], "ok"),
         "list_dir success must be {{ok, Names}}: {term:?}"
     );
-
+    let EtfTerm::List { elements, tail } = &fields[1] else {
+        panic!("file names must form a proper list: {:?}", fields[1]);
+    };
+    assert!(matches!(tail.as_ref(), EtfTerm::Nil));
     let mut names = Vec::new();
-    let mut list = fields[1].clone();
-    loop {
-        match list.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                let mut bytes = Vec::new();
-                let mut characters = head.clone();
-                loop {
-                    match characters.view() {
-                        ReprView::Nil => break,
-                        ReprView::Cons(character, rest) => {
-                            let ReprView::Int(value) = character.view() else {
-                                panic!("file name character must be an integer: {character:?}");
-                            };
-                            bytes.push(u8::try_from(value).expect("ASCII fixture file name"));
-                            characters = rest.clone();
-                        }
-                        _ => panic!("file name must be a proper charlist: {head:?}"),
-                    }
-                }
-                names.push(String::from_utf8(bytes).expect("ASCII fixture file name"));
-                list = tail.clone();
-            }
-            _ => panic!("file names must form a proper list: {:?}", fields[1]),
-        }
+    for name in elements {
+        let EtfTerm::List { elements, tail } = name else {
+            panic!("file name must be a charlist: {name:?}");
+        };
+        assert!(matches!(tail.as_ref(), EtfTerm::Nil));
+        let bytes = elements
+            .iter()
+            .map(|value| match value {
+                EtfTerm::SmallInteger(value) => *value,
+                EtfTerm::Integer(value) => u8::try_from(*value).expect("ASCII fixture file name"),
+                _ => panic!("file name character must be an integer: {value:?}"),
+            })
+            .collect();
+        names.push(String::from_utf8(bytes).expect("ASCII fixture file name"));
     }
     names.sort();
     names
@@ -190,7 +182,7 @@ fn committed_beam_list_request_reaches_native_file_host() {
     let supervisor = install_file_server_2(
         &mut scheduler,
         // Use the filesystem root so the same absolute paths reach both the
-        // native host and the retained default direct intercept below.
+        // native host request and the selected public wrapper below.
         FileRoot::new(std::path::PathBuf::from("/")),
         FileHostConfig::default(),
         runtime.handle(),

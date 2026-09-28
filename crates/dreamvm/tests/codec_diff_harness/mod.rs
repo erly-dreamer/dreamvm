@@ -23,12 +23,18 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::ExitReason;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
+    BootExecutor, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -139,12 +145,17 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
+            }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+                return dreamvm_etf::dream_to_etf(&value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -171,21 +182,24 @@ fn encode_one(
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let sel_atom = sched
         .atom_table()
         .intern(selector)
         .expect("intern selector");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![Term::atom_indexed(sel_atom)],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[EtfTerm::Atom(atom(selector))])
+        .expect("prepare selected codec selector");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: run_fn,
+        args: vec![Term::atom_indexed(sel_atom)],
+    };
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
-    match result.view() {
-        ReprView::Binary(bytes) => Ok(bytes.to_vec()),
+    match &result {
+        EtfTerm::Binary(bytes) => Ok(bytes.clone()),
         other => Err(format!(
             "run({selector}) must return a binary; got {other:?}"
         )),
