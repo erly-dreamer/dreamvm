@@ -706,9 +706,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
         ("prim_file", "read_link", 1, vec![bad()]),
         ("prim_file", "read_link_all", 1, vec![bad()]),
         ("prim_file", "read_link_info", 1, vec![bad()]),
-        ("prim_file", "rename", 2, vec![bad(), bad()]),
-        ("prim_file", "make_link", 2, vec![bad(), bad()]),
-        ("prim_file", "make_symlink", 2, vec![bad(), bad()]),
         (
             "prim_file",
             "open",
@@ -1571,59 +1568,16 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:rename/2
+// prim_file:read_link/1
 // ---------------------------------------------------------------------------
 
 #[test]
-fn prim_file_rename_moves_file() {
-    let dir = TempDir::new().unwrap();
-    let src = write_fixture(&dir, "before.txt", b"data");
-    let dst = dir.path().join("after.txt");
-
-    let bif = lookup("prim_file", "rename", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(src.to_str().unwrap().as_bytes()),
-        binary_term(dst.to_str().unwrap().as_bytes()),
-    ]));
-
-    assert_eq!(reply, atom_term("ok"));
-    assert!(!src.exists());
-    assert!(dst.exists());
-    assert_eq!(fs::read(&dst).unwrap(), b"data");
-}
-
-#[test]
-fn prim_file_rename_missing_source_is_enoent() {
-    let dir = TempDir::new().unwrap();
-    let src = dir.path().join("no_such.txt");
-    let dst = dir.path().join("dst.txt");
-
-    let bif = lookup("prim_file", "rename", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(src.to_str().unwrap().as_bytes()),
-        binary_term(dst.to_str().unwrap().as_bytes()),
-    ]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_symlink/2 + read_link/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_make_symlink_and_read_link_round_trip() {
+fn prim_file_read_link_round_trip() {
     let dir = TempDir::new().unwrap();
     let target = write_fixture(&dir, "real.txt", b"content");
     let link = dir.path().join("link.txt");
 
-    // Create symlink.
-    let make_bif = lookup("prim_file", "make_symlink", 2);
-    let make_reply = expect_term((make_bif.func)(&[
-        binary_term(target.to_str().unwrap().as_bytes()),
-        binary_term(link.to_str().unwrap().as_bytes()),
-    ]));
-    assert_eq!(make_reply, atom_term("ok"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
     assert!(link.exists());
 
     // Read the symlink target.
@@ -1682,27 +1636,6 @@ fn prim_file_read_link_info_follows_symlink_to_regular() {
     };
     // lstat on a symlink reports `symlink` type, not `regular`.
     assert_eq!(info[2], atom_term("symlink"));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_link/2 (hard link)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_make_link_creates_hard_link() {
-    let dir = TempDir::new().unwrap();
-    let src = write_fixture(&dir, "original.txt", b"content");
-    let link = dir.path().join("hardlink.txt");
-
-    let bif = lookup("prim_file", "make_link", 2);
-    let reply = expect_term((bif.func)(&[
-        binary_term(src.to_str().unwrap().as_bytes()),
-        binary_term(link.to_str().unwrap().as_bytes()),
-    ]));
-
-    assert_eq!(reply, atom_term("ok"));
-    // Both paths should read the same content.
-    assert_eq!(fs::read(&link).unwrap(), b"content");
 }
 
 // ---------------------------------------------------------------------------

@@ -75,6 +75,14 @@ one-path continuation. It applies `encode_path/1` validation without
 the blocking worker, and builds bare `ok` or the POSIX error in the caller.
 The host adapter retains OTP's directory removal error mapping. Their old
 owning-term callbacks and static rows are gone.
+`prim_file:rename/2`, `make_link/2`, and `make_symlink/2` use a selected
+two-path continuation. It validates and encodes the source path first, then
+the destination, as the pinned OTP `prim_file.erl` wrappers do. Both arguments
+remain process roots until projection ends, and no host operation runs when
+either path fails. The dirty worker receives only the two validated host
+paths; the resumed process builds `ok` or `{error, Posix}`. The host adapter
+retains OTP's rename errno adjustment and Unix link behavior. Their old
+owning-term callbacks and static rows are gone.
 
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a

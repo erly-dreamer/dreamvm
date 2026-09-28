@@ -1153,52 +1153,6 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:rename/2
-// ---------------------------------------------------------------------------
-
-/// `prim_file:rename(Source, Destination) -> ok | {error, Posix}`.
-///
-/// OTP reference: `prim_file:rename/2`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "rename", arity = 2, cost = 5)]
-pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<NativeOutcome, Exception> {
-    let (Ok(from), Ok(to)) = (extract_path(&src), extract_path(&dst)) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::rename(&from, &to))
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_link/2
-// ---------------------------------------------------------------------------
-
-/// `prim_file:make_link(Existing, New) -> ok | {error, Posix}`.
-///
-/// Create a hard link. OTP reference: `prim_file:make_link/2`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_link", arity = 2, cost = 5)]
-pub fn bif_prim_file_make_link_2(existing: Term, new: Term) -> Result<NativeOutcome, Exception> {
-    let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::make_link(&e_path, &n_path))
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_symlink/2
-// ---------------------------------------------------------------------------
-
-/// `prim_file:make_symlink(Existing, New) -> ok | {error, Posix}`.
-///
-/// Create a symbolic link. Unix-only (returns `{error, enotsup}` on non-Unix).
-/// OTP reference: `prim_file:make_symlink/2`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_symlink", arity = 2, cost = 5)]
-pub fn bif_prim_file_make_symlink_2(existing: Term, new: Term) -> Result<NativeOutcome, Exception> {
-    let (Ok(e_path), Ok(n_path)) = (extract_path(&existing), extract_path(&new)) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::make_symlink(&e_path, &n_path))
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:read_link/1
 // ---------------------------------------------------------------------------
 

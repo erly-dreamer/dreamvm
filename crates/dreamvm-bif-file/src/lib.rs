@@ -136,6 +136,9 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_delete_selected_shim as *const (),
         selected::prim_file_make_dir_selected_shim as *const (),
         selected::prim_file_del_dir_selected_shim as *const (),
+        selected::prim_file_rename_selected_shim as *const (),
+        selected::prim_file_make_link_selected_shim as *const (),
+        selected::prim_file_make_symlink_selected_shim as *const (),
         #[cfg(unix)]
         selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
     ];

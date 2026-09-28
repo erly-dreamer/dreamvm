@@ -94,49 +94,18 @@ fn expect_ok(outcome: NativeOutcome) {
 }
 
 #[test]
-fn registered_path_mutations_and_file_info_writes_trap() {
+fn registered_file_info_writes_trap() {
     let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
     let _entered = runtime.enter();
     let dir = TempDir::new().expect("temporary directory");
 
-    let rename_from = dir.path().join("rename-from.txt");
-    let rename_to = dir.path().join("rename-to.txt");
-    std::fs::write(&rename_from, b"rename").expect("write rename fixture");
-    expect_ok(call_attributed(
-        lookup("rename", 2),
-        &[path_term(&rename_from), path_term(&rename_to)],
-    ));
-    assert!(!rename_from.exists());
-    assert_eq!(
-        std::fs::read(&rename_to).expect("read renamed fixture"),
-        b"rename"
-    );
-
-    let hard_link = dir.path().join("hard-link.txt");
-    expect_ok(call_attributed(
-        lookup("make_link", 2),
-        &[path_term(&rename_to), path_term(&hard_link)],
-    ));
-    assert_eq!(
-        std::fs::read(&hard_link).expect("read hard link"),
-        b"rename"
-    );
-
-    let symlink = dir.path().join("symlink.txt");
-    expect_ok(call_attributed(
-        lookup("make_symlink", 2),
-        &[path_term(&rename_to), path_term(&symlink)],
-    ));
-    assert_eq!(
-        std::fs::read_link(&symlink).expect("read symlink"),
-        rename_to
-    );
-
     let undefined = atom("undefined");
+    let file = dir.path().join("file.txt");
+    std::fs::write(&file, b"contents").expect("write file fixture");
     expect_ok(call_attributed(
         lookup("write_file_info", 2),
         &[
-            path_term(&hard_link),
+            path_term(&file),
             file_info(undefined.clone(), undefined.clone(), undefined.clone()),
         ],
     ));
@@ -144,7 +113,7 @@ fn registered_path_mutations_and_file_info_writes_trap() {
     expect_ok(call_attributed(
         lookup("write_file_info", 3),
         &[
-            path_term(&hard_link),
+            path_term(&file),
             file_info(Term::int(1), Term::int(2), Term::int(3)),
             posix_opts,
         ],
@@ -152,35 +121,10 @@ fn registered_path_mutations_and_file_info_writes_trap() {
 }
 
 #[test]
-fn mutation_terms_are_fully_validated_before_worker_admission() {
+fn file_info_terms_are_fully_validated_before_worker_admission() {
     let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
     let _entered = runtime.enter();
     let invalid_path = Term::tuple(vec![atom("not"), atom("a_path")]);
-
-    for (function, args) in [
-        ("rename", vec![invalid_path.clone(), invalid_path.clone()]),
-        (
-            "make_link",
-            vec![invalid_path.clone(), invalid_path.clone()],
-        ),
-        (
-            "make_symlink",
-            vec![invalid_path.clone(), invalid_path.clone()],
-        ),
-    ] {
-        let outcome = call_attributed(
-            lookup(function, u32::try_from(args.len()).expect("test arity")),
-            &args,
-        );
-        let NativeOutcome::Return(reply) = outcome else {
-            panic!("{function} must reject malformed paths before worker admission");
-        };
-        assert_eq!(
-            reply,
-            Term::tuple(vec![atom("error"), atom("badarg")]),
-            "{function}"
-        );
-    }
 
     let valid_info = file_info(atom("undefined"), atom("undefined"), atom("undefined"));
     let invalid_path_outcome = call_attributed(

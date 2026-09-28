@@ -467,6 +467,116 @@ impl YieldingBifContinuation for PathMutationContinuation {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PathPairKind {
+    Rename,
+    MakeLink,
+    MakeSymlink,
+}
+
+struct PathPairSeed {
+    kind: PathPairKind,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for PathPairSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [from, to] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PathPairContinuation {
+            kind: self.kind,
+            from: PathCollector::for_mutation(*from, self.encoding),
+            to: PathCollector::for_mutation(*to, self.encoding),
+            from_path: None,
+        }))
+    }
+}
+
+struct PathPairContinuation {
+    kind: PathPairKind,
+    from: PathCollector,
+    to: PathCollector,
+    from_path: Option<PathBuf>,
+}
+
+impl YieldingBifContinuation for PathPairContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.from_path.is_none() {
+            self.from_path = match self.from.resume(context)? {
+                PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                PathCollection::Invalid => {
+                    context.release_root(self.to.root)?;
+                    return finish_reply(context, FileReply::error_named("badarg"));
+                }
+                PathCollection::Untranslatable => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+                PathCollection::Complete(path) => Some(path),
+            };
+        }
+        let to = match self.to.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error_named("badarg"));
+            }
+            PathCollection::Untranslatable => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            PathCollection::Complete(path) => path,
+        };
+        let from = self
+            .from_path
+            .take()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let kind = self.kind;
+        match trap_blocking_resume_future_with(
+            move |_token| {
+                let result = match kind {
+                    PathPairKind::Rename => erly_file_host_core::fs_ops::rename(&from, &to),
+                    PathPairKind::MakeLink => erly_file_host_core::fs_ops::make_link(&from, &to),
+                    PathPairKind::MakeSymlink => {
+                        erly_file_host_core::fs_ops::make_symlink(&from, &to)
+                    }
+                };
+                FileTrapTerminal::Return(match result {
+                    Ok(()) => FileReply::ok(),
+                    Err(error) => crate::reply::selected_error_posix(error),
+                })
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
 impl YieldingBifContinuation for CwdContinuation {
     fn resume(
         &mut self,
@@ -1274,6 +1384,58 @@ pub fn prim_file_del_dir_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_path_mutation(PathMutationKind::DelDir)
+}
+
+fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PathPairSeed {
+        kind,
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
+}
+
+/// Rename a path after both rooted filenames pass OTP's encoding checks.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "rename",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_rename_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_pair(PathPairKind::Rename)
+}
+
+/// Make a hard link with two rooted path arguments.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "make_link",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_make_link_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_pair(PathPairKind::MakeLink)
+}
+
+/// Make a symbolic link with two rooted path arguments.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "make_symlink",
+    arity = 2,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_make_symlink_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_pair(PathPairKind::MakeSymlink)
 }
 
 /// Unix rejects every C-int drive index after OTP's `enif_get_int` check.
