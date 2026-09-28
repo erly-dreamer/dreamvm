@@ -208,6 +208,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
         arith::bif_abs_selected_shim as *const (),
         arith::bif_add_selected_shim as *const (),
+        arith::bif_ceil_selected_shim as *const (),
         arith::bif_div_selected_shim as *const (),
         arith::bif_float_selected_shim as *const (),
         arith::bif_floor_selected_shim as *const (),
@@ -255,6 +256,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         type_tests::bif_is_integer_selected_shim as *const (),
         type_tests::bif_is_list_selected_shim as *const (),
         type_tests::bif_is_map_selected_shim as *const (),
+        type_tests::bif_is_float_selected_shim as *const (),
         type_tests::bif_is_number_selected_shim as *const (),
         type_tests::bif_is_pid_selected_shim as *const (),
         type_tests::bif_is_reference_selected_shim as *const (),

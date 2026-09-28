@@ -1179,7 +1179,9 @@ fn selected_abs_exception<'call>(
 /// overflow-to-bignum promotion `trunc` uses; non-finite floats and
 /// non-numbers raise badarg.
 ///
-/// OTP source: `erts/emulator/beam/erl_bif_misc.c::ceil_1`.
+/// OTP source: `erts/emulator/beam/erl_bif_guard.c::ceil_1` returns an
+/// integer argument unchanged and applies `double_to_integer(ceil(Float))`
+/// for a float argument.
 /// Convert an already-rounded finite float to an integer `Term`, promoting to
 /// a bignum when the value does not fit in an `i64`.
 ///
@@ -1205,6 +1207,7 @@ fn float_to_integer_term(v: f64) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
 pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
     match a.view() {
@@ -1216,6 +1219,78 @@ pub fn bif_ceil(a: Term) -> Result<Term, Exception> {
             float_to_integer_term(f.ceil())
         }
         _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Selected lexical `erlang:ceil/1` implementation.
+///
+/// Integer arguments pass through without copying, including bignums. Finite
+/// floats round toward positive infinity and build an exact integer in the
+/// destination, promoting to a bignum when needed. Non-numbers raise
+/// `badarg` as in OTP's `ceil_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "ceil", arity = 1, cost = 2)]
+pub fn bif_ceil_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let class = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(class)) => class,
+        Ok(Err(rejection)) => {
+            return selected_float_integer_exception(
+                call,
+                selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_float_integer_exception(call, selected_access_exception(rejection));
+        }
+    };
+
+    match class {
+        LexicalTermClass::Integer => match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                selected_float_integer_exception(call, selected_install_exception(rejection))
+            }
+        },
+        LexicalTermClass::Float => {
+            let number = match args.with_term_ref(0, |value| value.as_number()) {
+                Ok(Ok(Some(TermNumber::Float(value)))) if value.is_finite() => value,
+                Ok(Ok(Some(TermNumber::Float(_)))) => {
+                    return selected_float_integer_exception(call, ExceptionSpec::Badarg);
+                }
+                Ok(Ok(Some(TermNumber::Integer(_)) | None)) => {
+                    return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+                }
+                Ok(Err(rejection)) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_projection_exception(rejection),
+                    );
+                }
+                Err(rejection) => {
+                    return selected_float_integer_exception(
+                        call,
+                        selected_access_exception(rejection),
+                    );
+                }
+            };
+            let Some(result) = <NumBigInt as num_traits::FromPrimitive>::from_f64(number.ceil())
+            else {
+                return selected_float_integer_exception(call, ExceptionSpec::RustPanic);
+            };
+            match call.return_built(args, &[], move |builder| {
+                let value = builder.bigint(result)?;
+                builder.select(value)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_float_integer_exception(call, selected_install_exception(rejection))
+                }
+            }
+        }
+        _ => selected_float_integer_exception(call, ExceptionSpec::Badarg),
     }
 }
 
@@ -1601,7 +1676,7 @@ fn selected_float_integer_exception<'call>(
         .expect("a rejected float-to-integer projection leaves the exception terminal available")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
 
