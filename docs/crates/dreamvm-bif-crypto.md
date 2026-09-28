@@ -545,7 +545,10 @@ The most useful focused suites are:
 - selected `mlkem_kat_vectors` and `mldsa_kat_vectors` owner tests, and
   `c_openssl_backend` for optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
-  `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
+  `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration. The
+  selected certificate materializer test checks OTP record markers, DER bytes,
+  and serial preservation in a real process heap; it no longer compares with
+  the retired owning-term renderer.
 
 Any BEAM-visible change needs a value or error differential against the pinned
 OTP release, not only an internal round trip. Finish cross-crate changes with

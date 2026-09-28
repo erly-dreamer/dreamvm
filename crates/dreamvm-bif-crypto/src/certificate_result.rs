@@ -1093,7 +1093,7 @@ mod selected_tests {
     use dreamvm_gc::{ProcessHeap, Rootset};
     use dreamvm_term::{
         PreparedTermBuildPlan, RegionSetNumber, RegionSetTermProjectionRejection, RegionSetTermRef,
-        ReprView, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
+        TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner, atom_registry,
     };
 
     use super::*;
@@ -1106,24 +1106,6 @@ mod selected_tests {
         Tuple(Vec<Self>),
         Cons(Box<Self>, Box<Self>),
         Nil,
-    }
-
-    fn observe_legacy(term: &Term) -> ObservedTerm {
-        match term.view() {
-            ReprView::Int(value) => ObservedTerm::Integer(BigInt::from(value)),
-            ReprView::BigInt(value) => ObservedTerm::Integer(value.clone()),
-            ReprView::Atom(atom) => ObservedTerm::Atom(atom.atom().as_str().to_owned()),
-            ReprView::Binary(bytes) => ObservedTerm::Binary(bytes.to_vec()),
-            ReprView::Tuple(values) => {
-                ObservedTerm::Tuple(values.iter().map(observe_legacy).collect())
-            }
-            ReprView::Cons(head, tail) => ObservedTerm::Cons(
-                Box::new(observe_legacy(head)),
-                Box::new(observe_legacy(tail)),
-            ),
-            ReprView::Nil => ObservedTerm::Nil,
-            other => panic!("certificate renderer produced unsupported legacy value: {other:?}"),
-        }
     }
 
     fn observe_selected(
@@ -1379,8 +1361,14 @@ mod selected_tests {
         }
     }
 
-    fn assert_selected_matches_legacy(result: CombinedCertificateResult) {
-        let expected = observe_legacy(&result.to_term());
+    fn assert_selected_certificate_shape(result: CombinedCertificateResult) {
+        let expected_der = result.der.clone();
+        let expected_serial = result.certificate.tbs.serial.clone();
+        let expected_version = match result.certificate.tbs.version {
+            CertificateVersion::V1 => "v1",
+            CertificateVersion::V2 => "v2",
+            CertificateVersion::V3 => "v3",
+        };
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
             assert!(roots.is_empty());
             let built = result.build(builder)?;
@@ -1413,13 +1401,27 @@ mod selected_tests {
             })
             .unwrap()
             .unwrap();
-        assert_eq!(actual, expected);
+        let ObservedTerm::Tuple(outer) = actual else {
+            panic!("certificate result must be a record tuple");
+        };
+        assert!(matches!(&outer[0], ObservedTerm::Atom(tag) if tag == "cert"));
+        assert_eq!(outer[1], ObservedTerm::Binary(expected_der));
+        let ObservedTerm::Tuple(certificate) = &outer[2] else {
+            panic!("certificate payload must be a record tuple");
+        };
+        assert!(matches!(&certificate[0], ObservedTerm::Atom(tag) if tag == "OTPCertificate"));
+        let ObservedTerm::Tuple(tbs) = &certificate[1] else {
+            panic!("certificate body must be a record tuple");
+        };
+        assert!(matches!(&tbs[0], ObservedTerm::Atom(tag) if tag == "OTPTBSCertificate"));
+        assert!(matches!(&tbs[1], ObservedTerm::Atom(version) if version == expected_version));
+        assert_eq!(tbs[2], ObservedTerm::Integer(expected_serial));
     }
 
     #[test]
-    fn real_process_heap_materializer_matches_legacy_certificate_renderer() {
-        assert_selected_matches_legacy(representative_rsa());
-        assert_selected_matches_legacy(representative_ec());
+    fn real_process_heap_materializer_preserves_certificate_fields() {
+        assert_selected_certificate_shape(representative_rsa());
+        assert_selected_certificate_shape(representative_ec());
     }
 
     #[test]
