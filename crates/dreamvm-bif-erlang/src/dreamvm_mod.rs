@@ -10,6 +10,7 @@
 //! `erlang:resource_info` to differentially match. It is a purely additive
 //! extension (pure-BEAM code never calls `dreamvm:*`).
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::EnvOps;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::NativeSpawnError;
@@ -18,6 +19,7 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeExitBuild, NativeOutcome,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::NativeOutcome;
@@ -26,12 +28,14 @@ use dreamvm_error::{
     MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
     MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure as MailboxResumeFailure,
 };
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 use dreamvm_process::ProcessTable;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::{ApplicationBuildInfo, NativeCrate, build_info};
 use dreamvm_resources::{resource_info_all, resource_info_one};
-use dreamvm_term::{OffHeapTerm, Pid, Term};
+use dreamvm_term::Pid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{OffHeapTerm, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
@@ -39,6 +43,7 @@ use erly_symbols::Atom;
 /// An untabled, content-addressed atom term from a first-party name. No interner
 /// (the name is compile-time / registry data, bounded by the type set, never by
 /// input), so it needs no atom table.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
 }
@@ -772,6 +777,7 @@ async fn await_native_spawn(
 }
 
 /// `{error, Reason}` -- the OTP start-function failure shape.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn error_tuple(reason: Term) -> Term {
     Term::tuple2(atom("error"), reason)
 }
@@ -811,7 +817,7 @@ fn application_list(applications: &[ApplicationBuildInfo]) -> Term {
     list
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;
