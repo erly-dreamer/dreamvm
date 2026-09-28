@@ -390,7 +390,7 @@ ctr = "0.9"
 des = "0.8"
 poly1305 = "0.9"
 cmac = "0.7"
-rsa = { version = "0.9", features = [] }
+rsa = { version = "0.9", features = ["hazmat"] }
 p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 p384 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 # p521 0.13: secp521r1 ECDSA + ECDH, same RustCrypto ecdsa/elliptic-curve 0.13 stack.

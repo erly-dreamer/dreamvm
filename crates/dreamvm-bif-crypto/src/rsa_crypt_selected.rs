@@ -501,8 +501,9 @@ fn oaep_encrypt(
     let (seed, db) = encoded[1..].split_at_mut(h_len);
     rand::rngs::OsRng.fill_bytes(seed);
     db[..h_len].copy_from_slice(&label_hash);
-    db[db.len() - input.len() - 1] = 1;
-    db[db.len() - input.len()..].copy_from_slice(input);
+    let marker = db.len() - input.len() - 1;
+    db[marker] = 1;
+    db[marker + 1..].copy_from_slice(input);
     mgf1_xor(db, seed, mgf_digest.as_mut());
     mgf1_xor(seed, db, mgf_digest.as_mut());
     let number = rsa::BigUint::from_bytes_be(&encoded);

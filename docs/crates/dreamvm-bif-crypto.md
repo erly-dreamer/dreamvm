@@ -269,9 +269,13 @@ The selected private streaming leaves keep the cipher engine in a typed
 resource and inspect iodata and options through resident term references.
 Update and finalization calculate on a private state copy, then commit the
 new state only after the selected result installs. The selected one-shot leaf
-reuses that engine and keeps its result under the destination owner. The
-inverse cipher module still owns AEAD leaves while their selected providers
-and exact native error metadata are completed.
+reuses that engine and keeps its result under the destination owner. Exact
+native error metadata and dirty-work scheduling remain before final parity.
+The selected AEAD leaves own the AES and SM4 GCM and CCM families and
+ChaCha20-Poly1305 in typed state. They construct ciphertext and tags under the
+destination owner and discard plaintext when authentication fails. The raw
+cipher module is now compiled only in the inverse composition; selected crypto
+has one cipher engine authority.
 
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as
