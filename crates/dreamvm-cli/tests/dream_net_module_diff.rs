@@ -83,6 +83,7 @@ main(_) ->
     p("getservbyname_domain_udp", catch net:getservbyname("domain", udp)),
     p("getservbyname_bogus", catch net:getservbyname("nosuchsvc12345")),
     p("getservbyport_80_tcp", catch net:getservbyport(80, tcp)),
+    p("getservbyport_65616_tcp", catch net:getservbyport(65616, tcp)),
     p("getservbyport_22", catch net:getservbyport(22)),
     p("getservbyport_64999", catch net:getservbyport(64999)),
     p("getifaddrs", catch net:getifaddrs()),
@@ -164,6 +165,7 @@ fn dream_net_module_matches_otp() {
         "getservbyname_domain_udp",
         "getservbyname_bogus",
         "getservbyport_80_tcp",
+        "getservbyport_65616_tcp",
         "getservbyport_22",
         "getservbyport_64999",
         "getifaddrs",
@@ -209,6 +211,11 @@ fn dream_net_module_matches_otp() {
         otp.get("getservbyport_80_tcp").map(String::as_str),
         Some("{ok,\"http\"}"),
         "OTP port-80/tcp service baseline changed"
+    );
+    assert_eq!(
+        otp.get("getservbyport_65616_tcp").map(String::as_str),
+        Some("{ok,\"http\"}"),
+        "OTP unsigned port truncation baseline changed"
     );
     assert_eq!(
         otp.get("if_index2name_9999").map(String::as_str),
