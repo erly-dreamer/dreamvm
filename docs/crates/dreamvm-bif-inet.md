@@ -512,6 +512,11 @@ bad string data remains `{error,einval}`, and an unknown index is
 `prim_net:if_names/0` copies the host interface array into owned index and
 name bytes, releases the array, then builds the result list in host enumeration
 order under the selected destination owner.
+`inet:getifaddrs/0` groups copied host interface addresses by name in first
+appearance order, keeps hardware addresses after the IP options, releases the
+libc list, and builds the exact classic option tuples under one selected
+destination owner. Its interface name is copied as raw bytes before the
+charlist build, preserving the host's byte spelling.
 The selected `prim_net:getservbyname/2` and `getservbyport/2` entries check
 the public list and integer guards before accepting bounded Latin-1 service
 strings. Their POSIX lookup copies the service name while holding the

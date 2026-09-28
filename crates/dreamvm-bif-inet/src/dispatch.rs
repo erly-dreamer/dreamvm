@@ -13,7 +13,6 @@ use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
-use crate::getifaddrs::bif_getifaddrs_0_shim;
 use crate::net_nif::bif_pn_getifaddrs_1_shim;
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
@@ -319,19 +318,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 3,
         func: bif_inet_info_1_shim,
-    },
-    // `inet:getifaddrs/0` -- shadowed because DREAM sockets are Resources, so
-    // the default `inet` backend's `prim_inet:getifaddrs(Socket)` (guards
-    // `is_port(Socket)`, prim_inet.erl:1108) `function_clause`s. Native walk
-    // over `getifaddrs(3)`; same `{ok, [{Ifname, Ifopts}]}` shape. `peer:
-    // maybe_listen/1` calls `inet:getifaddrs()` on the default-dist path. See
-    // the body in `getifaddrs.rs`.
-    BifEntry {
-        module: "inet",
-        function: "getifaddrs",
-        arity: 0,
-        cost: 30,
-        func: bif_getifaddrs_0_shim,
     },
     // Both arities are cross-module entry points and can be intercepted;
     // `open/6` is a local call inside prim_inet.beam. These explicit stubs

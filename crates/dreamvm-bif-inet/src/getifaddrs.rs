@@ -31,166 +31,292 @@
 //! `#[allow(unsafe_code)]` scopes the exception to this module.
 #![allow(unsafe_code)]
 
-use dreamvm_error::Exception;
-use dreamvm_term::Term;
+use std::collections::HashMap;
+use std::ffi::CStr;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermBuildRejection;
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
 
 /// `inet:getifaddrs() -> {ok, [{Ifname, Ifopts}]} | {error, posix()}`.
 ///
-/// OTP: `inet:getifaddrs/0`.
+/// OTP: `inet:getifaddrs/0` and `prim_inet:comp_ifaddrs/1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "inet", name = "getifaddrs", arity = 0, cost = 30)]
-pub fn bif_getifaddrs_0() -> Result<Term, Exception> {
-    match collect_interfaces() {
-        Ok(ifaces) => {
-            let entries: Vec<Term> = ifaces
-                .into_iter()
-                .map(|iface| {
-                    let name = string_to_charlist(&iface.name);
-                    let opts = list_from(iface.into_opts());
-                    Term::tuple(vec![name, opts])
-                })
-                .collect();
-            Ok(Term::tuple(vec![atom("ok"), list_from(entries)]))
+pub fn bif_getifaddrs_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let interfaces = match collect_interfaces() {
+        Ok(interfaces) => Some(interfaces),
+        Err(CollectFailure::Io(_)) => None,
+        Err(CollectFailure::Storage) => return selected_raise(call, ExceptionSpec::SystemLimit),
+    };
+    call.return_built(args, &[], move |builder| {
+        let (tag, value) = match interfaces {
+            Some(interfaces) => {
+                let mut entries = builder.nil()?;
+                for interface in interfaces.into_iter().rev() {
+                    let name = build_charlist(builder, &interface.name)?;
+                    let mut options = builder.nil()?;
+                    for option in interface.hwaddrs.into_iter().rev() {
+                        let option = build_option(builder, option)?;
+                        options = builder.cons(option, options)?;
+                    }
+                    for option in interface.addr_opts.into_iter().rev() {
+                        let option = build_option(builder, option)?;
+                        options = builder.cons(option, options)?;
+                    }
+                    let mut flags = builder.nil()?;
+                    for flag in interface.flags.into_iter().rev() {
+                        let flag = builder.atom(Atom::known(flag))?;
+                        flags = builder.cons(flag, flags)?;
+                    }
+                    let flag_key = builder.atom(Atom::known("flags"))?;
+                    let flag_option = builder.tuple(&[flag_key, flags])?;
+                    options = builder.cons(flag_option, options)?;
+                    let pair = builder.tuple(&[name, options])?;
+                    entries = builder.cons(pair, entries)?;
+                }
+                ("ok", entries)
+            }
+            // The classic inet driver uses this fallback if enumeration is
+            // unavailable. Preserve the existing native intercept's result.
+            None => ("error", builder.atom(Atom::known("eafnosupport"))?),
+        };
+        let tag = builder.atom(Atom::known(tag))?;
+        let result = builder.tuple(&[tag, value])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_raise(call, selected_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_install_failure(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected inet:getifaddrs BIF installs at most one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_charlist<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for byte in bytes.iter().rev().copied() {
+        let head = builder.small(i64::from(byte))?;
+        list = builder.cons(head, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_option<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    option: HostOption,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let value = match option.value {
+        HostAddress::Ipv4([a, b, c, d]) => {
+            let fields = [
+                builder.small(i64::from(a))?,
+                builder.small(i64::from(b))?,
+                builder.small(i64::from(c))?,
+                builder.small(i64::from(d))?,
+            ];
+            builder.tuple(&fields)?
         }
-        // `getifaddrs(3)` essentially never fails on a healthy host; mirror
-        // OTP's error tuple shape so a caller's `{ok, _} = ...` match raises
-        // the same `badmatch` it would against C BEAM rather than a foreign
-        // exception. `eafnosupport` matches the enotsup fallback OTP reaches
-        // when the driver cannot enumerate.
-        Err(_errno) => Ok(Term::tuple(vec![atom("error"), atom("eafnosupport")])),
-    }
+        HostAddress::Ipv6([a, b, c, d, e, f, g, h]) => {
+            let fields = [
+                builder.small(i64::from(a))?,
+                builder.small(i64::from(b))?,
+                builder.small(i64::from(c))?,
+                builder.small(i64::from(d))?,
+                builder.small(i64::from(e))?,
+                builder.small(i64::from(f))?,
+                builder.small(i64::from(g))?,
+                builder.small(i64::from(h))?,
+            ];
+            builder.tuple(&fields)?
+        }
+        HostAddress::Hardware(bytes) => build_charlist(builder, &bytes)?,
+    };
+    let key = builder.atom(Atom::known(option.key))?;
+    builder.tuple(&[key, value])
 }
 
-/// One interface's accumulated options, preserving address order.
+/// Plain host values collected before any selected result construction.
 struct Iface {
-    name: String,
+    name: Vec<u8>,
     flags: Vec<&'static str>,
-    /// addr / netmask / broadaddr / dstaddr options, in kernel order.
-    addr_opts: Vec<Term>,
-    /// hwaddr options, appended last (OTP `hwaddr_last/1`).
-    hwaddrs: Vec<Term>,
+    /// Address options in kernel order.
+    addr_opts: Vec<HostOption>,
+    /// Hardware address options come last, as OTP's `hwaddr_last/1` does.
+    hwaddrs: Vec<HostOption>,
 }
 
-impl Iface {
-    fn into_opts(self) -> Vec<Term> {
-        let flags = list_from(self.flags.iter().map(|f| atom(f)).collect());
-        let mut opts = Vec::with_capacity(1 + self.addr_opts.len() + self.hwaddrs.len());
-        opts.push(Term::tuple(vec![atom("flags"), flags]));
-        opts.extend(self.addr_opts);
-        opts.extend(self.hwaddrs);
-        opts
+struct HostOption {
+    key: &'static str,
+    value: HostAddress,
+}
+
+enum HostAddress {
+    Ipv4([u8; 4]),
+    Ipv6([u16; 8]),
+    Hardware(Vec<u8>),
+}
+
+#[derive(Debug)]
+enum CollectFailure {
+    Io(i32),
+    Storage,
+}
+
+struct IfaddrsList(*mut libc::ifaddrs);
+
+impl Drop for IfaddrsList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: this is the list returned by the matching `getifaddrs`
+            // call, owned exactly once until this guard drops.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
     }
 }
 
-/// Walk `getifaddrs(3)` and group entries by interface name (first-appearance
-/// order), matching OTP's per-name aggregation.
-fn collect_interfaces() -> Result<Vec<Iface>, i32> {
+fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, CollectFailure> {
+    let mut copied = Vec::new();
+    copied
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| CollectFailure::Storage)?;
+    copied.extend_from_slice(bytes);
+    Ok(copied)
+}
+
+fn push_option(
+    options: &mut Vec<HostOption>,
+    key: &'static str,
+    value: HostAddress,
+) -> Result<(), CollectFailure> {
+    options
+        .try_reserve(1)
+        .map_err(|_| CollectFailure::Storage)?;
+    options.push(HostOption { key, value });
+    Ok(())
+}
+
+/// Walk `getifaddrs(3)` and group entries by interface name in first-seen
+/// order. Every kernel pointer is retired before returning host-only data.
+fn collect_interfaces() -> Result<Vec<Iface>, CollectFailure> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` writes a heap-allocated linked list into `head` and
-    // returns 0 on success. We free it via `freeifaddrs` before returning.
+    // SAFETY: `getifaddrs` writes a list into `head` on success.
     let rc = unsafe { libc::getifaddrs(&mut head) };
     if rc != 0 {
         // SAFETY: reading the thread-local errno is always sound.
-        return Err(unsafe { *libc::__errno_location() });
+        return Err(CollectFailure::Io(unsafe { *libc::__errno_location() }));
     }
-
-    let mut order: Vec<String> = Vec::new();
-    let mut ifaces: std::collections::HashMap<String, Iface> = std::collections::HashMap::new();
-
-    let mut cur = head;
+    let list = IfaddrsList(head);
+    let mut positions: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut interfaces: Vec<Iface> = Vec::new();
+    let mut cur = list.0;
     while !cur.is_null() {
-        // SAFETY: `cur` is a non-null node from the `getifaddrs` list, valid
-        // until `freeifaddrs`. All field reads below stay within that node and
-        // the sockaddr structures it points at (each at least `sa_family`
-        // wide before we widen the cast per family).
+        // SAFETY: `cur` is a live node of the owned libc list. All
+        // family-specific reads below follow the node's address family.
         let entry = unsafe { &*cur };
+        cur = entry.ifa_next;
         if entry.ifa_name.is_null() {
-            cur = entry.ifa_next;
             continue;
         }
-        // SAFETY: `ifa_name` is a NUL-terminated C string owned by the node.
-        let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
-
-        if !ifaces.contains_key(&name) {
-            order.push(name.clone());
-            ifaces.insert(
-                name.clone(),
-                Iface {
-                    name: name.clone(),
-                    flags: decode_flags(entry.ifa_flags),
-                    addr_opts: Vec::new(),
-                    hwaddrs: Vec::new(),
-                },
-            );
+        // SAFETY: `ifa_name` is a NUL-terminated string owned by this node.
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }.to_bytes();
+        let index = if let Some(index) = positions.get(name).copied() {
+            index
+        } else {
+            positions
+                .try_reserve(1)
+                .map_err(|_| CollectFailure::Storage)?;
+            interfaces
+                .try_reserve(1)
+                .map_err(|_| CollectFailure::Storage)?;
+            let index = interfaces.len();
+            let key = copy_bytes(name)?;
+            let name = copy_bytes(name)?;
+            let flags = decode_flags(entry.ifa_flags)?;
+            positions.insert(key, index);
+            interfaces.push(Iface {
+                name,
+                flags,
+                addr_opts: Vec::new(),
+                hwaddrs: Vec::new(),
+            });
+            index
+        };
+        let iface = &mut interfaces[index];
+        if entry.ifa_addr.is_null() {
+            continue;
         }
-        let iface = ifaces.get_mut(&name).expect("inserted above");
-
-        if !entry.ifa_addr.is_null() {
-            // SAFETY: every sockaddr begins with `sa_family`; reading it is
-            // sound before any family-specific widening.
-            let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
-            match family {
-                libc::AF_INET | libc::AF_INET6 => {
-                    if let Some(addr) = sockaddr_to_tuple(entry.ifa_addr) {
-                        iface.addr_opts.push(Term::tuple(vec![atom("addr"), addr]));
-                    }
-                    if !entry.ifa_netmask.is_null()
-                        && let Some(mask) = sockaddr_to_tuple(entry.ifa_netmask)
-                    {
-                        iface
-                            .addr_opts
-                            .push(Term::tuple(vec![atom("netmask"), mask]));
-                    }
-                    // `ifa_ifu` aliases broadaddr / dstaddr (a C union). OTP
-                    // reports `dstaddr` for point-to-point links, else
-                    // `broadaddr` for broadcast links (inet_drv.c:6677-6685).
-                    let flags = entry.ifa_flags as i32;
-                    if !entry.ifa_ifu.is_null() {
-                        if flags & libc::IFF_POINTOPOINT != 0 {
-                            if let Some(dst) = sockaddr_to_tuple(entry.ifa_ifu) {
-                                iface
-                                    .addr_opts
-                                    .push(Term::tuple(vec![atom("dstaddr"), dst]));
-                            }
-                        } else if flags & libc::IFF_BROADCAST != 0
-                            && let Some(brd) = sockaddr_to_tuple(entry.ifa_ifu)
-                        {
-                            iface
-                                .addr_opts
-                                .push(Term::tuple(vec![atom("broadaddr"), brd]));
+        // SAFETY: every sockaddr starts with `sa_family`.
+        let family = unsafe { (*entry.ifa_addr).sa_family } as i32;
+        match family {
+            libc::AF_INET | libc::AF_INET6 => {
+                if let Some(addr) = sockaddr_to_host(entry.ifa_addr) {
+                    push_option(&mut iface.addr_opts, "addr", addr)?;
+                }
+                if !entry.ifa_netmask.is_null()
+                    && let Some(mask) = sockaddr_to_host(entry.ifa_netmask)
+                {
+                    push_option(&mut iface.addr_opts, "netmask", mask)?;
+                }
+                let flags = entry.ifa_flags as i32;
+                if !entry.ifa_ifu.is_null() {
+                    if flags & libc::IFF_POINTOPOINT != 0 {
+                        if let Some(dst) = sockaddr_to_host(entry.ifa_ifu) {
+                            push_option(&mut iface.addr_opts, "dstaddr", dst)?;
                         }
+                    } else if flags & libc::IFF_BROADCAST != 0
+                        && let Some(brd) = sockaddr_to_host(entry.ifa_ifu)
+                    {
+                        push_option(&mut iface.addr_opts, "broadaddr", brd)?;
                     }
                 }
-                libc::AF_PACKET => {
-                    if let Some(hw) = hwaddr_list(entry.ifa_addr) {
-                        iface.hwaddrs.push(Term::tuple(vec![atom("hwaddr"), hw]));
-                    }
-                }
-                _ => {}
             }
+            libc::AF_PACKET => {
+                if let Some(hwaddr) = hwaddr_bytes(entry.ifa_addr)? {
+                    push_option(&mut iface.hwaddrs, "hwaddr", HostAddress::Hardware(hwaddr))?;
+                }
+            }
+            _ => {}
         }
-
-        cur = entry.ifa_next;
     }
-
-    // SAFETY: `head` is the list returned by the matching `getifaddrs` call and
-    // has not been freed; no node pointers escape this function.
-    unsafe { libc::freeifaddrs(head) };
-
-    Ok(order
-        .into_iter()
-        .map(|n| ifaces.remove(&n).expect("name in order map"))
-        .collect())
+    drop(list);
+    Ok(interfaces)
 }
 
-/// Decode `ifa_flags` into OTP's flag atom list, in OTP's bitenumlist order.
-///
-/// `running` mirrors `INET_IFF_RUNNING`, which OTP's `IFGET_FLAGS` derives from
-/// IFF_UP, not the OS IFF_RUNNING.
-fn decode_flags(ifa_flags: libc::c_uint) -> Vec<&'static str> {
+/// Decode `ifa_flags` into OTP's `bitenumlist` order. `running` is driven by
+/// IFF_UP, following OTP's classic inet driver's emulation.
+fn decode_flags(ifa_flags: libc::c_uint) -> Result<Vec<&'static str>, CollectFailure> {
     let f = ifa_flags as i32;
     let mut out = Vec::new();
+    out.try_reserve_exact(6)
+        .map_err(|_| CollectFailure::Storage)?;
     if f & libc::IFF_UP != 0 {
         out.push("up");
     }
@@ -209,81 +335,48 @@ fn decode_flags(ifa_flags: libc::c_uint) -> Vec<&'static str> {
     if f & libc::IFF_MULTICAST != 0 {
         out.push("multicast");
     }
-    out
+    Ok(out)
 }
 
-/// Decode an AF_INET (4-tuple of octets) or AF_INET6 (8-tuple of big-endian
-/// u16 segments) sockaddr into the OTP address tuple. Returns `None` for any
-/// other family.
-fn sockaddr_to_tuple(sa: *const libc::sockaddr) -> Option<Term> {
+/// Decode the kernel sockaddr into an IPv4 or IPv6 host value.
+fn sockaddr_to_host(sa: *const libc::sockaddr) -> Option<HostAddress> {
     if sa.is_null() {
         return None;
     }
-    // SAFETY: `sa` is non-null and points at a sockaddr at least wide enough
-    // for `sa_family`; we widen to the family-specific struct only after
-    // matching the family, and each such struct is what the kernel stored here.
+    // SAFETY: `sa` starts with `sa_family`; only the matching family widens
+    // the pointer to its concrete libc sockaddr shape.
     let family = unsafe { (*sa).sa_family } as i32;
     match family {
         libc::AF_INET => {
             let sin = sa as *const libc::sockaddr_in;
-            // SAFETY: family is AF_INET, so the kernel stored a sockaddr_in.
+            // SAFETY: this sockaddr carries AF_INET.
             let octets = unsafe { (*sin).sin_addr.s_addr }.to_ne_bytes();
-            Some(Term::tuple(
-                octets.iter().map(|&b| Term::from(b as i64)).collect(),
-            ))
+            Some(HostAddress::Ipv4(octets))
         }
         libc::AF_INET6 => {
             let sin6 = sa as *const libc::sockaddr_in6;
-            // SAFETY: family is AF_INET6, so the kernel stored a sockaddr_in6.
+            // SAFETY: this sockaddr carries AF_INET6.
             let bytes = unsafe { (*sin6).sin6_addr.s6_addr };
-            let segs: Vec<Term> = (0..8)
-                .map(|i| {
-                    let seg = (u16::from(bytes[2 * i]) << 8) | u16::from(bytes[2 * i + 1]);
-                    Term::from(seg as i64)
-                })
-                .collect();
-            Some(Term::tuple(segs))
+            let mut segs = [0u16; 8];
+            for (i, seg) in segs.iter_mut().enumerate() {
+                *seg = (u16::from(bytes[2 * i]) << 8) | u16::from(bytes[2 * i + 1]);
+            }
+            Some(HostAddress::Ipv6(segs))
         }
         _ => None,
     }
 }
 
-/// Decode an AF_PACKET sockaddr's link-layer address into the OTP `hwaddr`
-/// byte list. Returns `None` when the interface has no hardware address.
-fn hwaddr_list(sa: *const libc::sockaddr) -> Option<Term> {
+/// Copy an AF_PACKET link-layer address before the libc list is freed.
+fn hwaddr_bytes(sa: *const libc::sockaddr) -> Result<Option<Vec<u8>>, CollectFailure> {
     let sll = sa as *const libc::sockaddr_ll;
-    // SAFETY: caller verified family AF_PACKET, so the kernel stored a
-    // sockaddr_ll; `sll_halen` bounds the readable `sll_addr` prefix.
+    // SAFETY: caller verified AF_PACKET, so this is a `sockaddr_ll`.
     let (halen, addr) = unsafe { ((*sll).sll_halen as usize, (*sll).sll_addr) };
     if halen == 0 {
-        return None;
+        return Ok(None);
     }
     let n = halen.min(addr.len());
-    Some(list_from(
-        addr[..n].iter().map(|&b| Term::from(b as i64)).collect(),
-    ))
-}
-
-/// Build a proper Erlang list from a vector of terms.
-fn list_from(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
-}
-
-/// Encode a string as an OTP charlist (the interface name shape OTP's `inet`
-/// backend returns -- a list of integer code points, not a binary).
-fn string_to_charlist(s: &str) -> Term {
-    s.bytes().rev().fold(Term::nil(), |tail, b| {
-        Term::cons(Term::from(b as i64), tail)
-    })
-}
-
-/// Intern a static atom string.
-fn atom(name: &str) -> Term {
-    let a: erly_symbols::Atom = name.parse().expect("valid static atom");
-    Term::atom(a)
+    Ok(Some(copy_bytes(&addr[..n])?))
 }
 
 #[cfg(test)]
@@ -305,7 +398,7 @@ mod tests {
 
         let lo = ifaces
             .iter()
-            .find(|i| i.name == "lo")
+            .find(|i| i.name.as_slice() == b"lo")
             .expect("loopback interface 'lo' present");
         assert!(
             lo.flags.contains(&"loopback"),
@@ -335,17 +428,20 @@ mod tests {
         // up + broadcast + multicast (a typical ethernet interface).
         let f = (libc::IFF_UP | libc::IFF_BROADCAST | libc::IFF_MULTICAST) as libc::c_uint;
         assert_eq!(
-            decode_flags(f),
+            decode_flags(f).expect("small flag list"),
             vec!["up", "broadcast", "running", "multicast"]
         );
 
         // loopback (no broadcast, no multicast) -- matches OTP's `lo`.
         let lo = (libc::IFF_UP | libc::IFF_LOOPBACK) as libc::c_uint;
-        assert_eq!(decode_flags(lo), vec!["up", "loopback", "running"]);
+        assert_eq!(
+            decode_flags(lo).expect("small flag list"),
+            vec!["up", "loopback", "running"]
+        );
 
         // A down interface: no up => no running.
         assert_eq!(
-            decode_flags(libc::IFF_BROADCAST as libc::c_uint),
+            decode_flags(libc::IFF_BROADCAST as libc::c_uint).expect("small flag list"),
             vec!["broadcast"]
         );
     }
