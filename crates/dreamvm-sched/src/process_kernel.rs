@@ -199,11 +199,13 @@ use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
 use dreamvm_term::ExecutionWord;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::PreparedTermBuildPlan;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{OwnedBinaryBytes, SchedulerTermLease};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
+use dreamvm_term::{RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
 use erly_symbols::Pid as ErlPid;
 #[cfg(not(feature = "beam"))]
@@ -11614,6 +11616,138 @@ enum NativeFiberPoll {
     Deferred,
     Pending(Desire),
     Closed,
+}
+
+/// The fiber recipe gets one destination attempt. Its result becomes an exit
+/// reason only after the complete native process inventory admits the build.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct NativeFiberExitResumeDestination<F> {
+    install: Option<F>,
+    reason: Option<ExitReason>,
+    retirement_incident: bool,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl<F> NativeFiberExitResumeDestination<F>
+where
+    F: FnOnce(
+        Option<dreamvm_error::Class>,
+        PreparedTermBuildPlan,
+    ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
+{
+    fn install(
+        &mut self,
+        class: Option<dreamvm_error::Class>,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        let install = self.install.take().ok_or_else(|| {
+            dreamvm_error::ResumeFailure::new(dreamvm_error::ResumeFailureKind::Install, false)
+        })?;
+        let (reason, retirement_incident) = install(class, plan)?;
+        self.reason = Some(reason);
+        self.retirement_incident = retirement_incident;
+        Ok(())
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl<F> dreamvm_error::ResumeDestination for NativeFiberExitResumeDestination<F>
+where
+    F: FnOnce(
+        Option<dreamvm_error::Class>,
+        PreparedTermBuildPlan,
+    ) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure>,
+{
+    fn install_return_term(
+        &mut self,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install(None, plan)
+    }
+
+    fn install_raise_term(
+        &mut self,
+        class: dreamvm_error::Class,
+        plan: PreparedTermBuildPlan,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        self.install(Some(class), plan)
+    }
+
+    fn install_raise_owned_exception(
+        &mut self,
+        _exception: dreamvm_error::OwnedException,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        Err(dreamvm_error::ResumeFailure::new(
+            dreamvm_error::ResumeFailureKind::Install,
+            false,
+        ))
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+fn build_native_selected_fiber_exit_reason<'roots, 'owner>(
+    process: &'roots mut dreamvm_process::Process,
+    heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    term_lease: &SchedulerTermLease,
+    atom_table: &AtomTable,
+    state: ProcessStateRootAuthorities,
+    store: NativeSelectedResidentStoreRootAuthority<'roots>,
+    holder: NativeSelectedHolderRootAuthority<'owner>,
+    class: Option<dreamvm_error::Class>,
+    plan: PreparedTermBuildPlan,
+) -> Result<(ExitReason, bool), dreamvm_error::ResumeFailure> {
+    use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+    use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+
+    if class.is_some_and(|class| class != dreamvm_error::Class::Exit) {
+        return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+    }
+    let root_map = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+        process.execution_root_counts().total(),
+        Box::new([]),
+    )
+    .map_err(|_| ResumeFailure::new(ResumeFailureKind::Build, false))?;
+    let mut retained_zero_roots = None;
+    let prepared = heap_scope.prepare_term_build(
+        term_lease,
+        plan,
+        root_map,
+        |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+        |admission| {
+            let (roots, zero) =
+                admit_native_selected_process_roots(process, state, store, holder, admission)?;
+            retained_zero_roots = Some(zero);
+            Ok::<_, ()>(roots)
+        },
+    );
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(PreparationFailure::Inventory(_)) => {
+            return Err(ResumeFailure::new(ResumeFailureKind::RootInventory, false));
+        }
+        Err(
+            PreparationFailure::TermDomain(_)
+            | PreparationFailure::Plan(_)
+            | PreparationFailure::Pins(_)
+            | PreparationFailure::RootScratchAllocationFailure,
+        ) => {
+            return Err(ResumeFailure::new(ResumeFailureKind::Build, false));
+        }
+    };
+    let retained_zero_roots =
+        retained_zero_roots.expect("a native fiber build admits the complete process inventory");
+    let commit = prepared
+        .build()
+        .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+    let (built, _objects, _words, retirement_incident) = commit.into_parts();
+    let reason = if class == Some(dreamvm_error::Class::Exit) {
+        ExitReason::from_selected_process_build(heap_scope, built)
+    } else {
+        drop(built);
+        ExitReason::Normal
+    };
+    retained_zero_roots.retain();
+    Ok((reason, retirement_incident))
 }
 
 #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -53926,7 +54060,17 @@ impl ProcessKernel {
             let Some(resume) = self.resolve_fiber_wake(&pid) else {
                 continue;
             };
-            match self.poll_fiber_under_exact_lease(&pid, resume) {
+            let polled = {
+                #[cfg(feature = "term-heap-kernel-migration")]
+                {
+                    self.poll_selected_native_fiber_under_exact_lease(&pid, resume)
+                }
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                {
+                    self.poll_fiber_under_exact_lease(&pid, resume)
+                }
+            };
+            match polled {
                 NativeFiberPoll::Deferred => continue,
                 NativeFiberPoll::Closed => {
                     progressed = true;
@@ -54181,7 +54325,7 @@ impl ProcessKernel {
     /// retains the same lease through the common relationship walk and the
     /// composite close, which is the only operation allowed to detach the
     /// registry payload.
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn poll_fiber_under_exact_lease(
         &mut self,
         pid: &DreamPid,
@@ -54273,6 +54417,130 @@ impl ProcessKernel {
                 NativeFiberPoll::Closed
             }
         }
+    }
+
+    /// Poll a selected native fiber and install its recipe against the exact
+    /// leased ProcessHeap. The result reason enters the common selected
+    /// owner-exit terminal only after the complete root inventory is held.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn poll_selected_native_fiber_under_exact_lease(
+        &mut self,
+        pid: &DreamPid,
+        resume: Option<Resume>,
+    ) -> NativeFiberPoll {
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            reply_scope,
+            ..
+        } = self;
+        let mut lease = residents
+            .lease_pid(pid)
+            .expect("an installed native fiber has coherent resident authority")
+            .expect("an installed native fiber retains its exact resident");
+        assert_eq!(
+            lease.execution_kind(),
+            ResidentExecutionKind::Fiber,
+            "only an exact native-fiber resident may drive a native fiber"
+        );
+        if lease.process().has_deferred_message_builders() {
+            lease.finish_parked();
+            return NativeFiberPoll::Deferred;
+        }
+        let (polled, desire) = {
+            let fiber = fibers
+                .get_mut(pid)
+                .expect("the exact fiber remains installed");
+            if let Some(resume) = resume {
+                fiber.resume = resume;
+            }
+            dreamvm_fiber::channel::install_scoped(
+                std::mem::replace(&mut fiber.resume, Resume::Start),
+                reply_scope.clone(),
+            );
+            let mut context = Context::from_waker(noop_waker_ref());
+            let polled = Pin::new(&mut fiber.future).poll(&mut context);
+            (polled, dreamvm_fiber::channel::take_down())
+        };
+        let completion = match polled {
+            Poll::Pending => {
+                let desire = desire.expect("a pending fiber must record a desire");
+                lease.finish_parked();
+                return NativeFiberPoll::Pending(desire);
+            }
+            Poll::Ready(completion) => completion,
+        };
+        let directory = lease.address().directory_generation();
+        let holder = native_selected_holder_root_authority(
+            ResidentExecutionKind::Fiber,
+            pid,
+            directory,
+            host_attachments,
+            fibers,
+        )
+        .expect("a completed fiber retains its exact holder root proof");
+        let term_lease = state.term_domain_lease();
+        let atom_table = state.arc_atom_table();
+        let state_roots = state.gc_root_authorities();
+        let settled = lease.with_native_selected_action_gc_scope(
+            |process, mut heap_scope, store_roots, _action| {
+                let dreamvm_error::TrapCompletion::Resume(recipe) = completion;
+                let mut destination = NativeFiberExitResumeDestination {
+                    install: Some(|class, plan| {
+                        build_native_selected_fiber_exit_reason(
+                            process,
+                            &mut heap_scope,
+                            term_lease,
+                            &atom_table,
+                            state_roots,
+                            store_roots,
+                            holder,
+                            class,
+                            plan,
+                        )
+                    }),
+                    reason: None,
+                    retirement_incident: false,
+                };
+                let mut context = dreamvm_error::ResumeContext::new(&mut destination);
+                let resumed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    recipe.resume(&mut context)
+                }));
+                let terminal = context.into_terminal();
+                let reason = match terminal {
+                    dreamvm_error::ResumeContextTerminal::Returned
+                    | dreamvm_error::ResumeContextTerminal::Raised => {
+                        destination.reason.take().unwrap_or(ExitReason::SystemLimit)
+                    }
+                    dreamvm_error::ResumeContextTerminal::Failed
+                    | dreamvm_error::ResumeContextTerminal::Unattempted => ExitReason::SystemLimit,
+                };
+                let reason = if destination.retirement_incident {
+                    ExitReason::SystemLimit
+                } else {
+                    reason
+                };
+                let incident = resumed.err();
+                (reason, incident)
+            },
+        );
+        lease.finish_parked();
+        let (reason, incident) = settled.unwrap_or((ExitReason::SystemLimit, None));
+        let selected = self
+            .select_resident_exit_with_mode(pid, reason, ResidentExitMode::Ordinary, incident, None)
+            .expect("a completed fiber retains its exact selected exit owner");
+        match selected {
+            ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_resident_terminal(selected);
+            }
+            ResidentTerminalStart::Prepared(prepared) => {
+                self.finish_prepared_selected_resident_terminal(prepared);
+            }
+            ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+        }
+        NativeFiberPoll::Closed
     }
 
     #[cfg(not(feature = "beam"))]
