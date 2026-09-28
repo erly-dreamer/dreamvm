@@ -28,6 +28,8 @@ a named process or runtime operation with its own holder and terminal.
   until installation or a contained failure terminal.
 - The fixed `NoRuntime` exception preserves the catchable `error:no_runtime`
   result of a native I/O call made without an async runtime.
+- `ErrorName` retains a static named error reason, including POSIX atoms, and
+  `ExitBadarg` retains the exit class for the native socket option boundary.
 - `BifRegistration` is the link-time inventory record for a higher-ranked
   stateless callback. Cost metadata and executable-embedded overlays resolve
   once during table construction; dispatch uses the completed model.

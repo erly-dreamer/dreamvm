@@ -1153,6 +1153,10 @@ pub enum ExceptionSpec {
     SystemLimit,
     /// No async runtime is available to drive this native operation.
     NoRuntime,
+    /// Error-class exception with one static named reason atom.
+    ErrorName(&'static str),
+    /// Exit-class `badarg` from a native socket option boundary.
+    ExitBadarg,
     /// A Rust panic isolated at the stateless dispatch boundary.
     RustPanic,
     /// Case-clause failure carrying one lexical resident value.

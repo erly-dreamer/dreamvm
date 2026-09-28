@@ -27157,6 +27157,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             (entry.module, entry.function, entry.arity);
                         let error_info_module = dreamvm_interp::bif_format_module(entry_module)
                             .unwrap_or("erl_erts_errors");
+                        let is_exit =
+                            matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -27170,6 +27172,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             dreamvm_bif_traits::ExceptionSpec::NoRuntime => {
                                 ("no_runtime", 0, false)
                             }
+                            dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
+                            dreamvm_bif_traits::ExceptionSpec::ExitBadarg => ("badarg", 0, false),
                             dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                 ("rust_panic", 0, false)
                             }
@@ -27219,26 +27223,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 };
                                 let module = builder.atom(module.clone())?;
                                 let function = builder.atom(function.clone())?;
-                                let error_module =
-                                    builder.atom(erly_symbols::Atom::known(error_info_module))?;
-                                let error_info = if reason.2 {
-                                    let cause =
-                                        builder.atom(erly_symbols::Atom::known("badopt"))?;
-                                    builder.ordered_atom_map(&[
-                                        (erly_symbols::Atom::known("cause"), cause),
-                                        (erly_symbols::Atom::known("module"), error_module),
-                                    ])?
+                                let roles = if is_exit {
+                                    builder.tuple(&[built_reason, module, function, args])?
                                 } else {
-                                    let key = builder.atom(erly_symbols::Atom::known("module"))?;
-                                    builder.singleton_map(key, error_module)?
+                                    let error_module =
+                                        builder.atom(erly_symbols::Atom::known(error_info_module))?;
+                                    let error_info = if reason.2 {
+                                        let cause =
+                                            builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                        builder.ordered_atom_map(&[
+                                            (erly_symbols::Atom::known("cause"), cause),
+                                            (erly_symbols::Atom::known("module"), error_module),
+                                        ])?
+                                    } else {
+                                        let key =
+                                            builder.atom(erly_symbols::Atom::known("module"))?;
+                                        builder.singleton_map(key, error_module)?
+                                    };
+                                    builder.tuple(&[built_reason, module, function, args, error_info])?
                                 };
-                                let roles = builder.tuple(&[
-                                    built_reason,
-                                    module,
-                                    function,
-                                    args,
-                                    error_info,
-                                ])?;
                                 builder.select_result(roles)
                             })
                             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
@@ -27251,8 +27254,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                         let mut roles = [owner_nil; 5];
+                        let role_count = if is_exit { 4 } else { 5 };
                         if heap_scope
-                            .unpack_built_tuple_into(built, &mut roles)
+                            .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                             .is_err()
                         {
                             report_running_resident_stateless_build_retirement(
@@ -27261,7 +27265,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             );
                             return Err(ResidentStatelessBifFailure::TerminalInstall);
                         }
-                        installed[..5].copy_from_slice(&roles);
+                        installed[..role_count].copy_from_slice(&roles[..role_count]);
                         #[cfg(feature = "test-observability")]
                         if map_size_badmap_once_terminal {
                             TEST_SELECTED_MAP_SIZE_BADMAP_ATTEMPTS.with(|attempts| {
@@ -27275,10 +27279,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 return Err(ResidentStatelessBifFailure::RootInventory);
                             }
                         }
-                        let metadata =
+                        let metadata = if is_exit {
+                            ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                        } else {
                             ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                 reason.1,
-                            );
+                            )
+                        };
                         let exception = metadata.finish_installed(installed, owner_nil);
                         let terminal = if once_only_counters || map_size_badmap_once_terminal {
                             task.interp.finish_resident_stateless_bif_once_exception(
@@ -28171,6 +28178,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
                             let error_info_module = dreamvm_interp::bif_format_module(entry.module)
                                 .unwrap_or("erl_erts_errors");
+                            let is_exit =
+                                matches!(spec, dreamvm_bif_traits::ExceptionSpec::ExitBadarg);
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
@@ -28185,6 +28194,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::NoRuntime => {
                                     ("no_runtime", 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => {
+                                    (name, 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::ExitBadarg => {
+                                    ("badarg", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::RustPanic => {
                                     ("rust_panic", 0, false)
@@ -28240,27 +28255,31 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     };
                                     let module = builder.atom(module.clone())?;
                                     let function = builder.atom(function.clone())?;
-                                    let error_module = builder
-                                        .atom(erly_symbols::Atom::known(error_info_module))?;
-                                    let error_info = if reason.2 {
-                                        let cause =
-                                            builder.atom(erly_symbols::Atom::known("badopt"))?;
-                                        builder.ordered_atom_map(&[
-                                            (erly_symbols::Atom::known("cause"), cause),
-                                            (erly_symbols::Atom::known("module"), error_module),
-                                        ])?
+                                    let roles = if is_exit {
+                                        builder.tuple(&[built_reason, module, function, args])?
                                     } else {
-                                        let key =
-                                            builder.atom(erly_symbols::Atom::known("module"))?;
-                                        builder.singleton_map(key, error_module)?
+                                        let error_module = builder
+                                            .atom(erly_symbols::Atom::known(error_info_module))?;
+                                        let error_info = if reason.2 {
+                                            let cause =
+                                                builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                            builder.ordered_atom_map(&[
+                                                (erly_symbols::Atom::known("cause"), cause),
+                                                (erly_symbols::Atom::known("module"), error_module),
+                                            ])?
+                                        } else {
+                                            let key =
+                                                builder.atom(erly_symbols::Atom::known("module"))?;
+                                            builder.singleton_map(key, error_module)?
+                                        };
+                                        builder.tuple(&[
+                                            built_reason,
+                                            module,
+                                            function,
+                                            args,
+                                            error_info,
+                                        ])?
                                     };
-                                    let roles = builder.tuple(&[
-                                        built_reason,
-                                        module,
-                                        function,
-                                        args,
-                                        error_info,
-                                    ])?;
                                     builder.select_result(roles)
                                 },
                             )
@@ -28274,8 +28293,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
+                            let role_count = if is_exit { 4 } else { 5 };
                             if heap_scope
-                                .unpack_built_tuple_into(built, &mut roles)
+                                .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                                 .is_err()
                             {
                                 report_running_resident_stateless_build_retirement(
@@ -28284,11 +28304,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 );
                                 return Err(ResidentStatelessBifFailure::TerminalInstall);
                             }
-                            installed[..5].copy_from_slice(&roles);
-                            let metadata =
+                            installed[..role_count].copy_from_slice(&roles[..role_count]);
+                            let metadata = if is_exit {
+                                ResidentExceptionInstallMetadata::bif_exit_with_synthetic_frame()
+                            } else {
                                 ResidentExceptionInstallMetadata::bif_error_with_synthetic_frame(
                                     reason.1,
-                                );
+                                )
+                            };
                             PreparedDirectTerminal::Exception {
                                 exception: metadata.finish_installed(installed, owner_nil),
                                 retirement_incident,
