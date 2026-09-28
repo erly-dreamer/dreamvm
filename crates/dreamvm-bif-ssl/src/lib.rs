@@ -92,6 +92,8 @@ mod dispatch;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ho_dispatch;
 mod pq_kx;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod query_selected;
 mod resource;
 mod tls;
 mod verify_fun;

@@ -1324,7 +1324,9 @@ fn register_tls_socket(
     registry.register_socket(res)
 }
 
-fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsListenerState>> {
+pub(crate) fn lookup_tls_listener(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<Resource<TlsListenerState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_tls_registry().listener(key)
 }
@@ -1335,7 +1337,9 @@ fn lookup_tls_listener(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsL
 /// treats it as "not a connected socket" -- its OTP-appropriate error path --
 /// and the connected-only `TlsSocketState` accessors never see a paused socket.
 /// The staged-handshake BIFs use [`lookup_tls_socket_any`].
-fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
+pub(crate) fn lookup_tls_socket(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<Resource<TlsSocketState>> {
     lookup_tls_socket_any(rref)
         .filter(|res| res.with_value(|ss| ss.is_connected()).unwrap_or(false))
 }
@@ -1343,7 +1347,9 @@ fn lookup_tls_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSoc
 /// Look up a TLS socket by `rref` regardless of lifecycle (handshaking or
 /// connected). Only the staged-handshake BIFs (`handshake/*`,
 /// `handshake_continue/*`, `handshake_cancel/1`) need the paused arm.
-fn lookup_tls_socket_any(rref: &dreamvm_term::ResourceRef) -> Option<Resource<TlsSocketState>> {
+pub(crate) fn lookup_tls_socket_any(
+    rref: &dreamvm_term::ResourceRef,
+) -> Option<Resource<TlsSocketState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_tls_registry().socket(key)
 }
@@ -3334,6 +3340,7 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<NativeOutcome, E
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3388,6 +3395,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3431,6 +3439,7 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "negotiated_protocol", arity = 1, cost = 3)]
 pub fn bif_negotiated_protocol_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5134,6 +5143,7 @@ pub fn close_owned_sockets_for_owner(
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "peercert", arity = 1, cost = 3)]
 pub fn bif_peercert_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {

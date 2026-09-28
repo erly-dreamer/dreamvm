@@ -165,7 +165,12 @@ in the destination process and validates the `default` argument lexically.
 `ssl:tls_version/1` returns an already rooted TLS version tuple unchanged or
 builds the corresponding DTLS result in the destination process. Its selected
 guard follows OTP's first-element test, including unusual tuples that begin
-with `3`. Other selected TLS callbacks still use old owning-term BIF
+with `3`. The selected metadata queries `sockname/1`, `peername/1`,
+`negotiated_protocol/1`, and `peercert/1` retain the resource identity, read
+the VM-owned registry, and build the reply in the caller's destination. Their
+listener results and non-socket clause failures follow the corresponding
+`ssl.erl` clauses. The inverse-gated owning-term callbacks for these queries
+are not selected. Other selected TLS callbacks still use old owning-term BIF
 signatures. The selected SSL crate remains a structural dependency gap until
 each remaining live callback crosses a complete lexical input, owner, and
 terminal boundary.
