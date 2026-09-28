@@ -206,6 +206,79 @@ struct ListDirContinuation {
     path: PathCollector,
 }
 
+#[derive(Clone, Copy)]
+enum CwdReplyKind {
+    PrimFile,
+    Loader,
+}
+
+struct CwdSeed(CwdReplyKind);
+
+impl YieldingBifSeed for CwdSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(CwdContinuation(self.0)))
+    }
+}
+
+struct CwdContinuation(CwdReplyKind);
+
+impl YieldingBifContinuation for CwdContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let kind = self.0;
+        match trap_blocking_resume_future_with(
+            move |_token| {
+                let reply = match erly_file_host_core::fs_ops::cwd_raw() {
+                    Ok(path) => {
+                        crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes())
+                    }
+                    Err(error) => match kind {
+                        CwdReplyKind::PrimFile => crate::reply::selected_error_posix(
+                            erly_file_host_core::posix::io_error_to_posix(&error),
+                        ),
+                        CwdReplyKind::Loader => crate::reply::selected_error_atom(),
+                    },
+                };
+                FileTrapTerminal::Return(reply)
+            },
+            file_resume_recipe,
+            move || {
+                let reply = match kind {
+                    CwdReplyKind::PrimFile => FileReply::error_named("closed"),
+                    CwdReplyKind::Loader => crate::reply::selected_error_atom(),
+                };
+                file_resume_recipe(FileTrapTerminal::Return(reply))
+            },
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
 impl YieldingBifContinuation for ListDirContinuation {
     fn resume(
         &mut self,
@@ -882,6 +955,38 @@ pub fn list_dir_all_selected<'call>(
         invalid_name: crate::reply::InvalidName::KeepAsBinary,
         encoding: crate::encoding::resolve_native_name_encoding(),
     }))
+}
+
+/// Query the host cwd on the blocking pool and build the OTP reply in the
+/// resumed caller. No process-owned value crosses the worker boundary.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "get_cwd",
+    arity = 0,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_get_cwd_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(CwdSeed(CwdReplyKind::PrimFile)))
+}
+
+/// The loader's cwd query uses the same host operation and returns the bare
+/// `error` atom for every host failure.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "get_cwd",
+    arity = 0,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn erl_prim_loader_get_cwd_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(CwdSeed(CwdReplyKind::Loader)))
 }
 
 #[dreamvm_bif_macro::bif(

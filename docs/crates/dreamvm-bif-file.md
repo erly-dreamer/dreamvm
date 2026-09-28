@@ -53,7 +53,14 @@ identity and projects the path before dirty-I/O admission;
 the scheduler supplies the later group-leader, logger, and term-building
 authority. `prim_file:list_dir_all/1` shares that rooted path and terminal,
 but keeps undecodable filenames as binaries independently of the warning
-policy. Together the native entries include:
+policy.
+
+The selected `prim_file:get_cwd/0` and `erl_prim_loader:get_cwd/0`
+providers run the host query on the blocking pool and build their replies
+in the resumed process. The loader retains its bare `error` result for a
+host failure; `prim_file` returns the POSIX reason.
+
+Together the native entries include:
 
 - whole-file and path operations: read, write, delete, rename, directory
   listing, directory creation and removal, links, current directory, Unix

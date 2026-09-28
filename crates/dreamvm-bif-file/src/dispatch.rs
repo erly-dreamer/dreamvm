@@ -13,13 +13,12 @@
 pub use dreamvm_error::BifFn;
 
 use crate::ops::{
-    bif_erl_prim_loader_get_cwd_0_shim, bif_erl_prim_loader_get_file_1_shim,
-    bif_erl_prim_loader_list_dir_1_shim, bif_erl_prim_loader_read_file_1_shim,
-    bif_erl_prim_loader_read_file_info_1_shim, bif_file_native_name_encoding_0_shim,
-    bif_file_write_file_2_shim, bif_file_write_file_3_shim, bif_prim_file_advise_4_shim,
-    bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim, bif_prim_file_close_1_shim,
-    bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim, bif_prim_file_del_dir_1_shim,
-    bif_prim_file_delete_1_shim, bif_prim_file_get_cwd_0_shim,
+    bif_erl_prim_loader_get_file_1_shim, bif_erl_prim_loader_list_dir_1_shim,
+    bif_erl_prim_loader_read_file_1_shim, bif_erl_prim_loader_read_file_info_1_shim,
+    bif_file_native_name_encoding_0_shim, bif_file_write_file_2_shim, bif_file_write_file_3_shim,
+    bif_prim_file_advise_4_shim, bif_prim_file_allocate_3_shim, bif_prim_file_altname_1_shim,
+    bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim, bif_prim_file_datasync_1_shim,
+    bif_prim_file_del_dir_1_shim, bif_prim_file_delete_1_shim,
     bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_make_dir_1_shim,
     bif_prim_file_make_link_2_shim, bif_prim_file_make_symlink_2_shim, bif_prim_file_open_2_shim,
     bif_prim_file_position_2_shim, bif_prim_file_pread_2_shim, bif_prim_file_pread_3_shim,
@@ -120,13 +119,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 5,
         func: bif_prim_file_read_link_info_2_shim,
-    },
-    BifEntry {
-        module: "prim_file",
-        function: "get_cwd",
-        arity: 0,
-        cost: 1,
-        func: bif_prim_file_get_cwd_0_shim,
     },
     BifEntry {
         module: "prim_file",
@@ -420,13 +412,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 5,
         func: bif_erl_prim_loader_read_file_info_1_shim,
-    },
-    BifEntry {
-        module: "erl_prim_loader",
-        function: "get_cwd",
-        arity: 0,
-        cost: 1,
-        func: bif_erl_prim_loader_get_cwd_0_shim,
     },
     // -----------------------------------------------------------------------
     // file module

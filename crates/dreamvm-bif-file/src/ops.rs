@@ -393,39 +393,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
     list_dir_with_warning(dirname, |_| {})
 }
 
-// ---------------------------------------------------------------------------
-// prim_file:get_cwd/0
-// ---------------------------------------------------------------------------
-
-/// `prim_file:get_cwd() -> {ok, Charlist} | {error, Posix}`.
-///
-/// Routes through `erly_file_host_core::fs_ops::cwd_raw()`, the no-sandbox
-/// escape hatch for callers without a configured `FileRoot`. Identical
-/// behaviour to the OTP NIF, which calls `getcwd(3)` directly.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "get_cwd", arity = 0, cost = 1)]
-pub fn bif_prim_file_get_cwd_0() -> Result<NativeOutcome, Exception> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
-            |result| match result {
-                Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
-                Err(posix) => error_posix(posix),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
-            |result| match result {
-                Ok(path) => crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes()),
-                Err(posix) => crate::reply::selected_error_posix(posix),
-            },
-        )
-    }
-}
-
 // prim_file:get_device_cwd_nif/1
 
 /// `prim_file:get_device_cwd_nif(Drive) -> {error, enotsup}` on Unix.
@@ -606,31 +573,6 @@ pub fn bif_erl_prim_loader_read_file_info_1(filename: Term) -> Result<NativeOutc
             move |_token| fs_ops::read_file_info(&path, FileTimeFormat::Local),
             |result| match result {
                 Ok(info) => crate::reply::selected_ok_file_info(info),
-                Err(_) => crate::reply::selected_error_atom(),
-            },
-        )
-    }
-}
-
-/// `erl_prim_loader:get_cwd() -> {ok, Cwd} | error`.
-#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "get_cwd", arity = 0, cost = 1)]
-pub fn bif_erl_prim_loader_get_cwd_0() -> Result<NativeOutcome, Exception> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
-            |result| match result {
-                Ok(path) => ok_charlist(path.as_os_str().as_encoded_bytes()),
-                Err(_) => error_atom(),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::cwd_raw().map_err(|error| io_error_to_posix(&error)),
-            |result| match result {
-                Ok(path) => crate::reply::selected_ok_charlist(path.as_os_str().as_encoded_bytes()),
                 Err(_) => crate::reply::selected_error_atom(),
             },
         )
