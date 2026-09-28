@@ -1892,6 +1892,16 @@ struct B5CollectionFailure {
 
 enum PreparedRegionSetMapUpdatePoint {
     NoOp,
+    Append {
+        result: HamtDescriptor,
+        origin: Option<ResidentMapOriginDescriptor>,
+        result_plan: DescriptorRecordPlan,
+        origin_plan: Option<DescriptorRecordPlan>,
+        result_word: ExecutionWord,
+        result_root_ordinal: usize,
+        new_cold_len: usize,
+        binary_vheap: B5BinaryVHeapScan,
+    },
     Changed {
         candidate: RegionSetOwner,
         rewritten_roots: Box<[ExecutionWord]>,
@@ -8736,6 +8746,17 @@ fn map_update_same_portable_word(word: ExecutionWord, root: &PersistentRoot) -> 
         )
         | Err(_) => false,
     }
+}
+
+fn map_update_is_immediate_word(word: ExecutionWord) -> bool {
+    matches!(
+        word.decode(),
+        Ok(
+            DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil
+        )
+    )
 }
 
 impl PreparedGetMapElementsSelectionBatch {
@@ -23399,6 +23420,33 @@ impl RegionSetOwner {
                 rewritten_existing_roots: existing_roots,
                 result_root_ordinal: receipt.current_map_role,
             }),
+            PreparedRegionSetMapUpdatePoint::Append {
+                result,
+                origin,
+                result_plan,
+                origin_plan,
+                result_word,
+                result_root_ordinal,
+                new_cold_len,
+                binary_vheap,
+            } => {
+                let mut rewritten_roots = existing_roots;
+                self.commit_map_update_point_append(
+                    result,
+                    origin,
+                    result_plan,
+                    origin_plan,
+                    new_cold_len,
+                );
+                rewritten_roots[result_root_ordinal] = result_word;
+                Ok(RegionSetMapUpdatePointCommit::Changed {
+                    rewritten_existing_roots: rewritten_roots,
+                    result_root_ordinal,
+                    replacement_young_binary_words: binary_vheap.young_words,
+                    replacement_old_binary_words: binary_vheap.old_words,
+                    retirement_incident: false,
+                })
+            }
             PreparedRegionSetMapUpdatePoint::Changed {
                 mut candidate,
                 rewritten_roots,
@@ -23419,6 +23467,68 @@ impl RegionSetOwner {
                     retirement_incident: retirement_incident.is_some(),
                 })
             }
+        }
+    }
+
+    fn commit_map_update_point_append(
+        &mut self,
+        result: HamtDescriptor,
+        origin: Option<ResidentMapOriginDescriptor>,
+        result_plan: DescriptorRecordPlan,
+        origin_plan: Option<DescriptorRecordPlan>,
+        new_cold_len: usize,
+    ) {
+        let (base, allocation) = self
+            .live_base_and_layout()
+            .expect("a stopped map append retains its validated owner");
+        let descriptor = read_canonical_descriptor(base, allocation)
+            .expect("a stopped map append retains its canonical descriptor");
+        assert_eq!(result_plan.kind, DescriptorRecordKind::HamtMap);
+        assert_eq!(origin.is_some(), origin_plan.is_some());
+        assert_eq!(new_cold_len, descriptor.cold_len + 1 + usize::from(origin.is_some()));
+        assert!(new_cold_len <= descriptor.cold_capacity);
+        let direct = DirectLayout::reconstruct(descriptor)
+            .expect("the published owner retains its checked directory layout");
+        let result_slot = ColdDescriptorSlot {
+            generation: DescriptorSlotGeneration::INITIAL,
+            locator: PackedDescriptorRecordLocator::new(result_plan.kind, result_plan.offset)
+                .expect("the prepared map record has a checked locator"),
+        };
+        let origin_slot = origin_plan.map(|plan| ColdDescriptorSlot {
+            generation: DescriptorSlotGeneration::INITIAL,
+            locator: PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
+                .expect("the prepared origin record has a checked locator"),
+        });
+        let (_, descriptor_offset) = Layout::new::<B5Header>()
+            .extend(Layout::new::<CanonicalDescriptor>())
+            .expect("the fixed B5 descriptor layout is representable");
+
+        // All allocation, validation, and injected failure points have settled.
+        // The owner is stopped and uniquely borrowed. Tail records and slots
+        // become part of its initialized prefix only when `cold_len` changes.
+        unsafe {
+            write_hamt_descriptor_record(base, result_plan, result);
+            if let (Some(origin), Some(plan)) = (origin, origin_plan) {
+                base.as_ptr()
+                    .add(plan.offset)
+                    .cast::<ResidentMapOriginDescriptor>()
+                    .write(origin);
+            }
+            let slots = base
+                .as_ptr()
+                .add(direct.cold_slots_offset)
+                .cast::<ColdDescriptorSlot>();
+            slots.add(descriptor.cold_len).write(result_slot);
+            if let Some(slot) = origin_slot {
+                slots.add(descriptor.cold_len + 1).write(slot);
+            }
+            base.as_ptr()
+                .add(descriptor_offset)
+                .cast::<CanonicalDescriptor>()
+                .write(CanonicalDescriptor {
+                    cold_len: new_cold_len,
+                    ..descriptor
+                });
         }
     }
 
