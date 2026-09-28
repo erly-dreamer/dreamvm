@@ -42,142 +42,24 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
+use crate::atoms::{atom_eafnosupport, atom_einval, atom_inet, atom_inet6, atom_nxdomain};
+use crate::trap::trap_blocking_build;
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef,
-    TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    TermIntegerSignMagnitude, TermRef, TermRefListItem, TermRefListVisit,
 };
-use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection, TermBuilder,
 };
-use dreamvm_term::{ReprView, Term};
-
-use crate::atoms::{
-    atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
-};
-use crate::trap::trap_blocking_build;
-#[cfg(feature = "term-heap-kernel-migration")]
-use crate::trap::{InetTrapAdmission, InetTrapAdmissionError, trap_io};
-
-/// `{ok, Inner}`.
-fn ok_tuple(inner: Term) -> Term {
-    Term::tuple(vec![Term::atom(atom_ok()), inner])
-}
-
-/// `{error, Reason}`.
-fn error_tuple(reason: erly_symbols::Atom) -> Term {
-    Term::tuple(vec![Term::atom(atom_error()), Term::atom(reason)])
-}
-
-/// Build an ASCII string as an Erlang char list (`string()`).
-fn charlist(s: &str) -> Term {
-    s.chars().rev().fold(Term::nil(), |tail, ch| {
-        Term::cons(Term::from(ch as i64), tail)
-    })
-}
-
-/// An IP-address tuple: 4-tuple for v4, 8-tuple for v6.
-fn ip_to_tuple(ip: IpAddr) -> Term {
-    match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            Term::tuple(o.iter().map(|&b| Term::from(b as i64)).collect())
-        }
-        IpAddr::V6(v6) => Term::tuple(
-            v6.segments()
-                .iter()
-                .map(|&s| Term::from(s as i64))
-                .collect(),
-        ),
-    }
-}
-
-/// The result of classifying a `getaddr`/`getaddrs` Host argument.
-enum HostArg {
-    /// A syntactically valid IP-address tuple (already resolved).
-    Ip(IpAddr),
-    /// A tuple shaped like an address but out of range -> `{error,einval}`.
-    BadTuple,
-    /// A host name / IP-literal string to resolve via the OS resolver.
-    Name(String),
-    /// Not a tuple and not a `visible_string()` -> `{error,einval}`.
-    Invalid,
-}
-
-/// Validate a `getaddr`/`getaddrs` Host argument, mirroring
-/// `inet:getaddrs_tm/3`:
-///
-/// - a 4-tuple of `0..=255` ints -> a v4 `IpAddr`; otherwise `BadTuple`;
-/// - an 8-tuple of `0..=65535` ints -> a v6 `IpAddr`; otherwise `BadTuple`;
-/// - an atom -> `atom_to_list` then string handling;
-/// - a string/binary that is a `visible_string()` (every char `0x21..=0x7e`)
-///   -> `Name`; otherwise `Invalid`.
-fn classify_host(host: &Term) -> HostArg {
-    match host.view() {
-        ReprView::Tuple(elems) => match elems.len() {
-            4 => match read_ints(elems, 255) {
-                Some(v) => HostArg::Ip(IpAddr::from([
-                    v[0] as u8, v[1] as u8, v[2] as u8, v[3] as u8,
-                ])),
-                None => HostArg::BadTuple,
-            },
-            8 => match read_ints(elems, 0xFFFF) {
-                Some(v) => {
-                    let mut s = [0u16; 8];
-                    for (slot, &x) in s.iter_mut().zip(v.iter()) {
-                        *slot = x as u16;
-                    }
-                    HostArg::Ip(IpAddr::from(s))
-                }
-                None => HostArg::BadTuple,
-            },
-            _ => HostArg::Invalid,
-        },
-        ReprView::Atom(a) => name_from_str(a.atom().as_str()),
-        ReprView::Binary(b) => match std::str::from_utf8(b) {
-            Ok(s) => name_from_str(s),
-            Err(_) => HostArg::Invalid,
-        },
-        ReprView::Cons(_, _) | ReprView::Nil => match crate::tcp::collect_list_bytes_pub(host) {
-            Ok(bytes) => match String::from_utf8(bytes) {
-                Ok(s) => name_from_str(&s),
-                Err(_) => HostArg::Invalid,
-            },
-            Err(_) => HostArg::Invalid,
-        },
-        _ => HostArg::Invalid,
-    }
-}
-
-/// `visible_string/1`: every char in `0x21..=0x7e`.
-/// An empty string is a `visible_string()` in OTP but resolves to nothing.
-fn name_from_str(s: &str) -> HostArg {
-    if s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
-        HostArg::Name(s.to_string())
-    } else {
-        HostArg::Invalid
-    }
-}
-
-/// Read every tuple element as a non-negative int in `0..=max`. `None` if any
-/// element is out of range or not an integer (matches OTP's `?ip`/`?ip6` guard,
-/// which rejects negatives via the `band (bnot mask)` test).
-fn read_ints(elems: &[Term], max: i64) -> Option<Vec<i64>> {
-    elems
-        .iter()
-        .map(|e| match e.view() {
-            ReprView::Int(i) if (0..=max).contains(&i) => Some(i),
-            _ => None,
-        })
-        .collect()
-}
 
 // ---------------------------------------------------------------------------
-// inet:getaddr/2, inet:getaddrs/2
+// inet:getaddr and inet:getaddrs
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -524,34 +406,9 @@ pub fn bif_getaddrs_2_selected<'call>(
     selected_addrs_bif(call, args, false)
 }
 
-/// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
-/// validation arms so they return without trapping.
-fn wrap(term: Term) -> Result<NativeOutcome, Exception> {
-    Ok(NativeOutcome::Return(term))
-}
-
 // ---------------------------------------------------------------------------
 // inet:gethostbyaddr/1,2  (reverse DNS -- the inet_gethost_native path)
 // ---------------------------------------------------------------------------
-
-/// `inet:gethostbyaddr(Address) -> {ok, hostent()} | {error, posix()}`
-///
-/// OTP: `inet:gethostbyaddr/1` delegates to `gethostbyaddr_tm/2` ->
-/// `inet_gethost_native:gethostbyaddr/1`. See the module doc for the reverse
-/// resolution scope.
-#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
-pub fn bif_gethostbyaddr_1(address: Term) -> Result<NativeOutcome, Exception> {
-    gethostbyaddr_impl(address)
-}
-
-/// `inet:gethostbyaddr(Address, Timeout) -> {ok, hostent()} | {error, posix()}`
-///
-/// DREAM's reverse path is local (hosts file / loopback), so the timeout never
-/// fires; it is accepted and ignored, matching OTP for the cases resolved here.
-#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
-pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<NativeOutcome, Exception> {
-    gethostbyaddr_impl(address)
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedReverseAddressFailure {
@@ -689,13 +546,42 @@ fn selected_reverse_terminal<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-/// The exported timer-bearing reverse entry point. OTP's arity-3 form is a
-/// private lookup-list helper. The local path keeps the timer opaque.
-#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
-pub fn bif_gethostbyaddr_tm_2_selected<'call>(
+fn selected_reverse_bif<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
+    validate_timeout: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // OTP's public arity-2 wrapper calls inet:start_timer/1 before examining
+    // the address. The private timer-bearing entry accepts the timer opaquely.
+    if validate_timeout {
+        let timeout = match args.with_term_ref(1, |value| {
+            if value
+                .as_atom()?
+                .is_some_and(|atom| atom.as_str() == "infinity")
+            {
+                return Ok(true);
+            }
+            Ok(matches!(
+                value.integer_sign_magnitude()?,
+                TermIntegerSignMagnitude::Nonnegative(milliseconds)
+                    if milliseconds <= i64::MAX as u64
+            ))
+        }) {
+            Ok(Ok(valid)) => valid,
+            Ok(Err(RegionSetTermProjectionRejection::Allocation))
+            | Err(BifArgAccessRejection::Projection(
+                RegionSetTermProjectionRejection::Allocation,
+            )) => {
+                return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+            }
+            Ok(Err(_)) | Err(_) => {
+                return selected_hostname_raise(call, ExceptionSpec::RustPanic);
+            }
+        };
+        if !timeout {
+            return selected_hostname_raise(call, ExceptionSpec::Badarg);
+        }
+    }
     let address = match args.with_term_ref(0, selected_reverse_address) {
         Ok(Ok(Some(address))) => address,
         Ok(Ok(None)) => {
@@ -745,29 +631,34 @@ pub fn bif_gethostbyaddr_tm_2_selected<'call>(
     }
 }
 
-fn gethostbyaddr_impl(address: Term) -> Result<NativeOutcome, Exception> {
-    // The Address is an ip_address() tuple or a string/binary IP literal.
-    // A non-address (bad tuple, garbage string, non-list) -> {error,einval},
-    // matching OTP (a malformed reverse argument fails the IP parse).
-    let ip = match classify_addr(&address) {
-        Some(ip) => ip,
-        None => return wrap(error_tuple(atom_einval())),
-    };
+/// The exported timer-bearing entry. OTP's arity-3 form is private.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
+pub fn bif_gethostbyaddr_tm_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_reverse_bif(call, args, false)
+}
 
-    // Reading `/etc/hosts` (and, for the loopback fallback, the kernel hostname
-    // file) may block on filesystem I/O. Preserve the current hosts-first
-    // lookup and per-call freshness, but run it on DREAM's bounded blocking
-    // pool so a slow mount cannot pin a scheduler slot. The worker returns
-    // plain Rust data; the hostent term is built only after the process resumes.
-    trap_blocking_build(
-        move |_cancel| local_reverse_name(ip),
-        move |name| match name {
-            Some(name) => ok_tuple(make_hostent(&name, ip)),
-            None => error_tuple(atom_nxdomain()),
-        },
-        #[cfg(feature = "term-heap-kernel-migration")]
-        move |name, builder| build_reverse_result(name, ip, builder),
-    )
+/// OTP `inet:gethostbyaddr/1` passes a false timer to the timed entry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
+pub fn bif_gethostbyaddr_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_reverse_bif(call, args, false)
+}
+
+/// OTP `inet:gethostbyaddr/2` validates timeout through `start_timer/1` first.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
+pub fn bif_gethostbyaddr_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_reverse_bif(call, args, true)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -812,46 +703,6 @@ fn build_reverse_result(
 /// DREAM's current reverse-resolution scope.
 fn local_reverse_name(ip: IpAddr) -> Option<String> {
     hosts_file_name_for(ip).or_else(|| ip.is_loopback().then(os_hostname).flatten())
-}
-
-/// Classify a `gethostbyaddr` Address: an ip_address() tuple or an IP-literal
-/// string/binary. `None` for anything else (matches OTP's `{error,einval}`).
-fn classify_addr(address: &Term) -> Option<IpAddr> {
-    match address.view() {
-        ReprView::Tuple(_) => match classify_host(address) {
-            HostArg::Ip(ip) => Some(ip),
-            _ => None,
-        },
-        ReprView::Atom(a) => a.atom().as_str().parse::<IpAddr>().ok(),
-        ReprView::Binary(b) => std::str::from_utf8(b).ok()?.parse::<IpAddr>().ok(),
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            let bytes = crate::tcp::collect_list_bytes_pub(address).ok()?;
-            std::str::from_utf8(&bytes).ok()?.parse::<IpAddr>().ok()
-        }
-        _ => None,
-    }
-}
-
-/// Build an OTP `hostent` record: `{hostent, Name, Aliases, AddrType, AddrLen,
-/// AddrList}` (`lib/kernel/include/inet.hrl`). Reverse lookups carry a single
-/// address and no aliases, matching OTP's `make_hostent/4` for the loopback /
-/// hosts-file path.
-fn make_hostent(name: &str, ip: IpAddr) -> Term {
-    let hostent_atom: erly_symbols::Atom =
-        erly_symbols::Atom::from_utf8(b"hostent").expect("static atom");
-    let (addr_type, addr_len) = if ip.is_ipv6() {
-        (atom_inet6(), 16i64)
-    } else {
-        (atom_inet(), 4i64)
-    };
-    Term::tuple(vec![
-        Term::atom(hostent_atom),
-        charlist(name),
-        Term::nil(), // Aliases = []
-        Term::atom(addr_type),
-        Term::from(addr_len),
-        Term::cons(ip_to_tuple(ip), Term::nil()),
-    ])
 }
 
 /// First hostname mapped to `ip` in `/etc/hosts`, if any. The hosts file maps
@@ -1183,223 +1034,7 @@ fn canonical_hostname_of(host: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    //! Every expected value here was captured live from OTP 29.0.5
-    //! (`mise exec -- escript`, `inet:getaddr` / `getaddrs` / `gethostbyaddr` /
-    //! `gethostname`). The pure-validation arms (tuple family, einval) are a
-    //! true differential against C BEAM; the resolver arms exercise loopback
-    //! and the hosts file, which are deterministic on a box with the standard
-    //! `/etc/hosts` `127.0.0.1 localhost` entry.
-    use std::task::{Context, Poll};
-    use std::time::{Duration, Instant};
-
-    use dreamvm_error::NativeOutcome;
-    use dreamvm_resources::{async_bif, blocking_pool};
-
     use super::*;
-
-    /// Drive an async-or-sync NativeOutcome to its Term (off-slot path returns
-    /// `Term` directly; see `trap::trap_io`).
-    fn term_of(r: Result<NativeOutcome, Exception>) -> Term {
-        match r.expect("bif ok") {
-            NativeOutcome::Return(t) => t,
-            other => panic!("expected an immediate term, got {other:?}"),
-        }
-    }
-
-    fn v4(a: i64, b: i64, c: i64, d: i64) -> Term {
-        Term::tuple(vec![
-            Term::from(a),
-            Term::from(b),
-            Term::from(c),
-            Term::from(d),
-        ])
-    }
-
-    fn test_pid() -> dreamvm_term::Pid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
-        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
-    }
-
-    /// `{error, Atom}` matcher.
-    fn is_error(t: &Term, reason: &str) -> bool {
-        match t.view() {
-            ReprView::Tuple(top) if top.len() == 2 => {
-                matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
-                    && matches!(top[1].view(), ReprView::Atom(a) if a.atom().as_str() == reason)
-            }
-            _ => false,
-        }
-    }
-
-    /// `{ok, Inner}` -> Inner.
-    fn ok_inner(t: &Term) -> Term {
-        let ReprView::Tuple(top) = t.view() else {
-            panic!("expected a 2-tuple, got {t:?}");
-        };
-        assert_eq!(top.len(), 2, "expected {{ok, _}}");
-        assert!(
-            matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "expected ok tag, got {t:?}"
-        );
-        top[1].clone()
-    }
-
-    fn tuple_ints(t: &Term) -> Vec<i64> {
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("expected a tuple, got {t:?}");
-        };
-        elems
-            .iter()
-            .map(|e| match e.view() {
-                ReprView::Int(i) => i,
-                other => panic!("non-int element: {other:?}"),
-            })
-            .collect()
-    }
-
-    #[test]
-    fn gethostbyaddr_loopback_yields_hostent() {
-        // OTP: inet:gethostbyaddr({127,0,0,1}) =>
-        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
-        // The hosts file (`127.0.0.1 localhost`, universal on Linux) is
-        // consulted before the loopback self-entry, so h_name is "localhost",
-        // matching OTP's `native` resolver byte-for-byte.
-        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(v4(127, 0, 0, 1))));
-        let ReprView::Tuple(rec) = inner.view() else {
-            panic!("expected hostent");
-        };
-        assert_eq!(rec.len(), 6);
-        assert!(matches!(rec[0].view(), ReprView::Atom(a) if a.atom().as_str() == "hostent"));
-        // h_name = "localhost".
-        assert_eq!(
-            crate::tcp::collect_list_bytes_pub(&rec[1]).unwrap(),
-            b"localhost"
-        );
-        // Aliases = [].
-        assert!(matches!(rec[2].view(), ReprView::Nil));
-        // AddrType = inet, AddrLen = 4.
-        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
-        assert!(matches!(rec[4].view(), ReprView::Int(4)));
-        // AddrList = [{127,0,0,1}].
-        let ReprView::Cons(addr, atail) = rec[5].view() else {
-            panic!("expected addr list");
-        };
-        assert_eq!(tuple_ints(addr), vec![127, 0, 0, 1]);
-        assert!(matches!(atail.view(), ReprView::Nil));
-    }
-
-    /// A reverse lookup issued from a scheduler-attributed call must yield
-    /// before reading `/etc/hosts`. The bounded blocking worker returns the
-    /// plain hostname and the resumed process builds the hostent.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn attributed_gethostbyaddr_traps_and_completes() {
-        let accounting = std::sync::Arc::new(
-            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
-        );
-        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
-        async_bif::set_current_pid(test_pid());
-        let outcome =
-            bif_gethostbyaddr_1_inner(v4(127, 0, 0, 1)).expect("reverse-lookup admission");
-        async_bif::clear_current_pid();
-        blocking_pool::clear_current();
-
-        let NativeOutcome::Trap(mut trap) = outcome else {
-            panic!("scheduler-attributed reverse lookup must trap, got {outcome:?}");
-        };
-        let waker = std::task::Waker::noop();
-        let mut context = Context::from_waker(waker);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let completion = loop {
-            match trap.as_mut().poll(&mut context) {
-                Poll::Ready(completion) => break completion,
-                Poll::Pending if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-                Poll::Pending => panic!("reverse-lookup trap did not complete"),
-            }
-        };
-
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = completion.expect("reverse-lookup completion");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let inner = ok_inner(&result);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let ReprView::Tuple(hostent) = inner.view() else {
-            panic!("expected hostent, got {inner:?}");
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_eq!(
-            crate::tcp::collect_list_bytes_pub(&hostent[1]).unwrap(),
-            b"localhost"
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert!(matches!(
-            completion,
-            dreamvm_error::TrapCompletion::Resume(_)
-        ));
-        assert_eq!(
-            accounting.in_flight(),
-            0,
-            "blocking-pool accounting must drain after completion"
-        );
-    }
-
-    #[test]
-    fn gethostbyaddr_v6_loopback_addr_type() {
-        // OTP: inet:gethostbyaddr({0,0,0,0,0,0,0,1}) =>
-        //   {ok,{hostent,_,[],inet6,16,[{0,0,0,0,0,0,0,1}]}}.
-        let v6 = Term::tuple(
-            (0..8)
-                .map(|i| Term::from(if i == 7 { 1 } else { 0 }))
-                .collect(),
-        );
-        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(v6)));
-        let ReprView::Tuple(rec) = inner.view() else {
-            panic!("expected hostent");
-        };
-        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet6"));
-        assert!(matches!(rec[4].view(), ReprView::Int(16)));
-    }
-
-    #[test]
-    fn gethostbyaddr_bad_argument_is_einval() {
-        // OTP: inet:gethostbyaddr({1,2,3})   => {error,einval}
-        //      inet:gethostbyaddr({256,0,0,1})=> {error,einval}
-        //      inet:gethostbyaddr(42)        => {error,einval}
-        //      inet:gethostbyaddr("not-an-ip")=> {error,einval}
-        assert!(is_error(
-            &term_of(bif_gethostbyaddr_1_inner(Term::tuple(vec![
-                Term::from(1i64),
-                Term::from(2i64),
-                Term::from(3i64),
-            ]))),
-            "einval"
-        ));
-        assert!(is_error(
-            &term_of(bif_gethostbyaddr_1_inner(v4(256, 0, 0, 1))),
-            "einval"
-        ));
-        assert!(is_error(
-            &term_of(bif_gethostbyaddr_1_inner(Term::from(42i64))),
-            "einval"
-        ));
-        assert!(is_error(
-            &term_of(bif_gethostbyaddr_1_inner(charlist("not-an-ip"))),
-            "einval"
-        ));
-    }
-
-    #[test]
-    fn gethostbyaddr_string_literal_resolves() {
-        // OTP: inet:gethostbyaddr("127.0.0.1") =>
-        //   {ok,{hostent,"localhost",[],inet,4,[{127,0,0,1}]}}.
-        let inner = ok_inner(&term_of(bif_gethostbyaddr_1_inner(charlist("127.0.0.1"))));
-        let ReprView::Tuple(rec) = inner.view() else {
-            panic!("expected hostent");
-        };
-        assert_eq!(rec.len(), 6);
-        assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
-    }
 
     // -- inet_config's host / domain derivation --------------------------------
 

@@ -14,7 +14,6 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::net_nif::bif_pn_getifaddrs_1_shim;
-use crate::resolve::{bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim};
 use crate::sctp::{
     bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
     bif_sctp_connect_5_shim, bif_sctp_connect_init_3_shim, bif_sctp_connect_init_4_shim,
@@ -496,26 +495,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: 30,
         func: bif_gethostbyname_3_shim,
-    },
-    // Name and address resolution -- the surface OTP routes through the
-    // `inet_gethost_native` port program (forward/reverse) or `prim_inet`
-    // (gethostname), neither of which DREAM runs. Without these, the string /
-    // hostname / reverse paths crash with
-    // `{could_not_start_server,inet_gethost_native}` and `gethostname/0`
-    // returns the `"nohost.nodomain"` fallback. See `resolve.rs`.
-    BifEntry {
-        module: "inet",
-        function: "gethostbyaddr",
-        arity: 1,
-        cost: 30,
-        func: bif_gethostbyaddr_1_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "gethostbyaddr",
-        arity: 2,
-        cost: 30,
-        func: bif_gethostbyaddr_2_shim,
     },
     // ---- Native `prim_socket` host (modern `socket` / `net` API, ADR 0025) ----
     //
