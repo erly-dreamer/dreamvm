@@ -106,6 +106,10 @@ slices. Point mutation needs a selected BIF admission into the resident map
 transaction; an owning `Term` body is not a fallback. The selected `remove/2`
 row is an invariant-only registration that the interpreter preempts with the
 resident point-delete transaction. A missing key returns the original map.
+Selected `get/2` likewise registers the resident point-query path. Its lexical
+body handles only a non-map argument, raising `{badmap, Map}` with the exact
+second argument; a map reaching that body is an invariant failure. The point
+query returns the resident value or raises `{badkey, Key}` for a missing key.
 Converting the other pure bodies remains separate body work.
 
 The interpreter inspects `maps:iterator/2` before ordinary table dispatch. An

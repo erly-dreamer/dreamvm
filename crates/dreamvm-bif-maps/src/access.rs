@@ -2,8 +2,14 @@
 //! `remove/2`, `take/2`, `without/2`, `with/2`.
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+};
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use dreamvm_term::{ReprView, Term};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -26,6 +32,7 @@ use crate::helpers::{
 ///
 /// Point lookup is O(log n) on both representations and does not sort a large
 /// map.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "get", arity = 2, cost = 1)]
 pub fn maps_get_2(key: Term, map: Term) -> Result<Term, Exception> {
     let repr = map_repr(&map).ok_or_else(|| badmap(map.clone()))?;
@@ -33,6 +40,57 @@ pub fn maps_get_2(key: Term, map: Term) -> Result<Term, Exception> {
         Some(v) => Ok(v.clone()),
         None => Err(badkey(key)),
     }
+}
+
+/// Selected `maps:get/2` admission and non-map fallback.
+///
+/// The interpreter preempts a map argument with the resident point-query
+/// transaction. This body owns the OTP `{badmap, Map}` result when argument 2
+/// is not a map. A map that reaches it is a dispatch invariant failure.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "maps", name = "get", arity = 2, cost = 1)]
+pub fn maps_get_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let terminal = args.with_term_ref(1, |map| match map.class() {
+        Ok(LexicalTermClass::Map { .. }) => call.raise(ExceptionSpec::RustPanic),
+        Ok(_) => call.raise_badmap(map),
+        Err(RegionSetTermProjectionRejection::Allocation) => call.raise(ExceptionSpec::SystemLimit),
+        Err(_) => call.raise(ExceptionSpec::RustPanic),
+    });
+    match terminal {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(failure)) => selected_get_install_failure(call, failure),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            selected_get_exception(call, ExceptionSpec::SystemLimit)
+        }
+        Err(_) => selected_get_exception(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_get_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    };
+    selected_get_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_get_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected maps:get/2 terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
