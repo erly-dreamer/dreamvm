@@ -8,7 +8,7 @@ description = "Trace flags, match specifications, sessions, and event constructi
 
 [features]
 default = []
-term-heap-kernel-migration = ["dreamvm-term/term-heap-kernel-migration"]
+term-heap-kernel-migration = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

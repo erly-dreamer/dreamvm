@@ -82,7 +82,6 @@ term-heap-kernel-migration = [
     "dep:dreamvm-process",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 
 # Do not declare upstream's `allocator` feature: it installs an ERTS-backed

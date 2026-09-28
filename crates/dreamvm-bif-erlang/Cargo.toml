@@ -14,7 +14,6 @@ term-heap-kernel-migration = [
     "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
     "dreamvm-trace/term-heap-kernel-migration",
 ]
 
@@ -28,7 +27,6 @@ test-observability = [
 # Forward the optional arena-backed term representation through the runtime
 # types used by BIFs. The safe representation remains the default.
 unsafe-arena = [
-    "dreamvm-term/unsafe-arena",
     "dreamvm-process/unsafe-arena",
     "dreamvm-error/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",

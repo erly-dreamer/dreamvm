@@ -8,7 +8,7 @@ description = "Deadline-ordered BEAM process timers for DREAM"
 
 [features]
 default = []
-term-heap-kernel-migration = ["dreamvm-term/term-heap-kernel-migration"]
+term-heap-kernel-migration = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }

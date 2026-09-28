@@ -47,7 +47,6 @@ term-heap-kernel-migration = [
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 # Test-only forwarding for active selected scheduler composition tests. The
 # production host runtime does not inspect scheduler internals.

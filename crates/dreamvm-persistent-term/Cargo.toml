@@ -11,7 +11,6 @@ default = []
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-error/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 
 [dependencies]

@@ -12,7 +12,6 @@ default = []
 # vocabulary; the process heap implements the sealed call seam from above.
 term-heap-kernel-migration = [
     "dreamvm-error/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 
 [dependencies]

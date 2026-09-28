@@ -8,7 +8,6 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 
 [features]
 unsafe-arena = [
-    "dreamvm-term/unsafe-arena",
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-mailbox/unsafe-arena",
 ]
@@ -34,7 +33,6 @@ term-heap-kernel-migration = [
     "dreamvm-persistent-term/term-heap-kernel-migration",
     "dreamvm-port/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
     "rustler/term-heap-kernel-migration",
@@ -42,14 +40,13 @@ term-heap-kernel-migration = [
 # Expose the interpreter-to-JIT inversion point. `dreamvm-jit-cranelift`
 # depends on this crate and implements the hook; the top-level runtime registers
 # it without introducing a dependency cycle. Default builds omit the seam.
-unsafe-jit = ["dreamvm-term/legacy-owning-term-abi"]
+unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The
 # forwarded native-boundary observer attributes an exact external call through
 # argument materialization, BIF accounting, the selected body, and X0 install.
 test-observability = [
     "dreamvm/test-observability",
-    "dreamvm-term/test-observability",
     "dep:dreamvm-native-code",
     "dreamvm-native-code/test-observability",
     "dreamvm-bif-erlang/test-observability",

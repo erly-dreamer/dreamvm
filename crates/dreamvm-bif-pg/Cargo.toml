@@ -14,7 +14,6 @@ term-heap-kernel-migration = [
     "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 
 # Layer 8 per crates/xtask/src/main.rs::layer_map. Depends on dreamvm-etf

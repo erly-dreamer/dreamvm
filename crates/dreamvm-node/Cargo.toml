@@ -25,7 +25,6 @@ term-heap-kernel-migration = [
     "dreamvm-resources/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-sched/term-heap-kernel-migration",
-    "dreamvm-term/term-heap-kernel-migration",
 ]
 
 [dependencies]

@@ -10,7 +10,7 @@ description = "Selective-receive result and sweep value types shared by the unif
 default = []
 # Forward the arena-backed term representation to dependents that detach terms
 # before placing them in another process's inbox. Disabled by default.
-unsafe-arena = ["dreamvm-term/unsafe-arena"]
+unsafe-arena = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
