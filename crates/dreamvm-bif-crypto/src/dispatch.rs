@@ -19,10 +19,6 @@ use crate::cipher::{
     bif_crypto_one_time_aead_6_shim, bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
-use crate::pubkey::{
-    bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
-    bif_public_encrypt_4_shim,
-};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -52,9 +48,6 @@ const CRYPTO_ONE_TIME_COST: u32 = 20;
 
 /// Baseline cost for `crypto_one_time_aead/{6,7}` (GCM / ChaCha20-Poly1305 AEAD).
 const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
-
-/// Baseline for OTP-direct RSA encrypt/decrypt.
-const CRYPTO_RSA_CRYPT_COST: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs
@@ -155,40 +148,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 7,
         cost: CRYPTO_ONE_TIME_AEAD_COST,
         func: bif_crypto_one_time_aead_7_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // v0.6 public-key BIFs
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "crypto",
-        function: "public_encrypt",
-        arity: 4,
-        cost: CRYPTO_RSA_CRYPT_COST,
-        func: bif_public_encrypt_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "private_decrypt",
-        arity: 4,
-        cost: CRYPTO_RSA_CRYPT_COST,
-        func: bif_private_decrypt_4_shim,
-    },
-    // crypto:private_encrypt/4 + public_decrypt/4 -- the RSA legacy pair
-    // (sign-with-private-key / recover-with-public-key, PKCS#1 v1.5 block type 1).
-    // OTP source: lib/crypto/src/crypto.erl:private_encrypt/4, public_decrypt/4.
-    BifEntry {
-        module: "crypto",
-        function: "private_encrypt",
-        arity: 4,
-        cost: CRYPTO_RSA_CRYPT_COST,
-        func: bif_private_encrypt_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "public_decrypt",
-        arity: 4,
-        cost: CRYPTO_RSA_CRYPT_COST,
-        func: bif_public_decrypt_4_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-2: public_key:der_decode/2

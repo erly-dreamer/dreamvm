@@ -64,6 +64,34 @@ sign/verify execute it. A prehashed digest with the wrong length raises the
 structured `pkey.c` private-NIF reason used by OTP's wrapper. The remaining
 native EEP-54 failure cases still need exact reason parity.
 
+OTP's public `public_encrypt/4`, `private_decrypt/4`, `private_encrypt/4`,
+and `public_decrypt/4` remain in `crypto.beam`. Their shared private
+`pkey_crypt_nif/6` leaf reads the wrapper-normalized binary input and RSA key,
+the option list, and the two literal-`true` direction flags. The selected RSA
+owner handles PKCS#1, OAEP, and unpadded operations without a second raw
+public callback. The deterministic private-encrypt ciphertext from pinned OTP
+is retained in the selected owner test; the real BEAM
+`crypto_negative_key_integer` and `crypto_wrapper_taxonomy` fixtures cover
+wrapper normalization and the common structured bad-algorithm error. The
+selected OAEP path uses the pinned EVP binary-label contract, including bytes
+outside UTF-8. The `signature_md` option performs PKCS#1 DigestInfo insertion
+and recovery, with the pinned OpenSSL rejection for incompatible directions.
+RSA private keys retain OTP's exact three-part or eight-part list shape. The
+three-part form uses a blinded direct exponent without factoring the modulus;
+the eight-part form uses every supplied CRT field. The private X9.31 crypt
+mode accepts OTP's supported signature digests and preserves its complement
+selection, while incompatible directions and digests raise the pinned `pkey.c`
+reason.
+The selected owner tests cover binary OAEP labels and the deterministic
+DigestInfo bytes. The raw direct-table `supports` and crypt tests are retired;
+the real BEAM fixture exercises the public wrapper. Additional provider-error
+EEP-54 branches remain to be matched exactly.
+
+The selected sign/verify owner preserves the pinned `pkey.c` structured
+failures for unknown algorithms, malformed digest tuples, and unsupported
+digest names. Native C errors without an argument use `-1` in their metadata,
+which the OTP wrapper remaps to an undefined public argument ordinal.
+
 The selected `hash_info/1` and `cipher_info_nif/1` leaves publish the pinned
 algorithm metadata maps. OTP registers `hash_info/1` as a NIF, replacing its
 BEAM body even though that body calls an unregistered `hash_info_nif/1` stub.
@@ -101,9 +129,10 @@ The source is split by cryptographic contract:
   and XOR;
 - `mod_exp_selected` implements OTP's private `mod_exp_nif/4`; the
   `crypto.beam:mod_pow/3` wrapper converts integers and owns its return shape;
-- `pubkey`, `pkey_selected`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
-  Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
-  modular arithmetic;
+- `rsa_crypt_selected`, `pkey_selected`, and `generate_key` implement RSA,
+  ECDSA/ECDH, Edwards and Montgomery curves, DSA where a backend is
+  available, and modular arithmetic. The old SRP callback remains only in
+  the inverse profile pending its selected producer cut;
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
   `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
   `mldsa` implements the FIPS 204 family;
@@ -277,12 +306,11 @@ vectors where possible and otherwise cross-verify OTP-generated signatures,
 ciphertexts, shared secrets, and key records in both directions.
 
 OTP key integers may arrive as integer terms or big-endian binaries.
-The parser validates either form once through a borrowed view, then constructs
-the bignum type required by the selected backend directly. In particular, RSA
-integer components move through native limbs instead of being serialized to
-bytes or copied through a second temporary bignum. Binary inputs retain their
-minimal direct decode. For negative integers, DREAM follows OTP's Erlang
-wrapper exactly: it emits the minimal signed two's-complement octets (`-1` is
+The BEAM wrapper normalizes integer-headed RSA key lists to binaries before
+the private crypt and sign NIFs run. The selected leaves decode those binary
+components directly into the backend's bignum type. For negative integers,
+DREAM follows OTP's Erlang wrapper: it emits the minimal signed
+two's-complement octets (`-1` is
 `<<255>>`, `-128` is `<<128>>`, and `-129` is `<<255,127>>`) before the native
 backend interprets those octets as an unsigned magnitude. RSA, DSS, and DH
 component lists also preserve OTP's wrapper validation order: an integer first

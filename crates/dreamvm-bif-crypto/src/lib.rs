@@ -115,9 +115,12 @@ mod pbkdf2;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod pkey_selected;
 mod pki;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod pubkey;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod rand_selected;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod rsa_crypt_selected;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod srp;
 mod streaming;
@@ -173,6 +176,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         mlkem::bif_decapsulate_key_nif_3_selected_shim as *const (),
         pkey_selected::bif_pkey_sign_nif_5_selected_shim as *const (),
         pkey_selected::bif_pkey_verify_nif_6_selected_shim as *const (),
+        rsa_crypt_selected::bif_pkey_crypt_nif_6_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }
