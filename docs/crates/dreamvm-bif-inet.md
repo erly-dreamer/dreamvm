@@ -241,6 +241,11 @@ exact `addr`, `family`, `protocol`, and `socktype` fields from pinned OTP 29
 strict canonical atom order. The notification boundary stays
 compiler-visible instead of reintroducing a legacy detached-term bridge or
 changing an OTP result shape.
+The selected public entry checks both Erlang clause guards before decoding
+either string, copies each Latin-1 list into a host C string, and admits DNS
+work to the bounded blocking pool when running on a scheduler slot. A direct
+off-slot call builds the same result through its synchronous selected owner.
+Dropping the trap retires its unpublished host result.
 
 `inet:getstat/1,2` exposes those same counters for both transports, including
 OTP's default key order, selected-key order and duplicates, and error shapes.

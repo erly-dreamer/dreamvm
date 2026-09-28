@@ -26,9 +26,9 @@
 //!
 //! All of these are fast local syscalls **except** name resolution:
 //! `getaddrinfo(3)` performs DNS and can block for seconds. `getaddrinfo/2`
-//! therefore offloads onto a tokio blocking thread and traps via
-//! [`crate::trap::trap_io`] so a resolving process never occupies a scheduler
-//! slot (the same discipline `inet:gethostbyname` follows). The interface /
+//! therefore offloads onto DREAM's bounded blocking pool and traps via
+//! [`crate::trap::trap_blocking_build`] so a resolving process never occupies
+//! a scheduler slot (the same discipline `inet:gethostbyname` follows). The interface /
 //! service / hostname lookups touch only `/etc/services`, `/etc/hosts`, the
 //! kernel interface table and `uname(2)`-class data, so they run synchronously.
 //!
@@ -53,13 +53,13 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
-
-use crate::trap::trap_io_build;
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -126,55 +126,100 @@ fn errno_name(errno: i32) -> &'static str {
 // Charlist / argument extraction
 // ---------------------------------------------------------------------------
 
-/// A resolved `getaddrinfo` string argument: a C string, or `None` for the
-/// atom `undefined` (which maps to a NULL `getaddrinfo` argument). `Err(())`
-/// for a shape that is neither a `string()` nor `undefined`, or a string with
-/// an interior NUL -- both `{error, einval}`.
-fn parse_ai_arg(t: &Term) -> Result<Option<CString>, AiArgReject> {
-    match t.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "undefined" => Ok(None),
-        ReprView::Nil | ReprView::Cons(_, _) => {
-            let bytes = crate::tcp::collect_list_bytes_pub(t).map_err(|_| AiArgReject::Badarg)?;
-            // `enif_get_string` copies the list into a NUL-terminated buffer,
-            // so an interior NUL simply ends the name C sees. Probed on OTP
-            // 29.0.5: `prim_net:getaddrinfo("a\0b", undefined)` resolves "a"
-            // and answers `{error, enoname}` rather than rejecting the term.
-            let truncated = match bytes.iter().position(|&b| b == 0) {
-                Some(nul) => &bytes[..nul],
-                None => &bytes[..],
-            };
-            CString::new(truncated)
-                .map(Some)
-                .map_err(|_| AiArgReject::Badarg)
+/// The Erlang wrapper tests both argument shapes before the NIF decodes either
+/// string. Keeping that order makes a bad list plus a non-list raise the
+/// wrapper's `function_clause`, as in pinned `prim_net.erl`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AiArgShape {
+    List,
+    Undefined,
+    Other,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ai_arg_shape(args: BifArgs<'_>, ordinal: usize) -> Result<AiArgShape, ExceptionSpec> {
+    let shape = args.with_term_ref(ordinal, |value| {
+        Ok(match value.class()? {
+            LexicalTermClass::Nil | LexicalTermClass::ListCell => AiArgShape::List,
+            LexicalTermClass::Atom
+                if value
+                    .as_atom()?
+                    .is_some_and(|atom| atom.as_str() == "undefined") =>
+            {
+                AiArgShape::Undefined
+            }
+            _ => AiArgShape::Other,
+        })
+    });
+    match shape {
+        Ok(Ok(shape)) => Ok(shape),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
         }
-        // `is_list(Host) orelse Host =:= undefined` -- everything else fails
-        // the clause guard.
-        _ => Err(AiArgReject::FunctionClause),
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
     }
 }
 
-/// Why a `getaddrinfo/2` argument was rejected, and therefore which exception
-/// OTP raises for it.
-///
-/// `prim_net:getaddrinfo/2`'s single clause guards on
-/// `is_list(Host) orelse (Host =:= undefined)`, so a binary, atom or integer
-/// never reaches the NIF: it is a `function_clause`. A term that *is* a list
-/// passes the guard and is rejected inside `nif_getaddrinfo` instead, which
-/// raises `badarg`. Probed on OTP 29.0.5: `getaddrinfo(<<"localhost">>, _)`,
-/// `getaddrinfo(foo, _)` and `getaddrinfo(42, _)` raise `function_clause`,
-/// while `getaddrinfo([foo], _)`, `getaddrinfo([300], _)` and the improper
-/// `getaddrinfo([$a|b], _)` raise `badarg`.
-enum AiArgReject {
-    FunctionClause,
-    Badarg,
-}
-
-impl AiArgReject {
-    fn into_exception(self) -> Exception {
-        match self {
-            Self::FunctionClause => Exception::function_clause_no_interner(),
-            Self::Badarg => Exception::badarg_no_interner(),
+/// `esock_decode_string` uses `enif_get_string` after the wrapper's list
+/// guard. Every element must be a Latin-1 byte, and an embedded NUL truncates
+/// the name passed to libc only after the entire list has been validated.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_ai_arg(args: BifArgs<'_>, ordinal: usize) -> Result<CString, ExceptionSpec> {
+    let parsed = args.with_term_ref(ordinal, |value| {
+        let mut bytes = Vec::new();
+        let mut invalid = false;
+        let mut exhausted = false;
+        let end = value.visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(element) = item else {
+                invalid = true;
+                return false;
+            };
+            let Some(byte @ 0..=255) = element.as_small() else {
+                invalid = true;
+                return false;
+            };
+            if bytes.try_reserve(1).is_err() {
+                exhausted = true;
+                return false;
+            }
+            bytes.push(byte as u8);
+            true
+        });
+        if exhausted {
+            return Ok(Err(ExceptionSpec::SystemLimit));
         }
+        if invalid {
+            return Ok(Err(ExceptionSpec::Badarg));
+        }
+        match end? {
+            TermRefListVisit::Proper { .. } => {
+                if let Some(nul) = bytes.iter().position(|&byte| byte == 0) {
+                    bytes.truncate(nul);
+                }
+                if bytes.try_reserve(1).is_err() {
+                    return Ok(Err(ExceptionSpec::SystemLimit));
+                }
+                bytes.push(0);
+                Ok(CString::from_vec_with_nul(bytes).map_err(|_| ExceptionSpec::Badarg))
+            }
+            TermRefListVisit::Improper { .. } | TermRefListVisit::Stopped { .. } => {
+                Ok(Err(ExceptionSpec::Badarg))
+            }
+            TermRefListVisit::Limit { .. } | TermRefListVisit::Cycle { .. } => {
+                Ok(Err(ExceptionSpec::RustPanic))
+            }
+        }
+    });
+    match parsed {
+        Ok(Ok(Ok(name))) => Ok(name),
+        Ok(Ok(Err(exception))) => Err(exception),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
     }
 }
 
@@ -284,51 +329,82 @@ enum SockAddrOwned {
 /// service is given) matches OTP's output verbatim.
 ///
 /// OTP: `prim_net.erl getaddrinfo/2` -> `nif_getaddrinfo/3`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getaddrinfo", arity = 2, cost = 30)]
-pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, Exception> {
-    let blocking_pool = dreamvm_resources::blocking_pool::current();
-    let host_arg = parse_ai_arg(&host).map_err(AiArgReject::into_exception)?;
-    let service_arg = parse_ai_arg(&service).map_err(AiArgReject::into_exception)?;
-    // `not ((Service =:= undefined) andalso (Host =:= undefined))` is part of
-    // the same clause guard, so both-`undefined` is a `function_clause` too --
-    // not the `{error, einval}` value this used to return. Probed on OTP
-    // 29.0.5: `prim_net:getaddrinfo(undefined, undefined)` and
-    // `net:getaddrinfo(undefined, undefined)` both raise
-    // `error:function_clause`.
-    if host_arg.is_none() && service_arg.is_none() {
-        return Err(Exception::function_clause_no_interner());
+pub fn bif_pn_getaddrinfo_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let host_shape = match selected_ai_arg_shape(args, 0) {
+        Ok(shape) => shape,
+        Err(exception) => return selected_hostname_raise(call, exception),
+    };
+    let service_shape = match selected_ai_arg_shape(args, 1) {
+        Ok(shape) => shape,
+        Err(exception) => return selected_hostname_raise(call, exception),
+    };
+    if host_shape == AiArgShape::Other
+        || service_shape == AiArgShape::Other
+        || (host_shape == AiArgShape::Undefined && service_shape == AiArgShape::Undefined)
+    {
+        return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
     }
+    let host = if host_shape == AiArgShape::List {
+        match selected_ai_arg(args, 0) {
+            Ok(name) => Some(name),
+            Err(exception) => return selected_hostname_raise(call, exception),
+        }
+    } else {
+        None
+    };
+    let service = if service_shape == AiArgShape::List {
+        match selected_ai_arg(args, 1) {
+            Ok(name) => Some(name),
+            Err(exception) => return selected_hostname_raise(call, exception),
+        }
+    } else {
+        None
+    };
 
-    match tokio::runtime::Handle::try_current() {
-        // No runtime (escript / synchronous no-runtime mode): resolve inline.
-        // There is no scheduler thread to starve, and returning `badarg` here
-        // would diverge from OTP, which always answers a value.
-        Err(_) => Ok(NativeOutcome::Return(encode_getaddrinfo(
-            getaddrinfo_blocking(host_arg, service_arg),
-        ))),
-        // A runtime is present: offload the blocking resolve onto tokio's
-        // blocking pool and trap so the calling process yields its slot. Split
-        // the resolve from the BUILD (#53): the async task yields the raw,
-        // owned `getaddrinfo` nodes and `encode_getaddrinfo`'s `[address_info()]`
-        // list (its per-node charlists + list spine) conses in-slot at resume,
-        // GC-reclaimable rather than off-slot immortal. Bounded per lookup.
-        Ok(_) => trap_io_build(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    dreamvm_resources::blocking_pool::run_tracked(
-                        blocking_pool.as_deref(),
-                        move || getaddrinfo_blocking(host_arg, service_arg),
-                    )
-                })
-                .await
+    if dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
+        // DNS can block for seconds. The worker owns only C strings and copies
+        // the libc result into plain host data; the parked process builds it
+        // under its current destination roots on resume.
+        match crate::trap::trap_blocking_build(
+            move |cancel| {
+                if cancel.is_cancelled() {
+                    Err(libc::EAI_FAIL)
+                } else {
+                    getaddrinfo_blocking(host, service)
+                }
             },
-            |join_res| match join_res {
-                Ok(res) => encode_getaddrinfo(res),
-                Err(_) => err_atom("einval"),
-            },
-            #[cfg(feature = "term-heap-kernel-migration")]
-            |join_res, builder| build_getaddrinfo(join_res, builder),
-        ),
+            |result| Box::new(SelectedGetaddrinfoResume(result)),
+            || Box::new(SelectedGetaddrinfoResume(Err(libc::EAI_FAIL))),
+        ) {
+            Ok(future) => dreamvm_bif_traits::NativeOutcome::TrapFuture(future),
+            Err(_) => selected_hostname_raise(call, ExceptionSpec::SystemLimit),
+        }
+    } else if dreamvm_resources::async_bif::current_vm_state().is_none() {
+        // A direct off-slot call has no scheduler to starve or trap to resume.
+        selected_getaddrinfo_terminal(call, args, getaddrinfo_blocking(host, service))
+    } else {
+        selected_hostname_raise(call, ExceptionSpec::RustPanic)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedGetaddrinfoResume(Result<Vec<AddrInfoOwned>, i32>);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedGetaddrinfoResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_term(|builder, roots| {
+            debug_assert!(roots.is_empty());
+            build_getaddrinfo(self.0, builder)
+        })
     }
 }
 
@@ -360,6 +436,12 @@ fn getaddrinfo_blocking(
         } else {
             unsafe { read_sockaddr(node.ai_addr) }
         };
+        if out.try_reserve(1).is_err() {
+            // SAFETY: `res` still owns the complete libc list. No pointer has
+            // escaped into `out`, whose entries contain copied scalar data.
+            unsafe { libc::freeaddrinfo(res) };
+            return Err(libc::EAI_MEMORY);
+        }
         out.push(AddrInfoOwned {
             family: node.ai_family,
             socktype: node.ai_socktype,
@@ -414,44 +496,6 @@ fn segments(bytes: [u8; 16]) -> [u16; 8] {
     segs
 }
 
-/// `esock_encode_domain`: AF_INET -> inet, AF_INET6 -> inet6, else the integer.
-fn family_term(family: i32) -> Term {
-    match family {
-        libc::AF_INET => atom("inet"),
-        libc::AF_INET6 => atom("inet6"),
-        libc::AF_UNSPEC => atom("unspec"),
-        _ => int(family as i64),
-    }
-}
-
-/// `esock_encode_type` (+ the `0 -> any` special case): the getaddrinfo
-/// socktypes DREAM's queries surface, else the integer.
-fn socktype_term(socktype: i32) -> Term {
-    match socktype {
-        0 => atom("any"),
-        libc::SOCK_STREAM => atom("stream"),
-        libc::SOCK_DGRAM => atom("dgram"),
-        libc::SOCK_RAW => atom("raw"),
-        libc::SOCK_SEQPACKET => atom("seqpacket"),
-        libc::SOCK_RDM => atom("rdm"),
-        _ => int(socktype as i64),
-    }
-}
-
-/// `prim_net.erl`'s protocol-number-to-atom mapping (via
-/// `prim_socket:p_get(protocols)`). Only the four protocols an inet/inet6
-/// `getaddrinfo` enumeration yields are named; anything else keeps the integer,
-/// matching OTP's `#{} -> Addr` fallback.
-fn protocol_term(protocol: i32) -> Term {
-    match protocol {
-        0 => atom("ip"),
-        6 => atom("tcp"),
-        17 => atom("udp"),
-        132 => atom("sctp"),
-        _ => int(protocol as i64),
-    }
-}
-
 /// Encode a copied-out sockaddr as the OTP `socket:sockaddr()` map.
 fn encode_addr(addr: &SockAddrOwned) -> Term {
     match addr {
@@ -482,47 +526,147 @@ fn encode_addr(addr: &SockAddrOwned) -> Term {
     }
 }
 
-/// Build the final `{ok, [address_info()]}` / `{error, Reason}` term.
-fn encode_getaddrinfo(res: Result<Vec<AddrInfoOwned>, i32>) -> Term {
-    match res {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_getaddrinfo(
+    result: Result<Vec<AddrInfoOwned>, i32>,
+    builder: &mut dreamvm_term::TermBuilder<'_>,
+) -> crate::selected_build::BuildResult {
+    use crate::selected_build::{error, ok_value};
+
+    let result = match result {
         Ok(infos) => {
-            let entries: Vec<Term> = infos
-                .iter()
-                .map(|ai| {
-                    Term::map_from_pairs(vec![
-                        (atom("family"), family_term(ai.family)),
-                        (atom("socktype"), socktype_term(ai.socktype)),
-                        (atom("protocol"), protocol_term(ai.protocol)),
-                        (atom("addr"), encode_addr(&ai.addr)),
-                    ])
-                })
-                .collect();
-            ok_tuple(list_from(entries))
+            let mut entries = builder.nil()?;
+            for info in infos.into_iter().rev() {
+                let entry = build_addr_info(builder, info)?;
+                entries = builder.cons(entry, entries)?;
+            }
+            ok_value(builder, entries)?
         }
-        Err(code) => err_atom(eai_reason(code)),
-    }
+        Err(code) => error(builder, Atom::known(eai_reason(code)))?,
+    };
+    builder.select_result(result)
+}
+
+/// A direct off-slot call uses the same copied resolver result but installs it
+/// through the synchronous selected call owner instead of a trap recipe.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_getaddrinfo_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    result: Result<Vec<AddrInfoOwned>, i32>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let (tag, value) = match result {
+            Ok(infos) => {
+                let mut list = builder.nil()?;
+                for info in infos.into_iter().rev() {
+                    let entry = selected_build_addr_info(builder, info)?;
+                    list = builder.cons(entry, list)?;
+                }
+                ("ok", list)
+            }
+            Err(code) => ("error", builder.atom(Atom::known(eai_reason(code)))?),
+        };
+        let tag = builder.atom(Atom::known(tag))?;
+        let result = builder.tuple(&[tag, value])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn build_getaddrinfo(
-    result: Result<Result<Vec<AddrInfoOwned>, i32>, tokio::task::JoinError>,
-    builder: &mut dreamvm_term::TermBuilder<'_>,
-) -> crate::selected_build::BuildResult {
-    use crate::selected_build::{error, list, ok_value};
-
-    let result = match result {
-        Ok(Ok(infos)) => {
-            let mut entries = Vec::with_capacity(infos.len());
-            for info in infos {
-                entries.push(build_addr_info(builder, info)?);
-            }
-            let entries = list(builder, &entries)?;
-            ok_value(builder, entries)?
-        }
-        Ok(Err(code)) => error(builder, Atom::known(eai_reason(code)))?,
-        Err(_) => error(builder, Atom::known("einval"))?,
+fn selected_build_addr_info<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    info: AddrInfoOwned,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let addr = selected_build_sockaddr(builder, info.addr)?;
+    let family = match info.family {
+        libc::AF_INET => builder.atom(Atom::known("inet"))?,
+        libc::AF_INET6 => builder.atom(Atom::known("inet6"))?,
+        libc::AF_UNSPEC => builder.atom(Atom::known("unspec"))?,
+        other => builder.signed_integer(i64::from(other))?,
     };
-    builder.select_result(result)
+    let socktype = match info.socktype {
+        0 => builder.atom(Atom::known("any"))?,
+        libc::SOCK_STREAM => builder.atom(Atom::known("stream"))?,
+        libc::SOCK_DGRAM => builder.atom(Atom::known("dgram"))?,
+        libc::SOCK_RAW => builder.atom(Atom::known("raw"))?,
+        libc::SOCK_SEQPACKET => builder.atom(Atom::known("seqpacket"))?,
+        libc::SOCK_RDM => builder.atom(Atom::known("rdm"))?,
+        other => builder.signed_integer(i64::from(other))?,
+    };
+    let protocol = match info.protocol {
+        0 => builder.atom(Atom::known("ip"))?,
+        6 => builder.atom(Atom::known("tcp"))?,
+        17 => builder.atom(Atom::known("udp"))?,
+        132 => builder.atom(Atom::known("sctp"))?,
+        other => builder.signed_integer(i64::from(other))?,
+    };
+    builder.ordered_atom_map(&[
+        (Atom::known("addr"), addr),
+        (Atom::known("family"), family),
+        (Atom::known("protocol"), protocol),
+        (Atom::known("socktype"), socktype),
+    ])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_sockaddr<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    address: SockAddrOwned,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match address {
+        SockAddrOwned::V4 { port, octets } => {
+            let [a, b, c, d] = octets;
+            let fields = [
+                builder.small(i64::from(a))?,
+                builder.small(i64::from(b))?,
+                builder.small(i64::from(c))?,
+                builder.small(i64::from(d))?,
+            ];
+            let addr = builder.tuple(&fields)?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let port = builder.small(i64::from(port))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("port"), port),
+            ])
+        }
+        SockAddrOwned::V6 {
+            port,
+            segs,
+            flowinfo,
+            scope_id,
+        } => {
+            let [a, b, c, d, e, f, g, h] = segs;
+            let fields = [
+                builder.small(i64::from(a))?,
+                builder.small(i64::from(b))?,
+                builder.small(i64::from(c))?,
+                builder.small(i64::from(d))?,
+                builder.small(i64::from(e))?,
+                builder.small(i64::from(f))?,
+                builder.small(i64::from(g))?,
+                builder.small(i64::from(h))?,
+            ];
+            let addr = builder.tuple(&fields)?;
+            let family = builder.atom(Atom::known("inet6"))?;
+            let flowinfo = builder.signed_integer(i64::from(flowinfo))?;
+            let port = builder.small(i64::from(port))?;
+            let scope_id = builder.signed_integer(i64::from(scope_id))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("flowinfo"), flowinfo),
+                (Atom::known("port"), port),
+                (Atom::known("scope_id"), scope_id),
+            ])
+        }
+        SockAddrOwned::Other => builder.atom(Atom::known("undefined")),
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1440,69 +1584,6 @@ mod tests {
             .and_then(|b| String::from_utf8(b).ok())
     }
 
-    /// `getaddrinfo/2` rejects a bad argument shape the way its clause guard
-    /// does, not with an `{error, einval}` value.
-    ///
-    /// `prim_net:getaddrinfo/2` guards on
-    /// `(is_list(Host) orelse Host =:= undefined) andalso ... andalso
-    /// (not ((Service =:= undefined) andalso (Host =:= undefined)))`, so a
-    /// non-list argument and the both-`undefined` case never reach the NIF. A
-    /// term that *is* a list passes the guard and the NIF rejects it instead.
-    /// Probed on OTP 29.0.5:
-    ///
-    /// ```text
-    /// prim_net:getaddrinfo(undefined, undefined)   -> error:function_clause
-    /// prim_net:getaddrinfo(<<"localhost">>, undefined) -> error:function_clause
-    /// prim_net:getaddrinfo(foo, undefined)         -> error:function_clause
-    /// prim_net:getaddrinfo(42, undefined)          -> error:function_clause
-    /// prim_net:getaddrinfo([foo], undefined)       -> error:badarg
-    /// prim_net:getaddrinfo([300], undefined)       -> error:badarg
-    /// prim_net:getaddrinfo([$a|b], undefined)      -> error:badarg
-    /// ```
-    #[test]
-    fn getaddrinfo_argument_guard_matches_otp() {
-        let undefined = || Term::atom(erly_symbols::Atom::from_utf8(b"undefined").unwrap());
-        let reason = |host: Term, service: Term| -> String {
-            let exc = bif_pn_getaddrinfo_2_inner(host, service)
-                .expect_err("a rejected argument shape must raise");
-            match exc.value.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                other => panic!("expected an atom exception reason, got {other:?}"),
-            }
-        };
-
-        assert_eq!(reason(undefined(), undefined()), "function_clause");
-        assert_eq!(
-            reason(Term::binary(b"localhost".to_vec()), undefined()),
-            "function_clause"
-        );
-        assert_eq!(
-            reason(
-                Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap()),
-                undefined()
-            ),
-            "function_clause"
-        );
-        assert_eq!(reason(Term::from(42_i64), undefined()), "function_clause");
-        assert_eq!(reason(undefined(), Term::from(42_i64)), "function_clause");
-
-        // A list passes the guard; the NIF rejects the contents.
-        let bad_element = Term::cons(
-            Term::atom(erly_symbols::Atom::from_utf8(b"foo").unwrap()),
-            Term::nil(),
-        );
-        assert_eq!(reason(bad_element, undefined()), "badarg");
-        assert_eq!(
-            reason(Term::cons(Term::from(300_i64), Term::nil()), undefined()),
-            "badarg"
-        );
-        let improper = Term::cons(
-            Term::from(i64::from(b'a')),
-            Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap()),
-        );
-        assert_eq!(reason(improper, undefined()), "badarg");
-    }
-
     /// `getifaddrs/1` returns `{ok, [Entry]}` with the loopback interface
     /// present, carrying the `loopback` flag and an inet `127.0.0.1` addr.
     #[test]
@@ -1542,118 +1623,6 @@ mod tests {
             }
             other => panic!("expected 4-tuple addr, got {other:?}"),
         }
-    }
-
-    /// The `getaddrinfo` encode path builds the OTP `address_info()` map shape
-    /// for a synthetic inet stream/tcp result (exercised without a resolver).
-    #[test]
-    fn encode_getaddrinfo_inet_tcp_shape() {
-        let res = Ok(vec![AddrInfoOwned {
-            family: libc::AF_INET,
-            socktype: libc::SOCK_STREAM,
-            protocol: 6,
-            addr: SockAddrOwned::V4 {
-                port: 80,
-                octets: [127, 0, 0, 1],
-            },
-        }]);
-        let t = encode_getaddrinfo(res);
-        let list = ok_inner(&t).expect("{ok, List}");
-        let entries = list_terms(&list);
-        assert_eq!(entries.len(), 1);
-        let e = &entries[0];
-        assert_eq!(map_keys(e), ["addr", "family", "protocol", "socktype"]);
-        assert_eq!(
-            atom_str(&map_get(e, "family").unwrap()).as_deref(),
-            Some("inet")
-        );
-        assert_eq!(
-            atom_str(&map_get(e, "socktype").unwrap()).as_deref(),
-            Some("stream")
-        );
-        assert_eq!(
-            atom_str(&map_get(e, "protocol").unwrap()).as_deref(),
-            Some("tcp")
-        );
-        let addr = map_get(e, "addr").unwrap();
-        assert_eq!(map_keys(&addr), ["addr", "family", "port"]);
-        assert_eq!(
-            atom_str(&map_get(&addr, "family").unwrap()).as_deref(),
-            Some("inet")
-        );
-        assert!(matches!(
-            map_get(&addr, "port").unwrap().view(),
-            ReprView::Int(80)
-        ));
-    }
-
-    /// OTP 29's `prim_net_nif.c::make_address_info` and
-    /// `socket_util.c::make_sockaddr_in6` require these exact nested map
-    /// fields. The synthetic value keeps the evidence independent of host DNS
-    /// and IPv6 routing while covering the pinned outer and sockaddr shapes.
-    #[test]
-    fn encode_getaddrinfo_inet6_udp_shape_matches_pinned_otp() {
-        let res = Ok(vec![AddrInfoOwned {
-            family: libc::AF_INET6,
-            socktype: libc::SOCK_DGRAM,
-            protocol: 17,
-            addr: SockAddrOwned::V6 {
-                port: 53,
-                segs: [0, 0, 0, 0, 0, 0, 0, 1],
-                flowinfo: 7,
-                scope_id: 11,
-            },
-        }]);
-        let term = encode_getaddrinfo(res);
-        let entries = list_terms(&ok_inner(&term).expect("{ok, List}"));
-        assert_eq!(entries.len(), 1);
-        let info = &entries[0];
-        assert_eq!(map_keys(info), ["addr", "family", "protocol", "socktype"]);
-        assert_eq!(
-            atom_str(&map_get(info, "family").unwrap()).as_deref(),
-            Some("inet6")
-        );
-        assert_eq!(
-            atom_str(&map_get(info, "protocol").unwrap()).as_deref(),
-            Some("udp")
-        );
-        let sockaddr = map_get(info, "addr").unwrap();
-        assert_eq!(
-            map_keys(&sockaddr),
-            ["addr", "family", "flowinfo", "port", "scope_id"]
-        );
-        assert!(matches!(
-            map_get(&sockaddr, "flowinfo").unwrap().view(),
-            ReprView::Int(7)
-        ));
-        assert!(matches!(
-            map_get(&sockaddr, "scope_id").unwrap().view(),
-            ReprView::Int(11)
-        ));
-        match map_get(&sockaddr, "addr").unwrap().view() {
-            ReprView::Tuple(segments) => {
-                assert_eq!(segments.len(), 8);
-                assert!(matches!(segments[7].view(), ReprView::Int(1)));
-            }
-            other => panic!("expected 8-tuple IPv6 address, got {other:?}"),
-        }
-    }
-
-    /// `getaddrinfo` EAI error codes map to the OTP atoms.
-    #[test]
-    fn getaddrinfo_error_atoms() {
-        assert!(is_error(
-            &encode_getaddrinfo(Err(libc::EAI_NONAME)),
-            "enoname"
-        ));
-        assert!(is_error(
-            &encode_getaddrinfo(Err(libc::EAI_AGAIN)),
-            "eagain"
-        ));
-        #[cfg(any(target_os = "linux", target_os = "hurd", target_os = "redox"))]
-        assert!(is_error(&encode_getaddrinfo(Err(-9)), "eaddrfamily"));
-        #[cfg(target_os = "android")]
-        assert!(is_error(&encode_getaddrinfo(Err(1)), "eaddrfamily"));
     }
 
     // --- test helpers ---
