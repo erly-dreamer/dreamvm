@@ -24,7 +24,6 @@ term-heap-kernel-migration = [
     "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
-    "dreamvm-etf/term-heap-kernel-migration",
 ]
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false }

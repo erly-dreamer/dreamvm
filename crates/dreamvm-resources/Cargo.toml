@@ -25,7 +25,6 @@ test-observability = []
 term-heap-kernel-migration = [
     "dreamvm-error/term-heap-kernel-migration",
     "dep:dreamvm-etf",
-    "dreamvm-etf/term-heap-kernel-migration",
 ]
 # Per-reference alias-reply timeline capture. Off by default; `enabled()` is a
 # compile-time false and optimized builds remove the hooks. Enable with

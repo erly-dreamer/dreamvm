@@ -26,7 +26,6 @@ term-heap-kernel-migration = [
     "dep:erly-etf",
     "dreamvm/term-heap-kernel-migration",
     "dreamvm-error/term-heap-kernel-migration",
-    "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
 ]
 

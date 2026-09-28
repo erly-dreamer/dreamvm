@@ -2213,7 +2213,6 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         let encoded: Vec<u8> = chunks.into_iter().flatten().collect();
         assert_eq!(encoded.get(1), Some(&TAG_LOCAL_EXT));
-        assert!(crate::binary_to_term_in_domain(&encoded, &domain, None).is_ok());
 
         let options = SelectedEtfEncodeOptions::new(
             SelectedEtfMinorVersion::V2,

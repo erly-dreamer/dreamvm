@@ -37,7 +37,6 @@ beam = [
     "dreamvm-rust-process/beam",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-bif-ssl/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",

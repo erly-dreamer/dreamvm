@@ -6,33 +6,13 @@ publish.workspace = true
 license.workspace = true
 description = "Erlang external term format encoding and decoding for DREAM terms"
 
-[features]
-default = []
-term-heap-kernel-migration = []
-
 [dependencies]
 dreamvm-term       = { path = "../dreamvm-term" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-etf           = { workspace = true }
 erly-symbols       = { workspace = true }
 flate2             = { workspace = true }
 num-bigint         = { workspace = true }
-smallvec           = { version = "1", features = ["union"] }
 thiserror          = { workspace = true }
-
-[dev-dependencies]
-# In-process dist/ETF codec micro-bench (`benches/dist_codec.rs`): the
-# per-message encode/decode floor beneath the network RTT (the optional
-# criterion companion to scripts/perf-dist-throughput.sh; see
-# docs/design/testing/remaining-perf-rigs.md Section 1.6).
-criterion = { workspace = true }
-# The dist-codec bench pins identity mint/copy/encode allocation counts before
-# Criterion runs, using the same bench-only counting allocator as dreamvm-nif.
-stats_alloc = "0.1"
-
-[[bench]]
-name = "dist_codec"
-harness = false
 
 [lints]
 workspace = true
