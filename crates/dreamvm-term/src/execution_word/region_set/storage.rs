@@ -8751,11 +8751,9 @@ fn map_update_same_portable_word(word: ExecutionWord, root: &PersistentRoot) -> 
 fn map_update_is_immediate_word(word: ExecutionWord) -> bool {
     matches!(
         word.decode(),
-        Ok(
-            DecodedExecutionWord::Small(_)
-                | DecodedExecutionWord::Atom(_)
-                | DecodedExecutionWord::Nil
-        )
+        Ok(DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil)
     )
 }
 
@@ -17938,6 +17936,17 @@ impl RelocationFaultSelector {
         }
     }
 
+    fn is_selected(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.selected.is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
     fn check(&self, point: RelocationFaultPoint) -> Result<(), B5RelocationRejection> {
         #[cfg(test)]
         if self.selected == Some(point) {
@@ -23485,7 +23494,10 @@ impl RegionSetOwner {
             .expect("a stopped map append retains its canonical descriptor");
         assert_eq!(result_plan.kind, DescriptorRecordKind::HamtMap);
         assert_eq!(origin.is_some(), origin_plan.is_some());
-        assert_eq!(new_cold_len, descriptor.cold_len + 1 + usize::from(origin.is_some()));
+        assert_eq!(
+            new_cold_len,
+            descriptor.cold_len + 1 + usize::from(origin.is_some())
+        );
         assert!(new_cold_len <= descriptor.cold_capacity);
         let direct = DirectLayout::reconstruct(descriptor)
             .expect("the published owner retains its checked directory layout");
@@ -23684,6 +23696,74 @@ impl RegionSetOwner {
             PreparedMapUpdatePointRoute::OverlayRemove { .. }
                 | PreparedMapUpdatePointRoute::BaseRemove { .. }
         );
+        // Replacing or removing only portable immediates cannot change the
+        // reachable external-binary lease set. Qualify the selected old pair
+        // too: the route receipt records an ordinal, not an equality proof.
+        let no_binary_delta = if map_update_is_immediate_word(key)
+            && (removing || map_update_is_immediate_word(value))
+        {
+            match receipt.route {
+                PreparedMapUpdatePointRoute::Missing { .. } => true,
+                PreparedMapUpdatePointRoute::Base { candidate, .. }
+                | PreparedMapUpdatePointRoute::BaseRemove { candidate } => {
+                    base_route
+                        .candidate_key(candidate)
+                        .map_err(map_map_update_point_persistent_rejection)?
+                        .as_inline()
+                        .is_some()
+                        && base_route
+                            .candidate_value(candidate)
+                            .map_err(map_map_update_point_persistent_rejection)?
+                            .as_inline()
+                            .is_some()
+                }
+                PreparedMapUpdatePointRoute::Overlay { candidate }
+                | PreparedMapUpdatePointRoute::OverlayRemove { candidate } => {
+                    let selected = overlay_route
+                        .candidate(candidate)
+                        .map_err(|rejection| {
+                            map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                                rejection,
+                            ))
+                        })?
+                        .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?;
+                    let old_key = source
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            *selected.key(),
+                            ResidentMapOriginRole::Key,
+                            RelocationWordLocation::Root(receipt.current_map_role),
+                        )
+                        .map_err(map_map_update_point_relocation_rejection)?;
+                    let old_value = source
+                        .qualify_resident_map_origin(
+                            descriptor,
+                            *selected.value(),
+                            ResidentMapOriginRole::Value,
+                            RelocationWordLocation::Root(receipt.current_map_role),
+                        )
+                        .map_err(map_map_update_point_relocation_rejection)?;
+                    map_update_is_immediate_word(
+                        old_key
+                            .descriptor
+                            .child(old_key.offset)
+                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                    ) && map_update_is_immediate_word(
+                        old_value
+                            .descriptor
+                            .child(old_value.offset)
+                            .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                    )
+                }
+                PreparedMapUpdatePointRoute::FlatReplace { .. }
+                | PreparedMapUpdatePointRoute::FlatInsert { .. }
+                | PreparedMapUpdatePointRoute::FlatPromote { .. }
+                | PreparedMapUpdatePointRoute::FlatRemove { .. }
+                | PreparedMapUpdatePointRoute::RemoveMissing => false,
+            }
+        } else {
+            false
+        };
         let new_origin_index = new_result_index
             .checked_add(1)
             .ok_or(RegionSetMapUpdatePointRejection::RootOrdinal)?;
@@ -23819,14 +23899,114 @@ impl RegionSetOwner {
                 return Err(RegionSetMapUpdatePointRejection::Allocation);
             }
         }
-        let cold_capacity = source
-            .descriptor
-            .cold_capacity
-            .max(
-                new_cold_len
-                    .checked_next_power_of_two()
-                    .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
-            );
+        if no_binary_delta
+            && !faults.is_selected()
+            && new_cold_len <= source.descriptor.cold_capacity
+        {
+            let last_record = source
+                .records
+                .as_deref()
+                .and_then(|records| records.last())
+                .copied()
+                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let record_end = last_record
+                .offset
+                .checked_add(last_record.kind.layout().size())
+                .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let record_layout = Layout::from_size_align(record_end, source.allocation.align())
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let (record_layout, result_offset) = record_layout
+                .extend(DescriptorRecordKind::HamtMap.layout())
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+            let result_plan = DescriptorRecordPlan {
+                kind: DescriptorRecordKind::HamtMap,
+                offset: result_offset,
+            };
+            let (record_layout, origin_plan) = if removing {
+                (record_layout, None)
+            } else {
+                let (next, offset) = record_layout
+                    .extend(DescriptorRecordKind::ResidentMapOrigin.layout())
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                (
+                    next,
+                    Some(DescriptorRecordPlan {
+                        kind: DescriptorRecordKind::ResidentMapOrigin,
+                        offset,
+                    }),
+                )
+            };
+            if record_layout.pad_to_align().size() <= source.allocation.size() {
+                for plan in [Some(result_plan), origin_plan].into_iter().flatten() {
+                    PackedDescriptorRecordLocator::new(plan.kind, plan.offset)
+                        .map_err(map_map_update_point_build_rejection)?;
+                    validate_record_extent(
+                        plan.offset,
+                        plan.kind.layout(),
+                        source.allocation.size(),
+                    )
+                    .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                }
+                let binary_vheap = self
+                    .scan_binary_vheap(existing_roots)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                faults
+                    .check(RelocationFaultPoint::BeforeCandidateValidation)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                faults
+                    .check(RelocationFaultPoint::AfterCandidateValidation)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                faults
+                    .check(RelocationFaultPoint::BeforeSwap)
+                    .map_err(map_map_update_point_relocation_rejection)?;
+                let result_word = ExecutionWord::external(
+                    ExternalKind::Boxed,
+                    u32::try_from(new_result_index + 1)
+                        .map_err(|_| RegionSetMapUpdatePointRejection::RootOrdinal)?,
+                    0,
+                )
+                .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
+                let origin = if removing {
+                    None
+                } else {
+                    origin_children.push(key);
+                    origin_children.push(value);
+                    Some(
+                        ResidentMapOriginDescriptor::new(
+                            finish_exact_box(
+                                origin_children,
+                                ResidentMapOriginDescriptor::CHILD_COUNT,
+                            )
+                            .map_err(|_| RegionSetMapUpdatePointRejection::Allocation)?,
+                        )
+                        .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?,
+                    )
+                };
+                let result = HamtDescriptor::relocated(
+                    replacement_store,
+                    HamtSemanticAuthority::Hybrid {
+                        plan: Arc::clone(descriptor.semantic_plan()),
+                    },
+                    replacement_overlay,
+                    BinaryLeaseGeneration::Young,
+                );
+                return Ok(PreparedRegionSetMapUpdatePoint::Append {
+                    result,
+                    origin,
+                    result_plan,
+                    origin_plan,
+                    result_word,
+                    result_root_ordinal: receipt.current_map_role,
+                    new_cold_len,
+                    binary_vheap,
+                });
+            }
+        }
+        let cold_capacity = source.descriptor.cold_capacity.max(
+            new_cold_len
+                .checked_next_power_of_two()
+                .ok_or(RegionSetMapUpdatePointRejection::Allocation)?,
+        );
         let spare_records = cold_capacity
             .checked_sub(new_cold_len)
             .ok_or(RegionSetMapUpdatePointRejection::OwnerStorage)?;
