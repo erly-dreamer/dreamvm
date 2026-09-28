@@ -25766,6 +25766,100 @@ impl RegionSetOwner {
                     rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(rejection),
                     work_charged,
                 })?;
+
+            // A published overlay origin can prove exact equality between
+            // immediate resident keys without admitting another semantic
+            // root. Keep a started comparison on the ordinary workspace path:
+            // its pending root and charged progress must settle there.
+            if candidate < overlay_route.candidate_count()
+                && resident_roots.is_some()
+                && incoming_role.is_some()
+                && resident_candidate.is_none()
+                && workspace.pending_resident_root.is_none()
+                && workspace.pending_resident_role.is_none()
+                && workspace.semantic.is_clear()
+                && workspace.bindings.is_empty()
+                && let PreparedLexicalSemanticOperandRef::Resident(incoming_word) = incoming
+                && map_update_is_immediate_word(incoming_word)
+            {
+                let token = overlay_route
+                    .candidate(candidate)
+                    .map_err(|rejection| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                map_map_update_plan_rejection(map_overlay_query_rejection(
+                                    rejection,
+                                )),
+                            ),
+                            work_charged,
+                        }
+                    })?
+                    .ok_or_else(|| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            ),
+                            work_charged,
+                        }
+                    })?
+                    .key();
+                let descriptor = self.map_update_hamt_descriptor(source).ok_or_else(|| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::SourceChanged,
+                        ),
+                        work_charged,
+                    }
+                })?;
+                let live = LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                    workspace.clear();
+                    PreparedMapUpdateCandidateSemanticFailure {
+                        rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                            PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                        ),
+                        work_charged,
+                    }
+                })?;
+                let qualified = live
+                    .qualify_resident_map_origin(
+                        descriptor,
+                        *token,
+                        ResidentMapOriginRole::Key,
+                        RelocationWordLocation::Root(source_role),
+                    )
+                    .map_err(|_| {
+                        workspace.clear();
+                        PreparedMapUpdateCandidateSemanticFailure {
+                            rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                            ),
+                            work_charged,
+                        }
+                    })?;
+                let candidate_word =
+                    qualified
+                        .descriptor
+                        .child(qualified.offset)
+                        .ok_or_else(|| {
+                            workspace.clear();
+                            PreparedMapUpdateCandidateSemanticFailure {
+                                rejection: PreparedMapUpdateCandidateSemanticRejection::Plan(
+                                    PreparedMapUpdateSemanticPlanRejection::BindingExpired,
+                                ),
+                                work_charged,
+                            }
+                        })?;
+                if map_update_is_immediate_word(candidate_word) {
+                    workspace.clear();
+                    return Ok(PreparedMapUpdateCandidateSemanticProgress::Ready {
+                        work_charged: 1,
+                        equal: incoming_word.raw() == candidate_word.raw(),
+                    });
+                }
+            }
             let overlay_count = overlay_route.candidate_count();
             let base_candidate = candidate.checked_sub(overlay_count);
             let base_root = if let Some(base_candidate) = base_candidate {
@@ -62003,6 +62097,39 @@ mod tests {
             }
         }
         assert_eq!(workspace.retained_state_for_test(), (true, Some(1), 0));
+
+        // The resident form can compare the qualified scalar origin directly.
+        // It neither publishes a semantic root nor allocates a pair workspace.
+        for (incoming_key, expected) in [(8, true), (7, false)] {
+            let roots = [source, ExecutionWord::small(incoming_key).unwrap()];
+            let progress = owner
+                .start_or_resume_map_update_candidate_equality(
+                    &domain.lease,
+                    &receipt,
+                    source,
+                    31,
+                    0,
+                    hash,
+                    0,
+                    &mut workspace,
+                    Some(PreparedMapUpdateResidentRootSet::new(&roots, &[])),
+                    &capability,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                    Some(1),
+                    None,
+                    None,
+                    1,
+                )
+                .unwrap();
+            assert!(matches!(
+                progress,
+                PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged: 1,
+                    equal,
+                } if equal == expected
+            ));
+            assert!(workspace.is_clear());
+        }
         owner.close();
     }
 

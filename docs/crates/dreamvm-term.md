@@ -887,6 +887,12 @@ resident operands and any admitted Hybrid descendants in one process-owned
 holder while the shared bounded semantic schedule merges the immutable base
 and current overlay. Collection rewrites those roots and refreshes the
 schedule's publication-relative bindings without replaying completed work.
+
+An exact map-update collision query can compare an incoming resident Small,
+Atom, or Nil key with a qualified immediate Hybrid overlay origin under the
+current route receipt. It charges one semantic work unit without admitting a
+redundant resident semantic root; compound keys retain the bounded workspace.
+
 The ordered Hybrid schedule inserts each entry by binary search over its
 sorted prefix. Each comparison uses the exact rooted `TotalOrder` relation;
 after the position is known, the owner rotates only source-free schedule
