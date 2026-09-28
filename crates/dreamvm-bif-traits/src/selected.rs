@@ -3,8 +3,7 @@
 use core::{any::Any, cmp::Ordering, marker::PhantomData};
 
 use crate::cost::{
-    BifCostMetadata, BifCostPole, BifSchedule, BifVisibility, DeclaredBifCostProvenance,
-    EmbeddedBifCostOverlay, NativeAuthoringSurface, ReductionChargeOwner,
+    BifCostMetadata, BifCostPole, BifVisibility, EmbeddedBifCostOverlay,
     ResolvedBifCostProvenance,
 };
 use dreamvm_error::{TrapFuture, YieldingBifStart};

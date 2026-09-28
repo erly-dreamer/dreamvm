@@ -596,6 +596,10 @@ pub enum NifCallTermDocument {
     Reference(Ref),
     /// Tuple fields in source order.
     Tuple(Vec<Arc<Self>>),
+    /// One list cell with its exact head and tail.
+    Cons(Arc<Self>, Arc<Self>),
+    /// Map pairs; exact duplicates retain the last supplied value.
+    Map(Vec<(Arc<Self>, Arc<Self>)>),
     /// Empty list.
     Nil,
     /// Validated root in the canonical bounded semantic document.
@@ -608,6 +612,30 @@ pub enum NifCallTermDocument {
 }
 
 impl NifCallTermDocument {
+    /// Construct one list cell without projecting a process-owned term.
+    #[must_use]
+    pub fn cons(head: Arc<Self>, tail: Arc<Self>) -> Self {
+        Self::Cons(head, tail)
+    }
+
+    /// Construct a map without projecting a process-owned term.
+    ///
+    /// Keys are compared by exact BEAM term identity. Repeated keys retain
+    /// the last supplied value, as map construction does in the VM.
+    #[must_use]
+    pub fn map(mut pairs: Vec<(Arc<Self>, Arc<Self>)>) -> Self {
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        pairs.dedup_by(|right, left| {
+            if left.0 == right.0 {
+                left.1 = Arc::clone(&right.1);
+                true
+            } else {
+                false
+            }
+        });
+        Self::Map(pairs)
+    }
+
     /// Semantic family name independent of the document representation.
     #[must_use]
     pub fn kind_name(&self) -> &'static str {
@@ -619,6 +647,8 @@ impl NifCallTermDocument {
             Self::Pid(_) => "pid",
             Self::Reference(_) => "reference",
             Self::Tuple(_) => "tuple",
+            Self::Cons(_, _) => "cons",
+            Self::Map(_) => "map",
             Self::Nil => "nil",
             Self::Bounded { document, node } => document.kind_name(*node),
         }
@@ -720,10 +750,63 @@ impl NifCallTermDocument {
     pub fn tuple_field(&self, index: usize) -> Option<Arc<Self>> {
         match self {
             Self::Tuple(fields) => fields.get(index).cloned(),
-            Self::Bounded { document, node } => Some(Arc::new(Self::Bounded {
-                document: Arc::clone(document),
-                node: document.child_at(*node, index)?,
-            })),
+            Self::Bounded { document, node }
+                if matches!(document.kind(*node)?, NifLoadTermNodeKind::Tuple { .. }) =>
+            {
+                Some(Arc::new(Self::Bounded {
+                    document: Arc::clone(document),
+                    node: document.child_at(*node, index)?,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Project one list cell as immutable call documents.
+    #[must_use]
+    pub fn cons_head_tail(&self) -> Option<(Arc<Self>, Arc<Self>)> {
+        match self {
+            Self::Cons(head, tail) => Some((Arc::clone(head), Arc::clone(tail))),
+            Self::Bounded { document, node }
+                if matches!(document.kind(*node)?, NifLoadTermNodeKind::Cons) =>
+            {
+                let child = |index| {
+                    Some(Arc::new(Self::Bounded {
+                        document: Arc::clone(document),
+                        node: document.child_at(*node, index)?,
+                    }))
+                };
+                Some((child(0)?, child(1)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// Project the number of exact map pairs.
+    #[must_use]
+    pub fn map_pair_count(&self) -> Option<usize> {
+        match self {
+            Self::Map(pairs) => Some(pairs.len()),
+            Self::Bounded { document, node } => document.map_pair_count(*node),
+            _ => None,
+        }
+    }
+
+    /// Project one map pair as immutable call documents.
+    #[must_use]
+    pub fn map_pair(&self, index: usize) -> Option<(Arc<Self>, Arc<Self>)> {
+        match self {
+            Self::Map(pairs) => pairs.get(index).cloned(),
+            Self::Bounded { document, node } if index < document.map_pair_count(*node)? => {
+                let key_index = index.checked_mul(2)?;
+                let child = |index| {
+                    Some(Arc::new(Self::Bounded {
+                        document: Arc::clone(document),
+                        node: document.child_at(*node, index)?,
+                    }))
+                };
+                Some((child(key_index)?, child(key_index.checked_add(1)?)?))
+            }
             _ => None,
         }
     }
@@ -804,6 +887,8 @@ impl<'a> NifCallSemanticRef<'a> {
                     NifCallSemanticKind::Reference(reference)
                 }
                 NifCallTermDocument::Tuple(fields) => NifCallSemanticKind::Tuple(fields.len()),
+                NifCallTermDocument::Cons(_, _) => NifCallSemanticKind::Cons,
+                NifCallTermDocument::Map(pairs) => NifCallSemanticKind::Map(pairs.len()),
                 NifCallTermDocument::Nil => NifCallSemanticKind::Nil,
                 NifCallTermDocument::Bounded { document, node } => {
                     Self::Bounded(document, *node).kind()
@@ -870,6 +955,19 @@ impl<'a> NifCallSemanticRef<'a> {
         match self {
             Self::Call(NifCallTermDocument::Tuple(fields)) => {
                 fields.get(index).map(|field| Self::Call(field))
+            }
+            Self::Call(NifCallTermDocument::Cons(head, tail)) => match index {
+                0 => Some(Self::Call(head)),
+                1 => Some(Self::Call(tail)),
+                _ => None,
+            },
+            Self::Call(NifCallTermDocument::Map(pairs)) => {
+                let (key, value) = pairs.get(index / 2)?;
+                Some(Self::Call(if index.is_multiple_of(2) {
+                    key
+                } else {
+                    value
+                }))
             }
             Self::Call(NifCallTermDocument::Bounded { document, node }) => {
                 Some(Self::Bounded(document, document.child_at(*node, index)?))
@@ -1833,6 +1931,66 @@ mod call_document_tests {
                 .and_then(|field| field.binary_bytes().map(<[u8]>::to_vec)),
             Some(b"etf".to_vec())
         );
+    }
+
+    #[test]
+    fn constructed_cons_and_map_project_like_bounded_documents() {
+        let head = Arc::new(NifCallTermDocument::Integer(7_u8.into()));
+        let tail = Arc::new(NifCallTermDocument::Nil);
+        let cons = NifCallTermDocument::cons(Arc::clone(&head), Arc::clone(&tail));
+        let bounded_cons = bounded_root(
+            vec![
+                NifLoadTermNode {
+                    kind: NifLoadTermNodeKind::Cons,
+                    parent: None,
+                    first_child: Some(NifLoadTermNodeId(1)),
+                    last_child: Some(NifLoadTermNodeId(2)),
+                    next_sibling: None,
+                },
+                NifLoadTermNode {
+                    kind: NifLoadTermNodeKind::Small(7),
+                    parent: Some(NifLoadTermNodeId(0)),
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: Some(NifLoadTermNodeId(2)),
+                },
+                NifLoadTermNode {
+                    kind: NifLoadTermNodeKind::Nil,
+                    parent: Some(NifLoadTermNodeId(0)),
+                    first_child: None,
+                    last_child: None,
+                    next_sibling: None,
+                },
+            ],
+            Vec::new(),
+        );
+        assert_eq!(cons, bounded_cons);
+        assert_eq!(semantic_hash(&cons), semantic_hash(&bounded_cons));
+        for document in [&cons, &bounded_cons] {
+            let (head, tail) = document.cons_head_tail().expect("one list cell");
+            assert_eq!(head.integer_value(), Some(7_u8.into()));
+            assert_eq!(tail.kind_name(), "nil");
+            assert_eq!(document.tuple_field(0), None);
+        }
+
+        let atom = |name| Arc::new(NifCallTermDocument::Atom(Atom::known(name)));
+        let integer = |value| Arc::new(NifCallTermDocument::Integer(BigInt::from(value)));
+        let map = NifCallTermDocument::map(vec![
+            (atom("z"), integer(1_u8)),
+            (atom("a"), integer(2_u8)),
+            (atom("z"), integer(3_u8)),
+        ]);
+        let bounded_map = bounded_map(&[("a", 2), ("z", 3)]);
+        assert_eq!(map, bounded_map);
+        assert_eq!(semantic_hash(&map), semantic_hash(&bounded_map));
+        for document in [&map, &bounded_map] {
+            assert_eq!(document.map_pair_count(), Some(2));
+            let (key, value) = document.map_pair(1).expect("second map pair");
+            assert_eq!(key.atom(), Some(&Atom::known("z")));
+            assert_eq!(value.integer_value(), Some(3_u8.into()));
+            assert!(document.map_pair(2).is_none());
+            assert!(document.cons_head_tail().is_none());
+        }
     }
 
     #[test]

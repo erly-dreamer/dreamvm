@@ -351,6 +351,19 @@ impl<'a> NifCallBuildSource<'a> {
             Self::Call(dreamvm_bif_traits::NifCallTermDocument::Tuple(fields)) => {
                 fields.get(index).map(|field| Self::Call(field))
             }
+            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Cons(head, tail)) => match index {
+                0 => Some(Self::Call(head)),
+                1 => Some(Self::Call(tail)),
+                _ => None,
+            },
+            Self::Call(dreamvm_bif_traits::NifCallTermDocument::Map(pairs)) => {
+                let (key, value) = pairs.get(index / 2)?;
+                Some(Self::Call(if index.is_multiple_of(2) {
+                    key
+                } else {
+                    value
+                }))
+            }
             Self::Call(dreamvm_bif_traits::NifCallTermDocument::Bounded { document, node }) => {
                 Some(Self::Bounded(document, document.child_at(*node, index)?))
             }
@@ -363,8 +376,17 @@ impl<'a> NifCallBuildSource<'a> {
 
     fn child_count(self) -> Option<usize> {
         use dreamvm_bif_traits::NifLoadTermNodeKind as Kind;
-        if let Self::Call(dreamvm_bif_traits::NifCallTermDocument::Tuple(fields)) = self {
-            return Some(fields.len());
+        if let Self::Call(document) = self {
+            match document {
+                dreamvm_bif_traits::NifCallTermDocument::Tuple(fields) => {
+                    return Some(fields.len());
+                }
+                dreamvm_bif_traits::NifCallTermDocument::Cons(_, _) => return Some(2),
+                dreamvm_bif_traits::NifCallTermDocument::Map(pairs) => {
+                    return pairs.len().checked_mul(2);
+                }
+                _ => {}
+            }
         }
         let (document, node) = self.bounded()?;
         match document.kind(node)? {
@@ -438,7 +460,10 @@ fn encode_nif_call_term<'build>(
                             context.reference(reference.clone())?
                         }
                         CallDocument::Nil => context.nil()?,
-                        CallDocument::Tuple(_) | CallDocument::Bounded { .. } => {
+                        CallDocument::Tuple(_)
+                        | CallDocument::Cons(_, _)
+                        | CallDocument::Map(_)
+                        | CallDocument::Bounded { .. } => {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         }
                     },
@@ -502,6 +527,32 @@ fn encode_nif_call_term<'build>(
                 let children: Vec<_> = built.drain(start..).collect();
                 let value = if matches!(source, NifCallBuildSource::Call(CallDocument::Tuple(_))) {
                     context.tuple(&children)?
+                } else if matches!(source, NifCallBuildSource::Call(CallDocument::Cons(_, _))) {
+                    if children.len() != 2 {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    context.cons(children[0], children[1])?
+                } else if let NifCallBuildSource::Call(CallDocument::Map(pairs)) = source {
+                    if pairs
+                        .len()
+                        .checked_mul(2)
+                        .is_none_or(|count| children.len() != count)
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let pairs: Vec<_> = children
+                        .chunks_exact(2)
+                        .map(|pair| (pair[0], pair[1]))
+                        .collect();
+                    context.canonical_map(
+                        &pairs,
+                        CanonicalMapBuildBudget::new(
+                            NIF_CALL_MAP_MAX_PAIRS,
+                            NIF_CALL_MAP_MAX_COMPARISONS,
+                            NIF_CALL_MAP_MAX_SEMANTIC_WORK,
+                            NIF_CALL_MAP_SEMANTIC_WORKSPACE_BYTES,
+                        ),
+                    )?
                 } else {
                     let (document, node) = source
                         .bounded()
@@ -3828,6 +3879,43 @@ mod tests {
             document.atom_name(document.child_at(root, 2).expect("second key")),
             Some("zeta")
         );
+    }
+
+    #[test]
+    fn constructed_callback_cons_and_map_materialize_through_selected_builder() {
+        let source = Arc::new(NifCallTermDocument::map(vec![(
+            Arc::new(NifCallTermDocument::Atom(Atom::known("payload"))),
+            Arc::new(NifCallTermDocument::cons(
+                Arc::new(NifCallTermDocument::Integer(7_u8.into())),
+                Arc::new(NifCallTermDocument::Nil),
+            )),
+        )]));
+        let recipe = SelectedEncodeRecipe::try_from_owned(source).unwrap_or_else(|failure| {
+            panic!("constructed callback recipe: {:?}", failure.rejection)
+        });
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (source, _fixture) = materialize(plan);
+        let (_source, document) = project_document(OwnedTermDocumentSession::new(source));
+        let root = document.root();
+        assert_eq!(document.map_pair_count(root), Some(1));
+        assert_eq!(
+            document.atom_name(document.child_at(root, 0).expect("map key")),
+            Some("payload")
+        );
+        let list = document.child_at(root, 1).expect("map value");
+        assert!(matches!(
+            document.kind(list),
+            Some(NifLoadTermNodeKind::Cons)
+        ));
+        assert!(matches!(
+            document.kind(document.child_at(list, 0).expect("list head")),
+            Some(NifLoadTermNodeKind::Small(7))
+        ));
+        assert!(matches!(
+            document.kind(document.child_at(list, 1).expect("list tail")),
+            Some(NifLoadTermNodeKind::Nil)
+        ));
     }
 
     #[test]

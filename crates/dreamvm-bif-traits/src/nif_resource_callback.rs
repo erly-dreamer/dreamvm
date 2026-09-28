@@ -13,6 +13,7 @@ use crate::{LocalPidDomain, NifCallTermDocument};
 /// Rustler boundary, as they did in the owning-term callback environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NifResourceAtomAdmissionFailure {
+    /// The VM cannot admit another atom or the supplied name is invalid.
     SystemLimit,
 }
 

@@ -47,7 +47,9 @@ The scheduler turns it into canonical roles only after bounded admission.
 Preparation failure returns the source and all roles already formed.
 `SelectedEncodeRecipe` is move-only; the destination owner installs it in one
 term scope. Neither public path exposes an execution word, root identifier, or
-resident borrow.
+resident borrow. The Rustler call-document encoder installs constructed lists
+and maps through the same destination-owned cons and canonical-map builder as
+bounded decoded documents.
 
 `OwnedDecodeSession<T>` owns its source, visit cursor, and generated decoder
 state. Its bounded steps never invent a replacement owner on retry. A
