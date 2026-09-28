@@ -504,6 +504,9 @@ the public `prim_net` list and integer guards before calling the host lookup.
 They build the index or interface-name charlist under one destination owner;
 bad string data remains `{error,einval}`, and an unknown index is
 `{error,enxio}` as in OTP.
+`prim_net:if_names/0` copies the host interface array into owned index and
+name bytes, releases the array, then builds the result list in host enumeration
+order under the selected destination owner.
 
 The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
 just the dotted-quad. A trailing field expands to fill every octet the leading

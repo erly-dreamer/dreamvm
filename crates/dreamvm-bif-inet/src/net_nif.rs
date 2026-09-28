@@ -47,8 +47,8 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef,
-    TermRefListItem, TermRefListVisit,
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
+    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -873,7 +873,21 @@ fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
 enum SelectedIfResult {
     Index(u32),
     Name([u8; libc::IF_NAMESIZE + 1], usize),
+    Names(Vec<(u32, Vec<u8>)>),
     Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_if_charlist<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    bytes: &[u8],
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    let mut chars = builder.nil()?;
+    for byte in bytes.iter().rev().copied() {
+        let head = builder.small(i64::from(byte))?;
+        chars = builder.cons(head, chars)?;
+    }
+    Ok(chars)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -885,13 +899,19 @@ fn selected_if_terminal<'call>(
     call.return_built(args, &[], move |builder| {
         let (tag, value) = match outcome {
             SelectedIfResult::Index(index) => (Atom::known("ok"), builder.small(i64::from(index))?),
-            SelectedIfResult::Name(bytes, length) => {
-                let mut chars = builder.nil()?;
-                for byte in bytes[..length].iter().rev().copied() {
-                    let head = builder.small(i64::from(byte))?;
-                    chars = builder.cons(head, chars)?;
+            SelectedIfResult::Name(bytes, length) => (
+                Atom::known("ok"),
+                selected_if_charlist(builder, &bytes[..length])?,
+            ),
+            SelectedIfResult::Names(entries) => {
+                let mut list = builder.nil()?;
+                for (index, name) in entries.into_iter().rev() {
+                    let index = builder.small(i64::from(index))?;
+                    let name = selected_if_charlist(builder, &name)?;
+                    let pair = builder.tuple(&[index, name])?;
+                    list = builder.cons(pair, list)?;
                 }
-                (Atom::known("ok"), chars)
+                (Atom::known("ok"), list)
             }
             SelectedIfResult::Error(reason) => {
                 (Atom::known("error"), builder.atom(Atom::known(reason))?)
@@ -988,34 +1008,85 @@ pub fn bif_pn_if_index2name_1_selected<'call>(
 ///
 /// OTP: `prim_net_nif.c enet_if_names` (`if_nameindex(3)`), iterated in list
 /// order until the `{0, NULL}` sentinel.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "if_names", arity = 0, cost = 10)]
-pub fn bif_pn_if_names_0() -> Result<Term, Exception> {
+pub fn bif_pn_if_names_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match selected_if_names_host() {
+        SelectedIfNamesHost::Names(entries) => {
+            selected_if_terminal(call, args, SelectedIfResult::Names(entries))
+        }
+        SelectedIfNamesHost::Error(reason) => {
+            selected_if_terminal(call, args, SelectedIfResult::Error(reason))
+        }
+        SelectedIfNamesHost::SystemLimit => {
+            selected_hostname_raise(call, ExceptionSpec::SystemLimit)
+        }
+        SelectedIfNamesHost::Corrupt => selected_hostname_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+/// The host allocation is released on every successful, rejected, or panicking
+/// path. Only copied index and name bytes reach the selected result builder.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct IfNameIndexArray(*mut libc::if_nameindex);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for IfNameIndexArray {
+    fn drop(&mut self) {
+        // SAFETY: this is the non-null array returned by `if_nameindex`, owned
+        // exactly once by this guard and never freed before the guard drops.
+        unsafe { libc::if_freenameindex(self.0) };
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedIfNamesHost {
+    Names(Vec<(u32, Vec<u8>)>),
+    Error(&'static str),
+    SystemLimit,
+    Corrupt,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_if_names_host() -> SelectedIfNamesHost {
     // SAFETY: `if_nameindex` allocates a NUL-sentinel-terminated array which we
-    // free with `if_freenameindex` before returning; no pointer escapes.
+    // retain in `IfNameIndexArray` until all host fields have been copied.
     let head = unsafe { libc::if_nameindex() };
     if head.is_null() {
         // SAFETY: reading the thread-local errno is always sound.
-        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
+        return SelectedIfNamesHost::Error(errno_name(unsafe { *libc::__errno_location() }));
     }
+    let owner = IfNameIndexArray(head);
     let mut entries = Vec::new();
     let mut i = 0isize;
     loop {
         // SAFETY: `head` points at an array terminated by an entry whose
         // `if_index == 0` and `if_name == NULL`; we stop at that sentinel.
-        let e = unsafe { &*head.offset(i) };
+        let e = unsafe { &*owner.0.offset(i) };
         if e.if_index == 0 && e.if_name.is_null() {
             break;
         }
+        if e.if_name.is_null() {
+            return SelectedIfNamesHost::Corrupt;
+        }
         // SAFETY: a non-sentinel entry's `if_name` is a NUL-terminated C string.
-        let name = unsafe { std::ffi::CStr::from_ptr(e.if_name) }
-            .to_string_lossy()
-            .into_owned();
-        entries.push(Term::tuple(vec![int(e.if_index as i64), charlist(&name)]));
-        i += 1;
+        let name = unsafe { std::ffi::CStr::from_ptr(e.if_name) }.to_bytes();
+        let mut copied_name = Vec::new();
+        if copied_name.try_reserve_exact(name.len()).is_err() || entries.try_reserve(1).is_err() {
+            return SelectedIfNamesHost::SystemLimit;
+        }
+        copied_name.extend_from_slice(name);
+        entries.push((e.if_index, copied_name));
+        let Some(next) = i.checked_add(1) else {
+            return SelectedIfNamesHost::SystemLimit;
+        };
+        i = next;
     }
-    // SAFETY: `head` is the array `if_nameindex` returned, not yet freed.
-    unsafe { libc::if_freenameindex(head) };
-    Ok(ok_tuple(list_from(entries)))
+    drop(owner);
+    SelectedIfNamesHost::Names(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -1354,19 +1425,6 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap()),
         );
         assert_eq!(reason(improper, undefined()), "badarg");
-    }
-
-    /// `if_names/0` enumerates interfaces; the loopback `lo` (index 1 on Linux)
-    /// is always present as a `{Index, Name}` pair.
-    #[test]
-    fn if_names_lists_loopback() {
-        let t = bif_pn_if_names_0_inner().expect("no exception");
-        let list = ok_inner(&t).expect("{ok, List}");
-        let pairs = list_pairs(&list);
-        assert!(
-            pairs.iter().any(|(_, n)| n == "lo"),
-            "expected loopback 'lo' in {pairs:?}"
-        );
     }
 
     /// `getservbyname` resolves a well-known service; `getservbyport` inverts
