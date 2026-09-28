@@ -4,32 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Tagged BEAM terms and VM-level identity types for DREAM"
-
-[features]
-default = ["term-heap-kernel-migration"]
-# Caller-thread counters for term storage, ownership, and graph-copy work.
-# Normal builds contain neither the counter storage nor recording calls.
-test-observability = []
-# Compile-time boundary for the selected non-owning term and heap kernel. On
-# 64-bit targets it provides the private ExecutionWord, FragmentStorageWord,
-# storage-coordinate, object-header-v1, Fragment, persistent-map, and B5
-# RegionSet authorities used by ProcessHeap and converted runtime holders.
-term-heap-kernel-migration = ["dep:triomphe"]
-# Internal witness selected by every native entry that still consumes the
-# owning `Term` word ABI. The term crate is Cargo's feature-unification
-# convergence point, so it rejects this witness when the temporary migration
-# kernel is selected. Safe lowering and AOT object inspection do not need it.
-legacy-owning-term-abi = []
-# Use one safe `Box` allocation per cons cell instead of the default
-# thread-local slab pool. This changes allocation only; term semantics and the
-# public API stay the same. See ADR 0009.
-safe-cons-box = []
-
-# Store in-process cons cells in process-owned regions and expose the raw
-# collector primitives used by `dreamvm-gc`. Runtime crates select this feature
-# transitively; application code should not construct regions directly.
-unsafe-arena = []
+description = "BEAM value storage and VM-level identity types for DREAM"
 
 [dependencies]
 erly-symbols = { workspace = true }
@@ -37,12 +12,11 @@ erly-etf = { workspace = true }
 erly-term-hash = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
-imbl = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 arc-swap = { workspace = true }
 bytes = { workspace = true }
 yoke = { workspace = true }
-triomphe = { version = "0.1.16", default-features = false, optional = true }
+triomphe = { version = "0.1.16", default-features = false }
 
 [dev-dependencies]
 # Source guards use Rust's parser only in tests so profile filtering follows
@@ -54,69 +28,10 @@ trybuild = { workspace = true }
 criterion = { workspace = true }
 stats_alloc = "0.1"
 
-# Per-message term-copy cost (the Gate-2 messaging lever): measures
-# `Term::copy_into` -- the cross-boundary deep copy a message send pays into the
-# receiver's arena -- across representative message shapes. Run under
-# `--features unsafe-arena` to instrument the shipped copying-collector path.
-[[bench]]
-name = "term_copy"
-harness = false
-
-# Map point-lookup + single-key insert cost across the flat-vs-HAMT boundary
-# (the large-map / Phoenix.Presence lever): documents that crossing the
-# 32-entry `MAP_SMALL_MAP_LIMIT` promotes flat -> HAMT and keeps insert off the
-# O(n) flat-shift cliff.
-[[bench]]
-name = "map_ops"
-harness = false
-
-# Per-term construction (malloc + flat-tuple double-alloc) + boxed-term
-# clone/drop (the atomic-Arc refcount RMW pair) -- the meter for the
-# `docs/design/term/term-build-arena.md` allocation work. Distinct from `term_copy`,
-# which measures the cross-arena send deep-copy; this measures the
-# intra-process allocation + refcount cost a term pays just being built and
-# shared.
-[[bench]]
-name = "term_alloc"
-harness = false
-
-# Meter for the <=64-bit binary integer-field u64 fast path (u64 register vs
-# the arbitrary-precision BigInt reference).
-[[bench]]
-name = "binary_bitfield"
-harness = false
-
-# Full 1 MiB 32-bit binary walk through a boxed match context. Compares the
-# checked unique projection with the former generic copy-on-write projection.
-[[bench]]
-name = "match_context_projection"
-harness = false
-
-# Meter for the FunClosure construction-vs-share trade.
-[[bench]]
-name = "fun_closure"
-harness = false
-
-# BigInt-to-f64 BEAM coercion: borrowed OTP limb walk versus the former
-# allocating decimal-format/parse path.
-[[bench]]
-name = "bigint_float"
-harness = false
-
-# Cross-thread cons-free owner lookup: immutable sorted snapshot versus the
-# former process-global read lock and linear address scan.
-[[bench]]
-name = "cons_registry"
-harness = false
-
-# The crate keeps `unsafe` denied except in its audited representation and
-# allocation kernels, the lifetime-bound `Arena::for_region` constructor, and
-# the owner-token-checked scheduler arena entry seam.
+# The crate keeps `unsafe` denied except in its audited selected
+# execution-word and B5 RegionSet representation kernels.
 # Cargo does not allow inheriting the workspace lint table and overriding one
-# entry, so this table mirrors `[workspace.lints.rust]`. The audited
-# `OffHeapTerm` Send/Sync certification restores transferability after raw
-# `Term` becomes process-local; its private detached-storage invariant is the
-# safety boundary.
+# entry, so this table mirrors `[workspace.lints.rust]`.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

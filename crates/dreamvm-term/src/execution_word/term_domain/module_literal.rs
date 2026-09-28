@@ -15,7 +15,6 @@ use crate::{
     AtomIndex, OtpUtfSizingRole, OwnedBitstringBytes, Pid, Port, Ref, RegionSetNumber,
     VmIdentityDomain, atom_registry,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
 use super::super::fragment_lifecycle::{
@@ -31,7 +30,6 @@ use super::super::persistent_map_store::{
     lexical_exact_f64, lexical_fconv_f64, lexical_function_arity_argument, lexical_is_tagged_tuple,
     lexical_otp_utf_sizing_role, lexical_term_class, prepare_module_literal_fragment_map_schedule,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
 };
@@ -691,7 +689,6 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Stream one activated literal bitstring prefix into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_bitstring_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -703,7 +700,6 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Stream one activated literal integer into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_integer_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -714,7 +710,6 @@ impl ActivatedModuleLiteralTermRef<'_> {
     }
 
     /// Stream one activated literal number as a float into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_float_into(
         &self,
         builder: &mut BinaryBuilder,

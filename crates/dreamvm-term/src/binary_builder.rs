@@ -20,7 +20,6 @@
 //! OTP source: `erts_bs_put_integer`, `erts_new_bs_put_binary`,
 //! `erts_bs_put_utf8`, `erts_bs_put_utf16`, and `erts_bs_put_float`.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::OwnedBitstringBytes;
 
 /// Why a binary-construction segment or the final result could not be built.
@@ -53,7 +52,6 @@ pub enum BuildError {
 /// limit from host allocation before phase one. Keeping the two cases typed
 /// here lets a transient allocator rejection retry without being reported as
 /// a catchable `system_limit` segment failure.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedBinaryBuilderReservationFailure {
@@ -194,7 +192,6 @@ impl BinaryBuilder {
     }
 
     /// Fallibly reserve one selected phase-two buffer with typed allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn try_with_selected_bit_capacity(
         bit_capacity: usize,
@@ -263,7 +260,6 @@ impl BinaryBuilder {
     }
 
     /// Append one selected host-owned bitstring projection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn push_owned_bitstring(
         &mut self,
@@ -295,7 +291,6 @@ impl BinaryBuilder {
     /// The caller retains the resident or activated owner while `chunk` is
     /// live. This method copies only the selected prefix and performs no
     /// allocation after the writable phase-one commit.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn push_selected_semantic_bitstring(
         &mut self,
         available_bits: u64,
@@ -335,7 +330,6 @@ impl BinaryBuilder {
     }
 
     /// Push one borrowed selected integer without allocating a `BigInt`.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn push_selected_integer_limbs(
         &mut self,
         small: Option<i64>,
@@ -408,7 +402,6 @@ impl BinaryBuilder {
     }
 
     /// Push one already projected selected float without host allocation.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn push_selected_float_value(
         &mut self,
         value: f64,
@@ -448,7 +441,6 @@ impl BinaryBuilder {
     }
 
     /// Copy fixed host bytes into the already reserved selected tail.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn push_selected_bytes(&mut self, bytes: &[u8]) -> Result<(), BuildError> {
         let bits = bytes.len().checked_mul(8).ok_or(BuildError::SystemLimit)?;
@@ -471,7 +463,6 @@ impl BinaryBuilder {
     }
 
     /// Append one already projected selected Unicode codepoint as UTF-8.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn push_utf8_small(&mut self, value: i64) -> Result<(), BuildError> {
         let codepoint = selected_codepoint(value)?;
@@ -481,7 +472,6 @@ impl BinaryBuilder {
     }
 
     /// Append one already projected selected Unicode codepoint as UTF-16.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn push_utf16_small(&mut self, value: i64, flags: BuildFlags) -> Result<(), BuildError> {
         let codepoint = selected_codepoint(value)?;
@@ -499,7 +489,6 @@ impl BinaryBuilder {
     }
 
     /// Append one already projected selected Unicode codepoint as UTF-32.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn push_utf32_small(&mut self, value: i64, flags: BuildFlags) -> Result<(), BuildError> {
         let codepoint = selected_codepoint(value)? as u32;
@@ -535,7 +524,6 @@ impl BinaryBuilder {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_codepoint(value: i64) -> Result<char, BuildError> {
     u32::try_from(value)
         .ok()

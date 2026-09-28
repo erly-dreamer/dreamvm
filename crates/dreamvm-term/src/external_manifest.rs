@@ -40,7 +40,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::VmIdentityDomain;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExternalManifestStorageReport {
     pub(crate) requested_bytes: u64,
@@ -175,7 +174,6 @@ impl ManifestLeaseId {
         self.0
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) const fn from_raw_for_fragment_join(value: NonZeroU32) -> Self {
         Self(value)
     }
@@ -463,7 +461,6 @@ impl ExternalManifestDomain {
         self.0.vm.same_vm(&other.0.vm)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
         self.0.vm.same_vm(vm)
     }
@@ -711,7 +708,6 @@ impl<L> LeaseBatch<L> {
             .expect("a live lease batch retains its entries")
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn retained_storage_report(&self) -> Option<ExternalManifestStorageReport> {
         let capacity = self
             .entries
@@ -995,7 +991,6 @@ impl<L> ExternalManifest<L> {
             .map(|entry| ManifestLeaseRef { entry })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn lease(&self, id: ManifestLeaseId) -> Option<ManifestLeaseRef<'_, L>> {
         let index = usize::try_from(id.get().get().checked_sub(1)?).ok()?;
         self.batch
@@ -1005,7 +1000,6 @@ impl<L> ExternalManifest<L> {
             .map(|entry| ManifestLeaseRef { entry })
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn retained_storage_report(&self) -> Option<ExternalManifestStorageReport> {
         self.batch.retained_storage_report()
     }

@@ -8,7 +8,6 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use arc_swap::ArcSwap;
 use erly_symbols::{Atom, NodeName};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[cfg(test)]
 use crate::external_manifest::ExternalOwnerGeneration;
 use crate::{MagicPayload, MagicReferenceRecovery, Pid, Port, Ref};
@@ -681,7 +680,6 @@ fn valid_pid_ref_payload(words: &[u32; 5]) -> bool {
 /// the inactive Fragment-to-B5 copy kernel and the private persistent-map
 /// semantic projection. It validates scalar storage only and grants no
 /// identity-domain authority.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalIdentityPayloadRejection {
     ReferenceWordCount,
@@ -704,7 +702,6 @@ pub(crate) enum LocalIdentityPayloadRejection {
 /// admission supplies that domain only when the shell is materialized. The
 /// private persistent-map semantic projection reads only this numeric shell
 /// and gains no materialization or domain authority.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValidatedLocalIdentityPayload {
     Reference {
@@ -721,7 +718,6 @@ pub(crate) enum ValidatedLocalIdentityPayload {
 }
 
 /// Why an already-valid reference cannot project as one exact VM's local shell.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalReferenceProjectionRejection {
     /// The reference carries external node/incarnation provenance.
@@ -731,14 +727,12 @@ pub(crate) enum LocalReferenceProjectionRejection {
 }
 
 /// A validated scalar shell materialized against the Fragment's exact VM.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum LocalIdentityMaterialization {
     Ref(Ref),
     Port(Port),
     Pid(Pid),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ValidatedLocalIdentityPayload {
     const PID_MARKER: u32 = 1 << 16;
     const MAGIC_MARKER: u32 = 1 << 17;
@@ -915,17 +909,14 @@ struct VmIdentityState {
     runtime_owner: Arc<VmIdentityRuntimeOwnerGroup>,
     magic_reference_recovery: Mutex<Vec<Weak<dyn MagicReferenceRecovery>>>,
     local_ext_seed: u32,
-    #[cfg(feature = "term-heap-kernel-migration")]
     fragment_generation: Mutex<FragmentGenerationCursor>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum FragmentGenerationCursor {
     Running(std::num::NonZeroU64),
     Exhausted,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl FragmentGenerationCursor {
     fn mint(&mut self) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
         match *self {
@@ -945,7 +936,6 @@ impl FragmentGenerationCursor {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FragmentGenerationMintError {
     Terminal,
@@ -962,7 +952,6 @@ struct VmIdentityRuntimeOwnerGroup {
 struct VmIdentityRuntimeOwnerGroupState {
     active: usize,
     closed: bool,
-    #[cfg(feature = "term-heap-kernel-migration")]
     term_domain_claimed: bool,
 }
 
@@ -987,11 +976,11 @@ struct VmIdentityRuntimeOwnerGroupState {
 pub struct VmIdentityDomain(Arc<VmIdentityState>);
 
 /// Test-only weak probe for one VM identity allocation.
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 #[derive(Clone)]
 pub(crate) struct VmIdentityWeakLivenessProbe(Weak<VmIdentityState>);
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 impl VmIdentityWeakLivenessProbe {
     /// Count live strong owners without upgrading the probe.
     pub(crate) fn strong_count(&self) -> usize {
@@ -1025,13 +1014,11 @@ impl VmIdentityDomain {
                 state: Mutex::new(VmIdentityRuntimeOwnerGroupState {
                     active: 0,
                     closed: false,
-                    #[cfg(feature = "term-heap-kernel-migration")]
                     term_domain_claimed: false,
                 }),
             }),
             magic_reference_recovery: Mutex::new(Vec::new()),
             local_ext_seed: next_local_ext_seed(),
-            #[cfg(feature = "term-heap-kernel-migration")]
             fragment_generation: Mutex::new(FragmentGenerationCursor::Running(
                 std::num::NonZeroU64::new(1).expect("one is nonzero"),
             )),
@@ -1044,7 +1031,6 @@ impl VmIdentityDomain {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn mint_fragment_generation(
         &self,
     ) -> Result<std::num::NonZeroU64, FragmentGenerationMintError> {
@@ -1068,7 +1054,6 @@ impl VmIdentityDomain {
         cursor.mint()
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[cfg(test)]
     pub(crate) fn mint_fragment_external_owner_generation(
         &self,
@@ -1077,7 +1062,6 @@ impl VmIdentityDomain {
             .map(ExternalOwnerGeneration::new)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[cfg(test)]
     pub(crate) fn exhaust_fragment_generation_for_test(&self) {
         *self
@@ -1088,7 +1072,6 @@ impl VmIdentityDomain {
             FragmentGenerationCursor::Exhausted;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn accepts_fragment_publication(&self) -> bool {
         let _transition = self
             .0
@@ -1841,7 +1824,7 @@ impl VmIdentityRuntimeOwner {
     }
 
     /// Capture a test-only weak VM-identity allocation probe.
-    #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+    #[cfg(test)]
     pub(crate) fn weak_identity_liveness_probe(&self) -> VmIdentityWeakLivenessProbe {
         VmIdentityWeakLivenessProbe(Arc::downgrade(&self._state.domain.0))
     }
@@ -1856,7 +1839,6 @@ impl VmIdentityRuntimeOwner {
     ///
     /// Returns [`TermDomainOwnerClaimRejection::AlreadyClaimed`] after any
     /// runtime owner in this VM identity group has made the one-shot claim.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn claim_term_domain_owner(
         &self,
@@ -1880,7 +1862,6 @@ impl VmIdentityRuntimeOwner {
 }
 
 /// Why a runtime identity owner could not claim its VM's term domain.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TermDomainOwnerClaimRejection {
@@ -1888,7 +1869,6 @@ pub enum TermDomainOwnerClaimRejection {
     AlreadyClaimed,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl fmt::Display for TermDomainOwnerClaimRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1897,7 +1877,6 @@ impl fmt::Display for TermDomainOwnerClaimRejection {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::error::Error for TermDomainOwnerClaimRejection {}
 
 #[cfg(test)]
@@ -1927,7 +1906,6 @@ mod tests {
         assert_eq!(classified.words(), words);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn fragment_local_identity_payload_rejects_malformed_scalar_shells() {
         use LocalIdentityPayloadRejection as Rejection;
@@ -1989,7 +1967,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn fragment_local_identity_payload_materializes_against_current_vm_identity() {
         use std::collections::hash_map::DefaultHasher;
@@ -2331,7 +2308,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn fragment_generation_issues_maximum_once_then_terminalizes_exhaustion() {
         let mut cursor = FragmentGenerationCursor::Running(std::num::NonZeroU64::MAX);

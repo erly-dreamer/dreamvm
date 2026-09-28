@@ -39,7 +39,6 @@ use crate::otp_hamt::{
     ValueIdentity,
 };
 use crate::vm_identity::ValidatedLocalIdentityPayload;
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 use crate::{FunKind, ResourceRef};
 
@@ -1965,7 +1964,6 @@ where
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(super) fn lexical_push_binary<Source>(
     source: &Source,
     builder: &mut BinaryBuilder,
@@ -1985,7 +1983,6 @@ where
     )
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(super) fn lexical_push_integer<Source>(
     source: &Source,
     builder: &mut BinaryBuilder,
@@ -2017,7 +2014,6 @@ where
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 pub(super) fn lexical_push_float<Source>(
     source: &Source,
     builder: &mut BinaryBuilder,

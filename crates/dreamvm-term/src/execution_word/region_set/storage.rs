@@ -2,7 +2,7 @@
 //!
 //! This private module owns the raw allocation and destruction mechanics that
 //! ADR 0049 selects for `RegionSetOwner`. Under
-//! `term-heap-kernel-migration`, `dreamvm-gc::ProcessHeap` embeds one owner and
+//! `dreamvm-gc::ProcessHeap` embeds one owner and
 //! reaches it only through purpose-scoped construction, projection, build,
 //! transfer, root, and collection operations. Raw storage and owner authority
 //! remain private to this module.
@@ -61,7 +61,6 @@ use num_bigint::{BigInt as NumBigInt, Sign as NumBigIntSign};
 use num_traits::ToPrimitive;
 
 use crate::NativeResourceBinaryLease;
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::binary_storage::{ActiveWritableSeedCapacity, copy_bits};
 use crate::binary_storage::{
     BINARY_SYSTEM_LIMIT_BITS, BinaryOwnerLease, BinaryOwnerLeaseRejection,
@@ -75,7 +74,6 @@ use crate::{
     AtomIndex, FunKind, MagicPayload, MigrationTermFamily, OwnerDescriptorFamilyCode, Pid, Port,
     Ref, ResourceRef, VmIdentityDomain,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
 use super::{
@@ -131,7 +129,6 @@ use super::super::persistent_map_store::{
     PersistentMapFault, arm_fault as arm_persistent_map_fault, arm_semantic_reserve_fault,
     clear_semantic_reserve_fault,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 use super::super::persistent_map_store::{
     lexical_push_binary, lexical_push_float, lexical_push_integer,
 };
@@ -11484,7 +11481,6 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident bitstring prefix into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_bitstring_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -11497,7 +11493,6 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident integer into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_integer_into(
         &self,
         builder: &mut BinaryBuilder,
@@ -11510,7 +11505,6 @@ impl RegionSetTermRef<'_> {
     }
 
     /// Stream one selected resident number as a float into reserved tail bytes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn push_float_into(
         &self,
         builder: &mut BinaryBuilder,
