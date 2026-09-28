@@ -71,7 +71,9 @@
 
 use std::collections::HashMap;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use erly_symbols::Atom;
 
 use crate::vm_registries::current_or_fallback;
@@ -366,6 +368,7 @@ fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
 /// of the lock panicked while holding it. The internal `"static atom"`
 /// `.expect()`s cannot actually fail: every literal passed is a fixed ASCII
 /// string.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn statistics_result() -> Term {
     use std::sync::atomic::Ordering;
     let atom = |s: &str| Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"));
@@ -400,6 +403,7 @@ pub fn statistics_result() -> Term {
 }
 
 /// Build one `#{type => scheduler, id => Id, counters => #{...}}` map.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_scheduler_map(atom: &dyn Fn(&str) -> Term, id: u32, counters: &MsaccCounters) -> Term {
     // counters => #{State => Ns, ...} -- the five accounted states in
     // canonical order.
@@ -422,7 +426,7 @@ fn build_scheduler_map(atom: &dyn Fn(&str) -> Term, id: u32, counters: &MsaccCou
     Term::map_from_pairs(pairs)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::ReprView;

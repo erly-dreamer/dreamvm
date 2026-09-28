@@ -260,6 +260,12 @@ accepts negative small arities and returns `false`; a bignum or a non-atom
 module/function raises `badarg`. The lexical provider keeps that distinction
 without converting the operands to owning terms.
 
+Selected `erlang:date/0`, `time/0`, `localtime/0`, and `universaltime/0`
+sample the host wall clock once per call and build their calendar tuples in
+the result destination. The local variants use the host timezone; the UTC
+variant uses UTC. The tuple transaction keeps these clock values independent
+of an owning-term compatibility conversion.
+
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return
 `true`; every other class, including OTP native records, returns `false`. The
@@ -618,6 +624,8 @@ OTP's file layout exactly:
   The scheduler wall-time counters and enable state remain source-free in the
   selected build. Their former owning-Term statistics renderer is inverse-only;
   selected statistics publication must build the BEAM result at its destination.
+  Microstate counters and enable state are likewise shared with the selected
+  runtime, while the old owning-Term statistics renderer is inverse-only.
   Sequential-trace serial setters update the token snapshot and the owning
   process's clock/last-count together. Component setters materialize a token
   without resetting those counters, while VM-wide reset clears counters and

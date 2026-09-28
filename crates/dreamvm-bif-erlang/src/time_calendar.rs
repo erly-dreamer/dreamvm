@@ -296,6 +296,7 @@ pub fn bif_erlang_timestamp_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `bif.c` `date_0` (NIF stub in `erlang.erl:5093`). Uses the
 /// host's timezone via `chrono::Local`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
 pub fn bif_erlang_date_0() -> Result<Term, Exception> {
     let dt = Local::now();
@@ -306,10 +307,37 @@ pub fn bif_erlang_date_0() -> Result<Term, Exception> {
     ))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "date", arity = 0, cost = 1)]
+pub fn bif_erlang_date_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let dt = Local::now();
+    let fields = [
+        i64::from(dt.year()),
+        i64::from(dt.month()),
+        i64::from(dt.day()),
+    ];
+    match call.return_built(args, &[], move |builder| {
+        let year = builder.small(fields[0])?;
+        let month = builder.small(fields[1])?;
+        let day = builder.small(fields[2])?;
+        let result = builder.tuple(&[year, month, day])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected date result leaves the terminal available"),
+    }
+}
+
 /// `erlang:time/0` -- `{Hour, Minute, Second}` of the current local time.
 ///
 /// OTP source: `bif.c` `time_0` (NIF stub in `erlang.erl:5095`). Uses the
 /// host's timezone via `chrono::Local`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
 pub fn bif_erlang_time_0() -> Result<Term, Exception> {
     let dt = Local::now();
@@ -320,10 +348,37 @@ pub fn bif_erlang_time_0() -> Result<Term, Exception> {
     ))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
+pub fn bif_erlang_time_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let dt = Local::now();
+    let fields = [
+        i64::from(dt.hour()),
+        i64::from(dt.minute()),
+        i64::from(dt.second()),
+    ];
+    match call.return_built(args, &[], move |builder| {
+        let hour = builder.small(fields[0])?;
+        let minute = builder.small(fields[1])?;
+        let second = builder.small(fields[2])?;
+        let result = builder.tuple(&[hour, minute, second])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected time result leaves the terminal available"),
+    }
+}
+
 /// `erlang:localtime/0` -- `{{Year,Month,Day},{Hour,Minute,Second}}` of local time.
 ///
 /// OTP source: `bif.c` `localtime_0` (NIF stub in `erlang.erl:5097`). Uses
 /// `chrono::Local` for the host timezone.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
 pub fn bif_erlang_localtime_0() -> Result<Term, Exception> {
     let dt = Local::now();
@@ -337,6 +392,27 @@ pub fn bif_erlang_localtime_0() -> Result<Term, Exception> {
     ))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "localtime", arity = 0, cost = 1)]
+pub fn bif_erlang_localtime_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let dt = Local::now();
+    selected_datetime_result(
+        call,
+        args,
+        [
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ],
+    )
+}
+
 // ---------------------------------------------------------------------------
 // erlang:universaltime/0
 // ---------------------------------------------------------------------------
@@ -345,6 +421,7 @@ pub fn bif_erlang_localtime_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `bif.c` `universaltime_0` (NIF stub in `erlang.erl:5099`).
 /// Returns the current wall-clock time as a nested tuple in UTC.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
 pub fn bif_erlang_universaltime_0() -> Result<Term, Exception> {
     let dt = Utc::now();
@@ -356,6 +433,52 @@ pub fn bif_erlang_universaltime_0() -> Result<Term, Exception> {
         dt.minute() as i64,
         dt.second() as i64,
     ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "universaltime", arity = 0, cost = 1)]
+pub fn bif_erlang_universaltime_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let dt = Utc::now();
+    selected_datetime_result(
+        call,
+        args,
+        [
+            i64::from(dt.year()),
+            i64::from(dt.month()),
+            i64::from(dt.day()),
+            i64::from(dt.hour()),
+            i64::from(dt.minute()),
+            i64::from(dt.second()),
+        ],
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_datetime_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    fields: [i64; 6],
+) -> NativeOutcome<'call> {
+    match call.return_built(args, &[], move |builder| {
+        let year = builder.small(fields[0])?;
+        let month = builder.small(fields[1])?;
+        let day = builder.small(fields[2])?;
+        let hour = builder.small(fields[3])?;
+        let minute = builder.small(fields[4])?;
+        let second = builder.small(fields[5])?;
+        let date = builder.tuple(&[year, month, day])?;
+        let time = builder.tuple(&[hour, minute, second])?;
+        let result = builder.tuple(&[date, time])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected datetime result leaves the terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------
