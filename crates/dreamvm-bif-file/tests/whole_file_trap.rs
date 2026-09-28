@@ -69,20 +69,18 @@ fn path_term(path: &std::path::Path) -> Term {
 }
 
 #[test]
-fn registered_whole_file_reads_writes_and_list_dir_all_trap() {
+fn registered_loader_read_writes_and_list_dir_all_trap() {
     let runtime = tokio::runtime::Runtime::new().expect("test Tokio runtime");
     let _entered = runtime.enter();
     let dir = TempDir::new().expect("temporary directory");
     let source = dir.path().join("source.bin");
     std::fs::write(&source, b"source").expect("write source");
 
-    for module in ["prim_file", "erl_prim_loader"] {
-        let reply = expect_trap(call_attributed(
-            lookup(module, "read_file", 1),
-            &[path_term(&source)],
-        ));
-        assert_eq!(reply, Term::tuple(vec![atom("ok"), binary(b"source")]));
-    }
+    let reply = expect_trap(call_attributed(
+        lookup("erl_prim_loader", "read_file", 1),
+        &[path_term(&source)],
+    ));
+    assert_eq!(reply, Term::tuple(vec![atom("ok"), binary(b"source")]));
 
     let listed = expect_trap(call_attributed(
         lookup("prim_file", "list_dir_all", 1),
@@ -172,7 +170,6 @@ fn malformed_paths_return_before_dirty_io_admission() {
     let bad_path = Term::tuple(vec![atom("not"), atom("a_path")]);
 
     for (module, function, arity, args) in [
-        ("prim_file", "read_file", 1, vec![bad_path.clone()]),
         ("erl_prim_loader", "read_file", 1, vec![bad_path.clone()]),
         ("prim_file", "list_dir_all", 1, vec![bad_path.clone()]),
         (

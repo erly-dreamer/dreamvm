@@ -387,6 +387,7 @@ enum OnePathKind {
     DelDir,
     Altname,
     ReadLink { accept_raw_names: bool },
+    ReadFile,
 }
 
 struct OnePathSeed {
@@ -414,10 +415,17 @@ impl YieldingBifSeed for OnePathSeed {
         if !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
+        let path = match self.kind {
+            // The public file:read_file/1 fast path still delegates here
+            // before file.erl can normalize atom names. Preserve that current
+            // behavior until the interpreter takes the normalization cut.
+            OnePathKind::ReadFile => PathCollector::new(*path),
+            _ => PathCollector::for_mutation(*path, self.encoding),
+        };
         Ok(Box::new(OnePathContinuation {
             kind: self.kind,
             encoding: self.encoding,
-            path: PathCollector::for_mutation(*path, self.encoding),
+            path,
         }))
     }
 }
@@ -446,7 +454,7 @@ impl YieldingBifContinuation for OnePathContinuation {
         let kind = self.kind;
         let encoding = self.encoding;
         match trap_blocking_resume_future_with(
-            move |_token| {
+            move |token| {
                 let reply = match kind {
                     OnePathKind::Delete => {
                         selected_unit_reply(erly_file_host_core::fs_ops::delete(&path))
@@ -470,6 +478,15 @@ impl YieldingBifContinuation for OnePathContinuation {
                             Err(error) => crate::reply::selected_error_posix(error),
                         }
                     }
+                    OnePathKind::ReadFile => match crate::ops::blocking_read_file(&path, &token) {
+                        crate::ops::BlockingIo::Ok(bytes) => {
+                            crate::reply::selected_ok_binary(bytes)
+                        }
+                        crate::ops::BlockingIo::Posix(error) => {
+                            crate::reply::selected_error_posix(error)
+                        }
+                        crate::ops::BlockingIo::Closed => FileReply::error_named("closed"),
+                    },
                 };
                 FileTrapTerminal::Return(reply)
             },
@@ -1461,6 +1478,21 @@ pub fn prim_file_read_link_all_selected<'call>(
     start_one_path(OnePathKind::ReadLink {
         accept_raw_names: true,
     })
+}
+
+/// Read a whole file as bytes through the cancellable dirty-I/O worker.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "read_file",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_read_file_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::ReadFile)
 }
 
 fn start_path_pair<'call>(kind: PathPairKind) -> NativeOutcome<'call> {

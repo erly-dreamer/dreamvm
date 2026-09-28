@@ -112,40 +112,6 @@ pub fn bif_file_native_name_encoding_0_selected<'call>(
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:read_file/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:read_file(Filename) -> {ok, Binary} | {error, Posix}`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "read_file", arity = 1, cost = 10)]
-pub fn bif_prim_file_read_file_1(filename: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&filename) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_read_file(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(bytes) => ok_binary(bytes),
-                BlockingIo::Posix(posix) => error_posix(posix),
-                BlockingIo::Closed => error_named_reason("closed"),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_read_file(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(bytes) => crate::reply::selected_ok_binary(bytes),
-                BlockingIo::Posix(posix) => crate::reply::selected_error_posix(posix),
-                BlockingIo::Closed => crate::reply::selected_error_named_reason("closed"),
-            },
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:read_file_info/1
 // ---------------------------------------------------------------------------
 
@@ -642,7 +608,7 @@ fn prim_write_file_3(filename: Term, bytes: Term, modes: Term) -> Result<NativeO
     trap_whole_file_write(path, data, append_mode, exclusive_mode)
 }
 
-enum BlockingIo<T> {
+pub(crate) enum BlockingIo<T> {
     Ok(T),
     Posix(PosixError),
     Closed,
@@ -655,7 +621,7 @@ enum WholeFileWrite {
     Closed,
 }
 
-fn blocking_read_file(path: &Path, token: &CancelToken) -> BlockingIo<Vec<u8>> {
+pub(crate) fn blocking_read_file(path: &Path, token: &CancelToken) -> BlockingIo<Vec<u8>> {
     if token.is_cancelled() {
         return BlockingIo::Closed;
     }

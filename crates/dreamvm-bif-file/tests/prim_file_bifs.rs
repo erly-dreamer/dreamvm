@@ -139,15 +139,6 @@ fn file_info_record(
     ])
 }
 
-/// Build a charlist Term from a Rust string (each char is a code-point Int).
-fn charlist(s: &str) -> Term {
-    let mut acc = Term::nil();
-    for c in s.chars().rev() {
-        acc = Term::cons(Term::from(c as i64), acc);
-    }
-    acc
-}
-
 /// Decode a charlist Term back into a Rust String.
 fn charlist_to_string(t: &Term) -> String {
     let mut out = String::new();
@@ -169,65 +160,6 @@ fn charlist_to_string(t: &Term) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:read_file/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_file_binary_path_ok() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "hello.txt", b"hello world");
-
-    let bif = lookup("prim_file", "read_file", 1);
-    let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    // Expect {ok, <<"hello world">>}.
-    if let ReprView::Tuple(elems) = reply.view() {
-        assert_eq!(elems.len(), 2);
-        assert_eq!(elems[0], atom_term("ok"));
-        assert_eq!(elems[1], binary_term(b"hello world"));
-    } else {
-        panic!("expected tuple, got {reply:?}");
-    }
-}
-
-#[test]
-fn prim_file_read_file_charlist_path_ok() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "hi.txt", b"hi");
-
-    let bif = lookup("prim_file", "read_file", 1);
-    let arg = charlist(path.to_str().unwrap());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    assert_eq!(reply, tuple([atom_term("ok"), binary_term(b"hi")]));
-}
-
-#[test]
-fn prim_file_read_file_missing_is_enoent_tuple() {
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("nope.txt");
-
-    let bif = lookup("prim_file", "read_file", 1);
-    let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    // Expect {error, enoent}.
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-#[test]
-fn prim_file_read_file_bad_arg_shape_is_badarg_tuple() {
-    // An integer arg cannot be encoded as a path. OTP `prim_file:read_file/1`
-    // wraps `encode_path/1` in `try ... catch error:badarg -> {error, badarg}`
-    // (`erts/preloaded/src/prim_file.erl:564-570`), so a non-path argument
-    // returns the tuple `{error, badarg}` -- it does NOT raise.
-    let bif = lookup("prim_file", "read_file", 1);
-    let reply = expect_term((bif.func)(&[Term::from(42i64)]));
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
-}
-
-// ---------------------------------------------------------------------------
 // ADR 0008 differential oracle: posix error taxonomy envelopes.
 //
 // Each case stages a real on-disk condition the OTP posix() type names
@@ -237,19 +169,6 @@ fn prim_file_read_file_bad_arg_shape_is_badarg_tuple() {
 // pins the BIF-side envelope shape and the std::io::Error -> PosixError
 // mapping wiring.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_read_file_on_directory_is_eisdir() {
-    // POSIX EISDIR: open(2) of a directory with O_RDONLY succeeds, but
-    // read(2)/readdir(2) on the descriptor returns EISDIR -- OTP's
-    // file.erl:315-333 documents `eisdir` as the corresponding atom.
-    let dir = TempDir::new().unwrap();
-    let bif = lookup("prim_file", "read_file", 1);
-    let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("eisdir")]));
-}
 
 #[test]
 fn prim_file_list_dir_on_regular_file_is_enotdir() {
@@ -779,48 +698,9 @@ fn prim_file_treats_empty_list_as_an_empty_path_not_an_atom() {
     // Verified against OTP 29.0.5:
     //   prim_file:read_file([])      -> {error,enoent}
     //   prim_file:read_file_info([]) -> {error,enoent}
-    for (function, arity) in [("read_file", 1), ("read_file_info", 1)] {
-        let bif = lookup("prim_file", function, arity);
-        let reply = expect_term((bif.func)(&[Term::nil()]));
-        assert_eq!(
-            reply,
-            tuple([atom_term("error"), atom_term("enoent")]),
-            "prim_file:{function}/{arity} on [] must stat the empty path"
-        );
-    }
-}
-
-#[test]
-fn prim_file_charlist_filenames_keep_working() {
-    // A code-point list is `encode_path/1`'s primary accepted shape, and the
-    // one a fix to the atom case must leave untouched.
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "charlist.txt", b"chars");
-    let charlist = list(
-        path.to_str()
-            .unwrap()
-            .chars()
-            .map(|ch| Term::from(ch as i64)),
-    );
-
-    let bif = lookup("prim_file", "read_file", 1);
-    let reply = expect_term((bif.func)(&[charlist]));
-
-    assert_eq!(reply, tuple([atom_term("ok"), binary_term(b"chars")]));
-}
-
-#[test]
-fn prim_file_rejects_an_atom_inside_a_filename_list() {
-    // A list-embedded atom is a separate OTP code path: `erts_native_filename_need`
-    // walks the list and falls into its final `else` for a non-integer element,
-    // yielding badarg. DREAM already agrees here, and must keep agreeing: the
-    // bare-atom divergence above must not be "generalised" into accepting `[foo]`.
-    //
-    // Verified against OTP 29.0.5: prim_file:read_file([foo]) -> {error,badarg}
-    let bif = lookup("prim_file", "read_file", 1);
-    let reply = expect_term((bif.func)(&[list([atom_term("foo")])]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
+    let bif = lookup("prim_file", "read_file_info", 1);
+    let reply = expect_term((bif.func)(&[Term::nil()]));
+    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
 
 // ---------------------------------------------------------------------------
@@ -2346,7 +2226,6 @@ fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
         list("foo\0bar".bytes().map(|b| Term::from(b as i64))),
     ] {
         for (module, function, arity) in [
-            ("prim_file", "read_file", 1),
             ("prim_file", "read_file_info", 1),
             ("prim_file", "read_link_info", 1),
         ] {

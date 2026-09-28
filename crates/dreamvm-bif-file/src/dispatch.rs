@@ -21,13 +21,13 @@ use crate::ops::{
     bif_prim_file_ipread_s32bu_p32bu_3_shim, bif_prim_file_open_2_shim,
     bif_prim_file_position_2_shim, bif_prim_file_pread_2_shim, bif_prim_file_pread_3_shim,
     bif_prim_file_pwrite_2_shim, bif_prim_file_pwrite_3_shim, bif_prim_file_read_2_shim,
-    bif_prim_file_read_file_1_shim, bif_prim_file_read_file_info_1_shim,
-    bif_prim_file_read_file_info_2_shim, bif_prim_file_read_handle_info_1_shim,
-    bif_prim_file_read_handle_info_2_shim, bif_prim_file_read_line_1_shim,
-    bif_prim_file_read_link_info_1_shim, bif_prim_file_read_link_info_2_shim,
-    bif_prim_file_sendfile_8_shim, bif_prim_file_sync_1_shim, bif_prim_file_truncate_1_shim,
-    bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim, bif_prim_file_write_file_3_shim,
-    bif_prim_file_write_file_info_2_shim, bif_prim_file_write_file_info_3_shim,
+    bif_prim_file_read_file_info_1_shim, bif_prim_file_read_file_info_2_shim,
+    bif_prim_file_read_handle_info_1_shim, bif_prim_file_read_handle_info_2_shim,
+    bif_prim_file_read_line_1_shim, bif_prim_file_read_link_info_1_shim,
+    bif_prim_file_read_link_info_2_shim, bif_prim_file_sendfile_8_shim, bif_prim_file_sync_1_shim,
+    bif_prim_file_truncate_1_shim, bif_prim_file_write_2_shim, bif_prim_file_write_file_2_shim,
+    bif_prim_file_write_file_3_shim, bif_prim_file_write_file_info_2_shim,
+    bif_prim_file_write_file_info_3_shim,
 };
 use crate::sendfile::{
     bif_prim_file_get_handle_1_shim, bif_prim_file_internal_get_nif_resource_1_shim,
@@ -81,13 +81,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // -----------------------------------------------------------------------
     // prim_file -- read side
     // -----------------------------------------------------------------------
-    BifEntry {
-        module: "prim_file",
-        function: "read_file",
-        arity: 1,
-        cost: 10,
-        func: bif_prim_file_read_file_1_shim,
-    },
     BifEntry {
         module: "prim_file",
         function: "read_file_info",

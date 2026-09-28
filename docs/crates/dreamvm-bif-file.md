@@ -99,6 +99,16 @@ that cannot be decoded returns `{error, einval}` from `read_link/1`; the
 each byte decodes to one list element. Their owning-term callbacks and static
 rows are gone.
 
+The selected `prim_file:read_file/1` continuation retains the filename as a
+process root until it becomes a host path. The cancellable dirty-I/O worker
+reads raw bytes in chunks and returns a typed success, POSIX failure, or
+cancelled result; the caller builds `{ok, Binary}` or `{error, Reason}`. The
+owning-term callback and static row are gone. It currently retains the
+existing atom-path acceptance because `dreamvm-interp` delegates the public
+`file:read_file/1` fast path directly to this provider. Exact `prim_file`
+atom rejection requires the interpreter to normalize atom filenames on that
+public route first, then this collector can reject atoms as OTP does.
+
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a
 boxed bignum, rejects values outside C `int` and non-integers with `badarg`,

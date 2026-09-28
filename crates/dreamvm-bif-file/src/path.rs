@@ -7,8 +7,9 @@
 //!   default applies on Linux).
 //! - The empty list `[]`, which encodes as the empty path.
 //!
-//! DREAM additionally accepts a bare atom, which is a **known divergence**
-//! from C BEAM. OTP's `prim_file` refuses an atom filename outright, in the
+//! DREAM's owning-term extractor and selected `read_file/1` collector currently
+//! accept a bare atom, which is a **known divergence** from C BEAM. OTP's
+//! `prim_file` refuses an atom filename outright, in the
 //! NIF entry point rather than in `encode_path/1`'s Erlang wrapper:
 //!
 //! ```c
