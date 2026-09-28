@@ -7000,7 +7000,7 @@ impl ActiveBeamResidentScope<'_> {
     }
 
     /// Mint the zero-root Store proof for this exact taskless projection.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn taskless_store_root_authority(
         &mut self,
     ) -> TasklessResidentStoreRootAuthority<'_> {
@@ -7141,7 +7141,7 @@ impl ActiveBeamResidentScope<'_> {
         self.process
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn process_mut(&mut self) -> &mut Process {
         self.process
     }
@@ -7161,7 +7161,7 @@ impl ActiveBeamResidentScope<'_> {
         self.address
     }
 
-    #[cfg(feature = "beam")]
+    #[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn prevalidate_close(&self) -> Result<(), ResidentSeatError> {
         self.prevalidate()
     }

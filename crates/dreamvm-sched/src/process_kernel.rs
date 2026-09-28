@@ -193,11 +193,13 @@ use dreamvm_resources::cross_sched::{
 use dreamvm_resources::{CrossSchedulerActivity, ResourceOwner, ResourceOwnerRegistry};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::{OwnedMessageEnvelope, OwnedMessagePayload, StagedToken};
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+use dreamvm_term::ExecutionWord;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ExecutionWord, OwnedBinaryBytes, SchedulerTermLease};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{OwnedBinaryBytes, SchedulerTermLease};
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{PreparedTermBuildPlan, RegionSetPinnedTerm, RegionSetTermBuildRejection};
 #[cfg(test)]
@@ -214,7 +216,7 @@ use crate::host_attachment::{
     PreparedHostAttachment, PreparedHostTerminalAttachment,
 };
 use crate::resident_store::ActiveBeamResidentScope;
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::resident_store::PendingResidentKind;
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use crate::resident_store::RustHostResidentStoreRootAuthority;
@@ -1128,7 +1130,7 @@ impl RunningNativeEncodeBuild {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::HostPanic> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
 }
@@ -8631,7 +8633,7 @@ pub(crate) struct SelectedResidentTerminal {
 
 /// Rootless source retained until its exact resident heap can build the
 /// canonical pending-work overflow reason.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PendingWorkOverflowReason {
     kind: dreamvm_process::PendingWorkKind,
@@ -39943,8 +39945,9 @@ impl ProcessKernel {
         reason: ExitReason,
         mode: ResidentExitMode<'_>,
         preclose_panic: Option<crate::host_attachment::HostPanic>,
-        #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
-        pending_work_overflow: Option<PendingWorkOverflowReason>,
+        #[cfg(feature = "term-heap-kernel-migration")] pending_work_overflow: Option<
+            PendingWorkOverflowReason,
+        >,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         #[cfg(feature = "term-heap-kernel-migration")]
         let mut reason = reason;
@@ -40790,6 +40793,7 @@ impl ProcessKernel {
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         let pg_services = self
             .vm_registries
             .as_ref()
@@ -40824,6 +40828,7 @@ impl ProcessKernel {
             })),
             &mut first,
         );
+        #[cfg(feature = "beam")]
         if let Some(pg_services) = pg_services {
             retain_first_panic(
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -41947,6 +41952,7 @@ impl ProcessKernel {
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         let pg_services = self
             .vm_registries
             .as_ref()
@@ -41967,6 +41973,7 @@ impl ProcessKernel {
             resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
+        #[cfg(feature = "beam")]
         if let Some(pg_services) = pg_services {
             let pg_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pg_services.cleanup_pg_process(&pid);
@@ -42031,6 +42038,7 @@ impl ProcessKernel {
         self.retire_selected_native_timers_for(&pid, prepared.directory);
         let absorb_holder_drop_panic = prepared.absorb_holder_drop_panic;
         let mut first = prepared.holder_drop_panic.take();
+        #[cfg(feature = "beam")]
         let pg_services = self
             .vm_registries
             .as_ref()
@@ -42051,6 +42059,7 @@ impl ProcessKernel {
             resource_owner_registry.fire_owner_down(&pid);
         }));
         retain_first_panic(owner_down, &mut first);
+        #[cfg(feature = "beam")]
         if let Some(pg_services) = pg_services {
             let pg_cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 pg_services.cleanup_pg_process(&pid);
@@ -42163,7 +42172,7 @@ impl ProcessKernel {
     }
 
     /// Settle one failed stable prefix through one selected close authority.
-    #[cfg(feature = "term-heap-kernel-migration")]
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn finish_resident_staged_fatal(
         &mut self,
         pid: &DreamPid,
@@ -52671,6 +52680,7 @@ impl ProcessKernel {
             residents
                 .claim_current_thread()
                 .expect("Rust hosts run only on their resident Store home");
+            #[cfg(feature = "beam")]
             let vm_registries = vm_registries.as_deref();
             host_attachments.drive_selected_with(
                 |pid, work| match work {
@@ -52715,20 +52725,31 @@ impl ProcessKernel {
                     SelectedHostServiceWork::Settle(pending) => {
                         let prepared = match pending {
                             PendingSelectedNativeReceiveSettlement::Native(trace) => {
-                                let Some(vm) = vm_registries else {
-                                    return SelectedHostServiceOutcome::Settle(Err(
-                                        PendingSelectedNativeReceiveSettlement::Native(trace),
-                                    ));
-                                };
-                                let (message, token) = trace.into_parts();
-                                let Some((tracer, recipe)) =
+                                #[cfg(not(feature = "beam"))]
+                                {
+                                    // The native-only runtime has no system
+                                    // sequential tracer registry. The token
+                                    // therefore has no receive-event target.
+                                    drop(trace);
+                                    return SelectedHostServiceOutcome::Settle(Ok(()));
+                                }
+                                #[cfg(feature = "beam")]
+                                {
+                                    let Some(vm) = vm_registries else {
+                                        return SelectedHostServiceOutcome::Settle(Err(
+                                            PendingSelectedNativeReceiveSettlement::Native(trace),
+                                        ));
+                                    };
+                                    let (message, token) = trace.into_parts();
+                                    let Some((tracer, recipe)) =
                                     dreamvm_bif_erlang::seq_trace::prepare_selected_receive_event(
                                         vm, pid, message, token,
                                     )
                                 else {
                                     return SelectedHostServiceOutcome::Settle(Ok(()));
                                 };
-                                (tracer, recipe)
+                                    (tracer, recipe)
+                                }
                             }
                             PendingSelectedNativeReceiveSettlement::Recipe { tracer, recipe } => {
                                 (tracer, recipe)
