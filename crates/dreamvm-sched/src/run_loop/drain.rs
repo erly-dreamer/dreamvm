@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use dreamvm_error::{Class as ExceptionClass, Exception};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::MailboxAwait;
+use dreamvm_error::{Class as ExceptionClass, Exception};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     ResumeContext, ResumeContextTerminal, ResumeDestination, ResumeDisposition, ResumeFailure,
@@ -1814,11 +1814,10 @@ impl Scheduler {
                             SelectedMailboxAwaitServiceOutcome::Complete => true,
                             SelectedMailboxAwaitServiceOutcome::Retry => false,
                             SelectedMailboxAwaitServiceOutcome::Progress => {
-                                match self.kernel.renew_pending_resident_service(
-                                    &observed,
-                                    0,
-                                    now,
-                                ) {
+                                match self
+                                    .kernel
+                                    .renew_pending_resident_service(&observed, 0, now)
+                                {
                                     Ok(())
                                     | Err(
                                         crate::resident_store::ResidentSeatError::StaleDirectory,
@@ -1855,11 +1854,10 @@ impl Scheduler {
                             SelectedMailboxAwaitServiceOutcome::Complete => true,
                             SelectedMailboxAwaitServiceOutcome::Retry => false,
                             SelectedMailboxAwaitServiceOutcome::Progress => {
-                                match self.kernel.renew_pending_resident_service(
-                                    &observed,
-                                    0,
-                                    now,
-                                ) {
+                                match self
+                                    .kernel
+                                    .renew_pending_resident_service(&observed, 0, now)
+                                {
                                     Ok(())
                                     | Err(
                                         crate::resident_store::ResidentSeatError::StaleDirectory,
@@ -6660,7 +6658,7 @@ impl Scheduler {
                 });
             }
             PendingSelectedApplyMfaState::Spawn(request) => {
-                self.admit_selected_apply_mfa(request, route);
+                self.admit_selected_apply_mfa(request, route, true);
             }
         }
     }
@@ -6669,9 +6667,52 @@ impl Scheduler {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn admit_selected_apply_mfa(
         &mut self,
-        request: crate::task::PreparedResidentFiberEval,
-        route: crate::io::ApplyResultRoute,
+        mut request: crate::task::PreparedResidentFiberEval,
+        mut route: crate::io::ApplyResultRoute,
+        allow_autoload: bool,
     ) {
+        let module_idx = AtomIndex::pack(request.module.clone(), 0, 0);
+        let arity = match u32::try_from(request.arguments.len()) {
+            Ok(arity) => arity,
+            Err(_) => {
+                self.fail_selected_apply_result_route(route);
+                return;
+            }
+        };
+        if allow_autoload
+            && self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+            && self
+                .env
+                .native_entry(&request.module, &request.function, arity)
+                .is_none()
+            && !self.env.modules.contains(&module_idx)
+        {
+            let operation = crate::io::PendingHostApply::Mfa {
+                module: request.module,
+                function: request.function,
+                args: request.arguments,
+                route,
+            };
+            let Some(operation) = self.park_host_apply_for_autoload(&module_idx, operation) else {
+                return;
+            };
+            let crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route: resumed_route,
+            } = operation
+            else {
+                unreachable!("an MFA autoload retains its typed operation")
+            };
+            request = crate::task::PreparedResidentFiberEval {
+                module,
+                function,
+                deadline_ms: u64::MAX,
+                arguments: args,
+            };
+            route = resumed_route;
+        }
         if self.io.apply_result_routes.try_reserve(1).is_err() {
             self.io.pending_selected_apply_mfa = Some(crate::io::PendingSelectedApplyMfa {
                 state: crate::io::PendingSelectedApplyMfaState::Spawn(request),
@@ -7394,10 +7435,21 @@ impl Scheduler {
                 },
                 false,
             ),
-            crate::io::PendingHostApply::Mfa { args, route, .. } => {
-                drop(args);
-                self.fail_selected_apply_result_route(route);
-            }
+            crate::io::PendingHostApply::Mfa {
+                module,
+                function,
+                args,
+                route,
+            } => self.admit_selected_apply_mfa(
+                crate::task::PreparedResidentFiberEval {
+                    module,
+                    function,
+                    deadline_ms: u64::MAX,
+                    arguments: args,
+                },
+                route,
+                false,
+            ),
             crate::io::PendingHostApply::Fun {
                 target,
                 values,
@@ -8178,12 +8230,35 @@ impl Scheduler {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn fail_selected_apply_result_route(&mut self, route: crate::io::ApplyResultRoute) {
         match route {
-            crate::io::ApplyResultRoute::Device { .. }
-            | crate::io::ApplyResultRoute::ModuleTraceEnabled(_)
+            crate::io::ApplyResultRoute::Device {
+                device_pid,
+                token,
+                pending: None,
+                pending_next: None,
+            } => {
+                // file_io_server catches a failed tokenizer apply and sends
+                // {error, Func} to the waiting io caller. Feed that same
+                // caught-exit shape through the destination-owned device
+                // mailbox transaction, including its retry FIFO.
+                let Some(key) = self.apply_result_route_key(&device_pid) else {
+                    return;
+                };
+                let route = crate::io::ApplyResultRoute::Device {
+                    device_pid,
+                    token,
+                    pending: Some(crate::io::SelectedDeviceApplyOutcome::raised(
+                        OwnedTerm::portable_atom(Atom::known("undef")),
+                    )),
+                    pending_next: None,
+                };
+                self.settle_or_retain_selected_device_apply_route(key, route);
+            }
+            crate::io::ApplyResultRoute::Device { .. } => {
+                unreachable!("a completed device terminal does not fail before publication")
+            }
+            crate::io::ApplyResultRoute::ModuleTraceEnabled(_)
             | crate::io::ApplyResultRoute::Discard => {
-                // These routes have no additive caller to resume. Consuming the
-                // route retires its applier and retained payload without trying
-                // the selected runtime's forbidden Term mailbox surface.
+                // These routes have no additive caller to resume.
             }
             crate::io::ApplyResultRoute::Native { pending } => {
                 // Unresolved target parity remains a later input/lifecycle cut.
@@ -18354,6 +18429,43 @@ mod selected_apply_route_fail_close_tests {
                 "a duplicate completion cannot publish a second result"
             );
         }
+    }
+
+    #[test]
+    fn selected_device_unavailable_callback_replies_after_publication_retry() {
+        let mut scheduler = scheduler();
+        let device = scheduler.test_admit_resident(SpawnOpts::default());
+        let key = scheduler
+            .apply_result_route_key(&device)
+            .expect("the device belongs to this scheduler");
+        scheduler.io.selected_device_apply_publication_fault =
+            Some(crate::io::SelectedDeviceApplyPublicationFault::RootScratch);
+
+        scheduler.fail_selected_apply_result_route(crate::io::ApplyResultRoute::Device {
+            device_pid: device.clone(),
+            token: 77,
+            pending: None,
+            pending_next: None,
+        });
+        assert_eq!(scheduler.io.pending_selected_device_apply_head, Some(key));
+        assert_eq!(
+            scheduler
+                .test_with_resident(&device, |process| process.inbox.message_len())
+                .expect("device remains resident"),
+            0,
+            "a refused terminal cannot wake the file device"
+        );
+
+        assert!(matches!(
+            scheduler.drive_one_pending_selected_device_apply_result(),
+            Some(SelectedDeviceApplySettlement::Settled)
+        ));
+        assert!(scheduler.io.pending_selected_device_apply_head.is_none());
+        let messages = scheduler
+            .test_with_resident(&device, |process| process.inbox.peek_all())
+            .expect("device remains resident");
+        assert_eq!(messages.len(), 1);
+        assert_device_apply_message(&messages[0], 77, "undef", true);
     }
 
     #[tokio::test(flavor = "current_thread")]
