@@ -20782,33 +20782,79 @@ fn decode_selected_charlist(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
 ) -> Result<String, ()> {
-    with_selected_resident_term(context, word, |value| {
-        let mut decoded = String::new();
+    with_selected_resident_term(context, word, decode_selected_charlist_ref)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_charlist_ref(value: RegionSetTermRef<'_>) -> Result<String, ()> {
+    let mut decoded = String::new();
+    let mut rejected = false;
+    let visit = value
+        .visit_list(usize::MAX, |item| match item {
+            RegionSetListItem::Element(character) => {
+                let Some(codepoint) = character
+                    .as_small()
+                    .and_then(|value| u32::try_from(value).ok())
+                    .and_then(char::from_u32)
+                else {
+                    rejected = true;
+                    return false;
+                };
+                decoded.push(codepoint);
+                true
+            }
+            RegionSetListItem::ImproperTail(_) => {
+                rejected = true;
+                false
+            }
+        })
+        .map_err(|_| ())?;
+    if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return Err(());
+    }
+    Ok(decoded)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_code_paths(
+    context: &dreamvm_process::ProcessTermContext<'_>,
+    word: ExecutionWord,
+) -> Result<Vec<std::path::PathBuf>, ()> {
+    with_selected_resident_term(context, word, |list| {
+        let mut paths = Vec::new();
         let mut rejected = false;
-        let visit = value
-            .visit_list(usize::MAX, |item| match item {
-                RegionSetListItem::Element(character) => {
-                    let Some(codepoint) = character
-                        .as_small()
-                        .and_then(|value| u32::try_from(value).ok())
-                        .and_then(char::from_u32)
-                    else {
+        let visit = list
+            .visit_list(usize::MAX, |item| {
+                let RegionSetListItem::Element(path) = item else {
+                    rejected = true;
+                    return false;
+                };
+                let path = match path.as_atom() {
+                    Ok(Some(atom)) => atom.as_str().to_owned(),
+                    Ok(None) => match decode_selected_charlist_ref(path) {
+                        Ok(path) => path,
+                        Err(()) => {
+                            rejected = true;
+                            return false;
+                        }
+                    },
+                    Err(_) => {
                         rejected = true;
                         return false;
-                    };
-                    decoded.push(codepoint);
-                    true
-                }
-                RegionSetListItem::ImproperTail(_) => {
+                    }
+                };
+                if paths.try_reserve(1).is_err() {
                     rejected = true;
-                    false
+                    return false;
                 }
+                paths.push(std::path::PathBuf::from(path));
+                true
             })
             .map_err(|_| ())?;
         if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
             return Err(());
         }
-        Ok(decoded)
+        Ok(paths)
     })
 }
 
@@ -58140,6 +58186,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_stick_module_operation = None;
         let selected_stick_module = selected_stick_module_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_del_path_operation =
+            if module_name == "code" && func_name == "del_path" && arity == 1 {
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let atom = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                    value.as_atom().map_err(|_| ())
+                })
+                .ok()?;
+                let target = match atom {
+                    Some(atom) => atom.as_str().to_owned(),
+                    None => decode_selected_charlist(terms, self.process.x_regs[0]).ok()?,
+                };
+                Some(CodeServiceOperation::DelPath(target))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_del_path_operation = None;
+        let selected_del_path = selected_del_path_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_set_path_operation =
+            if module_name == "code" && func_name == "set_path" && arity == 1 {
+                // code.erl validates the list and returns {error, bad_directory}
+                // for an invalid element before calling code_server. Keep that
+                // path in code.beam; submit only a complete decoded path list.
+                let terms = self.proc_ctx.as_deref()?.term_context?;
+                let paths = decode_selected_code_paths(terms, self.process.x_regs[0]).ok()?;
+                Some(CodeServiceOperation::SetPath(paths))
+            } else {
+                None
+            };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_set_path_operation = None;
+        let selected_set_path = selected_set_path_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_modified_modules_operation =
+            (module_name == "code" && func_name == "modified_modules" && arity == 0)
+                .then_some(CodeServiceOperation::ModifiedModules);
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let selected_modified_modules_operation = None;
+        let selected_modified_modules = selected_modified_modules_operation.is_some();
+        #[cfg(feature = "term-heap-kernel-migration")]
         let selected_delete_operation =
             if module_name == "code" && func_name == "delete" && arity == 1 {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
@@ -58211,6 +58298,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             selected_stick_dir_operation
         } else if selected_stick_module {
             selected_stick_module_operation
+        } else if selected_del_path {
+            selected_del_path_operation
+        } else if selected_set_path {
+            selected_set_path_operation
+        } else if selected_modified_modules {
+            selected_modified_modules_operation
         } else if selected_delete {
             selected_delete_operation
         } else if selected_which {
@@ -58338,6 +58431,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if selected_stick_module {
             // Keep an unavailable selected mutation in interpreted code.beam;
             // the synchronous raw-term operation is not a selected fallback.
+            return None;
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_del_path || selected_set_path || selected_modified_modules {
+            // Path mutations and module-status work belong to the code
+            // service; the raw-term compatibility dispatcher is withdrawn.
             return None;
         }
         #[cfg(feature = "term-heap-kernel-migration")]
