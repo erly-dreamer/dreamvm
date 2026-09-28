@@ -2658,10 +2658,28 @@ pub fn bif_sctp_recv_2_selected<'call>(
 /// A `connect` in flight, waiting for the association notification the reader
 /// task would otherwise deliver.
 pub(crate) struct PendingConnect {
+    /// The exact waiter registration, used by cancellation to avoid clearing
+    /// another caller's association notification.
+    pub(crate) receipt: crate::resource::SctpPendingConnectReceipt,
     /// The peer `connect(2)` was issued against.
     pub(crate) peer: SocketAddr,
     /// Where to hand the matching `#sctp_assoc_change{}`.
     pub(crate) reply: tokio::sync::oneshot::Sender<SctpEvent>,
+}
+
+/// Cancellation owns only this waiter, even when a later connect has already
+/// parked on the same descriptor. The receipt is rootless host state.
+struct PendingConnectClaim {
+    socket: Arc<DatagramSocket>,
+    receipt: crate::resource::SctpPendingConnectReceipt,
+}
+
+impl Drop for PendingConnectClaim {
+    fn drop(&mut self) {
+        if let Some(descriptor) = as_sctp(&self.socket) {
+            descriptor.clear_pending_connect(self.receipt);
+        }
+    }
 }
 
 /// Spawn the task that pumps SCTP messages into the delivery channel.
@@ -2952,15 +2970,27 @@ fn connect_impl(
 
     // Park the pending connect BEFORE `connect(2)` so an armed reader cannot
     // race ahead of the registration and deliver `comm_up` to the mailbox.
-    let waiter =
-        (wait_for_assoc && active.is_active()).then(|| descriptor.park_pending_connect(target));
+    let waiter = if wait_for_assoc && active.is_active() {
+        match descriptor.park_pending_connect(target) {
+            Ok((receipt, receiver)) => Some((
+                PendingConnectClaim {
+                    socket: Arc::clone(&socket),
+                    receipt,
+                },
+                receiver,
+            )),
+            Err(()) => return Err(badarg()),
+        }
+    } else {
+        None
+    };
 
     let connect_result = socket2::SockRef::from(descriptor.socket()).connect(&target.into());
     match connect_result {
         Ok(()) => {}
         Err(error) if error.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(error) => {
-            descriptor.clear_pending_connect();
+            drop(waiter);
             return Ok(NativeOutcome::Return(error_tuple(io_reason(&error))));
         }
     }
@@ -2980,7 +3010,7 @@ fn connect_impl(
             let wait = async {
                 match waiter {
                     // Active socket: the reader hands over the notification.
-                    Some(rx) => match rx.await {
+                    Some((_claim, rx)) => match rx.await {
                         Ok(event) => SctpTrapReply::Assoc(event),
                         Err(_) => SctpTrapReply::Error(erly_symbols::Atom::known("closed")),
                     },
@@ -3017,7 +3047,6 @@ fn connect_impl(
                     Err(_elapsed) => SctpTrapReply::Error(erly_symbols::Atom::known("timeout")),
                 },
             };
-            descriptor.clear_pending_connect();
             outcome
         },
         #[cfg(feature = "term-heap-kernel-migration")]

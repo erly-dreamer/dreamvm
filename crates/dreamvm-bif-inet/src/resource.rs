@@ -341,7 +341,18 @@ pub(crate) struct SctpDescriptor {
     /// reader hands the matching event over rather than delivering it --
     /// reproducing `inet_sctp:connect_get_assoc/5`, which consumes the message
     /// out of the caller's mailbox.
-    pending_connect: std::sync::Mutex<Option<crate::sctp::PendingConnect>>,
+    pending_connect: std::sync::Mutex<SctpPendingConnects>,
+}
+
+/// A receipt for exactly one association waiter. It contains no process term
+/// or descriptor coordinate and remains distinct after a waiter is consumed.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct SctpPendingConnectReceipt(u64);
+
+#[derive(Default)]
+struct SctpPendingConnects {
+    next_receipt: u64,
+    waiters: std::collections::VecDeque<crate::sctp::PendingConnect>,
 }
 
 impl SctpDescriptor {
@@ -349,7 +360,7 @@ impl SctpDescriptor {
     pub(crate) fn new(io: tokio::io::unix::AsyncFd<socket2::Socket>) -> Self {
         Self {
             io,
-            pending_connect: std::sync::Mutex::new(None),
+            pending_connect: std::sync::Mutex::new(SctpPendingConnects::default()),
         }
     }
 
@@ -367,14 +378,28 @@ impl SctpDescriptor {
     pub(crate) fn park_pending_connect(
         &self,
         peer: std::net::SocketAddr,
-    ) -> tokio::sync::oneshot::Receiver<dreamvm_resources::socket_delivery::SctpEvent> {
+    ) -> Result<
+        (
+            SctpPendingConnectReceipt,
+            tokio::sync::oneshot::Receiver<dreamvm_resources::socket_delivery::SctpEvent>,
+        ),
+        (),
+    > {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        *self
+        let mut pending = self
             .pending_connect
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(crate::sctp::PendingConnect { peer, reply: tx });
-        rx
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = pending.next_receipt.checked_add(1).ok_or(())?;
+        pending.waiters.try_reserve(1).map_err(|_| ())?;
+        pending.next_receipt = next;
+        let receipt = SctpPendingConnectReceipt(next);
+        pending.waiters.push_back(crate::sctp::PendingConnect {
+            receipt,
+            peer,
+            reply: tx,
+        });
+        Ok((receipt, rx))
     }
 
     /// Take the parked connect if `peer` is the association it is waiting for.
@@ -382,23 +407,27 @@ impl SctpDescriptor {
         &self,
         peer: std::net::SocketAddr,
     ) -> Option<crate::sctp::PendingConnect> {
-        let mut slot = self
+        let mut pending = self
             .pending_connect
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.as_ref().is_some_and(|pending| pending.peer == peer) {
-            slot.take()
-        } else {
-            None
-        }
+        let index = pending.waiters.iter().position(|waiter| waiter.peer == peer)?;
+        pending.waiters.remove(index)
     }
 
-    /// Drop any parked connect (the trap finished or timed out).
-    pub(crate) fn clear_pending_connect(&self) {
-        *self
+    /// Retire only the waiter's own receipt on completion or cancellation.
+    pub(crate) fn clear_pending_connect(&self, receipt: SctpPendingConnectReceipt) {
+        let mut pending = self
             .pending_connect
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = pending
+            .waiters
+            .iter()
+            .position(|waiter| waiter.receipt == receipt)
+        {
+            pending.waiters.remove(index);
+        }
     }
 }
 

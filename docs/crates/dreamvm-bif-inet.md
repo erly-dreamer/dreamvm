@@ -493,7 +493,9 @@ original record only as a selected destination root.
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
 `eof/2`, `abort/2`, `peeloff/2`, `close/1`, and `error_string/1` complete the
-shared surface. Selected `error_string/1`
+shared surface. Pending association notifications use distinct waiter receipts,
+so a cancelled or completed connect can retire only its own wait and concurrent
+connects cannot replace each other. Selected `error_string/1`
 classifies small and large integers without retaining a raw term, then builds
 the fixed cause text as a destination-owned charlist. The pinned SCTP
 differential covers its known and unknown cause codes.
