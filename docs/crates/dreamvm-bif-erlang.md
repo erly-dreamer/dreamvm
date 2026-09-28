@@ -646,11 +646,6 @@ OTP's file layout exactly:
 - The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
   after their `ok` return is installed. `advance/1` accepts the same
   nonnegative small-integer milliseconds as the inverse veneer.
-- `native_errors` provides the internal EEP-54 `format_error/2` callback for
-  application DREAM-native typed-boundary failures. It returns only the
-  argument-position cause map, including its Rust parameter type and codec
-  explanation, already carried by the exception; runtime OTP BIFs continue
-  through their OTP formatter modules.
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.
