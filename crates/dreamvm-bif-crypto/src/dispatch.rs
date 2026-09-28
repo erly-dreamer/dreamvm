@@ -36,9 +36,9 @@ use crate::pki::{
     bif_pk_verify_5_shim,
 };
 use crate::pubkey::{
-    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_private_encrypt_4_shim,
-    bif_public_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim,
-    bif_verify_5_shim, bif_verify_6_shim,
+    bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
+    bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim,
+    bif_verify_6_shim,
 };
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
@@ -98,10 +98,6 @@ const CRYPTO_ONE_TIME_COST: u32 = 20;
 
 /// Baseline cost for `crypto_one_time_aead/{6,7}` (GCM / ChaCha20-Poly1305 AEAD).
 const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
-
-/// OTP keeps `mod_exp_nif` direct. This is its baseline descriptor charge, not
-/// a proportional model for arbitrary bignum sizes.
-const CRYPTO_MOD_POW_COST: u32 = 50;
 
 /// Baseline for OTP-direct RSA encrypt/decrypt.
 const CRYPTO_RSA_CRYPT_COST: u32 = 100;
@@ -270,13 +266,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     // ---------------------------------------------------------------------------
     // v0.6 public-key BIFs
     // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "crypto",
-        function: "mod_pow",
-        arity: 3,
-        cost: CRYPTO_MOD_POW_COST,
-        func: bif_mod_pow_3_shim,
-    },
     BifEntry {
         module: "crypto",
         function: "public_encrypt",

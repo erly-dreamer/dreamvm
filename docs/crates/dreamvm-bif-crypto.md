@@ -83,6 +83,8 @@ The source is split by cryptographic contract:
 - `cipher` implements streaming and one-shot block, stream, and AEAD ciphers;
 - `rand_selected`, `pbkdf2`, and `exor` implement random NIF leaves, PBKDF2,
   and XOR;
+- `mod_exp_selected` implements OTP's private `mod_exp_nif/4`; the
+  `crypto.beam:mod_pow/3` wrapper converts integers and owns its return shape;
 - `pubkey`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;

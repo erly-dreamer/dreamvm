@@ -1,5 +1,4 @@
 //! Public-key cryptography BIFs:
-//! - `crypto:mod_pow/3`: bignum modular exponentiation.
 //! - `crypto:public_encrypt/4`: RSA PKCS1v1.5 / OAEP encryption with public key.
 //! - `crypto:private_decrypt/4`: RSA PKCS1v1.5 / OAEP decryption with private key.
 //! - `crypto:sign/4`: RSA and ECDSA signing.
@@ -17,14 +16,6 @@
 //! minimal two's-complement bytes, which the native crypto backend then reads
 //! as an unsigned magnitude; DREAM preserves that distinction for negative
 //! integers as well as positive ones.
-//!
-//! ## mod_pow/3
-//!
-//! `crypto:mod_pow(Base, Exponent, Modulus) -> binary()`.
-//! All three arguments are `key_integer()`. Returns the result as a minimal
-//! big-endian binary; a zero result is `<<>>` (not `<<0>>`). A zero modulus
-//! raises `error:badarg` (OTP/OpenSSL reject it). Both behaviours probed live
-//! against OTP 29.0.5. Backend: `num-bigint::BigUint::modpow`.
 //!
 //! ## Scheduling
 //!
@@ -282,56 +273,6 @@ fn parse_rsa_private_key(key_list: &Term) -> Result<rsa::RsaPrivateKey, Exceptio
     };
     rsa::RsaPrivateKey::from_components(n, e, d, primes)
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))
-}
-
-// ---------------------------------------------------------------------------
-// BIF: mod_pow/3
-// ---------------------------------------------------------------------------
-
-/// `crypto:mod_pow(Base, Exponent, Modulus) -> binary()`
-///
-/// Computes `Base^Exponent mod Modulus`, big-endian binary.
-///
-/// **Zero modulus raises `error:badarg`.** Probed live against OTP 29.0.5:
-/// `crypto:mod_pow(4, 13, 0)` raises `error:badarg` (OpenSSL `BN_mod_exp` rejects
-/// a zero modulus; the failure surfaces as the `mod_exp_nif` bad argument). An
-/// earlier DREAM version returned the atom `error` here -- a BEAM-compat
-/// divergence, now fixed.
-///
-/// **A zero result encodes as `<<>>`, not `<<0>>`.** OTP returns the minimal
-/// big-endian encoding of the result, and the empty binary is the encoding of
-/// zero (probed: `crypto:mod_pow(6, 2, 9) =:= <<>>` and `mod_pow(5, 3, 1) =:=
-/// <<>>`). `num_bigint::BigUint::to_bytes_be()` yields `[0]` for zero, so the
-/// zero case is special-cased to the empty binary to match OTP byte-for-byte.
-///
-/// OTP source: `lib/crypto/src/crypto.erl:mod_pow/3` -> `mod_exp_nif/4`.
-/// Backend: `num-bigint::BigUint::modpow`.
-/// # Errors
-///
-/// Raises `error:badarg` when the modulus is zero, or when any argument is
-/// neither an integer nor a big-endian binary.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "mod_pow", arity = 3, cost = 50)]
-pub fn bif_mod_pow_3(base: Term, exponent: Term, modulus: Term) -> Result<Term, Exception> {
-    let b = term_to_biguint(&base)?;
-    let e = term_to_biguint(&exponent)?;
-    let m = term_to_biguint(&modulus)?;
-
-    // OTP/OpenSSL reject a zero modulus with badarg (mod_exp_nif bad argument).
-    if m.is_zero() {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-
-    let result = b.modpow(&e, &m);
-    // OTP encodes the result as the minimal big-endian binary; zero is `<<>>`,
-    // not `<<0>>` (num-bigint would give `[0]` for zero).
-    if result.is_zero() {
-        return Ok(Term::binary(Vec::new()));
-    }
-    Ok(biguint_to_term(&result))
-}
-
-fn term_to_biguint(t: &Term) -> Result<BigUint, Exception> {
-    key_integer_to_biguint(t)
 }
 
 // ---------------------------------------------------------------------------
@@ -3039,16 +2980,6 @@ mod scheduler_class_tests {
         async_bif::set_current_pid(test_pid());
 
         let table = BifTable::new();
-        let mod_result = dispatch_return(
-            &table,
-            "mod_pow",
-            &[Term::int(2), Term::int(10), Term::int(1_000)],
-        );
-        assert!(
-            matches!(mod_result.view(), ReprView::Binary(bytes) if bytes == [24]),
-            "2^10 mod 1000 is 24"
-        );
-
         let options = list([Term::tuple(vec![
             atom("rsa_padding"),
             atom("rsa_pkcs1_padding"),
