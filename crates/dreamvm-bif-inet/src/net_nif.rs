@@ -43,6 +43,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::CString;
+#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -51,66 +52,20 @@ use dreamvm_bif_traits::{
     NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
     TermRefListVisit,
 };
-use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-use dreamvm_term::{ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
 use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// Term helpers
-// ---------------------------------------------------------------------------
-
-fn atom(s: &str) -> Term {
-    Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ASCII atom"))
-}
-
-fn int(n: i64) -> Term {
-    Term::from(n)
-}
-
-fn ok_tuple(inner: Term) -> Term {
-    Term::tuple(vec![atom("ok"), inner])
-}
-
-fn err_atom(reason: &str) -> Term {
-    Term::tuple(vec![atom("error"), atom(reason)])
-}
-
-/// Build an ASCII string as an Erlang char list (`string()`), the shape
-/// `prim_net` returns for hostnames / interface names / service names.
-fn charlist(s: &str) -> Term {
-    charlist_bytes(s.as_bytes())
-}
-
-fn charlist_bytes(bytes: &[u8]) -> Term {
-    bytes
-        .iter()
-        .copied()
-        .rev()
-        .fold(Term::nil(), |tail, b| Term::cons(int(b as i64), tail))
-}
-
-/// Build a proper Erlang list from a vector of terms.
-fn list_from(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
-}
 
 /// Map a POSIX `errno` to the symbolic atom OTP's `esock_make_error_errno`
 /// produces (the lowercase symbolic name). Only the values these calls actually
 /// raise are mapped by name; anything else falls back to `einval`, which is the
 /// value `prim_net_nif.c` uses for its own unmapped-error defaults.
-fn errno_atom(errno: i32) -> Term {
-    err_atom(errno_name(errno))
-}
-
+#[cfg(feature = "term-heap-kernel-migration")]
 fn errno_name(errno: i32) -> &'static str {
     match errno {
         libc::ENODEV => "enodev",
@@ -298,6 +253,7 @@ fn selected_hostname_raise<'call>(
 
 /// One resolved `addrinfo` node, copied out of the C list so no raw pointer
 /// crosses an `await`.
+#[cfg(feature = "term-heap-kernel-migration")]
 struct AddrInfoOwned {
     family: i32,
     socktype: i32,
@@ -306,6 +262,7 @@ struct AddrInfoOwned {
 }
 
 /// A copied-out socket address. `getaddrinfo` only ever yields inet / inet6.
+#[cfg(feature = "term-heap-kernel-migration")]
 enum SockAddrOwned {
     V4 {
         port: u16,
@@ -410,6 +367,7 @@ impl ResumeRecipe for SelectedGetaddrinfoResume {
 
 /// Drive `getaddrinfo(3)` and copy every node out into owned Rust values.
 /// Returns the raw `EAI_*` code on failure (mapped to an atom by the caller).
+#[cfg(feature = "term-heap-kernel-migration")]
 fn getaddrinfo_blocking(
     host: Option<CString>,
     service: Option<CString>,
@@ -461,6 +419,7 @@ fn getaddrinfo_blocking(
 /// # Safety
 /// `sa` must be a valid, non-null sockaddr pointer at least wide enough for its
 /// family-specific struct.
+#[cfg(feature = "term-heap-kernel-migration")]
 unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
     let family = unsafe { (*sa).sa_family } as i32;
     match family {
@@ -488,42 +447,13 @@ unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
 
 /// Combine the 16 network-order bytes of an IPv6 address into 8 host-order
 /// u16 segments (big-endian pairs), matching OTP's tuple form.
+#[cfg(feature = "term-heap-kernel-migration")]
 fn segments(bytes: [u8; 16]) -> [u16; 8] {
     let mut segs = [0u16; 8];
     for (i, seg) in segs.iter_mut().enumerate() {
         *seg = (u16::from(bytes[2 * i]) << 8) | u16::from(bytes[2 * i + 1]);
     }
     segs
-}
-
-/// Encode a copied-out sockaddr as the OTP `socket:sockaddr()` map.
-fn encode_addr(addr: &SockAddrOwned) -> Term {
-    match addr {
-        SockAddrOwned::V4 { port, octets } => Term::map_from_pairs(vec![
-            (atom("family"), atom("inet")),
-            (atom("port"), int(*port as i64)),
-            (
-                atom("addr"),
-                Term::tuple(octets.iter().map(|&b| int(b as i64)).collect()),
-            ),
-        ]),
-        SockAddrOwned::V6 {
-            port,
-            segs,
-            flowinfo,
-            scope_id,
-        } => Term::map_from_pairs(vec![
-            (atom("family"), atom("inet6")),
-            (atom("port"), int(*port as i64)),
-            (
-                atom("addr"),
-                Term::tuple(segs.iter().map(|&s| int(s as i64)).collect()),
-            ),
-            (atom("flowinfo"), int(*flowinfo as i64)),
-            (atom("scope_id"), int(*scope_id as i64)),
-        ]),
-        SockAddrOwned::Other => atom("undefined"),
-    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -780,6 +710,7 @@ fn build_sockaddr<'build>(
 
 /// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
 /// produces (`esock_make_error`).
+#[cfg(feature = "term-heap-kernel-migration")]
 fn eai_reason(code: i32) -> &'static str {
     // glibc exposes EAI_ADDRFAMILY under GNU feature flags, while the Rust
     // libc crate deliberately omits that non-POSIX constant on Linux. OTP's
@@ -964,6 +895,7 @@ pub fn bif_pn_getservbyport_2_selected<'call>(
 /// of the returned fields so a concurrent scheduler thread cannot overwrite the
 /// buffer mid-copy. (glibc ships `getservby*_r`, but the `libc` crate does not
 /// expose them, so the locked non-reentrant form is the safe portable path.)
+#[cfg(feature = "term-heap-kernel-migration")]
 fn servent_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
@@ -973,6 +905,7 @@ fn servent_lock() -> &'static Mutex<()> {
 ///
 /// # Safety
 /// `name`/`proto` are valid NUL-terminated C strings (or NULL for `proto`).
+#[cfg(feature = "term-heap-kernel-migration")]
 fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -> Option<u16> {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
@@ -1707,85 +1640,4 @@ pub(crate) fn canonical_hostname(host: &str) -> Option<String> {
     // SAFETY: `res` is the head `getaddrinfo` returned and has not been freed.
     unsafe { libc::freeaddrinfo(res) };
     canonical.filter(|name| !name.is_empty())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // --- test helpers ---
-
-    fn atom_str(t: &Term) -> Option<String> {
-        match t.view() {
-            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
-            _ => None,
-        }
-    }
-
-    fn ok_inner(t: &Term) -> Option<Term> {
-        match t.view() {
-            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]).as_deref() == Some("ok") => {
-                Some(e[1].clone())
-            }
-            _ => None,
-        }
-    }
-
-    fn is_error(t: &Term, reason: &str) -> bool {
-        match t.view() {
-            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]).as_deref() == Some("error") => {
-                atom_str(&e[1]).as_deref() == Some(reason)
-            }
-            _ => false,
-        }
-    }
-
-    fn map_get(m: &Term, key: &str) -> Option<Term> {
-        match m.view() {
-            ReprView::Map(sm) => sm
-                .iter()
-                .find_map(|(k, v)| (atom_str(k).as_deref() == Some(key)).then(|| v.clone())),
-            ReprView::HamtMap(hm) => hm
-                .iter()
-                .find_map(|(k, v)| (atom_str(k).as_deref() == Some(key)).then(|| v.clone())),
-            _ => None,
-        }
-    }
-
-    fn map_keys(m: &Term) -> Vec<String> {
-        match m.view() {
-            ReprView::Map(map) => map.iter().filter_map(|(key, _)| atom_str(key)).collect(),
-            ReprView::HamtMap(map) => map.iter().filter_map(|(key, _)| atom_str(key)).collect(),
-            other => panic!("expected map, got {other:?}"),
-        }
-    }
-
-    fn list_terms(list: &Term) -> Vec<Term> {
-        let mut out = Vec::new();
-        let mut cur = list.clone();
-        while let ReprView::Cons(h, tl) = cur.view() {
-            out.push(h.clone());
-            cur = tl.clone();
-        }
-        out
-    }
-
-    fn list_pairs(list: &Term) -> Vec<(i64, String)> {
-        list_terms(list)
-            .iter()
-            .filter_map(|t| match t.view() {
-                ReprView::Tuple(e) if e.len() == 2 => {
-                    let idx = match e[0].view() {
-                        ReprView::Int(n) => n,
-                        _ => return None,
-                    };
-                    let name = crate::tcp::collect_list_bytes_pub(&e[1])
-                        .ok()
-                        .and_then(|b| String::from_utf8(b).ok())?;
-                    Some((idx, name))
-                }
-                _ => None,
-            })
-            .collect()
-    }
 }

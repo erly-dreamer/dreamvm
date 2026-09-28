@@ -505,6 +505,8 @@ enumeration. `prim_net` supplies the corresponding modern `net` operations,
 including `getaddrinfo`, interface name/index conversion, and service lookup.
 The selected address BIFs inspect the resident charlist or tuple through a
 lexical term reference and build their result in one destination transaction.
+The `prim_net` host keeps only detached POSIX data between lookup and result
+publication; it has no private owning-term result encoder.
 They retain the distinct `function_clause` and `{error,einval}` outcomes of
 OTP's entry clauses for non-list, improper-list, and invalid proper-list input.
 The selected `inet:gethostname/0,1` provider uses the OS hostname and builds
