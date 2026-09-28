@@ -893,6 +893,10 @@ and complete root after fallible checks. Targeted source projection avoids a
 full cold-directory walk on each point, and the process holder's exact
 binary-vheap baseline is valid because this route changes no binary lease.
 Exhausted reserve or a non-immediate point uses complete-owner relocation.
+Published list-cell projection also validates its source and both children
+against their exact owner loci in one borrowed B5 view. It updates neither
+destination until all checks pass, and does not rebuild the unrelated cold
+descriptor directory for each cons cell.
 Under `PersistentMapScope`, detached keys, values, schedules, and cursors
 contain only portable immediate roots, sealed Fragment roots, opaque direct
 nested Store roots, routing hashes, or stable positions. They never contain an

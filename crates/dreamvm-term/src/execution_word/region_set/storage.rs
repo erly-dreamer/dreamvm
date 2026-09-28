@@ -28405,16 +28405,39 @@ impl RegionSetOwner {
         source_slot: &mut ExecutionWord,
         head_slot: &mut ExecutionWord,
     ) -> Result<RegionSetResidentListCell, RegionSetTermProjectionRejection> {
-        self.validate_owner_term_word(*source_slot)
+        // This owner is already published. The complete dense directory was
+        // checked at publication; list projection needs only the exact source
+        // and child loci. Reopening the complete directory for every cons
+        // would make a long-lived list walk depend on unrelated cold records.
+        let source = LiveB5Source::open_region_set_detach(self)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let validate = |word: ExecutionWord| {
+            match word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            {
+                DecodedExecutionWord::Small(_)
+                | DecodedExecutionWord::Atom(_)
+                | DecodedExecutionWord::Nil => Ok(()),
+                DecodedExecutionWord::NonValue => {
+                    Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                }
+                DecodedExecutionWord::Direct(reference) => source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map(|_| ())
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                DecodedExecutionWord::External(reference) => source
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed),
+            }
+        };
+        validate(*source_slot)?;
         match source_slot
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
         {
             DecodedExecutionWord::Nil => Ok(RegionSetResidentListCell::Nil),
             DecodedExecutionWord::Direct(reference) if reference.kind() == DirectKind::Cons => {
-                let source = LiveB5Source::open(self)
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 let (space, start, kind) = source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -28431,9 +28454,8 @@ impl RegionSetOwner {
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
                     .decode_execution()
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                self.validate_owner_term_word(head)
-                    .and_then(|()| self.validate_owner_term_word(tail))
-                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                validate(head)?;
+                validate(tail)?;
                 *head_slot = head;
                 *source_slot = tail;
                 Ok(RegionSetResidentListCell::Cons)
