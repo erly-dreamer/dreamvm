@@ -137,6 +137,9 @@ Selected `erts_internal:no_aux_work_threads/0`, `get_dflags/0`, and
 `get_creation/0` similarly return the runtime's fixed worker count,
 distribution flags, and current node creation through lexical terminals.
 The old owning-term callbacks for these queries are removed.
+The selected `erts_internal:erase_persistent_terms/0` registration preserves
+builtin lookup; the interpreter's process-owned intercept clears the table
+before ordinary BIF dispatch. Its off-slot lexical fallback returns `ok`.
 
 The selected `erlang:raise/3` inventory row is a deliberate interpreter
 terminal: its lexical validator checks the class and every stacktrace frame

@@ -1003,17 +1003,24 @@ pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, 
 /// distinct dispatch paths.  See `dispatch_erts_internal_bif` in
 /// `dreamvm-interp` for the primary implementation.
 // #[interp_override_ok]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "erase_persistent_terms",
     arity = 0,
     cost = 1
 )]
-pub fn bif_erts_internal_erase_persistent_terms() -> Result<Term, Exception> {
+pub fn bif_erts_internal_erase_persistent_terms_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // Off-slot fallback only: no PersistentTermTable is reachable without a
     // ProcessBifCtx, so there is nothing to clear. Return ok. The scheduler
     // path is handled by dispatch_erts_internal_bif in dreamvm-interp.
-    Ok(ok())
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
