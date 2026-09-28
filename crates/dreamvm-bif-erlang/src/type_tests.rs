@@ -484,9 +484,71 @@ pub fn bif_is_pid_selected<'call>(
     })
 }
 
+/// OTP's reference predicate accepts ordinary and magic references. DREAM's
+/// resource shell has the same BEAM-visible reference classification.
+///
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::is_reference_1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]
 pub fn bif_is_reference(term: Term) -> Result<Term, Exception> {
     Ok(bool_term(term.is_reference()))
+}
+
+/// Classify a selected lexical reference without materializing an owning term.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]
+pub fn bif_is_reference_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let is_reference = match args.with_term_ref(0, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Reference | LexicalTermClass::Resource)) => true,
+        Ok(Ok(_)) => false,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_reference_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(
+            RegionSetTermProjectionRejection::OwnerStorageMalformed
+            | RegionSetTermProjectionRejection::TupleIndexOutOfBounds { .. }
+            | RegionSetTermProjectionRejection::TraversalControlMismatch,
+        )) => return selected_is_reference_exception(call, ExceptionSpec::RustPanic),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_is_reference_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_is_reference_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    match call.return_bool(args, is_reference) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            let exception = match failure {
+                NativeCallInstallRejection::Allocation
+                | NativeCallInstallRejection::Build(
+                    RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+                ) => ExceptionSpec::SystemLimit,
+                NativeCallInstallRejection::ForeignCall
+                | NativeCallInstallRejection::ArgumentOutOfRange
+                | NativeCallInstallRejection::TerminalAlreadyInstalled
+                | NativeCallInstallRejection::BackendInvariant
+                | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+            };
+            selected_is_reference_exception(call, exception)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_is_reference_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected is_reference terminal leaves the exception terminal available")
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]

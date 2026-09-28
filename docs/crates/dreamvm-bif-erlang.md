@@ -165,6 +165,12 @@ projecting or copying its fields. Empty and nonempty tuple classes return
 value-producing `Bif1` in OTP's `qlc_pt:is_bindable/1` uses this stateless row,
 while guard lowering retains the interpreter's separate `IsTuple` test opcode.
 
+Selected `erlang:is_reference/1` uses the same borrowed lexical classification.
+Ordinary and magic references and DREAM's BEAM-visible resource references
+return `true`; other families return `false`. OTP boot module `qlc_pt` reaches
+the value-producing stateless row, while the guard opcode retains its own
+interpreter path.
+
 Selected `erlang:float/1` returns a float argument through the original
 resident value, preserving its exact IEEE-754 bits. Integer arguments use
 OTP's native-word limb conversion order and build one finite float in the
