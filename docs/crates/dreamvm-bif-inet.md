@@ -507,6 +507,12 @@ bad string data remains `{error,einval}`, and an unknown index is
 `prim_net:if_names/0` copies the host interface array into owned index and
 name bytes, releases the array, then builds the result list in host enumeration
 order under the selected destination owner.
+The selected `prim_net:getservbyname/2` and `getservbyport/2` entries check
+the public list and integer guards before accepting bounded Latin-1 service
+strings. Their POSIX lookup copies the service name while holding the
+non-reentrant resolver lock; only detached bytes enter the result builder.
+`getservbyport/2` preserves the NIF's unsigned integer acceptance and
+16-bit port truncation.
 
 The non-strict IPv4 parser implements OTP's whole `inet_aton(3)` grammar, not
 just the dotted-quad. A trailing field expands to fill every octet the leading

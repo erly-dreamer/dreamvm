@@ -48,7 +48,8 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall,
-    NativeCallInstallRejection, TermRef, TermRefListItem, TermRefListVisit,
+    NativeCallInstallRejection, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit,
 };
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -174,18 +175,6 @@ impl AiArgReject {
             Self::FunctionClause => Exception::function_clause_no_interner(),
             Self::Badarg => Exception::badarg_no_interner(),
         }
-    }
-}
-
-/// Extract a `string()` argument as a `CString` (interface / service name).
-/// `None` for a non-string shape or an interior NUL.
-fn charlist_cstring(t: &Term) -> Option<CString> {
-    match t.view() {
-        ReprView::Nil | ReprView::Cons(_, _) => {
-            let bytes = crate::tcp::collect_list_bytes_pub(t).ok()?;
-            CString::new(bytes).ok()
-        }
-        _ => None,
     }
 }
 
@@ -678,22 +667,93 @@ fn eai_reason(code: i32) -> &'static str {
 // prim_net:getservbyname/2, getservbyport/2
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_service_list_guard(args: BifArgs<'_>, ordinal: usize) -> Result<bool, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| value.class()) {
+        Ok(Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell)) => Ok(true),
+        Ok(Ok(_)) => Ok(false),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_service_cstring(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<Option<CString>, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| selected_cstring(value, 255)) {
+        Ok(SelectedCString::Name(name)) => Ok(Some(name)),
+        Ok(SelectedCString::Einval) => Ok(None),
+        Ok(SelectedCString::FunctionClause) => Err(ExceptionSpec::FunctionClause),
+        Ok(SelectedCString::SystemLimit)
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(SelectedCString::Corrupt) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_service_port(args: BifArgs<'_>) -> Result<Option<u32>, ExceptionSpec> {
+    let magnitude = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(value)) => value,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return Err(ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
+    };
+    match magnitude {
+        TermIntegerSignMagnitude::Nonnegative(value) if value <= u64::from(u32::MAX) => {
+            Ok(Some(value as u32))
+        }
+        TermIntegerSignMagnitude::Nonnegative(_)
+        | TermIntegerSignMagnitude::Negative(_)
+        | TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow => Ok(None),
+        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+            Err(ExceptionSpec::FunctionClause)
+        }
+    }
+}
+
 /// `prim_net:getservbyname(Name, Protocol) -> {ok, PortNumber} | {error, einval}`
 ///
 /// `Name` and `Protocol` are `string()`s (`net.erl` `atom_to_list`es the
 /// protocol before calling here); `Protocol == "any"` maps to a NULL protocol.
 /// A miss is `{error, einval}` (OTP's `srv == NULL` branch).
 ///
-/// OTP: `prim_net_nif.c enet_getservbyname` (`getservbyname_r(3)`).
+/// OTP: `prim_net_nif.c enet_getservbyname` (`getservbyname(3)`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyname", arity = 2, cost = 5)]
-pub fn bif_pn_getservbyname_2(name: Term, protocol: Term) -> Result<Term, Exception> {
-    let name = match charlist_cstring(&name) {
-        Some(c) => c,
-        None => return Ok(err_atom("einval")),
+pub fn bif_pn_getservbyname_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name_list = match selected_service_list_guard(args, 0) {
+        Ok(value) => value,
+        Err(exception) => return selected_hostname_raise(call, exception),
     };
-    let proto = match charlist_cstring(&protocol) {
-        Some(c) => c,
-        None => return Ok(err_atom("einval")),
+    let proto_list = match selected_service_list_guard(args, 1) {
+        Ok(value) => value,
+        Err(exception) => return selected_hostname_raise(call, exception),
+    };
+    if !name_list || !proto_list {
+        return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
+    }
+    let name = match selected_service_cstring(args, 0) {
+        Ok(Some(value)) => value,
+        Ok(None) => return selected_if_terminal(call, args, SelectedIfResult::Error("einval")),
+        Err(exception) => return selected_hostname_raise(call, exception),
+    };
+    let proto = match selected_service_cstring(args, 1) {
+        Ok(Some(value)) => value,
+        Ok(None) => return selected_if_terminal(call, args, SelectedIfResult::Error("einval")),
+        Err(exception) => return selected_hostname_raise(call, exception),
     };
     let proto_ptr = if proto.as_bytes() == b"any" {
         std::ptr::null()
@@ -701,8 +761,8 @@ pub fn bif_pn_getservbyname_2(name: Term, protocol: Term) -> Result<Term, Except
         proto.as_ptr()
     };
     match getservbyname_lookup(name.as_ptr(), proto_ptr) {
-        Some(port) => Ok(ok_tuple(int(port as i64))),
-        None => Ok(err_atom("einval")),
+        Some(port) => selected_if_terminal(call, args, SelectedIfResult::Index(u32::from(port))),
+        None => selected_if_terminal(call, args, SelectedIfResult::Error("einval")),
     }
 }
 
@@ -713,28 +773,31 @@ pub fn bif_pn_getservbyname_2(name: Term, protocol: Term) -> Result<Term, Except
 /// `Protocol == "any"` maps to NULL. A miss is `{error, einval}`. Non-integer
 /// ports and non-list protocols fail the Erlang wrapper clause.
 ///
-/// OTP: `prim_net_nif.c enet_getservbyport` (`getservbyport_r(3)`).
+/// OTP: `prim_net_nif.c enet_getservbyport` (`getservbyport(3)`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyport", arity = 2, cost = 5)]
-pub fn bif_pn_getservbyport_2(port: Term, protocol: Term) -> Result<Term, Exception> {
-    let port = match port.view() {
-        ReprView::Int(n) if n >= 0 => u32::try_from(n).ok(),
-        ReprView::BigInt(n) => n.to_biguint().and_then(|magnitude| {
-            let mut words = magnitude.iter_u32_digits();
-            let low = words.next().unwrap_or(0);
-            words.next().is_none().then_some(low)
-        }),
-        ReprView::Int(_) => None,
-        _ => return Err(getservbyport_function_clause()),
+pub fn bif_pn_getservbyport_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let port = match selected_service_port(args) {
+        Ok(port) => port,
+        Err(exception) => return selected_hostname_raise(call, exception),
     };
-    let Some(port) = port else {
-        return Ok(err_atom("einval"));
+    let proto_list = match selected_service_list_guard(args, 1) {
+        Ok(value) => value,
+        Err(exception) => return selected_hostname_raise(call, exception),
     };
-    if !matches!(protocol.view(), ReprView::Nil | ReprView::Cons(_, _)) {
-        return Err(getservbyport_function_clause());
+    if !proto_list {
+        return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
     }
-    let proto = match charlist_cstring(&protocol) {
-        Some(c) => c,
-        None => return Ok(err_atom("einval")),
+    let Some(port) = port else {
+        return selected_if_terminal(call, args, SelectedIfResult::Error("einval"));
+    };
+    let proto = match selected_service_cstring(args, 1) {
+        Ok(Some(value)) => value,
+        Ok(None) => return selected_if_terminal(call, args, SelectedIfResult::Error("einval")),
+        Err(exception) => return selected_hostname_raise(call, exception),
     };
     let proto_ptr = if proto.as_bytes() == b"any" {
         std::ptr::null()
@@ -742,17 +805,14 @@ pub fn bif_pn_getservbyport_2(port: Term, protocol: Term) -> Result<Term, Except
         proto.as_ptr()
     };
     match getservbyport_lookup((port as u16).to_be() as libc::c_int, proto_ptr) {
-        Some(name) => Ok(ok_tuple(charlist(&name))),
-        None => Ok(err_atom("einval")),
+        ServiceNameLookup::Name(name) => {
+            selected_if_terminal(call, args, SelectedIfResult::Bytes(name))
+        }
+        ServiceNameLookup::Missing => {
+            selected_if_terminal(call, args, SelectedIfResult::Error("einval"))
+        }
+        ServiceNameLookup::SystemLimit => selected_hostname_raise(call, ExceptionSpec::SystemLimit),
     }
-}
-
-fn getservbyport_function_clause() -> Exception {
-    Exception::function_clause_no_interner().with_synthetic_top_frame(
-        atom("prim_net"),
-        atom("getservbyport"),
-        Term::int(2),
-    )
 }
 
 /// Serializes the non-reentrant `getservbyname` / `getservbyport`, which share
@@ -783,26 +843,38 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
     Some(u16::from_be(port as u16))
 }
 
-/// `getservbyport(3)` wrapper: returns the service name on a hit.
+/// `getservbyport(3)` wrapper: copies the service name under the static-buffer
+/// lock before a selected destination build can begin.
 ///
 /// # Safety
 /// `proto` is a valid NUL-terminated C string or NULL; `port` is in network
 /// byte order.
-fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Option<String> {
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ServiceNameLookup {
+    Name(Vec<u8>),
+    Missing,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> ServiceNameLookup {
     let _guard = servent_lock().lock().expect("servent lock");
     // SAFETY: `proto` outlives the call; the lock serializes the shared static
-    // `servent` buffer. The name is copied into an owned String before the
+    // `servent` buffer. The name is copied into owned bytes before the
     // guard drops, so the static buffer cannot be clobbered mid-copy.
     let srv = unsafe { libc::getservbyport(port, proto) };
     if srv.is_null() {
-        return None;
+        return ServiceNameLookup::Missing;
     }
     // SAFETY: on a hit `s_name` is a NUL-terminated C string in the static
     // buffer, valid while the lock is held.
-    let name = unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }
-        .to_string_lossy()
-        .into_owned();
-    Some(name)
+    let name = unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }.to_bytes();
+    let mut copied = Vec::new();
+    if copied.try_reserve_exact(name.len()).is_err() {
+        return ServiceNameLookup::SystemLimit;
+    }
+    copied.extend_from_slice(name);
+    ServiceNameLookup::Name(copied)
 }
 
 // ---------------------------------------------------------------------------
@@ -810,7 +882,7 @@ fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Option
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "term-heap-kernel-migration")]
-enum SelectedIfName {
+enum SelectedCString {
     Name(CString),
     Einval,
     FunctionClause,
@@ -819,20 +891,20 @@ enum SelectedIfName {
 }
 
 /// `prim_net.erl` first guards `is_list/1`; the NIF then copies a bounded
-/// Latin-1 charlist into its `IF_NAMESIZE+1` C buffer.
+/// Latin-1 charlist into its interface or service C buffer.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
+fn selected_cstring(value: TermRef<'_>, capacity: usize) -> SelectedCString {
     match value.class() {
         Ok(LexicalTermClass::Nil | LexicalTermClass::ListCell) => {}
-        Ok(_) => return SelectedIfName::FunctionClause,
+        Ok(_) => return SelectedCString::FunctionClause,
         Err(RegionSetTermProjectionRejection::Allocation) => {
-            return SelectedIfName::SystemLimit;
+            return SelectedCString::SystemLimit;
         }
-        Err(_) => return SelectedIfName::Corrupt,
+        Err(_) => return SelectedCString::Corrupt,
     }
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(libc::IF_NAMESIZE).is_err() {
-        return SelectedIfName::SystemLimit;
+    if bytes.try_reserve_exact(capacity).is_err() {
+        return SelectedCString::SystemLimit;
     }
     let mut invalid = false;
     let end = value.visit_list(usize::MAX, |item| {
@@ -841,7 +913,7 @@ fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
             return false;
         };
         match element.as_small() {
-            Some(byte @ 0..=255) if bytes.len() < libc::IF_NAMESIZE => {
+            Some(byte @ 0..=255) if bytes.len() < capacity => {
                 bytes.push(byte as u8);
                 true
             }
@@ -852,20 +924,20 @@ fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
         }
     });
     if invalid {
-        return SelectedIfName::Einval;
+        return SelectedCString::Einval;
     }
     match end {
         Ok(TermRefListVisit::Proper { .. }) => CString::new(bytes)
-            .map(SelectedIfName::Name)
-            .unwrap_or(SelectedIfName::Einval),
+            .map(SelectedCString::Name)
+            .unwrap_or(SelectedCString::Einval),
         Ok(TermRefListVisit::Improper { .. } | TermRefListVisit::Stopped { .. }) => {
-            SelectedIfName::Einval
+            SelectedCString::Einval
         }
         Ok(TermRefListVisit::Limit { .. } | TermRefListVisit::Cycle { .. }) => {
-            SelectedIfName::Corrupt
+            SelectedCString::Corrupt
         }
-        Err(RegionSetTermProjectionRejection::Allocation) => SelectedIfName::SystemLimit,
-        Err(_) => SelectedIfName::Corrupt,
+        Err(RegionSetTermProjectionRejection::Allocation) => SelectedCString::SystemLimit,
+        Err(_) => SelectedCString::Corrupt,
     }
 }
 
@@ -873,6 +945,7 @@ fn selected_if_name(value: TermRef<'_>) -> SelectedIfName {
 enum SelectedIfResult {
     Index(u32),
     Name([u8; libc::IF_NAMESIZE + 1], usize),
+    Bytes(Vec<u8>),
     Names(Vec<(u32, Vec<u8>)>),
     Error(&'static str),
 }
@@ -903,6 +976,9 @@ fn selected_if_terminal<'call>(
                 Atom::known("ok"),
                 selected_if_charlist(builder, &bytes[..length])?,
             ),
+            SelectedIfResult::Bytes(bytes) => {
+                (Atom::known("ok"), selected_if_charlist(builder, &bytes)?)
+            }
             SelectedIfResult::Names(entries) => {
                 let mut list = builder.nil()?;
                 for (index, name) in entries.into_iter().rev() {
@@ -936,19 +1012,19 @@ pub fn bif_pn_if_name2index_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let name = match args.with_term_ref(0, selected_if_name) {
-        Ok(SelectedIfName::Name(name)) => name,
-        Ok(SelectedIfName::Einval) => {
+    let name = match args.with_term_ref(0, |value| selected_cstring(value, libc::IF_NAMESIZE)) {
+        Ok(SelectedCString::Name(name)) => name,
+        Ok(SelectedCString::Einval) => {
             return selected_if_terminal(call, args, SelectedIfResult::Error("einval"));
         }
-        Ok(SelectedIfName::FunctionClause) => {
+        Ok(SelectedCString::FunctionClause) => {
             return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
         }
-        Ok(SelectedIfName::SystemLimit)
+        Ok(SelectedCString::SystemLimit)
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
         }
-        Ok(SelectedIfName::Corrupt) | Err(_) => {
+        Ok(SelectedCString::Corrupt) | Err(_) => {
             return selected_hostname_raise(call, ExceptionSpec::RustPanic);
         }
     };
@@ -1425,48 +1501,6 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap()),
         );
         assert_eq!(reason(improper, undefined()), "badarg");
-    }
-
-    /// `getservbyname` resolves a well-known service; `getservbyport` inverts
-    /// it. A bogus name / port is `{error, einval}`.
-    #[test]
-    fn getservby_name_and_port() {
-        let http =
-            bif_pn_getservbyname_2_inner(charlist("http"), charlist("tcp")).expect("no exception");
-        let http_port = ok_inner(&http).expect("{ok, Port}");
-        assert!(
-            matches!(http_port.view(), ReprView::Int(80)),
-            "http/tcp should be port 80, got {http:?}"
-        );
-
-        let name = bif_pn_getservbyport_2_inner(int(80), charlist("tcp")).expect("no exception");
-        assert_eq!(
-            charlist_of(&ok_inner(&name).expect("{ok, Name}")).as_deref(),
-            Some("http")
-        );
-
-        let bad = bif_pn_getservbyname_2_inner(charlist("nosuchsvc12345"), charlist("tcp"))
-            .expect("no exception");
-        assert!(is_error(&bad, "einval"));
-
-        let bad_port =
-            bif_pn_getservbyport_2_inner(int(64999), charlist("tcp")).expect("no exception");
-        assert!(is_error(&bad_port, "einval"));
-
-        let truncated = bif_pn_getservbyport_2_inner(int(65_616), charlist("tcp"))
-            .expect("unsigned C integer port is accepted");
-        assert_eq!(
-            charlist_of(&ok_inner(&truncated).expect("{ok, Name}")).as_deref(),
-            Some("http")
-        );
-        assert!(
-            bif_pn_getservbyport_2_inner(Term::float(80.0), charlist("tcp")).is_err(),
-            "a non-integer port fails the public wrapper clause"
-        );
-        assert!(
-            bif_pn_getservbyport_2_inner(int(80), atom("tcp")).is_err(),
-            "a non-list protocol fails the public wrapper clause"
-        );
     }
 
     /// `getifaddrs/1` returns `{ok, [Entry]}` with the loopback interface

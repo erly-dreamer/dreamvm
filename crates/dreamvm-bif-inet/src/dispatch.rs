@@ -14,10 +14,7 @@ use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
 use crate::getifaddrs::bif_getifaddrs_0_shim;
-use crate::net_nif::{
-    bif_pn_getaddrinfo_2_shim, bif_pn_getifaddrs_1_shim, bif_pn_getservbyname_2_shim,
-    bif_pn_getservbyport_2_shim,
-};
+use crate::net_nif::{bif_pn_getaddrinfo_2_shim, bif_pn_getifaddrs_1_shim};
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
@@ -1055,20 +1052,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 30,
         func: bif_pn_getifaddrs_1_shim,
-    },
-    BifEntry {
-        module: "prim_net",
-        function: "getservbyname",
-        arity: 2,
-        cost: 5,
-        func: bif_pn_getservbyname_2_shim,
-    },
-    BifEntry {
-        module: "prim_net",
-        function: "getservbyport",
-        arity: 2,
-        cost: 5,
-        func: bif_pn_getservbyport_2_shim,
     },
 ];
 
