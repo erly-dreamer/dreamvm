@@ -19765,6 +19765,40 @@ impl RegionSetOwner {
                 PersistentMapSnapshotBuildRole::Root(finish_root(root)?)
             }
         };
+        // An inline key or value and the existing accumulator need only one
+        // direct cons. The published owner already contains every input root;
+        // a reserved young tail lets this step publish without relocating the
+        // complete B5 and rewriting unrelated roots for every association.
+        // Fault tests retain the full replacement route so their selected
+        // precommit and retirement points stay observable.
+        let append_allowed = {
+            #[cfg(test)]
+            {
+                import_faults.selected.is_none()
+            }
+            #[cfg(not(test))]
+            {
+                true
+            }
+        };
+        if append_allowed
+            && let PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(item)) =
+                &build_role
+            && let Some(commit) = self.try_append_inline_persistent_map_snapshot(
+                &existing_roots,
+                accumulator_root_ordinal,
+                *item,
+                binary_vheap_base,
+            )
+        {
+            return Ok(RegionSetPersistentMapSnapshotStep::Advanced {
+                commit,
+                next_checkpoint: RegionSetPersistentMapSnapshotCheckpoint {
+                    inner: next_checkpoint,
+                },
+                has_more,
+            });
+        }
         let nested_count = nested_edges.len();
         let mut nested_stores = Vec::new();
         nested_stores
@@ -19873,6 +19907,85 @@ impl RegionSetOwner {
                 })
             }
         }
+    }
+
+    fn try_append_inline_persistent_map_snapshot(
+        &mut self,
+        existing_roots: &[ExecutionWord],
+        accumulator_root_ordinal: usize,
+        item: ExecutionWord,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Option<RegionSetTermBuildCommit> {
+        let accumulator = *existing_roots.get(accumulator_root_ordinal)?;
+        let (base, direct, descriptor, result) = {
+            let source = LiveB5Source::open_region_set_detach(self).ok()?;
+            let descriptor = source.descriptor;
+            let next_len = descriptor.young_len.checked_add(2)?;
+            if next_len > descriptor.young_capacity
+                || source.start(DirectSpace::Young, descriptor.young_len).ok()?
+                    != DirectStartShape::Vacant
+                || source
+                    .start(DirectSpace::Young, descriptor.young_len + 1)
+                    .ok()?
+                    != DirectStartShape::Vacant
+            {
+                return None;
+            }
+            let pointer = destination_direct_pointer(
+                source.base,
+                &source.direct,
+                DirectSpace::Young,
+                descriptor.young_len,
+            )
+            .ok()?;
+            let result = ExecutionWord::direct(pointer, DirectKind::Cons).ok()?;
+            (source.base, source.direct, descriptor, result)
+        };
+        // SAFETY: this is the audited coallocated B5 representation boundary.
+        // The published descriptor and direct layout prove both word and
+        // packed-start extents lie inside the live allocation. Both starts
+        // were checked vacant, and the complete root inventory stays borrowed.
+        // Words and starts become reachable only when the descriptor length
+        // is published last. No allocation or fallible work follows the first
+        // write, and the old owner and all aliases retain their coordinates.
+        unsafe {
+            let words = base
+                .as_ptr()
+                .add(direct.young_words_offset)
+                .cast::<ObjectStorageWord>();
+            words
+                .add(descriptor.young_len)
+                .write(ObjectStorageWord::execution(item));
+            words
+                .add(descriptor.young_len + 1)
+                .write(ObjectStorageWord::execution(accumulator));
+            for (index, shape) in [
+                (descriptor.young_len, DirectStartShape::Cons),
+                (descriptor.young_len + 1, DirectStartShape::Interior),
+            ] {
+                let packed = base
+                    .as_ptr()
+                    .add(direct.young_starts_offset + index / STARTS_PER_BYTE);
+                let shift = (index % STARTS_PER_BYTE) * 2;
+                packed.write(packed.read() | ((shape as u8) << shift));
+            }
+            base.as_ptr()
+                .add(direct.descriptor_offset)
+                .cast::<CanonicalDescriptor>()
+                .write(CanonicalDescriptor {
+                    young_len: descriptor.young_len + 2,
+                    ..descriptor
+                });
+        }
+        Some(RegionSetTermBuildCommit {
+            rewritten_existing_roots: None,
+            exported_root: result,
+            constructed_objects: 1,
+            constructed_words: 2,
+            replacement_young_binary_words: binary_vheap_base.young_binary_words,
+            replacement_old_binary_words: binary_vheap_base.old_binary_words,
+            retirement_incident: false,
+        })
     }
 
     /// Install the value selected for the current GetMapElements pair.
@@ -30633,9 +30746,28 @@ impl RegionSetOwner {
         if next_descriptor > MAX_EXECUTION_EXTERNAL_OWNER_SLOT as usize {
             return Err(FragmentHeapCopyRejection::Capacity);
         }
+        let young_capacity = if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::PersistentMapSnapshot(PersistentMapSnapshotBuildPlan {
+                role: PersistentMapSnapshotBuildRole::Root(PersistentMapPairBuildRoot::Inline(_)),
+                ..
+            })
+        ) {
+            // One complete replacement pays for an amortized run of inline
+            // snapshot cons cells. Growth remains bounded by the existing
+            // process direct-word limit; an unrepresentable reserve falls
+            // back to the exact live extent.
+            next_direct
+                .checked_next_power_of_two()
+                .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
+                .unwrap_or(next_direct)
+                .max(source.descriptor.young_capacity)
+        } else {
+            source.descriptor.young_capacity.max(next_direct)
+        };
         let descriptor = CanonicalDescriptor {
             young_len: next_direct,
-            young_capacity: source.descriptor.young_capacity.max(next_direct),
+            young_capacity,
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len: next_descriptor,
@@ -63533,11 +63665,12 @@ mod tests {
             let mut roots: Box<[ExecutionWord]> =
                 Box::new([external_word(1), ExecutionWord::nil()]);
             let mut checkpoint = RegionSetPersistentMapSnapshotCheckpoint::initial();
+            let mut appended = 0;
             for visited in 0..expected.len() {
                 let step = owner
                     .install_persistent_map_snapshot_step(
                         &domain.lease,
-                        roots,
+                        roots.clone(),
                         0,
                         1,
                         checkpoint,
@@ -63562,11 +63695,18 @@ mod tests {
                 };
                 assert_eq!(has_more, visited + 1 < expected.len());
                 checkpoint = next_checkpoint;
-                roots = commit
-                    .rewritten_existing_roots
-                    .expect("snapshot construction replaces this nonempty owner");
+                if let Some(rewritten) = commit.rewritten_existing_roots {
+                    roots = rewritten;
+                } else {
+                    appended += 1;
+                }
                 roots[1] = commit.exported_root;
             }
+            assert_eq!(
+                appended > 0,
+                role != RegionSetPersistentMapSnapshotRole::Association,
+                "inline key and value snapshots use reserved direct cons space"
+            );
 
             let end = owner
                 .install_persistent_map_snapshot_step(

@@ -933,6 +933,15 @@ contained descendant destructors, so deep last-owner chains do not recurse.
 The owning cursor uses a fixed 17-frame HAMT route plus a checked 21-frame
 fixed-fanout collision path and no O(n) entry snapshot.
 
+Selected HAMT key and value snapshots append an inline element as one direct
+cons in reserved young space after validating the published map, complete
+roots, accumulator, and vacant tail. The new list root publishes with the
+young length; old aliases and the binary-vheap totals stay unchanged. A full
+root-rewriting transaction remains the fallback for imported elements, pair
+tuples, and exhausted direct capacity. Snapshot replacement grows young
+capacity geometrically so an ordinary map walk does not relocate the complete
+heap for each inline element.
+
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
 Fragment capability, 40 bytes for `PersistentRoot`, 88 bytes for a direct-root
 entry, 16 bytes for a child, 48 bytes for the store, and 968 bytes for the
