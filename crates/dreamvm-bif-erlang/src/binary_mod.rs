@@ -29,7 +29,7 @@ use num_bigint::{BigInt as NumBigInt, Sign};
 
 use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::extra_reductions::charge_extra_reductions;
 use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
@@ -1144,6 +1144,7 @@ pub fn bif_binary_decode_hex_1(bin: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 
 /// `binary:first(Subject) -> byte()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
 pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
     match subject.view() {
@@ -1153,6 +1154,7 @@ pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
 }
 
 /// `binary:last(Subject) -> byte()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
 pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
     match subject.view() {
@@ -1162,6 +1164,7 @@ pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
 }
 
 /// `binary:at(Subject, Pos) -> byte()`. Pos is 0-based.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
 pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
     match (subject.view(), pos.view()) {
@@ -1170,6 +1173,114 @@ pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedByteIndex {
+    First,
+    Last,
+    At(usize),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_binary_byte(
+    args: BifArgs<'_>,
+    index: SelectedByteIndex,
+) -> Result<Option<u8>, ExceptionSpec> {
+    match args.with_term_ref(0, |subject| {
+        let Some(bits) = subject.bitstring_bit_len()? else {
+            return Ok(None);
+        };
+        if bits == 0 || bits % 8 != 0 {
+            return Ok(None);
+        }
+        let Some(len) = usize::try_from(bits / 8).ok() else {
+            return Ok(None);
+        };
+        let position = match index {
+            SelectedByteIndex::First => 0,
+            SelectedByteIndex::Last => len - 1,
+            SelectedByteIndex::At(position) if position < len => position,
+            SelectedByteIndex::At(_) => return Ok(None),
+        };
+        subject.with_binary_window(position, 1, |bytes| bytes[0])
+    }) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(rejection)) => Err(crate::arith::selected_projection_exception(rejection)),
+        Err(rejection) => Err(crate::arith::selected_access_exception(rejection)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_byte_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    index: SelectedByteIndex,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match selected_binary_byte(args, index) {
+        Ok(Some(byte)) => match call.return_small(args, i64::from(byte)) {
+            Ok(result) => result,
+            Err(rejection) => call
+                .raise(crate::arith::selected_install_exception(rejection))
+                .expect("rejected byte result leaves the exception terminal available"),
+        },
+        Ok(None) => call
+            .raise(ExceptionSpec::Badarg)
+            .expect("invalid binary byte argument leaves the exception terminal available"),
+        Err(exception) => call
+            .raise(exception)
+            .expect("rejected binary byte projection leaves the exception terminal available"),
+    }
+}
+
+/// Read the first byte of one whole-byte, nonempty bitstring window.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
+pub fn bif_binary_first_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_byte_result(call, args, SelectedByteIndex::First)
+}
+
+/// Read the last byte of one whole-byte, nonempty bitstring window.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
+pub fn bif_binary_last_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_byte_result(call, args, SelectedByteIndex::Last)
+}
+
+/// Read a zero-based byte position after OTP's `term_to_Uint` bound.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
+pub fn bif_binary_at_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let position = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(position))) => usize::try_from(position).ok(),
+        Ok(Ok(_)) => None,
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("rejected byte index leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("rejected byte index access leaves the exception terminal available");
+        }
+    };
+    let Some(position) = position.filter(|position| *position < usize::MAX / 8) else {
+        return call
+            .raise(ExceptionSpec::Badarg)
+            .expect("invalid byte index leaves the exception terminal available");
+    };
+    selected_byte_result(call, args, SelectedByteIndex::At(position))
 }
 
 // ---------------------------------------------------------------------------

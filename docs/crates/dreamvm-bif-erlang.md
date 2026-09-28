@@ -826,6 +826,12 @@ on that arm alone.
 
 Argument validation runs before the payload is touched, so an out-of-range
 `erlang:binary_to_list/3` reports `badarg` without reading the subject at all.
+Selected `binary:first/1`, `last/1`, and `at/2` read exactly one borrowed byte
+from a whole-byte, nonempty bitstring window and return a destination small
+integer. `at/2` accepts OTP's nonnegative `term_to_Uint` index domain, then
+enforces `index < ERTS_UINT_MAX / 8` and the subject length. Partial-byte
+subjects, empty subjects, and invalid positions raise `badarg`. The old
+owning-term callbacks are confined to the inverse profile.
 
 ### Longest common binaries
 
