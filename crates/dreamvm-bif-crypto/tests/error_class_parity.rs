@@ -9,7 +9,6 @@
 //! Probed live against OTP 29.0.5 (mise-pinned):
 //!   `crypto:hash(unknown_foo, <<>>)` => `error:{badarg,{"hash.c",111},"Bad digest type"}`
 //!   `crypto:hash(sha1, <<>>)` => `error:{badarg,{"hash.c",111},"Bad digest type"}`
-//!   `crypto:hash_init(unknown)` => `error:{badarg,{"hash.c",175},"Bad digest type"}`
 //!   `crypto:mac(unknown_type, sha256, K, D)` => `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}`
 //!   `crypto:mac(hmac, unknown_algo, K, D)` => `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`
 //!   `crypto:mac(hmac, sha1, K, D)` => `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`
@@ -24,11 +23,10 @@
 //!
 //! OTP source references:
 //!   `lib/crypto/c_src/hash.c:111` (hash algo lookup),
-//!   `lib/crypto/c_src/hash.c:175` (hash_init algo lookup),
 //!   `lib/crypto/c_src/mac.c:251`  (mac type lookup),
 //!   `lib/crypto/c_src/mac.c:281`  (hmac digest lookup).
 
-use dreamvm_bif_crypto::{BifTable, PRIVATE_NIF_REGISTRY};
+use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -51,19 +49,6 @@ fn error_reason(result: &Result<NativeOutcome, dreamvm_error::Exception>) -> Str
             },
             other => panic!("expected an atom reason, got {other:?}"),
         },
-    }
-}
-
-fn dispatch_hash_init_nif(arg: Term) -> Result<NativeOutcome, dreamvm_error::Exception> {
-    let bif = PRIVATE_NIF_REGISTRY
-        .iter()
-        .find(|entry| {
-            entry.module == "crypto" && entry.function == "hash_init_nif" && entry.arity == 1
-        })
-        .expect("private NIF crypto:hash_init_nif/1");
-    match (bif.func)(&[arg]) {
-        NativeOutcome::Except(exception) => Err(exception),
-        outcome => Ok(outcome),
     }
 }
 
@@ -124,35 +109,6 @@ fn hash_xof_unknown_algo_raises_badarg_not_notsup() {
         error_reason(&result),
         "badarg",
         "hash_xof(blake3, <<>>, 256) must raise badarg (OTP 29.0.5 parity), not notsup"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// crypto:hash_init/1 -- unknown algorithm should be badarg, not notsup
-// ---------------------------------------------------------------------------
-
-/// `crypto:hash_init(unknown_algo)` must raise `error:badarg`.
-///
-/// OTP 29.0.5: `error:{badarg,{"hash.c",175},"Bad digest type"}`.
-/// The hash_init NIF uses the same digest-type lookup as hash_final_nif.
-#[test]
-fn hash_init_unknown_algo_raises_badarg_not_notsup() {
-    let result = dispatch_hash_init_nif(atom_term("unknown_algo"));
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "hash_init(unknown_algo) must raise badarg (OTP 29.0.5 parity), not notsup"
-    );
-}
-
-/// `crypto:hash_init(blake3)` must raise `error:badarg`.
-#[test]
-fn hash_init_blake3_raises_badarg_not_notsup() {
-    let result = dispatch_hash_init_nif(atom_term("blake3"));
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "hash_init(blake3) must raise badarg (OTP 29.0.5 parity), not notsup"
     );
 }
 

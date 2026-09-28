@@ -4,7 +4,7 @@
 //! metadata were captured from the `mise.toml`-pinned runtime and checked
 //! against `lib/crypto/c_src/api_ng.c`.
 
-use dreamvm_bif_crypto::{BifTable, PRIVATE_NIF_REGISTRY};
+use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -33,22 +33,6 @@ fn option(name: &str, value: &str) -> Term {
 }
 
 fn dispatch(table: &BifTable, name: &str, args: &[Term]) -> Result<Term, Exception> {
-    if name == "hash_init" {
-        let bif = PRIVATE_NIF_REGISTRY
-            .iter()
-            .find(|entry| {
-                entry.module == "crypto"
-                    && entry.function == "hash_init_nif"
-                    && entry.arity == args.len() as u32
-            })
-            .expect("private NIF crypto:hash_init_nif/1");
-        return match (bif.func)(args) {
-            NativeOutcome::Return(term) => Ok(term),
-            NativeOutcome::Except(exception) => Err(exception),
-            other => panic!("crypto:hash_init_nif returned non-synchronous outcome {other:?}"),
-        };
-    }
-
     let bif = table
         .lookup("crypto", name, args.len() as u32)
         .unwrap_or_else(|| panic!("crypto:{name}/{} is registered", args.len()));

@@ -40,10 +40,6 @@
 //!
 //! - `BIF_REGISTRY`: the default static table of ordinary `crypto:*` and
 //!   `public_key:*` native entries.
-//! - `PRIVATE_NIF_REGISTRY`: the default table of the four streaming-hash
-//!   leaves reached only through `crypto.beam`'s local NIF stubs. Their public
-//!   MFAs remain BEAM wrappers. The selected composition registers these
-//!   private leaves through canonical lexical macro inventory instead.
 //! - `BifTable`: the default runtime dispatch table, built from the registry
 //!   once per VM and queried by module, function, and arity.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
@@ -125,7 +121,7 @@ mod supports;
 mod trap_resume;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, PRIVATE_NIF_REGISTRY};
+pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
 
 /// Retain the selected lexical streaming-hash NIF provider in the final binary.

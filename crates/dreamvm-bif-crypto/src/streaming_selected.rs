@@ -121,9 +121,7 @@ fn clone_state(args: BifArgs<'_>, index: usize) -> Result<HashOrXofInner, Except
     match projected {
         Some(Ok(state)) => Ok(state),
         Some(Err(HashStateFailure::Allocation)) => Err(ExceptionSpec::SystemLimit),
-        Some(Err(HashStateFailure::Badarg | HashStateFailure::LowLevel)) | None => {
-            Err(ExceptionSpec::Badarg)
-        }
+        Some(Err(HashStateFailure::Badarg)) | None => Err(ExceptionSpec::Badarg),
     }
 }
 
@@ -186,7 +184,6 @@ pub fn bif_hash_nif_2_selected<'call>(
         Ok(digest) => return_binary(call, args, digest),
         Err(HashStateFailure::Allocation) => raise(call, ExceptionSpec::SystemLimit),
         Err(HashStateFailure::Badarg) => raise(call, ExceptionSpec::Badarg),
-        Err(HashStateFailure::LowLevel) => raise(call, ExceptionSpec::RustPanic),
     }
 }
 
@@ -265,7 +262,6 @@ pub fn bif_hash_final_nif_1_selected<'call>(
         Ok(digest) => return_binary(call, args, digest),
         Err(HashStateFailure::Allocation) => raise(call, ExceptionSpec::SystemLimit),
         Err(HashStateFailure::Badarg) => nif_error(CryptoHashNifErrorKind::FinalBadState),
-        Err(HashStateFailure::LowLevel) => raise(call, ExceptionSpec::RustPanic),
     }
 }
 
@@ -353,7 +349,7 @@ impl XofContinuation {
         };
         match state.clone_inner() {
             Ok(state) => Ok(Some(state)),
-            Err(HashStateFailure::Badarg | HashStateFailure::LowLevel) => Ok(None),
+            Err(HashStateFailure::Badarg) => Ok(None),
             Err(HashStateFailure::Allocation) => Err(YieldingResumeFailure::Allocation),
         }
     }

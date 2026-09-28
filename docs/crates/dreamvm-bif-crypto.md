@@ -16,15 +16,13 @@ operations those modules normally delegate to OpenSSL NIFs.
 
 ## Dispatch
 
-In the default composition, `BIF_REGISTRY` contains the ordinary native
-`crypto:*` and `public_key:*` entries. `PRIVATE_NIF_REGISTRY` separately owns
-the four streaming-hash leaves behind `crypto.beam`'s local
-`hash_init_nif/1`, `hash_update_nif/2`, `hash_final_nif/1`, and
-`hash_final_xof_nif/2` stubs. The aggregate VM table admits those leaves only
-for local NIF interception; the public streaming MFAs remain BEAM wrappers.
+The selected composition registers the private streaming leaves behind
+`crypto.beam`'s `hash_init_nif/1`, `hash_update_nif/2`, `hash_final_nif/1`,
+and `hash_final_xof_nif/2` stubs through lexical macro inventory. The public
+streaming MFAs remain BEAM wrappers. The old private callback table and its
+raw-term exception construction have been deleted.
 
-The selected composition registers those private streaming leaves through
-lexical macro inventory. It also registers `hash_equals_nif/2`,
+The selected composition also registers `hash_equals_nif/2`,
 `do_exor/2`, `strong_rand_bytes_nif/1`, `strong_rand_range_nif/1`, and
 `rand_uniform_nif/2`, which OTP's ordinary `crypto.beam` wrappers invoke. The
 selected hash comparison accepts only whole binaries,
@@ -423,8 +421,9 @@ cargo test -p dreamvm-bif-crypto --features c-openssl
 
 The most useful focused suites are:
 
-- `oracle`, `streaming_hash_oracle`, `mac_oracle`, and
-  `error_class_parity` for hashes, MACs, and exception shapes;
+- `oracle`, `mac_oracle`, and `error_class_parity` for hashes, MACs, and
+  exception shapes; the selected real-BEAM `dreamvm-host-runtime`
+  `crypto_streaming_diff` test covers streaming hash behavior;
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
   `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;

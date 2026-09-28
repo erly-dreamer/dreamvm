@@ -149,11 +149,6 @@ fn facade_registry_walk_and_manual_fallback_census_stay_stable() {
         "the facade registry walk changed; review order, duplicate precedence, and metadata",
     );
     assert_eq!(registry_lengths.into_iter().sum::<usize>(), 399);
-    assert_eq!(
-        dreamvm_bif_crypto::PRIVATE_NIF_REGISTRY.len(),
-        4,
-        "crypto's streaming NIF leaves stay outside the public MFA registry"
-    );
     // These callbacks are hand-written adapters rather than the generated
     // inventory shim for their MFA: seven persistent-term fallbacks, four
     // logging adapters, and seventeen file adapters. Compare callback identity,

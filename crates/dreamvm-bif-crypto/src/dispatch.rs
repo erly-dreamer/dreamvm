@@ -30,9 +30,6 @@ use crate::pubkey::{
     bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim,
     bif_verify_6_shim,
 };
-use crate::streaming::{
-    bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
-};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -47,18 +44,6 @@ pub use dreamvm_error::BifFn;
 
 /// Baseline cost for HMAC (two hash passes over the data).
 const CRYPTO_MAC_COST: u32 = 20;
-
-/// Baseline cost for `hash_init` (allocates resource).
-const CRYPTO_HASH_INIT_COST: u32 = 5;
-
-/// Baseline cost for `hash_update` (clone + hash chunk).
-const CRYPTO_HASH_UPDATE_COST: u32 = 10;
-
-/// Baseline cost for `hash_final` (clone + finalize).
-const CRYPTO_HASH_FINAL_COST: u32 = 8;
-
-/// Baseline cost for `hash_final_xof` (XOF finalize, output length variable).
-const CRYPTO_HASH_FINAL_XOF_COST: u32 = 10;
 
 /// Admission cost for `pbkdf2_hmac/5`. OTP-sized small requests run directly;
 /// requests above 100 iterations or 64 output bytes park on the bounded
@@ -346,43 +331,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: PK_DER_ENCODE_COST,
         func: bif_der_encode_2_shim,
-    },
-];
-
-/// Streaming hash NIF leaves reachable only from `crypto.beam`'s local stubs.
-///
-/// Keeping these rows separate from [`BIF_REGISTRY`] prevents the aggregate
-/// facade from publishing OTP's private implementation MFAs as ordinary BIFs.
-/// The public `crypto:hash_*` wrappers remain bytecode and enter these leaves
-/// through `NifStartBifIntercept`.
-pub static PRIVATE_NIF_REGISTRY: &[BifEntry] = &[
-    BifEntry {
-        module: "crypto",
-        function: "hash_init_nif",
-        arity: 1,
-        cost: CRYPTO_HASH_INIT_COST,
-        func: bif_hash_init_1_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "hash_update_nif",
-        arity: 2,
-        cost: CRYPTO_HASH_UPDATE_COST,
-        func: bif_hash_update_2_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "hash_final_nif",
-        arity: 1,
-        cost: CRYPTO_HASH_FINAL_COST,
-        func: bif_hash_final_1_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "hash_final_xof_nif",
-        arity: 2,
-        cost: CRYPTO_HASH_FINAL_XOF_COST,
-        func: bif_hash_final_xof_2_shim,
     },
 ];
 
