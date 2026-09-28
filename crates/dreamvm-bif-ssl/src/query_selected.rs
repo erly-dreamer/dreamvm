@@ -42,11 +42,12 @@ fn finish<'call>(
 fn resource_arg<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
-    non_resource: ExceptionSpec,
 ) -> Result<ResourceRef, NativeOutcome<'call>> {
     match args.with_term_ref(0, |value| value.retain_resource()) {
         Ok(Ok(Some(resource))) => Ok(resource),
-        Ok(Ok(None)) => Err(raise(call, non_resource)),
+        // OTP's ssl.beam accepts its own #sslsocket{} record here. Its BEAM
+        // clauses must run when the argument is not DREAM's native resource.
+        Ok(Ok(None)) => Err(NativeOutcome::NotHandled),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
             Err(raise(call, ExceptionSpec::SystemLimit))
@@ -121,7 +122,7 @@ pub fn bif_sockname_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let resource = match resource_arg(call, args, ExceptionSpec::FunctionClause) {
+    let resource = match resource_arg(call, args) {
         Ok(resource) => resource,
         Err(outcome) => return outcome,
     };
@@ -147,7 +148,7 @@ pub fn bif_peername_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let resource = match resource_arg(call, args, ExceptionSpec::FunctionClause) {
+    let resource = match resource_arg(call, args) {
         Ok(resource) => resource,
         Err(outcome) => return outcome,
     };
@@ -173,7 +174,7 @@ pub fn bif_negotiated_protocol_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let resource = match resource_arg(call, args, ExceptionSpec::FunctionClause) {
+    let resource = match resource_arg(call, args) {
         Ok(resource) => resource,
         Err(outcome) => return outcome,
     };
@@ -200,7 +201,7 @@ pub fn bif_peercert_1_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let resource = match resource_arg(call, args, ExceptionSpec::FunctionClause) {
+    let resource = match resource_arg(call, args) {
         Ok(resource) => resource,
         Err(outcome) => return outcome,
     };
