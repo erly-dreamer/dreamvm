@@ -1310,7 +1310,7 @@ impl SendCapability for DirtyTimeslice<'_> {
     }
 }
 
-struct InitTimeslice<'capability> {
+struct SelectedProcessTimeslice<'capability> {
     capability: RefCell<&'capability mut dyn dreamvm_resources::NativeLoadTimeslice>,
     process: RefCell<&'capability mut dyn dreamvm_bif_traits::NifLoadProcessEnv>,
 }
@@ -1404,7 +1404,7 @@ impl SendCapability for ResourceCallbackCapabilities<'_> {
     }
 }
 
-impl TimesliceCapability for InitTimeslice<'_> {
+impl TimesliceCapability for SelectedProcessTimeslice<'_> {
     #[inline]
     fn consume_timeslice(&self, percent: i32) -> bool {
         self.capability.borrow_mut().consume_timeslice(percent)
@@ -1412,7 +1412,7 @@ impl TimesliceCapability for InitTimeslice<'_> {
 
     #[inline]
     fn decode_external_term(&self, _data: &[u8], _safe: bool) -> Option<(RawTerm, usize)> {
-        panic!("selected Rustler load callbacks cannot create owning terms")
+        panic!("selected Rustler process calls cannot create owning terms")
     }
 
     #[inline]
@@ -1427,14 +1427,14 @@ impl TimesliceCapability for InitTimeslice<'_> {
     }
 }
 
-impl ReferenceCapability for InitTimeslice<'_> {
+impl ReferenceCapability for SelectedProcessTimeslice<'_> {
     #[inline]
     fn make_ref(&self) -> dreamvm_term::Ref {
         self.process.borrow_mut().make_ref()
     }
 }
 
-impl ProcessCapability for InitTimeslice<'_> {
+impl ProcessCapability for SelectedProcessTimeslice<'_> {
     #[inline]
     fn pid(&self) -> dreamvm_term::Pid {
         self.process.borrow().self_pid()
@@ -1453,7 +1453,7 @@ impl ProcessCapability for InitTimeslice<'_> {
     #[inline]
     fn intern_atom(&self, name: &str) -> Result<RawTerm, ()> {
         let _ = name;
-        panic!("selected Rustler load callbacks cannot create owning atoms")
+        panic!("selected Rustler process calls cannot create owning atoms")
     }
 
     #[inline]
@@ -1488,7 +1488,7 @@ impl ProcessCapability for InitTimeslice<'_> {
     }
 }
 
-impl SendCapability for InitTimeslice<'_> {
+impl SendCapability for SelectedProcessTimeslice<'_> {
     #[inline]
     fn local_pid_domain(&self) -> dreamvm_bif_traits::LocalPidDomain {
         self.process.borrow_mut().local_pid_domain()
@@ -1496,7 +1496,7 @@ impl SendCapability for InitTimeslice<'_> {
 
     #[inline]
     fn nif_send(&self, _target: &dreamvm_term::Pid, _msg: RawTerm) -> bool {
-        panic!("selected Rustler load callbacks cannot send owning terms")
+        panic!("selected Rustler process calls cannot send owning terms")
     }
 
     #[inline]
@@ -2898,7 +2898,7 @@ pub mod __private {
         load_info: super::RawTerm,
         callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
     ) -> bool {
-        let timeslice = super::InitTimeslice {
+        let timeslice = super::SelectedProcessTimeslice {
             capability: std::cell::RefCell::new(timeslice),
             process: std::cell::RefCell::new(process),
         };
@@ -2967,7 +2967,7 @@ pub mod __private {
         load_info: dreamvm_bif_traits::NifLoadTermDocument,
         callback: impl for<'call> FnOnce(super::Env<'call>, super::Term<'call>) -> bool,
     ) -> bool {
-        let timeslice = super::InitTimeslice {
+        let timeslice = super::SelectedProcessTimeslice {
             capability: std::cell::RefCell::new(timeslice),
             process: std::cell::RefCell::new(process),
         };
@@ -3032,6 +3032,93 @@ pub mod __private {
         Term(super::Term<'call>),
         Raise(super::Term<'call>),
         BadArg,
+    }
+
+    /// One completed selected NIF body before process-owned terminal install.
+    ///
+    /// The caller installs the returned document exactly once. A caught Rust
+    /// panic is distinguished from Rustler's explicit `BadArg` result.
+    #[doc(hidden)]
+    pub enum SelectedNifCallOutcome {
+        Return(std::sync::Arc<super::SelectedCallTerm>),
+        Raise(std::sync::Arc<super::SelectedCallTerm>),
+        BadArg,
+        Panicked,
+    }
+
+    /// Run one normal or admitted dirty NIF body over source-free arguments.
+    ///
+    /// The owning lexical/worker boundary projects arguments before this call
+    /// and installs the completed document afterward. The body and its effects
+    /// run once even when destination installation later needs capacity.
+    #[doc(hidden)]
+    pub fn with_selected_nif_call(
+        process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
+        timeslice: &mut dyn dreamvm_resources::NativeLoadTimeslice,
+        args: &[std::sync::Arc<super::SelectedCallTerm>],
+        body: impl for<'call> FnOnce(super::Env<'call>, &[super::Term<'call>]) -> NifReturned<'call>,
+    ) -> SelectedNifCallOutcome {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let capabilities = super::SelectedProcessTimeslice {
+                capability: std::cell::RefCell::new(timeslice),
+                process: std::cell::RefCell::new(process),
+            };
+            super::call_arena::with_call_scope_and::<_, super::CallTerm, _>(
+                &capabilities,
+                |capabilities, scope, completion| {
+                    let env = super::Env {
+                        timeslice: capabilities,
+                        registration: None,
+                        reference: None,
+                        vm: None,
+                        process: Some(capabilities),
+                        send: Some(capabilities),
+                        resource_binary_domain: None,
+                        scope: Some(scope),
+                        term_backend: super::CallTermBackend::Selected,
+                        process_caller: true,
+                        call_id: std::marker::PhantomData,
+                    };
+                    let args: Vec<_> = args
+                        .iter()
+                        .map(|argument| {
+                            super::Term::from_selected(env, std::sync::Arc::clone(argument))
+                        })
+                        .collect();
+                    match body(env, &args) {
+                        NifReturned::Term(term) => {
+                            if scope.badarg_marked() {
+                                return super::CompletedNifCall::BadArg;
+                            }
+                            completion
+                                .promote(term.root)
+                                .expect("selected Rustler NIF selected more than one return root");
+                            super::CompletedNifCall::Return
+                        }
+                        NifReturned::Raise(term) => {
+                            completion.promote(term.root).expect(
+                                "selected Rustler NIF selected more than one exception root",
+                            );
+                            super::CompletedNifCall::Raise
+                        }
+                        NifReturned::BadArg => super::CompletedNifCall::BadArg,
+                    }
+                },
+            )
+        }));
+        let Ok(outcome) = outcome else {
+            return SelectedNifCallOutcome::Panicked;
+        };
+        match (outcome.body, outcome.promoted) {
+            (super::CompletedNifCall::Return, Some(super::CallTerm::Selected(term))) => {
+                SelectedNifCallOutcome::Return(term)
+            }
+            (super::CompletedNifCall::Raise, Some(super::CallTerm::Selected(term))) => {
+                SelectedNifCallOutcome::Raise(term)
+            }
+            (super::CompletedNifCall::BadArg, None) => SelectedNifCallOutcome::BadArg,
+            _ => SelectedNifCallOutcome::Panicked,
+        }
     }
 
     /// Semantic normal-NIF return conversion.
@@ -3775,6 +3862,50 @@ mod tests {
         let (head, tail) = returned.cons_head_tail().expect("first list cell");
         assert_eq!(head.integer_value(), Some(7.into()));
         assert_eq!(tail.kind_name(), "cons");
+    }
+
+    #[test]
+    fn selected_nif_call_arena_promotes_one_document_and_isolates_panics() {
+        let mut external_term = TestExternalTermDecoder::default();
+        let mut process = TestInitProcess::new(&mut external_term);
+        let mut timeslice = TestInitTimeslice::default();
+        let args = [Arc::new(SelectedCallTerm::Integer(42.into()))];
+        let calls = std::cell::Cell::new(0_usize);
+
+        let outcome =
+            __private::with_selected_nif_call(&mut process, &mut timeslice, &args, |env, argv| {
+                calls.set(calls.get() + 1);
+                assert!(schedule::consume_timeslice(env, 7));
+                let value = argv[0].decode::<i64>().expect("selected lexical argument");
+                __private::NifReturned::Term((value, 8_i64).encode(env))
+            });
+        let __private::SelectedNifCallOutcome::Return(document) = outcome else {
+            panic!("selected NIF must return one document");
+        };
+        assert_eq!(calls.get(), 1);
+        assert_eq!(timeslice.consumed, vec![7]);
+        assert_eq!(document.tuple_arity(), Some(2));
+        assert_eq!(
+            document
+                .tuple_field(0)
+                .and_then(|field| field.integer_value()),
+            Some(42.into())
+        );
+
+        let badarg =
+            __private::with_selected_nif_call(&mut process, &mut timeslice, &[], |_env, _| {
+                __private::NifReturned::BadArg
+            });
+        assert!(matches!(badarg, __private::SelectedNifCallOutcome::BadArg));
+
+        let panicked =
+            __private::with_selected_nif_call(&mut process, &mut timeslice, &[], |_env, _| {
+                panic!("selected NIF body panic")
+            });
+        assert!(matches!(
+            panicked,
+            __private::SelectedNifCallOutcome::Panicked
+        ));
     }
 
     #[test]

@@ -79,14 +79,22 @@ immutable semantic document arena. The callback profile supports atoms, booleans
 integers, finite floats, unit and typed tuples, UTF-8 strings, whole binaries,
 local pids, references, decoded ETF subtrees, dynamic predicates, semantic
 comparison and Rust hashing, resource references, and resource-backed
-binaries. It also supports
-same-VM local-pid lookup, liveness, and delivery. List and map codecs and
-helpers, raw tuple helpers, `Term::to_binary`, the
+binaries. It also supports vector/list codecs, list iteration and cell
+inspection, selected map documents, and same-VM local-pid lookup, liveness,
+and delivery. Raw tuple helpers, `Term::to_binary`, the
 Rustler term-hash methods, and checked sub-binary construction are outside the
 callback profile and reject before a second term owner can be created.
 The callback has no caller identity or timeslice authority.
 Typed resource decoding checks the exact registered lease for both a selected
 magic reference and a selected resource-backed binary.
+
+The selected normal and dirty NIF call arena accepts source-free argument
+documents, roots each Rustler `Term` in one call brand, runs the body once,
+and promotes one return or raised document. Explicit badarg and caught body
+panic remain distinct terminals for the lexical owner to install. The
+process capability supplies atom, reference, ETF, and send effects; the
+timeslice capability supplies the call's reduction decision. Destination
+installation remains with the selected process owner after the arena ends.
 
 ## Module-keyed load_nif interception (a trust-boundary path)
 
