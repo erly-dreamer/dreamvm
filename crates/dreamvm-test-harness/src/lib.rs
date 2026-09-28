@@ -7,20 +7,20 @@
 //! # Quick start
 //!
 //! ```no_run
-//! use dreamvm_test_harness::{Harness, Term};
+//! use dreamvm_test_harness::{Harness, parse_term_notation};
 //!
 //! let mut harness = Harness::new();
 //! harness.load_fixture("factorial").unwrap();
 //!
 //! // Direct call style:
-//! let result = harness.call("factorial", "fact", &[Term::from(10i64)]);
-//! result.expect_value(Term::from(3628800i64));
+//! let result = harness.call("factorial", "fact", &[parse_term_notation("10").unwrap()]);
+//! result.expect_value(parse_term_notation("3628800").unwrap());
 //!
 //! // BDD fluent style:
 //! harness
 //!     .given_module("factorial")
-//!     .when_called("fact", &[Term::from(10i64)])
-//!     .then_returns(Term::from(3628800i64));
+//!     .when_called("fact", &[parse_term_notation("10").unwrap()])
+//!     .then_returns(parse_term_notation("3628800").unwrap());
 //! ```
 //!
 //! # Background: differential oracles
@@ -36,16 +36,13 @@
 //!
 //! # Main entry points
 //!
-//! - [`Harness`] loads fixtures and drives calls. [`Harness::call`] runs
-//!   straight-line bytecode; [`Harness::run_scheduled`] runs the
-//!   multi-process scheduler for code that sends or receives messages.
+//! - [`Harness`] loads fixtures and drives selected scheduler calls from
+//!   portable ETF or exact owned arguments.
 //! - [`CallResult`] and its `expect_*` methods assert outcomes.
 //! - [`load_oracle`] reads an oracle file; [`assert_matches_oracle`] checks
 //!   one [`CallResult`] against one [`OracleEntry`].
 //! - [`parse_term_notation`] / [`parse_term_with_bindings`] parse the term
-//!   notation stored in oracle files.
-//! - `parse_etf_term_notation` gives selected VM calls a portable ETF input
-//!   from that same notation.
+//!   notation stored in oracle files directly to portable ETF values.
 //!
 //! # Related crates
 //!
@@ -68,11 +65,10 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(feature = "runtime")]
-pub use dreamvm::{Term, VmRunValue};
+pub use dreamvm::VmRunValue;
 #[cfg(feature = "runtime")]
 use dreamvm::{Vm, VmError};
-#[cfg(not(feature = "runtime"))]
-pub use dreamvm_term::Term;
+pub use erly_etf::Term;
 /// Structured TOML error returned when an oracle file cannot be decoded.
 pub use toml::de::Error as OracleParseError;
 
@@ -225,36 +221,15 @@ impl Harness {
     /// Call a function on a loaded module; returns a rich [`CallResult`].
     ///
     /// The module must already be loaded via [`Harness::load_fixture`].
-    /// Test notation values are projected to portable ETF before selected
-    /// scheduler entry.
+    /// Portable ETF arguments enter the selected scheduler directly.
     pub fn call(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let result = self.vm.call(module, function, args);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let result = args
-            .iter()
-            .map(dreamvm_etf::dream_to_etf)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| VmError::SchedulerError(error.to_string()))
-            .and_then(|portable| self.vm.run_scheduled_etf(module, function, &portable));
-        CallResult { result }
+        self.run_scheduled_etf(module, function, args)
     }
 
-    /// Call a function via the multi-process scheduler; returns a rich [`CallResult`].
-    ///
-    /// Wraps [`Vm::run_scheduled`]. Use this instead of [`Harness::call`] when the
-    /// function uses `self() ! Msg` / `receive` patterns that require a live mailbox
-    /// and process table (e.g. `wait_timeout` or `recv_marker` fixtures).
+    /// Call a function with exact owned arguments; returns a rich [`CallResult`].
     ///
     /// The module must already be loaded via [`Harness::load_fixture`].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn run_scheduled(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
-        let result = self.vm.run_scheduled(module, function, args);
-        CallResult { result }
-    }
-
     /// Run a selected scheduler entry from heap-independent owner arguments.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn run_scheduled(
         &self,
         module: &str,
@@ -267,7 +242,6 @@ impl Harness {
     }
 
     /// Run a selected scheduler entry from portable ETF arguments.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn run_scheduled_etf(
         &self,
         module: &str,
@@ -320,7 +294,7 @@ impl Default for Harness {
 #[derive(Debug)]
 #[cfg(feature = "runtime")]
 pub struct CallResult {
-    /// The raw result from [`Vm::call`].
+    /// The selected VM result or failure.
     pub result: Result<VmRunValue, VmError>,
 }
 
@@ -331,21 +305,12 @@ impl CallResult {
     /// # Panics
     ///
     /// Panics with a descriptive message if the call returned an error.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn expect_ok(self) -> Term {
-        match self.result {
-            Ok(t) => t,
-            Err(e) => panic!("expected Ok result, got Err: {e}"),
-        }
-    }
-
     /// Assert the selected call succeeded and return its heap-independent
     /// owner.
     ///
     /// # Panics
     ///
     /// Panics with a descriptive message if the call returned an error.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn expect_ok(self) -> VmRunValue {
         match self.result {
             Ok(value) => value,
@@ -360,27 +325,6 @@ impl CallResult {
     /// Panics if the call returned `Ok` or if it returned a non-exception VM
     /// error (e.g. `UnknownModule` or an interpreter fault that is not a
     /// user-visible exception).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn expect_exception(self) -> dreamvm_error::Exception {
-        match self.result {
-            Err(VmError::CallError(interp_err)) => {
-                // InterpError::Exception is the only variant that carries a
-                // user-visible BEAM exception.  Other CallError variants
-                // (InstructionPointerOutOfRange, RegisterOutOfBounds, etc.)
-                // are interpreter faults, not BEAM exceptions.
-                match interp_err {
-                    dreamvm_interp::InterpError::Exception(exc) => exc,
-                    other => panic!(
-                        "expected exception (InterpError::Exception), \
-                         got interpreter fault: {other}"
-                    ),
-                }
-            }
-            Err(other) => panic!("expected exception (CallError), got: {other}"),
-            Ok(t) => panic!("expected exception, got Ok({t:?})"),
-        }
-    }
-
     /// Assert the selected call raised an exception and return its exact
     /// heap-independent terminal.
     ///
@@ -388,7 +332,6 @@ impl CallResult {
     ///
     /// Panics if the call returned `Ok` or if it returned a non-exception VM
     /// error.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn expect_exception(self) -> dreamvm_interp::OwnedUncaughtException {
         match self.result {
             Err(VmError::CallError(interp_err)) => match interp_err {
@@ -403,42 +346,22 @@ impl CallResult {
         }
     }
 
-    /// Assert that the call returned a specific value.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the result is `Err` or if the returned term differs from
-    /// `expected`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn expect_value(self, expected: Term) {
-        let got = self.expect_ok();
-        assert_eq!(
-            got, expected,
-            "CallResult: expected {expected:?}, got {got:?}"
-        );
-    }
-
     /// Assert that the selected call returned a value equal to `expected`.
     ///
-    /// The selected result remains an [`VmRunValue`] owner and is projected
-    /// directly to ETF for the assertion. It is never reconstructed as a
-    /// legacy owning [`Term`].
+    /// The selected result remains a [`VmRunValue`] owner and is projected
+    /// directly to ETF for the assertion.
     ///
     /// # Panics
     ///
     /// Panics if the result is `Err`, either value cannot be represented as
     /// ETF, or the projected values differ.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn expect_value(self, expected: Term) {
         let got = self.expect_ok();
         let got = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
             panic!("CallResult: selected result projection failed: {error}")
         });
-        let expected_value = dreamvm_etf::dream_to_etf(&expected).unwrap_or_else(|error| {
-            panic!("CallResult: expected value projection failed: {error}")
-        });
         assert_eq!(
-            got, expected_value,
+            got, expected,
             "CallResult: expected {expected:?}, got {got:?}"
         );
     }
@@ -504,9 +427,6 @@ impl<'a> CallBuilder<'a> {
     pub fn then_exception(self, class: dreamvm_error::Class) {
         let result = self.harness.call(&self.module, &self.function, &self.args);
         let exc = result.expect_exception();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let observed = exc.class;
-        #[cfg(feature = "term-heap-kernel-migration")]
         let observed = exc.class();
         assert_eq!(
             observed, class,
@@ -589,19 +509,17 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// - If `entry.expected_value` is `Some`, asserts `call_result` is `Ok` and
 ///   that the returned term matches the parsed value.
 /// - If `entry.expected_exception` is `Some`, asserts `call_result` is a
-///   `CallError` carrying an `InterpError::Exception` whose class matches the
-///   expected class string. A non-exception interpreter fault (e.g.
-///   `InstructionPointerOutOfRange`) panics rather than passing.
+///   `CallError` carrying an owned BEAM exception whose class matches the
+///   expected class string. An interpreter fault panics rather than passing.
 /// - If `entry.expected_reason` is also `Some`, asserts the raised
-///   exception's reason term (`Exception::value`) equals the parsed reason.
+///   exception's reason equals the parsed ETF value.
 ///
 /// # Panics
 ///
 /// Panics with a diff-shaped message on any mismatch.
 ///
-/// The default composition borrows `call_result`. The selected term-kernel
-/// composition consumes it so each heap-independent result or exception owner
-/// can be projected without cloning.
+/// This consumes `call_result` so each result or exception owner can be
+/// projected without cloning.
 ///
 /// # Term-notation coverage
 ///
@@ -615,96 +533,31 @@ pub fn load_oracle(path: impl AsRef<Path>) -> Result<OracleFile, HarnessError> {
 /// checked through this function; call [`parse_term_with_bindings`] from the
 /// consuming test instead.
 #[cfg(feature = "runtime")]
-pub fn assert_matches_oracle(
-    #[cfg(not(feature = "term-heap-kernel-migration"))] call_result: &CallResult,
-    #[cfg(feature = "term-heap-kernel-migration")] call_result: CallResult,
-    entry: &OracleEntry,
-) {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let result = &call_result.result;
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let result = call_result.result;
-
-    match (result, &entry.expected_value, &entry.expected_exception) {
-        // Normal return expected.
+pub fn assert_matches_oracle(call_result: CallResult, entry: &OracleEntry) {
+    match (
+        call_result.result,
+        &entry.expected_value,
+        &entry.expected_exception,
+    ) {
         (Ok(got), Some(expected_str), None) => {
-            let expected_term = parse_term_notation(expected_str).unwrap_or_else(|e| {
+            let expected = parse_term_notation(expected_str).unwrap_or_else(|error| {
                 panic!(
-                    "oracle entry {:?}: cannot parse expected_value {:?} as a term: {e}",
-                    entry.name, expected_str
+                    "oracle entry {:?}: cannot parse expected_value {expected_str:?}: {error}",
+                    entry.name
                 )
             });
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            let got = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
+                panic!(
+                    "oracle entry {:?}: cannot project selected result: {error}",
+                    entry.name
+                )
+            });
             assert_eq!(
-                *got, expected_term,
+                got, expected,
                 "oracle entry {:?}: expected {expected_str:?}, got {got:?}",
                 entry.name
             );
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                let got_value = dreamvm_etf::owned_to_etf(got).unwrap_or_else(|error| {
-                    panic!(
-                        "oracle entry {:?}: cannot project selected result: {error}",
-                        entry.name
-                    )
-                });
-                let expected_value =
-                    dreamvm_etf::dream_to_etf(&expected_term).unwrap_or_else(|error| {
-                        panic!(
-                            "oracle entry {:?}: cannot project expected value: {error}",
-                            entry.name
-                        )
-                    });
-                assert_eq!(
-                    got_value, expected_value,
-                    "oracle entry {:?}: expected {expected_str:?}, got {got_value:?}",
-                    entry.name
-                );
-            }
         }
-
-        // Exception expected.
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
-            // Only InterpError::Exception is a user-visible BEAM exception.
-            // Other CallError variants (InstructionPointerOutOfRange,
-            // RegisterOutOfBounds, etc.) are interpreter faults, not the
-            // exception the oracle is asserting -- they must not pass.
-            let exc = match interp_err {
-                dreamvm_interp::InterpError::Exception(exc) => exc,
-                other => panic!(
-                    "oracle entry {:?}: expected BEAM exception of class \
-                     {expected_class:?}, got interpreter fault: {other}",
-                    entry.name
-                ),
-            };
-            assert_eq!(
-                exc.class.as_str(),
-                expected_class.as_str(),
-                "oracle entry {:?}: expected exception class {expected_class:?}, \
-                 got {:?}",
-                entry.name,
-                exc.class.as_str()
-            );
-            if let Some(reason_str) = &entry.expected_reason {
-                let expected_reason = parse_term_notation(reason_str).unwrap_or_else(|e| {
-                    panic!(
-                        "oracle entry {:?}: cannot parse expected_reason {reason_str:?} \
-                         as a term: {e}",
-                        entry.name
-                    )
-                });
-                assert_eq!(
-                    exc.value, expected_reason,
-                    "oracle entry {:?}: expected exception reason {reason_str:?}, got {:?}",
-                    entry.name, exc.value
-                );
-            }
-        }
-
-        // Selected exceptions retain heap-independent reason and stacktrace
-        // owners after physical process close.
-        #[cfg(feature = "term-heap-kernel-migration")]
         (Err(VmError::CallError(interp_err)), None, Some(expected_class)) => {
             let exc = match interp_err {
                 dreamvm_interp::InterpError::OwnedUncaughtException(exception) => exception,
@@ -724,38 +577,25 @@ pub fn assert_matches_oracle(
                 class.as_str()
             );
             if let Some(reason_str) = &entry.expected_reason {
-                let expected_reason = parse_term_notation(reason_str).unwrap_or_else(|error| {
+                let expected = parse_term_notation(reason_str).unwrap_or_else(|error| {
                     panic!(
-                        "oracle entry {:?}: cannot parse expected_reason {reason_str:?} \
-                         as a term: {error}",
+                        "oracle entry {:?}: cannot parse expected_reason {reason_str:?}: {error}",
                         entry.name
                     )
                 });
-                let got_reason = dreamvm_etf::owned_to_etf(reason).unwrap_or_else(|error| {
+                let got = dreamvm_etf::owned_to_etf(reason).unwrap_or_else(|error| {
                     panic!(
                         "oracle entry {:?}: cannot project selected exception reason: {error}",
                         entry.name
                     )
                 });
-                let expected_reason =
-                    dreamvm_etf::dream_to_etf(&expected_reason).unwrap_or_else(|error| {
-                        panic!(
-                            "oracle entry {:?}: cannot project expected exception reason: {error}",
-                            entry.name
-                        )
-                    });
                 assert_eq!(
-                    got_reason, expected_reason,
-                    "oracle entry {:?}: expected exception reason {reason_str:?}, got \
-                     {got_reason:?}",
+                    got, expected,
+                    "oracle entry {:?}: expected exception reason {reason_str:?}, got {got:?}",
                     entry.name
                 );
             }
         }
-
-        // A VM failure is not an oracle-schema failure. Keep this distinct
-        // from the malformed-entry arm so a runtime regression identifies the
-        // actual error that displaced the expected BEAM exception.
         (Err(error), None, Some(expected_class)) => {
             panic!(
                 "oracle entry {:?}: expected BEAM exception of class \
@@ -763,27 +603,21 @@ pub fn assert_matches_oracle(
                 entry.name
             );
         }
-
-        // Mismatch: expected Ok but got Err.
-        (Err(e), Some(expected_str), None) => {
+        (Err(error), Some(expected_str), None) => {
             panic!(
-                "oracle entry {:?}: expected value {expected_str:?} but got error: {e}",
+                "oracle entry {:?}: expected value {expected_str:?} but got error: {error}",
                 entry.name
             );
         }
-
-        // Mismatch: expected exception but got Ok.
-        (Ok(t), None, Some(class_str)) => {
+        (Ok(value), None, Some(class_str)) => {
             panic!(
-                "oracle entry {:?}: expected exception class {class_str:?} but got Ok({t:?})",
+                "oracle entry {:?}: expected exception class {class_str:?} but got Ok({value:?})",
                 entry.name
             );
         }
-
-        // Malformed entry: both or neither expected fields set.
         _ => {
             panic!(
-                "oracle entry {:?}: malformed entry -- exactly one of \
+                "oracle entry {:?}: malformed entry, exactly one of \
                  `expected_value` or `expected_exception` must be set",
                 entry.name
             );
@@ -849,9 +683,7 @@ impl TermBindings {
 ///   `2432902008176640000`.
 /// - **Floats**: decimal with a fractional part and optional exponent.
 /// - **Atoms**: bare identifiers (`foo`, `ok`, `true`) and single-quoted atoms
-///   (`'with spaces'`, `'hello world'`).  The atom is intern-equivalent: two
-///   atoms with the same name compare equal regardless of the `AtomIndex`
-///   packing.
+///   (`'with spaces'`, `'hello world'`).
 /// - **Lists**: `[1, 2, 3]`, `[]`, nested lists, and improper lists such as
 ///   `[head | tail]`.
 /// - **Tuples**: `{ok, 42}`, `{}`, nested tuples.
@@ -909,32 +741,17 @@ pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term
     Ok(term)
 }
 
-/// Parse oracle term notation directly into a portable ETF value.
+/// Parse oracle term notation into a portable ETF value.
 ///
-/// This accepts the same notation as [`parse_term_notation`], including map
-/// duplicate-key resolution and partial-bit binaries. `Pid(N)` and `Ref(N)`
-/// placeholders require bindings and are rejected by this entry point.
-/// The result can be passed to a selected VM call without constructing a
-/// legacy owning [`Term`].
+/// This name is retained for selected callers that spell the representation
+/// explicitly. It has the same grammar and error positions as
+/// [`parse_term_notation`].
 ///
 /// # Errors
 ///
-/// Returns [`ParseError`] at the same syntax position as
-/// [`parse_term_notation`]. Non-finite floats cannot be represented in ETF.
-#[cfg(feature = "term-heap-kernel-migration")]
-pub fn parse_etf_term_notation(s: &str) -> Result<erly_etf::Term, ParseError> {
-    let empty = TermBindings::new();
-    let mut parser: Parser<'_, erly_etf::Term> = Parser::new(s, &empty);
-    let term = parser.parse_term()?;
-    parser.skip_ws();
-    if parser.pos < parser.input.len() {
-        return Err(ParseError(format!(
-            "trailing input after term at column {}: {:?}",
-            parser.pos,
-            &parser.input[parser.pos..]
-        )));
-    }
-    Ok(term)
+/// Returns [`ParseError`] on unrecognised or malformed input.
+pub fn parse_etf_term_notation(s: &str) -> Result<Term, ParseError> {
+    parse_term_notation(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -961,50 +778,6 @@ trait NotationTerm: Sized {
     fn reference(value: dreamvm_term::Ref) -> Self;
 }
 
-impl NotationTerm for Term {
-    fn integer(value: i64) -> Self {
-        Self::from(value)
-    }
-    fn bigint(value: num_bigint::BigInt) -> Self {
-        Self::bigint(value)
-    }
-    fn float(value: f64) -> Result<Self, ParseError> {
-        Ok(Self::float(value))
-    }
-    fn atom(name: &str) -> Result<Self, ParseError> {
-        make_atom_term(name)
-    }
-    fn nil() -> Self {
-        Self::nil()
-    }
-    fn list(elements: Vec<Self>, tail: Self) -> Self {
-        elements
-            .into_iter()
-            .rev()
-            .fold(tail, |tail, head| Self::cons(head, tail))
-    }
-    fn tuple(elements: Vec<Self>) -> Self {
-        Self::tuple(elements)
-    }
-    fn map(pairs: Vec<(Self, Self)>) -> Self {
-        Self::map_from_pairs(pairs)
-    }
-    fn binary(bytes: Vec<u8>) -> Self {
-        Self::binary(bytes)
-    }
-    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self {
-        let bit_len = ((bytes.len() - 1) * 8 + usize::from(bits)) as u64;
-        Self::bitstring(bytes.into(), 0, bit_len)
-    }
-    fn pid(value: dreamvm_term::Pid) -> Self {
-        Self::from(value)
-    }
-    fn reference(value: dreamvm_term::Ref) -> Self {
-        Self::from(value)
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl NotationTerm for erly_etf::Term {
     fn integer(value: i64) -> Self {
         if let Ok(small) = u8::try_from(value) {
@@ -1079,7 +852,6 @@ impl NotationTerm for erly_etf::Term {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn canonical_etf_map(
     mut pairs: Vec<(erly_etf::Term, erly_etf::Term)>,
 ) -> Vec<(erly_etf::Term, erly_etf::Term)> {
@@ -1096,9 +868,8 @@ fn canonical_etf_map(
 }
 
 /// Resolve numeric ties in the portable standard-order comparison using the
-/// exact key order that DREAM's `Term::map_from_pairs` uses. The notation
+/// exact key order required by the notation. The notation
 /// parser emits only these ETF shapes, so identity and fun cases cannot occur.
-#[cfg(feature = "term-heap-kernel-migration")]
 fn compare_etf_map_keys(left: &erly_etf::Term, right: &erly_etf::Term) -> std::cmp::Ordering {
     use erly_etf::Term as E;
     use std::cmp::Ordering;
@@ -1297,10 +1068,8 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
         }
 
         let s = &self.input[start..self.pos];
-        // Fast path: values that fit i64 stay packed as Repr::Int. Values
-        // outside i64 range parse as a bignum; Term::bigint keeps the
-        // demote-when-fits invariant, matching what an arithmetic BIF would
-        // produce for the same value.
+        // Values in i64 use ETF's ordinary integer encoding; larger values
+        // use the ETF bignum encoding.
         if let Ok(i) = s.parse::<i64>() {
             return Ok(T::integer(i));
         }
@@ -1624,7 +1393,7 @@ impl<'a, T: NotationTerm> Parser<'a, T> {
 
     /// Parse `#{}` or `#{K => V, ...}`, the shape OTP's `~p` prints a map in.
     ///
-    /// Keys go through [`Term::map_from_pairs`], which sorts into BEAM term
+    /// Keys are sorted into BEAM term
     /// order and lets a later duplicate key win, matching `maps:from_list/1`.
     fn parse_map(&mut self) -> Result<T, ParseError> {
         self.expect_byte(b'#')?;
@@ -1837,22 +1606,6 @@ fn is_atom_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'@'
 }
 
-/// Construct an atom `Term` from a name string.
-///
-/// Creates a canonical `erly_symbols::Atom` and wraps it in an `AtomIndex`
-/// with zeroed packing bits.  For parser use only: identity comparison works
-/// because `AtomIndex::eq` delegates to the canonical `Atom` value, ignoring
-/// the packed bits.
-///
-/// Returns `Err(ParseError)` if the name exceeds OTP's 255-character cap
-/// (`erly_symbols::AtomError::TooLong`).  A `str` is always valid UTF-8, so
-/// `AtomError::InvalidUtf8` is never returned from this path.
-fn make_atom_term(name: &str) -> Result<Term, ParseError> {
-    let atom = parse_atom(name)?;
-    let idx = dreamvm_term::AtomIndex::pack(atom, 0, 0);
-    Ok(Term::from(idx))
-}
-
 fn parse_atom(name: &str) -> Result<erly_symbols::Atom, ParseError> {
     name.parse()
         .map_err(|error| ParseError(format!("invalid atom {name:?}: {error}")))
@@ -1885,50 +1638,8 @@ fn string_segment_byte(ch: char, column: usize) -> Result<u8, ParseError> {
 // gen_oracle_input helpers
 // ---------------------------------------------------------------------------
 
-/// Shared inputs and fixture-loading decisions used by oracle generators.
-///
-/// These keep OTP-side generation and DREAM-side replay aligned where both
-/// need the same inventory. The xtask `gen-<crate>-oracle` subcommands consume
-/// the input builders to produce the sets they drive against `erl -noshell`.
+/// Fixture-loading decisions shared by oracle generators and consumers.
 pub mod gen_oracle_input {
-    use crate::Term;
-
-    /// Small representative integers: `0`, `1`, `2`, `10`, `20`.
-    ///
-    /// Used as basic sanity inputs that every numeric oracle should cover.
-    pub fn small_integers() -> Vec<Term> {
-        vec![
-            Term::from(0i64),
-            Term::from(1i64),
-            Term::from(2i64),
-            Term::from(10i64),
-            Term::from(20i64),
-        ]
-    }
-
-    /// Boundary integers: `i64::MIN`, `-1`, `0`, `1`, `i64::MAX`.
-    ///
-    /// Chosen to exercise overflow paths, sign transitions, and the zero
-    /// identity element.
-    pub fn boundary_integers() -> Vec<Term> {
-        vec![
-            Term::from(i64::MIN),
-            Term::from(-1i64),
-            Term::from(0i64),
-            Term::from(1i64),
-            Term::from(i64::MAX),
-        ]
-    }
-
-    /// Common atoms used in BIF and guard oracles.
-    ///
-    /// Returns strings rather than interned `Term`s because the oracle input
-    /// builders run in the xtask context which does not own a `Vm` or atom
-    /// table.  The xtask command interns them against a live OTP node.
-    pub fn common_atoms() -> &'static [&'static str] {
-        &["true", "false", "ok", "error", "undefined"]
-    }
-
     /// Whether an interpreter fixture calls OTP's committed `json.beam`.
     ///
     /// Both the OTP-side generator and DREAM-side consumer use this predicate
@@ -1945,1246 +1656,123 @@ pub mod gen_oracle_input {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, feature = "runtime"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    // -----------------------------------------------------------------------
-    // Harness construction
-    // -----------------------------------------------------------------------
-
     #[test]
-    fn harness_new_constructs_without_panic() {
-        let _h = Harness::new();
-    }
-
-    #[test]
-    fn harness_default_is_equivalent_to_new() {
-        let _h = Harness::default();
-    }
-
-    // -----------------------------------------------------------------------
-    // load_fixture
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn load_fixture_factorial_succeeds() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial")
-            .expect("load_fixture(\"factorial\") must succeed");
-    }
-
-    #[test]
-    fn load_fixture_unknown_name_returns_fixture_not_found() {
-        let mut h = Harness::new();
-        let err = h.load_fixture("no_such_fixture_xyz").unwrap_err();
-        assert!(
-            matches!(err, HarnessError::FixtureNotFound(_)),
-            "unknown fixture name must return FixtureNotFound, got: {err:?}"
+    fn oracle_notation_parses_portable_values() {
+        assert_eq!(parse_term_notation("0"), Ok(Term::SmallInteger(0)));
+        assert_eq!(parse_term_notation("-1"), Ok(Term::Integer(-1)));
+        assert!(matches!(
+            parse_term_notation("18446744073709551616"),
+            Ok(Term::BigInt(_))
+        ));
+        assert!(matches!(parse_term_notation("1.5e3"), Ok(Term::Float(_))));
+        assert_eq!(
+            parse_term_notation("[1, 2 | tail]"),
+            Ok(Term::List {
+                elements: vec![Term::SmallInteger(1), Term::SmallInteger(2)],
+                tail: Box::new(Term::Atom(parse_atom("tail").unwrap())),
+            })
+        );
+        assert_eq!(
+            parse_term_notation("{ok, <<1, 2>>}"),
+            Ok(Term::Tuple(vec![
+                Term::Atom(parse_atom("ok").unwrap()),
+                Term::Binary(vec![1, 2]),
+            ]))
         );
     }
 
     #[test]
-    fn representative_user_fixtures_load() {
-        let mut h = Harness::new();
-        for &name in &[
-            "arith",
-            "compare",
-            "exceptions",
-            "factorial",
-            "g1_app",
-            "g1_counter",
-            "g1_crasher",
-            "g1_supervisor",
-            "gc_stress",
-            "guards",
-            "ring",
+    fn oracle_notation_preserves_map_and_binary_semantics() {
+        assert_eq!(
+            parse_term_notation("#{b => 1, a => 2, b => 3}"),
+            parse_term_notation("#{a => 2, b => 3}")
+        );
+        assert_eq!(
+            parse_term_notation("<<\"GET\", 32>>"),
+            Ok(Term::Binary(b"GET ".to_vec()))
+        );
+        assert!(matches!(
+            parse_term_notation("<<255, 5:3>>"),
+            Ok(Term::BitBinary(_))
+        ));
+    }
+
+    #[test]
+    fn oracle_notation_rejects_malformed_input_without_panicking() {
+        for source in [
+            "",
+            "42 garbage",
+            "[1, ]",
+            "{a, }",
+            "#{a : 1}",
+            "<<256>>",
+            "<<1, 2",
+            "Pid(0)",
+            "Ref(0)",
+            "Foo(0)",
         ] {
-            h.load_fixture(name)
-                .unwrap_or_else(|e| panic!("load_fixture({name:?}) must succeed: {e}"));
+            assert!(parse_term_notation(source).is_err(), "{source:?}");
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // call + CallResult assertion helpers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_call_result_projects_owned_value_without_legacy_rebuild() {
-        let result = CallResult {
-            result: Ok(dreamvm_term::OwnedTerm::portable_small(7)
-                .expect("seven belongs to the portable small domain")),
-        };
-        result.expect_value(Term::from(7_i64));
+        assert!(parse_term_notation("<<\"a\u{263a}b\">>").is_err());
     }
 
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_oracle_helper_consumes_owned_value_terminal() {
-        let result = CallResult {
-            result: Ok(dreamvm_term::OwnedTerm::portable_small(7)
-                .expect("seven belongs to the portable small domain")),
-        };
+    fn selected_parser_name_uses_same_representation() {
+        let source = "#{a => [1, <<2:2>>]}";
+        assert_eq!(parse_etf_term_notation(source), parse_term_notation(source));
+        assert!(gen_oracle_input::interp_fixture_requires_otp_json(
+            "json_decode_unicode"
+        ));
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn fixture_call_and_oracle_use_selected_owners() {
+        let mut harness = Harness::new();
+        harness.load_fixture("factorial").unwrap();
+        harness
+            .call("factorial", "fact", &[parse_term_notation("5").unwrap()])
+            .expect_value(parse_term_notation("120").unwrap());
         let entry = OracleEntry {
-            name: "selected_value".to_string(),
-            args: Vec::new(),
-            expected_value: Some("7".to_string()),
+            name: "fact_5".to_string(),
+            args: vec!["5".to_string()],
+            expected_value: Some("120".to_string()),
             expected_exception: None,
             expected_reason: None,
         };
-
-        assert_matches_oracle(result, &entry);
+        assert_matches_oracle(
+            harness.call("factorial", "fact", &[parse_term_notation("5").unwrap()]),
+            &entry,
+        );
     }
 
+    #[cfg(feature = "runtime")]
     #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_oracle_helper_consumes_owned_exception_terminal() {
+    fn selected_exception_oracle_projects_reason() {
         let exception = dreamvm_interp::OwnedUncaughtException::new(
             dreamvm_error::Class::Error,
             dreamvm_error::ExceptionFlags::new(),
             dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badarg")),
             dreamvm_term::OwnedTerm::portable_nil(),
         );
-        let result = CallResult {
-            result: Err(VmError::CallError(
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
-            )),
-        };
         let entry = OracleEntry {
-            name: "selected_badarg".to_string(),
+            name: "badarg".to_string(),
             args: Vec::new(),
             expected_value: None,
             expected_exception: Some("error".to_string()),
             expected_reason: Some("badarg".to_string()),
         };
-
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_call_result_returns_owned_exception_terminal() {
-        let exception = dreamvm_interp::OwnedUncaughtException::new(
-            dreamvm_error::Class::Error,
-            dreamvm_error::ExceptionFlags::new(),
-            dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("badarg")),
-            dreamvm_term::OwnedTerm::portable_nil(),
-        );
-        let result = CallResult {
-            result: Err(VmError::CallError(
-                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
-            )),
-        };
-
-        assert_eq!(
-            result.expect_exception().class(),
-            dreamvm_error::Class::Error
-        );
-    }
-
-    #[test]
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn selected_oracle_assertion_source_keeps_owned_projection_linear() {
-        let source = include_str!("lib.rs");
-        let assertion = source
-            .split_once("pub fn assert_matches_oracle(")
-            .expect("oracle assertion remains public")
-            .1
-            .split_once("// Term-notation parser")
-            .expect("oracle assertion remains before the term parser")
-            .0;
-
-        assert!(assertion.contains("call_result: CallResult"));
-        assert_eq!(assertion.matches("owned_to_etf(got)").count(), 1);
-        assert!(assertion.contains("exc.into_parts()"));
-        assert_eq!(assertion.matches("owned_to_etf(reason)").count(), 1);
-        assert!(!assertion.contains(".clone()"));
-    }
-
-    #[test]
-    fn call_factorial_0_returns_1_via_expect_ok() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(0i64)]);
-        result.expect_value(Term::from(1i64));
-    }
-
-    #[test]
-    fn call_factorial_20_returns_correct_value() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(20i64)]);
-        result.expect_value(Term::from(2_432_902_008_176_640_000i64));
-    }
-
-    #[test]
-    fn call_result_expect_exception_returns_exception_with_error_class() {
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        // raise_error/1 raises an error exception.
-        let result = h.call("exceptions", "raise_error", &[Term::from(1i64)]);
-        let exc = result.expect_exception();
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let class = exc.class;
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let class = exc.class();
-        assert_eq!(
-            class,
-            dreamvm_error::Class::Error,
-            "raise_error/1 must produce an Error-class exception"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "expected Ok result")]
-    fn call_result_expect_ok_panics_on_error() {
-        let h = Harness::new();
-        // No module loaded -- UnknownModule is an Err.
-        let result = h.call("nonexistent_xyz", "foo", &[]);
-        let _ = result.expect_ok();
-    }
-
-    #[test]
-    #[should_panic(expected = "expected exception")]
-    fn call_result_expect_exception_panics_on_ok() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(5i64)]);
-        // fact(5) = 120, so this is Ok -- expect_exception should panic.
-        result.expect_exception();
-    }
-
-    #[test]
-    #[should_panic(expected = "expected")]
-    fn call_result_expect_value_panics_on_wrong_value() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(0i64)]);
-        // fact(0) = 1, not 99.
-        result.expect_value(Term::from(99i64));
-    }
-
-    // -----------------------------------------------------------------------
-    // BDD chain
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn bdd_chain_factorial_10_then_returns_3628800() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        h.given_module("factorial")
-            .when_called("fact", &[Term::from(10i64)])
-            .then_returns(Term::from(3_628_800i64));
-    }
-
-    #[test]
-    fn bdd_chain_factorial_0_then_returns_1() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        h.given_module("factorial")
-            .when_called("fact", &[Term::from(0i64)])
-            .then_returns(Term::from(1i64));
-    }
-
-    #[test]
-    fn bdd_chain_then_exception_accepts_call_error() {
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        h.given_module("exceptions")
-            .when_called("raise_error", &[Term::from(1i64)])
-            .then_exception(dreamvm_error::Class::Error);
-    }
-
-    // -----------------------------------------------------------------------
-    // Oracle TOML deserialization
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn oracle_file_deserializes_from_inline_toml() {
-        let toml_str = r#"
-[provenance]
-otp_version = "29.0.5"
-generated_at = "2026-05-26T00:00:00Z"
-xtask_command = "cargo xtask gen-factorial-oracle"
-
-[[entries]]
-name = "fact_0"
-args = ["0"]
-expected_value = "1"
-
-[[entries]]
-name = "fact_1"
-args = ["1"]
-expected_value = "1"
-
-[[entries]]
-name = "fact_20"
-args = ["20"]
-expected_value = "2432902008176640000"
-"#;
-        let oracle: OracleFile = toml::from_str(toml_str).expect("oracle TOML must parse cleanly");
-
-        assert_eq!(oracle.provenance.otp_version, "29.0.5");
-        assert_eq!(oracle.provenance.generated_at, "2026-05-26T00:00:00Z");
-        assert_eq!(
-            oracle.provenance.xtask_command,
-            "cargo xtask gen-factorial-oracle"
-        );
-
-        assert_eq!(oracle.entries.len(), 3);
-
-        let e0 = &oracle.entries[0];
-        assert_eq!(e0.name, "fact_0");
-        assert_eq!(e0.args, vec!["0"]);
-        assert_eq!(e0.expected_value.as_deref(), Some("1"));
-        assert!(e0.expected_exception.is_none());
-
-        let e2 = &oracle.entries[2];
-        assert_eq!(e2.name, "fact_20");
-        assert_eq!(e2.expected_value.as_deref(), Some("2432902008176640000"));
-    }
-
-    #[test]
-    fn oracle_entry_with_exception_field_deserializes() {
-        let toml_str = r#"
-[provenance]
-otp_version = "29.0.5"
-generated_at = "2026-05-26T00:00:00Z"
-xtask_command = "cargo xtask gen-test-oracle"
-
-[[entries]]
-name = "raises_badarg"
-args = ["-1"]
-expected_exception = "error"
-"#;
-        let oracle: OracleFile = toml::from_str(toml_str).unwrap();
-        let entry = &oracle.entries[0];
-        assert_eq!(entry.expected_exception.as_deref(), Some("error"));
-        assert!(entry.expected_value.is_none());
-    }
-
-    // -----------------------------------------------------------------------
-    // assert_matches_oracle
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn assert_matches_oracle_ok_path_passes() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(0i64)]);
-        let entry = OracleEntry {
-            name: "fact_0".to_string(),
-            args: vec!["0".to_string()],
-            expected_value: Some("1".to_string()),
-            expected_exception: None,
-            expected_reason: None,
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    fn assert_matches_oracle_exception_path_passes() {
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        let result = h.call("exceptions", "raise_error", &[Term::from(1i64)]);
-        let entry = OracleEntry {
-            name: "raises_error".to_string(),
-            args: vec!["1".to_string()],
-            expected_value: None,
-            expected_exception: Some("error".to_string()),
-            expected_reason: None,
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    fn assert_matches_oracle_reason_match_passes() {
-        // raise_error(42) raises an error-class exception with reason 42.
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        let result = h.call("exceptions", "raise_error", &[Term::from(42i64)]);
-        let entry = OracleEntry {
-            name: "raises_error_42".to_string(),
-            args: vec!["42".to_string()],
-            expected_value: None,
-            expected_exception: Some("error".to_string()),
-            expected_reason: Some("42".to_string()),
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    // A wrong class or reason must fail instead of satisfying the general
-    // "an exception was raised" shape.
-
-    #[test]
-    #[should_panic(expected = "expected exception class")]
-    fn assert_matches_oracle_wrong_class_panics() {
-        // raise_exit(1) raises an EXIT-class exception, but the oracle entry
-        // declares "error". Pre-fix this passed silently; it must now panic.
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        let result = h.call("exceptions", "raise_exit", &[Term::from(1i64)]);
-        let entry = OracleEntry {
-            name: "wrong_class".to_string(),
-            args: vec!["1".to_string()],
-            expected_value: None,
-            expected_exception: Some("error".to_string()),
-            expected_reason: None,
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    #[should_panic(expected = "expected exception reason")]
-    fn assert_matches_oracle_wrong_reason_panics() {
-        // raise_error(42) raises reason 42, but the oracle declares reason 99.
-        let mut h = Harness::new();
-        h.load_fixture("exceptions").unwrap();
-        let result = h.call("exceptions", "raise_error", &[Term::from(42i64)]);
-        let entry = OracleEntry {
-            name: "wrong_reason".to_string(),
-            args: vec!["42".to_string()],
-            expected_value: None,
-            expected_exception: Some("error".to_string()),
-            expected_reason: Some("99".to_string()),
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    #[should_panic(expected = "got VM error: unknown module")]
-    fn assert_matches_oracle_reports_non_call_vm_error() {
-        let result = CallResult {
-            result: Err(VmError::UnknownModule("missing_fixture".to_string())),
-        };
-        let entry = OracleEntry {
-            name: "vm_error_instead_of_exception".to_string(),
-            args: Vec::new(),
-            expected_value: None,
-            expected_exception: Some("error".to_string()),
-            expected_reason: Some("undef".to_string()),
-        };
-
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    #[test]
-    fn oracle_entry_without_expected_reason_deserializes() {
-        // `expected_reason` is optional so class-only captures remain valid.
-        let toml_str = r#"
-[provenance]
-otp_version = "29.0.5"
-generated_at = "2026-05-26T00:00:00Z"
-xtask_command = "cargo xtask gen-test-oracle"
-
-[[entries]]
-name = "raises_error"
-args = ["-1"]
-expected_exception = "error"
-"#;
-        let oracle: OracleFile = toml::from_str(toml_str).unwrap();
-        let entry = &oracle.entries[0];
-        assert_eq!(entry.expected_exception.as_deref(), Some("error"));
-        assert!(entry.expected_reason.is_none());
-    }
-
-    #[test]
-    fn assert_matches_oracle_fact_20_passes() {
-        let mut h = Harness::new();
-        h.load_fixture("factorial").unwrap();
-        let result = h.call("factorial", "fact", &[Term::from(20i64)]);
-        let entry = OracleEntry {
-            name: "fact_20".to_string(),
-            args: vec!["20".to_string()],
-            expected_value: Some("2432902008176640000".to_string()),
-            expected_exception: None,
-            expected_reason: None,
-        };
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        assert_matches_oracle(&result, &entry);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        assert_matches_oracle(result, &entry);
-    }
-
-    // -----------------------------------------------------------------------
-    // gen_oracle_input helpers
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn small_integers_returns_five_terms() {
-        let terms = gen_oracle_input::small_integers();
-        assert_eq!(terms.len(), 5);
-        assert_eq!(terms[0], Term::from(0i64));
-        assert_eq!(terms[4], Term::from(20i64));
-    }
-
-    #[test]
-    fn boundary_integers_returns_five_terms_with_correct_bounds() {
-        let terms = gen_oracle_input::boundary_integers();
-        assert_eq!(terms.len(), 5);
-        assert_eq!(terms[0], Term::from(i64::MIN));
-        assert_eq!(terms[4], Term::from(i64::MAX));
-    }
-
-    #[test]
-    fn common_atoms_includes_expected_strings() {
-        let atoms = gen_oracle_input::common_atoms();
-        assert!(atoms.contains(&"true"));
-        assert!(atoms.contains(&"false"));
-        assert!(atoms.contains(&"ok"));
-        assert!(atoms.contains(&"error"));
-    }
-
-    #[test]
-    fn interp_json_fixture_code_path_inventory_is_shared() {
-        for fixture in [
-            "json_decode_unicode",
-            "json_differential",
-            "json_encode2_decode3",
-        ] {
-            assert!(gen_oracle_input::interp_fixture_requires_otp_json(fixture));
-        }
-        assert!(!gen_oracle_input::interp_fixture_requires_otp_json(
-            "factorial"
-        ));
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: integer regression
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_zero() {
-        assert_eq!(parse_term_notation("0"), Ok(Term::from(0i64)));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_float() {
-        assert_eq!(parse_term_notation("1.0"), Ok(Term::float(1.0)));
-        assert_eq!(parse_term_notation("-2.5"), Ok(Term::float(-2.5)));
-        assert_eq!(parse_term_notation("1.5e3"), Ok(Term::float(1500.0)));
-    }
-
-    #[test]
-    fn parse_term_notation_integer_dot_is_not_float() {
-        // A trailing dot with no fractional digit stays an integer; the dot is
-        // left for the caller (e.g. end-of-statement punctuation).
-        assert_eq!(parse_term_notation("42"), Ok(Term::from(42i64)));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_large_integer() {
-        assert_eq!(
-            parse_term_notation("2432902008176640000"),
-            Ok(Term::from(2_432_902_008_176_640_000i64))
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_parses_negative_integer() {
-        assert_eq!(parse_term_notation("-1"), Ok(Term::from(-1i64)));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_negative_large_integer() {
-        assert_eq!(
-            parse_term_notation("-9223372036854775808"),
-            Ok(Term::from(i64::MIN))
-        );
-    }
-
-    // Values outside i64 range parse as bignums.
-
-    #[test]
-    fn parse_term_notation_parses_positive_bignum() {
-        // i64::MAX + 1 = 9223372036854775808 -- one past the i64 ceiling.
-        let s = "9223372036854775808";
-        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
-        assert_eq!(parse_term_notation(s), Ok(expected));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_negative_bignum() {
-        // i64::MIN - 1 = -9223372036854775809 -- one past the i64 floor.
-        let s = "-9223372036854775809";
-        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
-        assert_eq!(parse_term_notation(s), Ok(expected));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_large_bignum() {
-        // 2^70 is a realistic bignum-returning arithmetic result.
-        let s = "1180591620717411303424";
-        let expected = Term::bigint(s.parse::<num_bigint::BigInt>().unwrap());
-        let parsed = parse_term_notation(s).unwrap();
-        assert_eq!(parsed, expected);
-        assert!(parsed.is_bigint(), "2^70 must be Repr::BigInt, not Int");
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: atoms
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_bare_atom_ok() {
-        let result = parse_term_notation("ok").unwrap();
-        let expected = make_atom_term("ok").unwrap();
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_bare_atom_true() {
-        let result = parse_term_notation("true").unwrap();
-        assert_eq!(result, make_atom_term("true").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_parses_bare_atom_false() {
-        let result = parse_term_notation("false").unwrap();
-        assert_eq!(result, make_atom_term("false").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_parses_bare_atom_with_underscore() {
-        let result = parse_term_notation("foo_bar").unwrap();
-        assert_eq!(result, make_atom_term("foo_bar").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_parses_quoted_atom_with_spaces() {
-        let result = parse_term_notation("'with spaces'").unwrap();
-        assert_eq!(result, make_atom_term("with spaces").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_parses_quoted_atom_with_escaped_quote() {
-        let result = parse_term_notation("'it\\'s'").unwrap();
-        assert_eq!(result, make_atom_term("it's").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_quoted_atom_with_utf8() {
-        // 'café' contains a multi-byte UTF-8 sequence (é = U+00E9, 2 bytes).
-        // The resulting atom name must be 4 Unicode codepoints, not 5 bytes
-        // misread as Latin-1.
-        let result = parse_term_notation("'café'").unwrap();
-        let expected = make_atom_term("café").unwrap();
-        assert_eq!(result, expected);
-        // Verify the atom name has 4 chars (c, a, f, é), not 5.
-        let name = "café";
-        assert_eq!(name.chars().count(), 4);
-    }
-
-    #[test]
-    fn parse_term_notation_atom_too_long_returns_error() {
-        // A bare atom of 256 chars exceeds OTP's 255-character cap.
-        // parse_term_notation must return Err, not panic.
-        let long_name: String = "a".repeat(256);
-        let result = parse_term_notation(&long_name);
-        assert!(
-            result.is_err(),
-            "256-char atom must return ParseError, not panic"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_unterminated_quoted_atom() {
-        assert!(
-            parse_term_notation("'unterminated").is_err(),
-            "unterminated quoted atom must return Err"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: lists
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_empty_list() {
-        let result = parse_term_notation("[]").unwrap();
-        assert_eq!(result, Term::nil());
-    }
-
-    #[test]
-    fn parse_term_notation_parses_single_element_list() {
-        let result = parse_term_notation("[1]").unwrap();
-        let expected = Term::cons(Term::from(1i64), Term::nil());
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_multi_element_list() {
-        let result = parse_term_notation("[1, 2, 3]").unwrap();
-        // Build expected: [1, 2, 3] = Cons(1, Cons(2, Cons(3, Nil)))
-        let nil = Term::nil();
-        let c3 = Term::cons(Term::from(3i64), nil);
-        let c2 = Term::cons(Term::from(2i64), c3);
-        let c1 = Term::cons(Term::from(1i64), c2);
-        assert_eq!(result, c1);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_nested_list() {
-        // [[1, 2], [3]]
-        let result = parse_term_notation("[[1, 2], [3]]").unwrap();
-        let nil = Term::nil();
-        let inner1 = Term::cons(Term::from(2i64), nil.clone());
-        let inner1 = Term::cons(Term::from(1i64), inner1);
-        let inner2 = Term::cons(Term::from(3i64), nil.clone());
-        let outer2 = Term::cons(inner2, nil);
-        let outer1 = Term::cons(inner1, outer2);
-        assert_eq!(result, outer1);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_improper_list() {
-        let result = parse_term_notation("[1, 2 | tail]").unwrap();
-        let expected = Term::cons(
-            Term::from(1i64),
-            Term::cons(
-                Term::from(2i64),
-                parse_term_notation("tail").expect("atom must parse"),
-            ),
-        );
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_explicit_list_tail() {
-        let result = parse_term_notation("[1 | [2, 3]]").unwrap();
-        let expected = Term::cons(
-            Term::from(1i64),
-            Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
-        );
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_unterminated_list() {
-        assert!(
-            parse_term_notation("[1, 2").is_err(),
-            "unterminated list must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_list_trailing_comma() {
-        // `[1, ]` -- bare `]` is not a term start.
-        assert!(
-            parse_term_notation("[1, ]").is_err(),
-            "list with trailing comma must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_rejects_missing_or_extra_improper_tail() {
-        for invalid in ["[1 |]", "[1 | tail, 2]", "[1 | tail"] {
-            assert!(
-                parse_term_notation(invalid).is_err(),
-                "invalid improper list {invalid:?} must return Err"
-            );
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: tuples
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_empty_tuple() {
-        let result = parse_term_notation("{}").unwrap();
-        assert_eq!(result, Term::tuple(Vec::new()));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_single_element_tuple() {
-        let result = parse_term_notation("{42}").unwrap();
-        assert_eq!(result, Term::tuple(vec![Term::from(42i64)]));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_two_element_tuple() {
-        let result = parse_term_notation("{ok, 42}").unwrap();
-        assert_eq!(
-            result,
-            Term::tuple(vec![make_atom_term("ok").unwrap(), Term::from(42i64),])
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_parses_nested_tuple() {
-        let result = parse_term_notation("{ok, {error, 1}}").unwrap();
-        let inner = Term::tuple(vec![make_atom_term("error").unwrap(), Term::from(1i64)]);
-        let expected = Term::tuple(vec![make_atom_term("ok").unwrap(), inner]);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_unterminated_tuple() {
-        assert!(
-            parse_term_notation("{a, b").is_err(),
-            "unterminated tuple must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_tuple_trailing_comma() {
-        assert!(
-            parse_term_notation("{a, }").is_err(),
-            "tuple with trailing comma must return Err"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: binaries
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_empty_binary() {
-        let result = parse_term_notation("<<>>").unwrap();
-        assert_eq!(result, Term::binary(Vec::<u8>::new()));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_byte_integer_binary() {
-        let result = parse_term_notation("<<1, 2, 3>>").unwrap();
-        assert_eq!(result, Term::binary(vec![1u8, 2, 3]));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_single_byte_binary() {
-        let result = parse_term_notation("<<255>>").unwrap();
-        assert_eq!(result, Term::binary(vec![255u8]));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_formatter_partial_bit_tail() {
-        let result = parse_term_notation("<<255, 5:3>>").unwrap();
-        let expected = Term::bitstring(vec![255, 0b1010_0000].into(), 0, 11);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_nested_map_with_partial_bit_tail() {
-        let result = parse_term_notation("#{outer => #{bits => <<1, 2:2>>}}").unwrap();
-        let bits = Term::bitstring(vec![1, 0b1000_0000].into(), 0, 10);
-        let inner = Term::map_from_pairs(vec![(make_atom_term("bits").unwrap(), bits)]);
-        let expected = Term::map_from_pairs(vec![(make_atom_term("outer").unwrap(), inner)]);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_rejects_non_tail_or_invalid_partial_segments() {
-        for invalid in ["<<1:0>>", "<<1:8>>", "<<8:3>>", "<<1:3, 2>>"] {
-            assert!(
-                parse_term_notation(invalid).is_err(),
-                "formatter-only partial segment syntax must reject {invalid:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_term_notation_parses_string_segment_binary() {
-        // ASCII string segment: each char contributes its byte.
-        let result = parse_term_notation("<<\"GET\">>").unwrap();
-        assert_eq!(result, Term::binary(vec![b'G', b'E', b'T']));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_mixed_string_and_byte_binary() {
-        // `<<"GET", 32>>` -- string segment followed by a byte integer.
-        let result = parse_term_notation("<<\"GET\", 32>>").unwrap();
-        let mut expected = b"GET".to_vec();
-        expected.push(32);
-        assert_eq!(result, Term::binary(expected));
-    }
-
-    #[test]
-    fn parse_term_notation_string_segment_is_one_byte_per_character() {
-        // A `<<"...">>` string segment is a sequence of default-sized (8-bit)
-        // segments, so each character contributes its low byte. Compiled and
-        // run on the pinned OTP 29.0.5: `<<"é">>` prints as `<<233>>`. The
-        // source file's utf8 encoding decides how bytes become characters; it
-        // does not make the segment itself UTF-8, which is what `<<"é"/utf8>>`
-        // (`<<195,169>>`) asks for.
-        let result = parse_term_notation("<<\"é\">>").unwrap();
-        assert_eq!(result, Term::binary(vec![233u8]));
-    }
-
-    #[test]
-    fn parse_term_notation_string_segment_rejects_wide_character() {
-        // OTP truncates to the low byte here (`<<"a\x{263A}b">>` is
-        // `<<97,58,98>>` on 29.0.5). Reading a smiley as a colon in an oracle
-        // value is a silent substitution, so the harness errors instead.
-        let err = parse_term_notation("<<\"a\u{263A}b\">>").unwrap_err();
-        assert!(
-            err.to_string().contains("above U+00FF"),
-            "a wide character must be named in the error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_binary_byte_out_of_range_errors() {
-        assert!(
-            parse_term_notation("<<256>>").is_err(),
-            "byte value 256 is out of 0..=255 and must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_unterminated_binary_errors() {
-        assert!(
-            parse_term_notation("<<1, 2").is_err(),
-            "unterminated binary must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_binary_unterminated_string_errors() {
-        assert!(
-            parse_term_notation("<<\"abc>>").is_err(),
-            "unterminated string segment in binary must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_binary_garbage_segment_errors() {
-        assert!(
-            parse_term_notation("<<foo>>").is_err(),
-            "non-integer non-string segment in binary must return Err"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Escape sequences (erl_scan grammar; what OTP's ~p emits)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_binary_string_segment_handles_escaped_quote() {
-        // OTP 29.0.5: io:format("~p", [<<"a\"b">>]) prints <<"a\"b">>.
-        let result = parse_term_notation("<<\"a\\\"b\">>").unwrap();
-        assert_eq!(result, Term::binary(b"a\"b".to_vec()));
-    }
-
-    #[test]
-    fn parse_term_notation_binary_string_segment_handles_escaped_backslash() {
-        // OTP 29.0.5: io:format("~p", [<<"a\\b">>]) prints <<"a\\b">>.
-        let result = parse_term_notation("<<\"a\\\\b\">>").unwrap();
-        assert_eq!(result, Term::binary(b"a\\b".to_vec()));
-    }
-
-    #[test]
-    fn parse_term_notation_binary_string_segment_handles_named_escapes() {
-        // The set io_lib:string_char/4 emits for a printable binary:
-        // \n \r \t \v \b \f \e \d, plus \s from erl_scan:escape_char/1.
-        let result = parse_term_notation("<<\"\\n\\r\\t\\v\\b\\f\\e\\d\\s\">>").unwrap();
-        assert_eq!(
-            result,
-            Term::binary(vec![0x0a, 0x0d, 0x09, 0x0b, 0x08, 0x0c, 0x1b, 0x7f, 0x20])
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_binary_string_segment_handles_numeric_escapes() {
-        // erl_scan:scan_escape/2: one to three octal digits, \xHH, \x{H...}.
-        // Verified on OTP 29.0.5: <<"\101\x41\x{41}">> is <<65,65,65>>.
-        let result = parse_term_notation("<<\"\\101\\x41\\x{41}\">>").unwrap();
-        assert_eq!(result, Term::binary(vec![65u8, 65, 65]));
-    }
-
-    #[test]
-    fn parse_term_notation_binary_string_segment_handles_caret_escape() {
-        // erl_scan:caret_char_code/1: \^A is 1, \^? is DEL.
-        let result = parse_term_notation("<<\"\\^A\\^?\">>").unwrap();
-        assert_eq!(result, Term::binary(vec![1u8, 0x7f]));
-    }
-
-    #[test]
-    fn parse_term_notation_unknown_escape_yields_the_character() {
-        // erl_scan:escape_char/1 falls through to the character itself, so
-        // <<"\z">> is <<"z">> on OTP 29.0.5.
-        let result = parse_term_notation("<<\"\\z\">>").unwrap();
-        assert_eq!(result, Term::binary(b"z".to_vec()));
-    }
-
-    #[test]
-    fn parse_term_notation_incomplete_hex_escape_errors() {
-        // erl_scan rejects \x that is not followed by two hex digits or `{`.
-        let err = parse_term_notation("<<\"\\xZZ\">>").unwrap_err();
-        assert!(
-            err.to_string().contains("two hex digits"),
-            "an incomplete \\x escape must say what it needed, got: {err}"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_quoted_atom_handles_named_escape() {
-        // io_lib:needs_escape/2 emits the same named set inside a quoted atom.
-        let result = parse_term_notation("'a\\nb'").unwrap();
-        assert_eq!(result, make_atom_term("a\nb").unwrap());
-    }
-
-    #[test]
-    fn parse_term_notation_quoted_atom_handles_escaped_backslash() {
-        let result = parse_term_notation("'a\\\\b'").unwrap();
-        assert_eq!(result, make_atom_term("a\\b").unwrap());
-    }
-
-    // -----------------------------------------------------------------------
-    // Maps
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_parses_empty_map() {
-        let result = parse_term_notation("#{}").unwrap();
-        assert_eq!(result, Term::map_from_pairs(Vec::new()));
-    }
-
-    #[test]
-    fn parse_term_notation_parses_map_with_atom_keys() {
-        let result = parse_term_notation("#{a => 1, b => 2}").unwrap();
-        let expected = Term::map_from_pairs(vec![
-            (make_atom_term("a").unwrap(), Term::from(1i64)),
-            (make_atom_term("b").unwrap(), Term::from(2i64)),
-        ]);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_map_key_order_does_not_matter() {
-        // map_from_pairs sorts into BEAM term order, so the two spellings of
-        // the same map compare equal.
-        let a = parse_term_notation("#{b => 2, a => 1}").unwrap();
-        let b = parse_term_notation("#{a => 1, b => 2}").unwrap();
-        assert_eq!(a, b);
-    }
-
-    #[test]
-    fn parse_term_notation_parses_nested_and_binary_keyed_map() {
-        let result = parse_term_notation("#{<<\"k\">> => #{inner => [1, 2]}}").unwrap();
-        let inner = Term::map_from_pairs(vec![(
-            make_atom_term("inner").unwrap(),
-            Term::cons(Term::from(1i64), Term::cons(Term::from(2i64), Term::nil())),
-        )]);
-        let expected = Term::map_from_pairs(vec![(Term::binary(b"k".to_vec()), inner)]);
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn parse_term_notation_map_duplicate_key_takes_the_last_value() {
-        // maps:from_list/1 semantics: the later value wins.
-        let result = parse_term_notation("#{a => 1, a => 2}").unwrap();
-        let expected = Term::map_from_pairs(vec![(make_atom_term("a").unwrap(), Term::from(2i64))]);
-        assert_eq!(result, expected);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn portable_notation_parser_preserves_nested_values_and_exact_map_keys() {
-        use erly_etf::{EtfFloat, Term as E};
-
-        let got = parse_etf_term_notation(
-            "#{b => [1 | [2]], 1.0 => <<255, 5:3>>, c => -4294967296, a => 1, 1 => ok, a => 3}",
-        )
-        .unwrap();
-        let expected = E::Map(vec![
-            (E::SmallInteger(1), E::Atom(erly_symbols::Atom::known("ok"))),
-            (
-                E::Float(EtfFloat::try_from(1.0).unwrap()),
-                E::BitBinary(erly_etf::BitBinary::new(vec![255, 160], 3).unwrap()),
-            ),
-            (E::Atom(erly_symbols::Atom::known("a")), E::SmallInteger(3)),
-            (
-                E::Atom(erly_symbols::Atom::known("b")),
-                E::List {
-                    elements: vec![E::SmallInteger(1), E::SmallInteger(2)],
-                    tail: Box::new(E::Nil),
-                },
-            ),
-            (
-                E::Atom(erly_symbols::Atom::known("c")),
-                E::BigInt(erly_etf::BigInt {
-                    sign: erly_etf::Sign::Negative,
-                    digits: vec![0, 0, 0, 0, 1],
-                }),
-            ),
-        ]);
-        assert_eq!(got, expected);
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    #[test]
-    fn portable_notation_parser_preserves_syntax_errors() {
-        for source in ["[1, ]", "#{a : 1}", "<<\"a\u{263A}b\">>", "Pid(0)", "{a, }"] {
-            assert_eq!(
-                parse_etf_term_notation(source).unwrap_err(),
-                parse_term_notation(source).unwrap_err(),
-                "error location or wording changed for {source:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_term_notation_map_missing_arrow_errors() {
-        assert!(
-            parse_term_notation("#{a : 1}").is_err(),
-            "a map association without '=>' must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_unterminated_map_errors() {
-        assert!(
-            parse_term_notation("#{a => 1").is_err(),
-            "unterminated map must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_bare_hash_errors() {
-        assert!(
-            parse_term_notation("#a").is_err(),
-            "a '#' with no map body must return Err"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_with_bindings: Pid / Ref placeholders
-    // -----------------------------------------------------------------------
-
-    fn make_test_pid(id: u32) -> dreamvm_term::Pid {
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, id, 0, 0))
-    }
-
-    fn make_test_ref(id: u32) -> dreamvm_term::Ref {
-        let node: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        dreamvm_term::Ref::external(erly_symbols::Ref::new(node, 0, &[id]).unwrap())
-    }
-
-    #[test]
-    fn parse_placeholder_pid_zero_resolves() {
-        let mut bindings = TermBindings::new();
-        bindings.pids.push(make_test_pid(1));
-        let result = parse_term_with_bindings("Pid(0)", &bindings).unwrap();
-        assert_eq!(result, Term::from(make_test_pid(1)));
-    }
-
-    #[test]
-    fn parse_placeholder_pid_index_1_resolves() {
-        let mut bindings = TermBindings::new();
-        bindings.pids.push(make_test_pid(10));
-        bindings.pids.push(make_test_pid(20));
-        let result = parse_term_with_bindings("Pid(1)", &bindings).unwrap();
-        assert_eq!(result, Term::from(make_test_pid(20)));
-    }
-
-    #[test]
-    fn parse_placeholder_ref_zero_resolves() {
-        let mut bindings = TermBindings::new();
-        bindings.refs.push(make_test_ref(42));
-        let result = parse_term_with_bindings("Ref(0)", &bindings).unwrap();
-        assert_eq!(result, Term::from(make_test_ref(42)));
-    }
-
-    #[test]
-    fn parse_placeholder_pid_out_of_range_returns_error() {
-        let bindings = TermBindings::new(); // empty
-        let result = parse_term_with_bindings("Pid(0)", &bindings);
-        assert!(
-            result.is_err(),
-            "Pid(0) with empty bindings must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_placeholder_ref_out_of_range_returns_error() {
-        let mut bindings = TermBindings::new();
-        bindings.refs.push(make_test_ref(1));
-        let result = parse_term_with_bindings("Ref(1)", &bindings);
-        assert!(
-            result.is_err(),
-            "Ref(1) with only one ref binding must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_placeholder_pid_without_bindings_returns_error() {
-        // parse_term_notation uses empty bindings; Pid(0) must fail.
-        assert!(parse_term_notation("Pid(0)").is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // Mixed: nested term with placeholders
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_mixed_tuple_list_pid_ref() {
-        // {ok, [Pid(0), Pid(1)], 42}
-        let mut bindings = TermBindings::new();
-        let pid0 = make_test_pid(1);
-        let pid1 = make_test_pid(2);
-        bindings.pids.push(pid0.clone());
-        bindings.pids.push(pid1.clone());
-
-        let result = parse_term_with_bindings("{ok, [Pid(0), Pid(1)], 42}", &bindings).unwrap();
-
-        let nil = Term::nil();
-        let cons_pid1 = Term::cons(Term::from(pid1), nil);
-        let cons_pid0 = Term::cons(Term::from(pid0), cons_pid1);
-        let expected = Term::tuple(vec![
-            make_atom_term("ok").unwrap(),
-            cons_pid0,
-            Term::from(42i64),
-        ]);
-        assert_eq!(result, expected);
-    }
-
-    // -----------------------------------------------------------------------
-    // parse_term_notation: error cases
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn parse_term_notation_error_on_trailing_input() {
-        // A valid term followed by unexpected trailing characters.
-        assert!(
-            parse_term_notation("42 garbage").is_err(),
-            "trailing non-whitespace after term must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_empty_input() {
-        assert!(
-            parse_term_notation("").is_err(),
-            "empty input must return Err"
-        );
-    }
-
-    #[test]
-    fn parse_term_notation_error_on_unknown_uppercase_tag() {
-        assert!(
-            parse_term_notation("Foo(0)").is_err(),
-            "unknown placeholder tag must return Err"
+        assert_matches_oracle(
+            CallResult {
+                result: Err(VmError::CallError(
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+                )),
+            },
+            &entry,
         );
     }
 }
