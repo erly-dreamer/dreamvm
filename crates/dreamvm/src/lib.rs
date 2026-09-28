@@ -8,23 +8,35 @@
 //!
 //! ```rust,no_run
 //! use dreamvm::{Vm, Term};
+//! #[cfg(feature = "term-heap-kernel-migration")]
+//! use dreamvm::OwnedTerm;
 //!
 //! let mut vm = Vm::new();
 //! vm.load("factorial.beam").unwrap();
 //! // Synchronous, single-process execution.
-//! let result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
-//! // result == Term::from(2_432_902_008_176_640_000i64)
+//! let _result = vm.call("factorial", "fact", &[Term::from(20i64)]).unwrap();
 //!
 //! // Scheduled execution supports spawn, send, and receive.
 //! vm.load("ring.beam").unwrap();
-//! let result = vm
+//! #[cfg(not(feature = "term-heap-kernel-migration"))]
+//! let _result = vm
 //!     .run_scheduled(
 //!         "ring",
 //!         "run",
 //!         &[Term::from(100i64), Term::from(1000i64)],
 //!     )
 //!     .unwrap();
-//! // result == Term::from(10i64)
+//! #[cfg(feature = "term-heap-kernel-migration")]
+//! let _result = vm
+//!     .run_scheduled(
+//!         "ring",
+//!         "run",
+//!         &[
+//!             OwnedTerm::portable_small(100).unwrap(),
+//!             OwnedTerm::portable_small(1000).unwrap(),
+//!         ],
+//!     )
+//!     .unwrap();
 //! ```
 //!
 //! # Background
@@ -66,8 +78,7 @@
 //! supervise processes, or provide graceful shutdown; those belong to
 //! `dreamvm-native` and `dreamvm-host-runtime`.
 //!
-//! The `unsafe-arena` feature (on by default) selects the Cheney arena garbage
-//! collector; disabling it falls back to the safe snapshot collector. The
+//! The default build uses the selected process heap and safe collector. The
 //! `unsafe-jit` feature is test-only and forwards a leaf-JIT factory into the
 //! interpreter seam; production JIT wiring happens at the CLI composition root.
 
@@ -78,7 +89,11 @@ use std::sync::Arc;
 pub use dreamvm_atom_table::{AtomLimit, AtomLimitError};
 pub use dreamvm_code_server::CodePath;
 pub use dreamvm_error::{Class, Exception};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use dreamvm_term::OwnedTerm;
 pub use dreamvm_term::{AtomIndex, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use erly_etf::Term as EtfTerm;
 
 /// An owned event returned by the VM-local logging observation seam.
 #[doc(hidden)]
@@ -86,9 +101,9 @@ pub use dreamvm_logging::LogEvent;
 
 /// Heap-independent value returned by the low-level execution facade.
 ///
-/// Default builds retain the legacy [`Term`] result. The selected term kernel
-/// returns an exact immutable heap-independent owner after scheduler teardown,
-/// so no resident execution word escapes the call.
+/// The selected term kernel returns an exact immutable heap-independent owner
+/// after scheduler teardown, so no resident execution word escapes the call.
+/// A build without that feature retains the legacy [`Term`] result.
 pub type VmRunValue = dreamvm_sched::SchedulerRunValue;
 
 /// Reviewed BIF-cost replacements embedded in production executables.
@@ -1044,14 +1059,21 @@ impl Vm {
     /// - [`VmError::UnknownModule`]: no module with the given name loaded.
     /// - [`VmError::UnknownFunction`]: module exists but no matching export.
     /// - [`VmError::CallError`]: uncaught exception in the entry process.
-    /// - [`VmError::SchedulerError`]: selected argument projection failed
-    ///   before admission, or the pool drained without the entry process
-    ///   returning.
+    /// - [`VmError::DirectSpawn`]: argument storage or direct admission failed
+    ///   before the entry process became visible.
+    /// - [`VmError::SchedulerError`]: the pool drained without the entry
+    ///   process returning.
+    ///
+    /// The selected build accepts heap-independent `OwnedTerm` arguments.
+    /// They are imported together into the unpublished child heap. Argument
+    /// import is checked before publication; no owning legacy term or portable
+    /// ETF conversion is involved.
     pub fn run_scheduled(
         &self,
         module: &str,
         function: &str,
-        args: &[Term],
+        #[cfg(not(feature = "term-heap-kernel-migration"))] args: &[Term],
+        #[cfg(feature = "term-heap-kernel-migration")] args: &[OwnedTerm],
     ) -> Result<VmRunValue, VmError> {
         // Enter the VM runtime handle so async BIFs (gen_tcp/ssl) invoked by
         // scheduled processes can resolve `Handle::current()` and `block_on`.
@@ -1059,7 +1081,58 @@ impl Vm {
         // thread, so `block_on` is valid. The guard is held for the run.
         let _guard = self.runtime.handle().enter();
 
-        self.execute_entry(module, function, args)
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        return self.execute_entry(module, function, args);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        self.execute_owned_entry(module, function, args)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn execute_owned_entry(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[OwnedTerm],
+    ) -> Result<VmRunValue, VmError> {
+        self.execute_entry_with(module, function, args.len(), |_scheduler, function| {
+            let mut owned = Vec::new();
+            owned
+                .try_reserve_exact(args.len())
+                .map_err(|_| VmError::DirectSpawn(dreamvm_sched::DirectSpawnError::SystemLimit))?;
+            owned.extend_from_slice(args);
+            Ok(dreamvm_sched::EntryPoint {
+                function,
+                args: owned,
+            })
+        })
+    }
+
+    /// Run one selected entry from a portable ETF term tree.
+    ///
+    /// This input is useful when a compiler or fixture already has portable
+    /// BEAM values. The scheduler validates and builds them as independent
+    /// [`OwnedTerm`] values under this VM's identity domain, then imports the
+    /// batch into the unpublished entry process. The source tree remains with
+    /// the caller on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VmError::UnknownModule`] or [`VmError::UnknownFunction`] for
+    /// an absent entry, [`VmError::DirectSpawn`] for invalid or oversized input
+    /// and failed admission, or [`VmError::CallError`] for an uncaught exception.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn run_scheduled_etf(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[EtfTerm],
+    ) -> Result<OwnedTerm, VmError> {
+        let _guard = self.runtime.handle().enter();
+        self.execute_entry_with(module, function, args.len(), |scheduler, function| {
+            scheduler
+                .prepare_selected_direct_entry(function, args)
+                .map_err(VmError::from)
+        })
     }
 
     /// Resolve, activate, and run one exact entry owner.
@@ -1074,6 +1147,39 @@ impl Vm {
         function: &str,
         args: &[Term],
     ) -> Result<VmRunValue, VmError> {
+        self.execute_entry_with(module, function, args.len(), |scheduler, function| {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            {
+                let _ = scheduler;
+                Ok(dreamvm_sched::EntryPoint {
+                    function,
+                    args: args.to_vec(),
+                })
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let portable_args = args
+                    .iter()
+                    .map(dreamvm_etf::dream_to_etf)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| VmError::SchedulerError(error.to_string()))?;
+                scheduler
+                    .prepare_selected_direct_entry(function, &portable_args)
+                    .map_err(VmError::from)
+            }
+        })
+    }
+
+    fn execute_entry_with(
+        &self,
+        module: &str,
+        function: &str,
+        argument_count: usize,
+        prepare: impl FnOnce(
+            &dreamvm_sched::Scheduler,
+            AtomIndex,
+        ) -> Result<dreamvm_sched::EntryPoint, VmError>,
+    ) -> Result<VmRunValue, VmError> {
         let module_idx = self.seed.atom_table.intern(module)?;
         let portable = self
             .seed
@@ -1082,9 +1188,9 @@ impl Vm {
             .get(&module_idx)
             .ok_or_else(|| VmError::UnknownModule(module.to_owned()))?;
         let function_idx = self.seed.atom_table.intern(function)?;
-        let arity = u32::try_from(args.len()).map_err(|_| {
+        let arity = u32::try_from(argument_count).map_err(|_| {
             VmError::DirectSpawn(dreamvm_sched::DirectSpawnError::ArityOverflow {
-                arity: args.len(),
+                arity: argument_count,
             })
         })?;
         if portable
@@ -1103,20 +1209,7 @@ impl Vm {
             .get(&module_idx)
             .map(Arc::clone)
             .expect("the published scheduler-seed snapshot retains every source module");
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let entry = dreamvm_sched::EntryPoint {
-            function: function_idx,
-            args: args.to_vec(),
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let entry = {
-            let portable_args = args
-                .iter()
-                .map(dreamvm_etf::dream_to_etf)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| VmError::SchedulerError(error.to_string()))?;
-            scheduler.prepare_selected_direct_entry(function_idx, &portable_args)?
-        };
+        let entry = prepare(&scheduler, function_idx)?;
         let entry_pid = scheduler.try_spawn_activated_module(
             activated,
             entry,

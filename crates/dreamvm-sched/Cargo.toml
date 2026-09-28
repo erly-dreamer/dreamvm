@@ -7,7 +7,7 @@ license.workspace = true
 description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
-default = ["beam"]
+default = ["beam", "term-heap-kernel-migration"]
 native-processes = ["dep:dreamvm-gc"]
 beam = [
     "native-processes",

@@ -23,16 +23,11 @@ historical performance reports. Their compiled candidate kernels and Cargo
 features were deleted after selection. They are not runtime shapes and grant
 no production scheduling, directory, PID, inbox, or movement authority.
 
-Scheduler dev-dependencies consume `dreamvm-test-harness` with its defaults
-disabled. Standalone test dependencies still select the production arena, but
-the term-heap matrix can compile focused scheduler unit tests under the
-mutually exclusive
-`term-heap-kernel-migration` feature. The matrix asserts both sides of that
-feature graph before running the tests, so a future dev-dependency cannot
-silently restore `unsafe-arena` or `legacy-owning-term-abi`.
-The scheduler selected feature forwards the same selection through the test
-harness and its facade runtime. Providers without a selected boundary remain
-absent instead of linking a default callback into the selected graph.
+The ordinary BEAM scheduler selects the C1 process heap, execution words, and
+root inventory. Scheduler dev-dependencies consume `dreamvm-test-harness`
+with its defaults disabled, then request the same selected authority through
+the scheduler feature. Providers without a selected boundary remain absent
+instead of linking an owning callback into the runtime.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of
 ProcessState, ResidentStore, host ingress, native attachments, the nonresident
