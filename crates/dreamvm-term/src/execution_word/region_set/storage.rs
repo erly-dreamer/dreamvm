@@ -20209,6 +20209,7 @@ impl RegionSetOwner {
         binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetScalarOverlaySnapshotBatchCommit>, RegionSetTermBuildRejection>
     {
+        let profile_start = std::time::Instant::now();
         let identity = self
             .root_scan_identity(lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -20233,6 +20234,7 @@ impl RegionSetOwner {
         }
         self.with_term_ref(lease, accumulator, |_| ())
             .map_err(RegionSetTermBuildRejection::ExistingValue)?;
+        let profile_validated = std::time::Instant::now();
         let mut heads = Vec::new();
         heads
             .try_reserve_exact(batch.needs.len())
@@ -20265,6 +20267,7 @@ impl RegionSetOwner {
         if heads.is_empty() {
             return Ok(None);
         }
+        let profile_resolved = std::time::Instant::now();
         let count = heads.len();
         let words = count
             .checked_mul(2)
@@ -20315,6 +20318,7 @@ impl RegionSetOwner {
             existing_roots = grown.roots;
             grew = true;
         }
+        let profile_grown = std::time::Instant::now();
         // The growth has already committed, so all remaining checks are
         // representation invariants. Prove every planned cell before writing.
         let source = LiveB5Source::open_region_set_detach(self)
@@ -20338,6 +20342,7 @@ impl RegionSetOwner {
                 .expect("reserved snapshot cons pointer remains encodable");
         }
         drop(source);
+        let profile_proved = std::time::Instant::now();
         let mut last = None;
         for head in heads {
             let commit = self
@@ -20357,6 +20362,23 @@ impl RegionSetOwner {
         commit.retirement_incident = retirement_incident;
         if grew {
             commit.rewritten_existing_roots = Some(existing_roots);
+        }
+        if std::env::var_os("DREAM_PROFILE_SNAPSHOT_BATCH").is_some() {
+            static SAMPLES: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let sample = SAMPLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let total = profile_start.elapsed();
+            if sample < 16 || total.as_millis() >= 100 {
+                eprintln!(
+                    "snapshot-batch sample={sample} heads={count} grew={grew} root_us={} resolve_us={} grow_us={} prove_us={} append_us={} total_us={}",
+                    (profile_validated - profile_start).as_micros(),
+                    (profile_resolved - profile_validated).as_micros(),
+                    (profile_grown - profile_resolved).as_micros(),
+                    (profile_proved - profile_grown).as_micros(),
+                    profile_proved.elapsed().as_micros(),
+                    total.as_micros(),
+                );
+            }
         }
         Ok(Some(RegionSetScalarOverlaySnapshotBatchCommit {
             commit,
