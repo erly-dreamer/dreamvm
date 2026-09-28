@@ -791,7 +791,9 @@ For a valid `code:load_binary/3` call, the selected interpreter projects the
 module and advisory filename from the caller's exact resident roots, copies
 the binary into host-owned bytes, and submits that typed request to the
 serialized code service. The private purge handshake remains process-owned;
-no detached owning term survives the submission boundary.
+no detached owning term survives the submission boundary. The filename list
+projection preserves each Erlang integer, including negative and large
+values, so code reflection can return the caller's original list.
 
 A retained `load_binary` hard purge is also an exit-signal barrier. The process
 keeps the exact purge trap and queued signals through its caller-owned scan and

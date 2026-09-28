@@ -58,6 +58,7 @@ test-observability = [
 ]
 
 [dependencies]
+num-bigint = { workspace = true }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
@@ -187,7 +188,6 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 rustler = { path = "../dreamvm-rustler-shim" }
 inventory = { workspace = true }
 criterion = { workspace = true }
-num-bigint = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 # Dev-only: the top-level `Vm` drives the multi-process scheduler + ETS

@@ -686,6 +686,7 @@ pub(super) type CodeServiceOutcome = Result<CodeServiceValue, CodeServiceFailure
 pub(super) enum CodeServiceValue {
     Atom(Atom),
     Charlist(Vec<u32>),
+    IntegerList(Vec<num_bigint::BigInt>),
     Tuple2Atoms { first: Atom, second: Atom },
     AllAvailable(Vec<CodeAvailableEntry>),
     ModuleStatuses(Vec<(Atom, Atom)>),
@@ -709,6 +710,7 @@ pub(super) struct CodeAvailableEntry {
 pub(super) enum CodeFilename {
     Atom(Atom),
     Charlist(Vec<u32>),
+    IntegerList(Vec<num_bigint::BigInt>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -775,6 +777,18 @@ fn charlist(value: &str) -> CodeServiceValue {
             .map(|byte| u32::from(*byte))
             .collect(),
     )
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn integer_list(items: Vec<num_bigint::BigInt>) -> CodeServiceValue {
+    items.into_iter().rev().fold(Term::nil(), |tail, item| {
+        Term::cons(Term::bigint_or_int(item), tail)
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn integer_list(items: Vec<num_bigint::BigInt>) -> CodeServiceValue {
+    CodeServiceValue::IntegerList(items)
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1041,6 +1055,11 @@ fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServ
     entries.into_iter().rev().fold(Term::nil(), |tail, entry| {
         let filename = match entry.1 {
             LoadedFilename::Path(path) => charlist(&path.to_string_lossy()),
+            LoadedFilename::IntegerList(items) => {
+                items.iter().rev().fold(Term::nil(), |tail, item| {
+                    Term::cons(Term::bigint_or_int(item.clone()), tail)
+                })
+            }
             LoadedFilename::Atom(name) => atom(&name),
         };
         Term::cons(
@@ -1069,6 +1088,7 @@ fn all_available_value(entries: Vec<(String, LoadedFilename, bool)>) -> CodeServ
                             .map(|byte| u32::from(*byte))
                             .collect(),
                     ),
+                    LoadedFilename::IntegerList(items) => CodeFilename::IntegerList(items),
                     LoadedFilename::Atom(name) => CodeFilename::Atom(code_atom(&name)),
                 },
                 loaded,
@@ -1147,6 +1167,19 @@ fn build_code_charlist<'build>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn build_code_integer_list<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    integers: Vec<num_bigint::BigInt>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut tail = builder.nil()?;
+    for integer in integers.into_iter().rev() {
+        let head = builder.bigint(integer)?;
+        tail = builder.cons(head, tail)?;
+    }
+    Ok(tail)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn build_code_atom_list<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     atoms: Vec<Atom>,
@@ -1168,6 +1201,7 @@ impl CodeFilename {
         match self {
             Self::Atom(atom) => builder.atom(atom),
             Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
+            Self::IntegerList(integers) => build_code_integer_list(builder, integers),
         }
     }
 }
@@ -1181,6 +1215,7 @@ impl CodeServiceValue {
         match self {
             Self::Atom(atom) => builder.atom(atom),
             Self::Charlist(codepoints) => build_code_charlist(builder, codepoints),
+            Self::IntegerList(integers) => build_code_integer_list(builder, integers),
             Self::Tuple2Atoms { first, second } => {
                 let first = builder.atom(first)?;
                 let second = builder.atom(second)?;
@@ -1369,8 +1404,9 @@ fn module_status(record: Option<&StatusRecord>, path: &CodePath) -> &'static str
             }
         }
         Some(LoadedFilename::Atom(_)) => "loaded",
+        Some(LoadedFilename::IntegerList(items)) if items.is_empty() => "loaded",
         Some(LoadedFilename::Path(source)) if source.as_os_str().is_empty() => "loaded",
-        Some(LoadedFilename::Path(_)) => {
+        Some(LoadedFilename::Path(_) | LoadedFilename::IntegerList(_)) => {
             if path.which(&record.module).is_none() {
                 return "removed";
             }
@@ -1648,6 +1684,7 @@ fn prepare_query(
             };
             let result = match loaded {
                 Some(LoadedFilename::Path(path)) => charlist(&path.to_string_lossy()),
+                Some(LoadedFilename::IntegerList(items)) => integer_list(items),
                 Some(LoadedFilename::Atom(name)) => {
                     atom_value(Atom::from_utf8(name.as_bytes()).expect("stored atom filename"))
                 }

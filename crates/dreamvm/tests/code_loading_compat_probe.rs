@@ -190,7 +190,7 @@ fn load_binary_installs_valid_module_like_pinned_otp() {
          f(load) -> {{code:load_binary(clp_lb_target, \"memory.beam\", <<{literal}>>), \
          clp_lb_target:val()}};\n\
          f(integer_filename) -> {{code:load_binary(clp_lb_target, [-1], <<{literal}>>), \
-         code:which(clp_lb_target)}}.\n"
+         code:which(clp_lb_target), code:module_status(clp_lb_target)}}.\n"
     );
     compile(&erlc, &dir, "clp_lb_valid", &source);
     std::fs::remove_file(dir.join("clp_lb_target.beam"))

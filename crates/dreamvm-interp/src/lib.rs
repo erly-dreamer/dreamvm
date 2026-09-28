@@ -18756,6 +18756,11 @@ fn charlist_from_str(s: &str) -> Term {
 fn loaded_filename_to_term(filename: &dreamvm_code_server::LoadedFilename) -> Term {
     match filename {
         dreamvm_code_server::LoadedFilename::Path(p) => charlist_from_str(&p.to_string_lossy()),
+        dreamvm_code_server::LoadedFilename::IntegerList(items) => {
+            items.iter().rev().fold(Term::nil(), |tail, item| {
+                Term::cons(Term::bigint_or_int(item.clone()), tail)
+            })
+        }
         dreamvm_code_server::LoadedFilename::Atom(a) => {
             Term::atom(erly_symbols::Atom::from_utf8(a.as_bytes()).expect("recorded atom filename"))
         }
@@ -19805,6 +19810,11 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                     Some(dreamvm_code_server::LoadedFilename::Path(p)) => {
                         charlist_from_str(&p.to_string_lossy())
                     }
+                    Some(dreamvm_code_server::LoadedFilename::IntegerList(items)) => {
+                        items.iter().rev().fold(Term::nil(), |tail, item| {
+                            Term::cons(Term::bigint_or_int(item.clone()), tail)
+                        })
+                    }
                     Some(dreamvm_code_server::LoadedFilename::Atom(a)) => {
                         // e.g. cover_compiled or another atom filename
                         Term::atom(
@@ -20339,8 +20349,9 @@ fn code_module_status(
     let Some(recorded) = source_path else {
         return "loaded";
     };
-    let recorded_path = match recorded {
-        dreamvm_code_server::LoadedFilename::Path(p) => p,
+    let empty_filename = match recorded {
+        dreamvm_code_server::LoadedFilename::Path(p) => p.as_os_str().is_empty(),
+        dreamvm_code_server::LoadedFilename::IntegerList(items) => items.is_empty(),
         dreamvm_code_server::LoadedFilename::Atom(a) if a == "cover_compiled" => {
             // Rule 3: cover-compiled -- no .beam is written, so any file found
             // on the path is necessarily a different version (`modified`);
@@ -20354,7 +20365,7 @@ fn code_module_status(
         dreamvm_code_server::LoadedFilename::Atom(_) => return "loaded",
     };
     // Rule 4: empty recorded path -> generated code (OTP `{file, []}`).
-    if recorded_path.as_os_str().is_empty() {
+    if empty_filename {
         return "loaded";
     }
     // Rule 5: OTP first probes file metadata. A file that exists but cannot be
@@ -20867,6 +20878,38 @@ fn decode_selected_charlist_ref(value: RegionSetTermRef<'_>) -> Result<String, (
         return Err(());
     }
     Ok(decoded)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn decode_selected_integer_list_ref(
+    value: RegionSetTermRef<'_>,
+) -> Result<Vec<num_bigint::BigInt>, ()> {
+    let mut integers = Vec::new();
+    let mut rejected = false;
+    let visit = value
+        .visit_list(usize::MAX, |item| match item {
+            RegionSetListItem::Element(value) => {
+                let integer = match value.as_number() {
+                    Ok(Some(dreamvm_term::RegionSetNumber::Small(value))) => value.into(),
+                    Ok(Some(dreamvm_term::RegionSetNumber::BigInt(value))) => value,
+                    Ok(Some(dreamvm_term::RegionSetNumber::Float(_)) | None) | Err(_) => {
+                        rejected = true;
+                        return false;
+                    }
+                };
+                integers.push(integer);
+                true
+            }
+            RegionSetListItem::ImproperTail(_) => {
+                rejected = true;
+                false
+            }
+        })
+        .map_err(|_| ())?;
+    if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return Err(());
+    }
+    Ok(integers)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -58520,9 +58563,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .ok()?;
             let filename = match filename_atom {
                 Some(atom) => dreamvm_code_server::LoadedFilename::Atom(atom.as_str().to_owned()),
-                None => dreamvm_code_server::LoadedFilename::Path(std::path::PathBuf::from(
-                    decode_selected_charlist(terms, self.process.x_regs[1]).ok()?,
-                )),
+                None => dreamvm_code_server::LoadedFilename::IntegerList(
+                    with_selected_resident_term(
+                        terms,
+                        self.process.x_regs[1],
+                        decode_selected_integer_list_ref,
+                    )
+                    .ok()?,
+                ),
             };
             let binary = with_selected_resident_term(terms, self.process.x_regs[2], |value| {
                 value.as_binary_bytes().map_err(|_| ())?.ok_or(())

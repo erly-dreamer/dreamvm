@@ -2477,6 +2477,7 @@ dependencies = [
  "erly-io-lib",
  "erly-symbols",
  "futures-util",
+ "num-bigint",
  "proptest",
  "rcgen",
  "rustler",

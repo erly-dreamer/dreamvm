@@ -37,6 +37,7 @@ erly-boot-script = { workspace = true }
 erly-config = { workspace = true }
 erly-app-resource = { workspace = true }
 thiserror = { workspace = true }
+num-bigint = { workspace = true }
 sha2 = { workspace = true }
 tracing = { workspace = true }
 inventory = { workspace = true }
@@ -64,7 +65,6 @@ tokio = { workspace = true }
 zip = { workspace = true }
 # The implicit `-vsn` a module without the directive carries is its MD5 as a
 # 128-bit integer; the `vsn` decoder test builds that exact shape.
-num-bigint = { workspace = true }
 
 [lints]
 workspace = true

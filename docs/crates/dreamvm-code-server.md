@@ -224,6 +224,10 @@ lowering input; installed generations retain only the durable module name, OTP
 MD5, and optional `on_load` MFA. Reflection and exact raw-source identity remain
 on `DreamModule`. `LoadedFilename` preserves OTP's term distinction between a
 filesystem path and atoms such as `preloaded` or `cover_compiled`.
+For `code:load_binary/3`, it also retains the exact proper integer list passed
+as the advisory filename. OTP accepts negative and arbitrary-precision list
+elements and reports the original list through `code:which/1` and
+`code:is_loaded/1`.
 `rollback_to_old` reverses a committed upgrade while the prior generation is
 still available. `can_load` is the side-effect-free callable-slot and pending
 candidate check used by higher-level reload coordination.

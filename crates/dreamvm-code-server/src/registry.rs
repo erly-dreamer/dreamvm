@@ -141,6 +141,10 @@ pub enum LoadedFilename {
     /// A filesystem path (a charlist in OTP, e.g. from `ensure_loaded` or a
     /// `code:load_binary/3` call whose `Filename` argument was a charlist).
     Path(PathBuf),
+    /// A `code:load_binary/3` filename list, preserved as exact Erlang
+    /// integers. OTP accepts every proper integer list, including negative
+    /// and arbitrary-precision elements, and reports it unchanged.
+    IntegerList(Vec<num_bigint::BigInt>),
     /// An atom filename, preserved verbatim. OTP uses `cover_compiled`
     /// (the `cover` tool) and `preloaded`; user code may pass any atom to
     /// `code:load_binary/3`.
