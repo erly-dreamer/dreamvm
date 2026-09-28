@@ -105,7 +105,12 @@ mod handles;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod io_progress;
 mod iolist;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ops;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "ops_selected.rs"]
+mod ops;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod path;
 mod pread_pwrite;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -128,6 +133,7 @@ pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{
     FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ops::{list_dir_detached, virtual_read_file_info};
 pub use reply::{VirtualFileInfo, VirtualFileType};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -182,6 +188,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
 /// OTP, so a large offset must remain valid. A bignum outside i64 range yields
 /// `None` (the caller raises `badarg` or maps to the same out-of-range posix
 /// error the syscall would surface).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn signed_offset_arg(t: &dreamvm_term::Term) -> Option<i64> {
     match t.view() {
         dreamvm_term::ReprView::Int(n) => Some(n),
@@ -193,6 +200,7 @@ pub(crate) fn signed_offset_arg(t: &dreamvm_term::Term) -> Option<i64> {
 /// Extract a non-negative file offset (u64), accepting small-int and i64-fitting
 /// bignum. Returns `None` for a negative value, a non-integer, or a bignum
 /// outside i64 range. See [`signed_offset_arg`] for the rationale.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
     match signed_offset_arg(t) {
         Some(n) if n >= 0 => Some(n as u64),
@@ -216,6 +224,7 @@ pub(crate) fn unsigned_offset_arg(t: &dreamvm_term::Term) -> Option<u64> {
 /// `prim_file`'s own handle operations do with a non-descriptor argument. An
 /// I/O failure is a value, not an error: the returned term is
 /// `{error, Posix}`, and a successful write returns `ok`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn write_prim_file_fd(
     fd_term: &dreamvm_term::Term,
     bytes: &[u8],
@@ -249,6 +258,7 @@ pub fn write_prim_file_fd(
 /// [`erly_symbols::Atom::from_utf8`], which only fails on invalid UTF-8 or
 /// a name over 255 characters, neither of which the `"write"` literal can
 /// trigger.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn open_prim_file_fd_for_write(
     path: &std::path::Path,
 ) -> Result<dreamvm_term::Term, dreamvm_error::Exception> {
