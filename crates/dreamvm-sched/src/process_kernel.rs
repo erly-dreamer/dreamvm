@@ -54193,7 +54193,7 @@ impl ProcessKernel {
             if !self.fiber_drive_allowed(&pid) {
                 continue;
             }
-            let Some(resume) = self.resolve_fiber_wake(&pid) else {
+            let Some(resume) = self.resolve_fiber_wake(&pid, &mut progressed) else {
                 continue;
             };
             let polled = {
@@ -54679,8 +54679,64 @@ impl ProcessKernel {
         NativeFiberPoll::Closed
     }
 
+    /// Detach the next native fiber message while its exact resident and heap
+    /// are jointly lent to the selected mailbox terminal.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn take_selected_native_fiber_message(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
+        let Self {
+            state, residents, ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("a native fiber mailbox take runs on its Store home");
+        let Some(mut lease) = residents
+            .lease_pid(pid)
+            .expect("an installed native fiber retains Store identity")
+        else {
+            return Ok(None);
+        };
+        assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
+        let key = LocalPidKey::validated(state.identity_domain(), pid)
+            .expect("a native fiber belongs to this VM");
+        let taken = lease.with_exact_resident(|resident, mut heap_scope| {
+            let term_context = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            let mut context = ResidentCallbackContext {
+                state,
+                residents: ResidentAccess::Current(resident),
+                current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+            };
+            ResidentOps::with_callbacks_with_current_heap(
+                &mut context,
+                &ResidentCallbackContext::CALLBACKS,
+                CurrentResident::new(pid, &key),
+                &term_context,
+                |residents| {
+                    dreamvm_rust_process::take_native_message_with_residents(residents, pid)
+                },
+            )
+        });
+        lease.finish_parked();
+        taken.map(|message| {
+            message.map(|(message, token)| {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(token);
+                })) {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                message
+            })
+        })
+    }
+
     #[cfg(not(feature = "beam"))]
-    fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Option<Resume>> {
+    fn resolve_fiber_wake(
+        &mut self,
+        pid: &DreamPid,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
         let pid_key = self.local_pid_key(pid)?;
         let park = {
             let fiber = self.fibers.get_mut(pid)?;
@@ -54702,9 +54758,28 @@ impl ProcessKernel {
                 None
             }
             NativeFiberPark::RecvAny(deadline) => {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 let message = self.with_resident_ops(|residents| {
                     dreamvm_rust_process::take_native_message_with_residents(residents, pid)
                 });
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let message = match self.take_selected_native_fiber_message(pid) {
+                    Ok(message) => message,
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                        *progressed = true;
+                        self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
+                        return None;
+                    }
+                    Err(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
+                    ) => {
+                        self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
+                        return None;
+                    }
+                };
                 if let Some(message) = message {
                     Some(Some(Resume::Message(message)))
                 } else if deadline.is_some_and(|deadline| now >= deadline) {
