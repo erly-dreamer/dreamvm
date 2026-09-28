@@ -53,8 +53,15 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ExitReason;
+use dreamvm_process::SpawnOpts;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason as ExitReason;
+use dreamvm_sched::{RunResult, Scheduler};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -90,7 +97,12 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// `run_one` loop's `resume_completed_traps` polls it and unparks the process,
 /// which then hits the top-level terminate one-shot. The drain budget tolerates
 /// the transient "all parked" window while the fsync future is in flight.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+#[cfg(feature = "term-heap-kernel-migration")]
+type ExitValue = dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type ExitValue = Term;
+
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<ExitValue, String> {
     let mut consecutive_drains = 0;
     let mut parked_ms = 0u32;
     for _ in 0..200_000 {
@@ -177,6 +189,7 @@ fn inner() {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
     // Build the path as an Erlang charlist (a list of integer codepoints), the
     // shape `prim_file:open/2` expects for a filename argument.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     let path_term = probe_path
         .as_bytes()
         .iter()
@@ -184,20 +197,31 @@ fn inner() {
         .fold(Term::nil(), |acc, &b| {
             Term::cons(Term::int(i64::from(b)), acc)
         });
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![path_term],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let path_term = erly_etf::Term::List {
+        elements: probe_path
+            .bytes()
+            .map(erly_etf::Term::SmallInteger)
+            .collect(),
+        tail: Box::new(erly_etf::Term::Nil),
+    };
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[path_term])
+        .expect("prepare selected path argument");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: run_fn,
+        args: vec![path_term],
+    };
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     match drive_to_exit(&mut sched, &entry) {
         Ok(value) => {
             // prim_file:sync(Fd) -> ok; the top-level tail-call terminated the
             // process with that result. Before the fix this raised
             // UnsupportedInstruction("trap_from_top_level_tail_call").
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             match value.view() {
                 ReprView::Atom(a) => assert_eq!(
                     a.atom().as_str(),
@@ -207,6 +231,12 @@ fn inner() {
                 ),
                 other => panic!("top-level trapping tail-call must yield atom `ok`, got {other:?}"),
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            assert_eq!(
+                value.as_portable_atom().map(erly_symbols::Atom::as_str),
+                Some("ok"),
+                "top-level trapping tail-call must yield atom `ok`, got {value:?}"
+            );
         }
         Err(e) => panic!(
             "top-level trapping tail-call did not complete: {e}\n\

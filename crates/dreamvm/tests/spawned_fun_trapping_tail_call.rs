@@ -91,8 +91,15 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_process::ExitReason;
+use dreamvm_process::SpawnOpts;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_sched::SchedulerExitReason as ExitReason;
+use dreamvm_sched::{RunResult, Scheduler};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 
@@ -128,7 +135,12 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// `run_one` loop's `resume_completed_traps` polls it and unparks the process.
 /// The drain budget tolerates the transient "all parked" window while the fsync
 /// future is in flight.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+#[cfg(feature = "term-heap-kernel-migration")]
+type ExitValue = dreamvm_term::OwnedTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+type ExitValue = Term;
+
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<ExitValue, String> {
     let mut consecutive_drains = 0;
     let mut parked_ms = 0u32;
     for _ in 0..200_000 {
@@ -164,10 +176,19 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry did not complete within 200_000 slots".into())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn charlist(s: &str) -> Term {
     s.as_bytes().iter().rev().fold(Term::nil(), |acc, &b| {
         Term::cons(Term::int(i64::from(b)), acc)
     })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn charlist(s: &str) -> erly_etf::Term {
+    erly_etf::Term::List {
+        elements: s.bytes().map(erly_etf::Term::SmallInteger).collect(),
+        tail: Box::new(erly_etf::Term::Nil),
+    }
 }
 
 fn build_sched(
@@ -188,35 +209,51 @@ fn build_sched(
 }
 
 /// Spawn `function/1(probe_path)` and drive it to exit.
-fn run_probe(dir: &Path, function: &str, probe_path: &str) -> Result<Term, String> {
+fn run_probe(dir: &Path, function: &str, probe_path: &str) -> Result<ExitValue, String> {
     let (mut sched, module) = build_sched(dir);
     let f = sched
         .atom_table()
         .intern(function)
         .unwrap_or_else(|_| panic!("intern {function}"));
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: f,
-            args: vec![charlist(probe_path)],
-        },
-        SpawnOpts::default(),
-    );
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let entry_point = sched
+        .prepare_selected_direct_entry(f, &[charlist(probe_path)])
+        .expect("prepare selected path argument");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let entry_point = EntryPoint {
+        function: f,
+        args: vec![charlist(probe_path)],
+    };
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
     drive_to_exit(&mut sched, &entry)
 }
 
-fn as_atom(value: &Term) -> Option<String> {
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn as_atom(value: &ExitValue) -> Option<String> {
     match value.view() {
         ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
         _ => None,
     }
 }
 
-fn as_int(value: &Term) -> Option<i64> {
+#[cfg(feature = "term-heap-kernel-migration")]
+fn as_atom(value: &ExitValue) -> Option<String> {
+    value
+        .as_portable_atom()
+        .map(|atom| atom.as_str().to_owned())
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn as_int(value: &ExitValue) -> Option<i64> {
     match value.view() {
         ReprView::Int(n) => Some(n),
         _ => None,
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn as_int(value: &ExitValue) -> Option<i64> {
+    value.as_portable_small()
 }
 
 #[test]
