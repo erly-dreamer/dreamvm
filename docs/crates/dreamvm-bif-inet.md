@@ -193,8 +193,8 @@ retains typed `Ref` and `ResourceRef` identities and queues FIFO typed DOWN
 envelopes without constructing a `Term` or using `OffHeapTerm`. The scheduler
 is the remaining destination boundary: it drains those envelopes and imports
 each reason into the watcher's process region when it constructs the final
-BEAM tuple. The default feature composition continues to deliver through the
-legacy native-message inbox ABI.
+BEAM tuple. The inverse-gated legacy composition delivers through the old
+native-message inbox ABI.
 
 Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
