@@ -8068,7 +8068,7 @@ impl InstalledRunningResidentInboxPublication<'_> {
     }
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 fn retire_obsolete_system_task_failure(
     failure: Option<dreamvm_process::PreparedResidentSignalDelivery>,
 ) -> std::thread::Result<()> {
@@ -10023,7 +10023,14 @@ fn advance_claimed_selected_owner_exit(
                     .expect("active preparation retains its selected terminal");
                 let pid = prepared.pid.clone();
                 let directory = prepared.directory;
+                #[cfg(feature = "beam")]
                 let status = prepared.active_status_replacement.clone();
+                #[cfg(not(feature = "beam"))]
+                let status = None;
+                #[cfg(not(feature = "beam"))]
+                let mut native_exit_trace = None;
+                #[cfg(not(feature = "beam"))]
+                let mut native_replacement = None;
                 let callback_owned = matches!(
                     &prepared.attachment,
                     PreparedTerminalAttachment::RustHost(host)
@@ -10048,8 +10055,26 @@ fn advance_claimed_selected_owner_exit(
                     *halted,
                     reason,
                     supplemental,
-                    &mut prepared.exit_trace,
-                    &mut prepared.active_reason_replacement,
+                    {
+                        #[cfg(feature = "beam")]
+                        {
+                            &mut prepared.exit_trace
+                        }
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            &mut native_exit_trace
+                        }
+                    },
+                    {
+                        #[cfg(feature = "beam")]
+                        {
+                            &mut prepared.active_reason_replacement
+                        }
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            &mut native_replacement
+                        }
+                    },
                     status,
                     post_close,
                 )
@@ -10060,6 +10085,8 @@ fn advance_claimed_selected_owner_exit(
                     .expect("live panic containment retains its selected seed");
                 selected.prepared.force_immediate = true;
                 let mut no_replacement = None;
+                #[cfg(not(feature = "beam"))]
+                let mut native_exit_trace = None;
                 let callback_owned = matches!(
                     &selected.prepared.attachment,
                     PreparedTerminalAttachment::RustHost(host)
@@ -10084,7 +10111,16 @@ fn advance_claimed_selected_owner_exit(
                     selected.halted,
                     &selected.reason,
                     supplemental,
-                    &mut selected.prepared.exit_trace,
+                    {
+                        #[cfg(feature = "beam")]
+                        {
+                            &mut selected.prepared.exit_trace
+                        }
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            &mut native_exit_trace
+                        }
+                    },
                     &mut no_replacement,
                     None,
                     post_close,
@@ -10098,6 +10134,8 @@ fn advance_claimed_selected_owner_exit(
                 let selected = selected
                     .as_mut()
                     .expect("live panic fanout retains its selected seed");
+                #[cfg(not(feature = "beam"))]
+                let mut native_exit_trace = None;
                 let callback_owned = matches!(
                     &selected.prepared.attachment,
                     PreparedTerminalAttachment::RustHost(host)
@@ -10122,7 +10160,16 @@ fn advance_claimed_selected_owner_exit(
                     selected.halted,
                     &selected.reason,
                     supplemental,
-                    &mut selected.prepared.exit_trace,
+                    {
+                        #[cfg(feature = "beam")]
+                        {
+                            &mut selected.prepared.exit_trace
+                        }
+                        #[cfg(not(feature = "beam"))]
+                        {
+                            &mut native_exit_trace
+                        }
+                    },
                     reason,
                     Some(ExitStatusReason {
                         is_normal: reason.as_ref().is_some_and(|reason| {
@@ -34768,6 +34815,187 @@ impl ProcessKernel {
         prepared.unwrap_or(RustHostExitSourceBuildPass::Fatal)
     }
 
+    /// Fold one native-only arrival prefix through its exact ProcessHeap.
+    /// Every front admits the complete process word census while the Store,
+    /// state, and native holder proofs remain borrowed through publication.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn drain_native_selected_resident_staging(
+        &mut self,
+        target: &DreamPid,
+    ) -> ResidentStagedDrainOutcome {
+        enum Step {
+            Published {
+                retirement_incident: bool,
+                introspect_boundary: bool,
+            },
+            Terminal(ResidentStagedDrainOutcome),
+        }
+
+        let Self {
+            state,
+            residents,
+            host_attachments,
+            fibers,
+            ..
+        } = self;
+        residents
+            .claim_current_thread()
+            .expect("native arrival staging remains on its Store home");
+        let Some(mut lease) = residents
+            .lease_pid(target)
+            .expect("native arrival staging retains Store identity")
+        else {
+            return ResidentStagedDrainOutcome::Missing;
+        };
+        let kind = lease.execution_kind();
+        if kind == ResidentExecutionKind::PendingSpawn {
+            lease.retain_immediate_general_service();
+            lease.finish_parked();
+            return ResidentStagedDrainOutcome::PendingSpawn;
+        }
+        let directory = lease.address().directory_generation();
+        let mut retirement_incident = false;
+        let result = loop {
+            let Some(holder) = native_selected_holder_root_authority(
+                kind,
+                target,
+                directory,
+                host_attachments,
+                fibers,
+            ) else {
+                break ResidentStagedDrainOutcome::Parked;
+            };
+            let term_lease = state.term_domain_lease();
+            let atom_table = state.arc_atom_table();
+            let state_roots = state.gc_root_authorities();
+            let step = lease.with_native_selected_action_gc_scope(
+                |process, mut heap_scope, store_roots, mut action| {
+                    let Some(owner) = process.take_arrival_owner_claim() else {
+                        if let Some(action) = action.take() {
+                            action.complete();
+                        }
+                        return Step::Terminal(ResidentStagedDrainOutcome::Drained {
+                            retirement_incident: false,
+                        });
+                    };
+                    let mut drain =
+                        dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+                    let Some(front) = drain.claim_front() else {
+                        if let Some(action) = action.take() {
+                            action.complete();
+                        }
+                        return Step::Terminal(ResidentStagedDrainOutcome::Drained {
+                            retirement_incident: false,
+                        });
+                    };
+                    let introspect_boundary = front.is_selected_introspect_request()
+                        && !matches!(
+                            process.status,
+                            ProcessStatus::Exiting(_) | ProcessStatus::Exited
+                        );
+                    let prepared = process.prepare_running_resident_inbox(heap_scope.nil(), front);
+                    let mut transaction = match prepared {
+                        dreamvm_process::ResidentStagedFrontPreparation::Prepared(transaction) => {
+                            transaction
+                        }
+                        dreamvm_process::ResidentStagedFrontPreparation::Retry(front) => {
+                            let owner = front.restore_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            return Step::Terminal(ResidentStagedDrainOutcome::Parked);
+                        }
+                        dreamvm_process::ResidentStagedFrontPreparation::Fatal(front) => {
+                            let retired = front.seal_admission_and_retire();
+                            if let Some(action) = action.take() {
+                                action.complete();
+                            }
+                            return Step::Terminal(ResidentStagedDrainOutcome::Fatal(
+                                contain_failed_resident_staged_front(retired, None),
+                            ));
+                        }
+                    };
+                    let publication = transaction.take_publication();
+                    match install_native_selected_resident_inbox_publication(
+                        publication,
+                        process,
+                        &mut heap_scope,
+                        term_lease,
+                        &atom_table,
+                        state_roots,
+                        store_roots,
+                        holder,
+                    ) {
+                        Ok((postcommit, obsolete_failure)) => {
+                            let incident = process
+                                .prepare_scheduler_resident_inbox_postcommit(postcommit)
+                                .publish();
+                            let owner = transaction.commit_and_take_owner_claim();
+                            process.restore_arrival_owner_claim(owner);
+                            Step::Published {
+                                retirement_incident: incident
+                                    || retire_obsolete_system_task_failure(obsolete_failure)
+                                        .is_err(),
+                                introspect_boundary,
+                            }
+                        }
+                        Err((failure, system_task_failure)) => {
+                            match recover_running_resident_inbox_front(failure) {
+                                Ok(mut entry) => {
+                                    if let Some(failure) = system_task_failure {
+                                        entry = StagedEntry::restore_selected_system_task_request(
+                                            entry, failure,
+                                        );
+                                    }
+                                    transaction.restore_retry(entry);
+                                    let owner = transaction.restore_and_take_owner_claim();
+                                    process.restore_arrival_owner_claim(owner);
+                                    Step::Terminal(ResidentStagedDrainOutcome::Parked)
+                                }
+                                Err(()) => {
+                                    let retired = transaction.seal_admission_after_source_transit();
+                                    if let Some(action) = action.take() {
+                                        action.complete();
+                                    }
+                                    Step::Terminal(ResidentStagedDrainOutcome::Fatal(
+                                        contain_failed_resident_staged_front(
+                                            retired,
+                                            system_task_failure,
+                                        ),
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                },
+            );
+            let step = match step {
+                Ok(step) => step,
+                Err(_) => break ResidentStagedDrainOutcome::Parked,
+            };
+            match step {
+                Step::Published {
+                    retirement_incident: incident,
+                    introspect_boundary,
+                } => {
+                    retirement_incident |= incident;
+                    if introspect_boundary {
+                        lease.retain_immediate_general_service();
+                        break ResidentStagedDrainOutcome::IntrospectBoundary {
+                            retirement_incident,
+                        };
+                    }
+                }
+                Step::Terminal(ResidentStagedDrainOutcome::Drained { .. }) => {
+                    break ResidentStagedDrainOutcome::Drained {
+                        retirement_incident,
+                    };
+                }
+                Step::Terminal(result) => break result,
+            }
+        };
+        lease.finish_parked();
+        result
+    }
+
     /// Consume the selected arrival claim under one exact resident owner.
     ///
     /// BEAM and taskless destinations admit the complete root inventory before
@@ -42315,51 +42543,67 @@ impl ProcessKernel {
     }
 
     /// Advance one native-only owner-exit retry under its exact Store claim.
-    /// A claimed arrival prefix stays parked until its native heap-rooted
-    /// drain can publish every admitted message before closing the owner.
+    /// The admitted arrival prefix publishes through the same ProcessHeap
+    /// inventory before the owner close can claim its detached fanout.
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     fn drive_due_native_owner_exit(
         &mut self,
         now_ms: u64,
     ) -> Option<PendingSelectedOwnerExitDrive> {
         let pid = due_pending_owner_exit_pid(&mut self.residents, now_ms)?;
-        let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
-        if claim
-            .lease
-            .as_ref()
-            .expect("a native exit retry retains its resident")
-            .process()
-            .has_staged_arrival()
+        let prefix_fatal = if self
+            .residents
+            .pending_owner_exit_front_is_closing()
+            .expect("a native owner-exit retry retains its indexed resident")
         {
-            let attempt = match claim.work.as_ref()? {
-                ClaimedSelectedOwnerExitWork::Prepare { attempt, .. }
-                | ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. } => *attempt,
-                ClaimedSelectedOwnerExitWork::DeferredOverride { .. }
-                | ClaimedSelectedOwnerExitWork::PreparedContainment { .. } => {
-                    unreachable!("a prepared close has no arrival prefix")
+            None
+        } else {
+            match self.drain_native_selected_resident_staging(&pid) {
+                ResidentStagedDrainOutcome::Drained { .. } => None,
+                ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                    unreachable!("an exiting native resident has no live introspect boundary")
                 }
-            };
-            let retry_not_before_ms = now_ms.saturating_add(selected_owner_exit_retry_delay_ms(
-                attempt.saturating_add(1),
-            ));
-            claim.repark_selected(attempt.saturating_add(1), retry_not_before_ms);
-            return Some(PendingSelectedOwnerExitDrive::Reparked {
-                retry_not_before_ms,
-            });
-        }
-        if let Some(
-            ClaimedSelectedOwnerExitWork::Prepare {
-                selected: Some(selected),
-                pending_work_overflow: None,
-                ..
+                ResidentStagedDrainOutcome::Parked | ResidentStagedDrainOutcome::PendingSpawn => {
+                    let mut claim =
+                        claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+                    let attempt = match claim.work.as_ref() {
+                        Some(ClaimedSelectedOwnerExitWork::Prepare { attempt, .. })
+                        | Some(ClaimedSelectedOwnerExitWork::LivePanic { attempt, .. }) => *attempt,
+                        _ => unreachable!("an unprepared native exit retains its retry purpose"),
+                    };
+                    let next_attempt = attempt.saturating_add(1);
+                    let retry_not_before_ms =
+                        now_ms.saturating_add(selected_owner_exit_retry_delay_ms(next_attempt));
+                    claim.repark_selected(next_attempt, retry_not_before_ms);
+                    return Some(PendingSelectedOwnerExitDrive::Reparked {
+                        retry_not_before_ms,
+                    });
+                }
+                ResidentStagedDrainOutcome::Missing => return None,
+                ResidentStagedDrainOutcome::Fatal(mut fatal) => {
+                    let incident = self.with_resident_owner(|owner| {
+                        commit_contained_staged_failures(owner, &mut fatal)
+                    });
+                    Some((fatal.reason, incident))
+                }
             }
-            | ClaimedSelectedOwnerExitWork::LivePanic {
-                selected: Some(selected),
-                ..
-            },
-        ) = claim.work.as_mut()
-        {
-            selected.prepared.selected_prefix_drained = true;
+        };
+        let mut claim = claim_due_pending_owner_exit_from_store(&mut self.residents, now_ms)?;
+        let prefix_containment = prefix_fatal.is_some();
+        if let Some((reason, incident)) = prefix_fatal {
+            let selected = match claim.work.as_mut() {
+                Some(ClaimedSelectedOwnerExitWork::Prepare {
+                    selected: Some(selected),
+                    ..
+                })
+                | Some(ClaimedSelectedOwnerExitWork::LivePanic {
+                    selected: Some(selected),
+                    ..
+                }) => selected,
+                _ => unreachable!("a fatal arrival prefix retains an unprepared exit"),
+            };
+            retain_first_panic(incident, &mut selected.prepared.holder_drop_panic);
+            selected.replace_reason(reason);
         }
         if matches!(
             claim.work.as_ref(),
@@ -42436,13 +42680,14 @@ impl ProcessKernel {
                     | ClaimedSelectedOwnerExitWork::LivePanic { .. }
             )
         ) {
-            let containment = matches!(
-                claim.work.as_ref(),
-                Some(ClaimedSelectedOwnerExitWork::Prepare {
-                    containment: true,
-                    ..
-                })
-            );
+            let containment = prefix_containment
+                || matches!(
+                    claim.work.as_ref(),
+                    Some(ClaimedSelectedOwnerExitWork::Prepare {
+                        containment: true,
+                        ..
+                    })
+                );
             let advance = advance_claimed_selected_owner_exit(
                 &mut self.state,
                 &mut self.host_attachments,
@@ -45519,6 +45764,42 @@ impl ProcessKernel {
         progressed |= self.drain_spawn_requests();
         progressed |= self.enforce_pending_limits();
         progressed |= self.drain_native_signals();
+        #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+        if let Some(pid) = self.residents.pending_action_front_pid() {
+            match self.drain_native_selected_resident_staging(&pid) {
+                ResidentStagedDrainOutcome::Drained { .. }
+                | ResidentStagedDrainOutcome::IntrospectBoundary { .. } => {
+                    progressed = true;
+                }
+                ResidentStagedDrainOutcome::Fatal(mut fatal) => {
+                    let incident = self.with_resident_owner(|owner| {
+                        commit_contained_staged_failures(owner, &mut fatal)
+                    });
+                    match self
+                        .select_resident_exit_with_mode(
+                            &pid,
+                            fatal.reason,
+                            ResidentExitMode::Ordinary,
+                            incident.err(),
+                            None,
+                        )
+                        .expect("a failed native Action retains its exact resident")
+                    {
+                        ResidentTerminalStart::Ready(selected) => {
+                            self.finish_selected_resident_terminal(selected)
+                        }
+                        ResidentTerminalStart::Prepared(prepared) => {
+                            self.finish_prepared_selected_resident_terminal(prepared)
+                        }
+                        ResidentTerminalStart::Deferred | ResidentTerminalStart::Missing => {}
+                    }
+                    progressed = true;
+                }
+                ResidentStagedDrainOutcome::Parked
+                | ResidentStagedDrainOutcome::PendingSpawn
+                | ResidentStagedDrainOutcome::Missing => {}
+            }
+        }
         progressed |= self.drive_hosts();
         #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
         if let Some(work) = self.drive_due_native_owner_exit(dreamvm_timer::now_ms()) {

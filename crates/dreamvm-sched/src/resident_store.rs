@@ -363,7 +363,7 @@ pub(crate) enum ResidentExecutionKind {
 
 /// Typed reason a leased resident cannot mint Store GC-root authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(feature = "beam")]
+#[cfg(any(feature = "beam", feature = "term-heap-kernel-migration"))]
 pub(crate) enum ResidentRootAuthorityBlock {
     Execution(ResidentExecutionKind),
 }
