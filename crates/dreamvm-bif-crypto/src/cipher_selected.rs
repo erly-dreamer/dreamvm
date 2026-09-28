@@ -2580,7 +2580,7 @@ where
         (1usize << (l * 8)) - 1
     };
     if msg_len > max_msg_len {
-        return Err(aead_error(285, "Can't set text size"));
+        return Err(aead_badarg(315, 3, "Can't set in-text"));
     }
 
     // -----------------------------------------------------------------------
