@@ -3,21 +3,12 @@
 //!
 //! ## Quick start
 //!
-//! The default BIF registry is a static slice the canonical BIF-table builder
-//! merges during VM startup. The selected term-boundary composition publishes
-//! canonical macro inventory instead:
+//! The ordinary provider registers native file operations through the VM's
+//! lexical BIF inventory. Loaded Erlang code can call the usual file API:
 //!
-//! ```no_run
-//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
-//! # {
-//! use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
-//!
-//! // Merged into the VM-local BIF table at boot; reached from Erlang as
-//! // `file:read_file/1`, `prim_file:open/2`, and friends.
-//! for entry in BIF_REGISTRY {
-//!     let _ = (entry.module, entry.function, entry.arity);
-//! }
-//! # }
+//! ```erlang
+//! file:read_file("notes.txt").
+//! file:list_dir(".").
 //! ```
 //!
 //! ## Background: the OTP file stack
@@ -43,20 +34,13 @@
 //!
 //! ## Main entry points
 //!
-//! - `BIF_REGISTRY` / `BifEntry`: the default `prim_file`, `erl_prim_loader`,
-//!   and `file` BIF registrations the daemon merges into its BIF table. The
-//!   selected composition uses canonical macro inventory instead.
+//! - The lexical BIF inventory supplies `prim_file`, `erl_prim_loader`, and
+//!   `file` native leaves when their OTP modules load.
 //! - [`set_native_name_encoding`] / [`set_filename_warning_mode`]: install the
 //!   boot-resolved `+fn{l,u,a}{w,i,e}` filename policy a VM reports through
 //!   `file:native_name_encoding/0`.
-//! - [`virtual_read_file_info`] / [`VirtualFileInfo`]: render `#file_info{}`
-//!   metadata for a path owned by an immutable embedded application archive.
-//! - [`write_prim_file_fd`] / [`open_prim_file_fd_for_write`]: write directly to
-//!   a prim_file fd tuple, used by `io:format/3` and cross-crate tests.
-//! - [`list_dir_detached`]: process-free `prim_file:list_dir/1` adapter for
-//!   direct filesystem tests.
-//! - [`copy_paths`], [`sendfile_path`], and [`sendfile_handle`]: interpreter
-//!   integration seams for scheduler-safe public file transfers.
+//! - [`VirtualFileInfo`]: metadata for a path owned by an immutable embedded
+//!   application archive.
 //!
 //! ## Related crates
 //!
