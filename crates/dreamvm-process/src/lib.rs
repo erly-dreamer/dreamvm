@@ -312,7 +312,6 @@ pub use process_bif::{
     SelectedProcessBifFn, SelectedProcessBifRegistration, SelectedProcessFlag,
     SelectedSpawnTagPath, SelectedTraceDeliveredRequest, SelectedTraceDeliveredTarget,
 };
-pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 
 /// Emit one selected process-BIF item when the resident boundary is active.
 #[cfg(feature = "term-heap-kernel-migration")]

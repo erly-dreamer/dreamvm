@@ -131,7 +131,6 @@ pub(crate) fn classify_re_resolution(
             | PidMigrationError::RouteEpochExhausted
             | PidMigrationError::CorruptState,
         ) => return PidRouteRelation::CorruptTransition,
-        #[cfg(feature = "term-heap-kernel-migration")]
         Err(PidMigrationError::ArrivalIngressInstalled) => {
             return PidRouteRelation::CorruptTransition;
         }
@@ -144,7 +143,6 @@ pub(crate) fn classify_re_resolution(
         return PidRouteRelation::StaleGeneration;
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     if !observed.same_arrival_cell(&current) {
         return PidRouteRelation::StaleProducer;
     }
@@ -229,9 +227,7 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         | CrossSchedSignal::ReleaseSuspend { target, .. }
         | CrossSchedSignal::SetTraceFlags { target, .. } => Some(target),
 
-        #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::AutoloadReady { target } => Some(target),
-        #[cfg(feature = "term-heap-kernel-migration")]
         CrossSchedSignal::PortMonitorDown(down) => Some(down.target()),
     }
 }

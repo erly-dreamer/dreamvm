@@ -251,10 +251,10 @@ the OTP exception: it may compact below `min_heap_size`. A sensitive process
 masks trace flags and `save_calls` in the interpreter's slot snapshot instead
 of deleting their stored configuration.
 
-The default process BIF and its legacy `ResidentOps` mutations remain a
-separate composition. The selected row intentionally omits OTP's `scheduler`
-flag: physical run-queue binding and the online-scheduler range belong to the
-scheduler-ownership continuation, not to `ProcessFlags` or `ProcessHeap`.
+The process BIF uses the lexical call and typed post-call effect boundary.
+The process flag row intentionally omits OTP's `scheduler` flag: physical
+run-queue binding and the online-scheduler range belong to scheduler
+ownership, not to `ProcessFlags` or `ProcessHeap`.
 
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume
@@ -1629,27 +1629,8 @@ owner. The tracer's resident inbox reserves its route, builds the canonical
 heap, and restores every scalar unchanged when destination publication must
 retry.
 
-`ProcessBifRegistration` is the process-aware BIF inventory used by
-`#[bif(..., wants_process)]`. It gives a BIF the caller pid and one exclusive,
-call-scoped `ResidentOps` capability. That capability exposes semantic effects
-and owned observations, not `Process`, `ProcessTable`, resident collections,
-timers, pending maps, queue membership, home or route handles, or a dereference
-back to storage. It is neither `Send` nor `Sync`, and no borrowed resident can
-escape the call. Production uses only the Store callback implementation;
-standalone process tests retain the table implementation. When the scheduler
-supplies a current resident, the scoped callback constructor validates that its
-pid and key resolve to the same exact VM-local Store row before the capability
-can use the self fast path. A source-erased or external pid with wire-equal
-visible fields never gains current-resident authority. Its
-`BifCostModel` travels into the compact runtime slot and is evaluated against
-the live arguments. Its cold `BifCostMetadata` travels with the registration
-for audit and calibration, but is intentionally discarded when the runtime
-builds that slot. The registration also keeps the declaring Cargo package and
-Rust module path as cold executable-census evidence.
-
-The selected resident boundary keeps that legacy registration intact for
-unconverted process MFAs and adds `SelectedProcessBifRegistration` only for an
-MFA whose complete producer and consumer have moved. Its higher-ranked body
+`SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
+Its higher-ranked body
 receives the caller, one lexical `NativeCall` and `BifArgs` cohort, and a
 heapless `ProcessBifContext`. The context and `BifArgs` share the slot's sole
 `ProcessTermContext` lender through a private capability whose provider surface

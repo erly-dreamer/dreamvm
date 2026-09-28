@@ -1,33 +1,17 @@
 //! Shared registration type for process-aware BIFs.
 //!
-//! Process-aware BIFs (`#[bif(..., wants_process)]`) take `&Pid`, `&[Term]`
-//! and call-scoped [`ResidentOps`] -- context the stateless
-//! [`dreamvm_error::BifFn`]
-//! signature cannot carry. They are collected at link time via the same
-//! `inventory` mechanism the stateless `BifRegistration` uses, so the dispatch
-//! table can be assembled from every linked crate's `#[bif]` output without a
-//! hand-curated static array.
+//! Process-aware BIFs (`#[bif(..., wants_process)]`) take lexical [`BifArgs`]
+//! and a call-scoped [`ProcessBifContext`]. Their registrations are collected
+//! at link time for the runtime's lexical dispatch table.
 //!
 //! ## Why this type lives in `dreamvm-process`
 //!
-//! [`ProcessBifFn`] names [`ResidentOps`], so the type must sit at or above
-//! the process tier. Both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` emit
-//! `ProcessBifRegistration` submissions, and `dreamvm-bif-ssl` cannot depend
-//! on `dreamvm-bif-erlang` (it would invert the layer DAG). `dreamvm-process`
-//! is the shared crate both already depend on, so the canonical type lives
-//! here and both crates submit against it -- replacing the two structurally
-//! identical `ProcessBifEntry`/`ProcessBifFn` clones the crates used to carry.
-//!
-//! `dreamvm-error` (which hosts the stateless `BifRegistration`) cannot host
-//! this one: `ProcessBifFn` references `ResidentOps`, which lives above the
-//! error tier.
+//! The callback names process-layer [`ResidentOps`], so it lives in this
+//! shared crate used by the Erlang and SSL BIF packages.
 
-use dreamvm_error::{BifCostModel, NativeOutcome};
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::Pid;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome as SelectedNativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -40,7 +24,6 @@ use crate::ResidentOps;
 /// Atom names are validated by the lexical BIF before this capability runs.
 /// Every remaining typed atom-table admission failure is therefore the same
 /// catchable resource bound that OTP reports as `system_limit`.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedAtomInternRejection {
     /// The configured VM cap or shared immediate-atom registry rejected admission.
@@ -48,7 +31,6 @@ pub enum SelectedAtomInternRejection {
 }
 
 /// Result of the purpose-specific selected process-liveness query.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub enum ProcessBifLiveness {
     /// The target is the current process and therefore live by construction.
     Alive,
@@ -66,7 +48,6 @@ pub enum ProcessBifLiveness {
 /// into the target are identified only by their lexical argument role; the
 /// scheduler detaches that role under the caller's complete root inventory
 /// after the native terminal has passed validation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedIntrospectRequest {
     DefaultList,
@@ -97,7 +78,6 @@ pub enum SelectedIntrospectRequest {
 /// exact current resident. The producer is moved into the yielding
 /// continuation, while the matching consumer remains in the selected
 /// process-BIF effect until the scheduler publishes the queue and reply state.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnAdmission {
     pub request_ref: dreamvm_term::Ref,
@@ -106,7 +86,6 @@ pub struct SelectedDistSpawnAdmission {
 }
 
 /// Final canonical roles produced by the bounded spawn-option continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnOwnedRoles {
     args: Option<dreamvm_term::OwnedTerm>,
@@ -116,7 +95,6 @@ pub struct SelectedDistSpawnOwnedRoles {
     retirement_incident: Rc<Cell<bool>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnOwnedRoles {
     #[doc(hidden)]
     pub fn new(
@@ -161,7 +139,6 @@ impl SelectedDistSpawnOwnedRoles {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for SelectedDistSpawnOwnedRoles {
     fn drop(&mut self) {
         let retirement = Rc::clone(&self.retirement_incident);
@@ -179,7 +156,6 @@ impl Drop for SelectedDistSpawnOwnedRoles {
 }
 
 /// Semantics completed by one selected dist-spawn continuation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnReady {
     pub arity: u32,
@@ -193,7 +169,6 @@ pub struct SelectedDistSpawnReady {
 }
 
 /// Complete scalar request identity joined to its detached semantic roles.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnPublication {
     pub target_node: dreamvm_term::NodeName,
@@ -206,7 +181,6 @@ pub struct SelectedDistSpawnPublication {
     pub ready: SelectedDistSpawnReady,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDistSpawnTicketState {
     Parsing,
     Ready(SelectedDistSpawnReady),
@@ -214,14 +188,12 @@ enum SelectedDistSpawnTicketState {
 }
 
 /// Producer half retained by the CPU continuation only.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnTicketProducer {
     state: Rc<RefCell<SelectedDistSpawnTicketState>>,
     retirement_incident: Rc<Cell<bool>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnTicketProducer {
     /// Publish the exact canonical result after all resident roots detached.
     #[doc(hidden)]
@@ -278,7 +250,6 @@ impl SelectedDistSpawnTicketProducer {
 }
 
 /// Consumer half retained by the scheduler's selected process-BIF effect.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct SelectedDistSpawnTicket {
     pub target_node: dreamvm_term::NodeName,
@@ -293,7 +264,6 @@ pub struct SelectedDistSpawnTicket {
 }
 
 /// Terminal state observed after one selected yielding BIF completes.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedDistSpawnTicketOutcome {
     Ready(SelectedDistSpawnPublication),
@@ -301,7 +271,6 @@ pub enum SelectedDistSpawnTicketOutcome {
     Pending,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedDistSpawnTicket {
     #[doc(hidden)]
     pub fn take_outcome(self) -> SelectedDistSpawnTicketOutcome {
@@ -353,7 +322,6 @@ impl SelectedDistSpawnTicket {
 /// destination carrier before publication. A root-bearing effect also records
 /// the lexical argument whose role must be detached under the exact running
 /// inventory. Rootless scalar effects require no carrier preparation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedProcessBifEffect {
     /// End the caller's current scheduler slot after publishing `true`.
@@ -437,7 +405,6 @@ pub enum SelectedProcessBifEffect {
 /// Both indexes count proper-list heads from zero. The owner projects the
 /// `option_index` head as `{monitor, MonitorOpts}`, then the nested
 /// `monitor_option_index` head as `{tag, Tag}` under the running root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedSpawnTagPath {
     pub option_index: usize,
@@ -445,14 +412,12 @@ pub struct SelectedSpawnTagPath {
 }
 
 /// Local spawn link semantics retained from OTP's option parser.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedLocalSpawnLink {
     pub priority: bool,
 }
 
 /// Alias lifetime selected by `{monitor, [{alias, Mode}]}`.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SelectedLocalSpawnAliasMode {
     Demonitor,
@@ -461,7 +426,6 @@ pub enum SelectedLocalSpawnAliasMode {
 }
 
 /// Local spawn monitor semantics retained from OTP's option parser.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SelectedLocalSpawnMonitor {
     pub priority: bool,
@@ -474,7 +438,6 @@ pub struct SelectedLocalSpawnMonitor {
 /// `args_argument` names the caller-rooted proper list; its elements are
 /// detached only after the scheduler retains a private child seat. No PID or
 /// monitor reference is minted by the lexical BIF body.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub struct SelectedLocalSpawnRequest {
     pub module: erly_symbols::Atom,
     pub function: erly_symbols::Atom,
@@ -487,7 +450,6 @@ pub struct SelectedLocalSpawnRequest {
 }
 
 /// Canonical identity-only target of a lexical `erlang:monitor/2` call.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum SelectedMonitorTarget {
     Pid(Pid),
@@ -502,7 +464,6 @@ pub enum SelectedMonitorTarget {
 /// The lexical BIF owns parsing. The scheduler owns current process and heap
 /// state, prepares the prior-value terminal and any allocation-bearing
 /// resources, then applies exactly this scalar plan after return publication.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedProcessFlag {
@@ -532,7 +493,6 @@ pub enum SelectedProcessFlag {
 ///
 /// A local PID remains valid after exit. The barrier therefore retains the
 /// canonical identity without a liveness claim and never resolves it again.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedTraceDeliveredTarget {
@@ -543,7 +503,6 @@ pub enum SelectedTraceDeliveredTarget {
 }
 
 /// Rootless semantic authority for one selected trace-delivery barrier.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct SelectedTraceDeliveredRequest {
@@ -552,7 +511,6 @@ pub struct SelectedTraceDeliveredRequest {
     reference: dreamvm_term::Ref,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedTraceDeliveredRequest {
     /// Consume the request into the stable caller, semantic target, and exact
     /// reference returned by the BIF.
@@ -567,11 +525,9 @@ impl SelectedTraceDeliveredRequest {
 /// The raw slot is private to the process dispatch table. Interpreter and
 /// scheduler requests carry this value so a stateless [`dreamvm_term::BifRef`]
 /// can never be confused with a process-capability target.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessBifIndex(usize);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessBifIndex {
     /// Brand one table-validated dense slot.
     #[doc(hidden)]
@@ -588,7 +544,6 @@ impl ProcessBifIndex {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 trait SelectedProcessBifResidents {
     fn local_node(&self) -> erly_symbols::Atom;
     fn intern_atom_name(
@@ -611,7 +566,6 @@ trait SelectedProcessBifResidents {
     ) -> bool;
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedProcessBifResidents for ResidentOps<'_> {
     fn local_node(&self) -> erly_symbols::Atom {
         ResidentOps::local_node(self)
@@ -669,7 +623,6 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_intern_atom_name(
     atom_table: &dreamvm_atom_table::AtomTable,
     name: &str,
@@ -687,13 +640,11 @@ fn selected_intern_atom_name(
 /// identity and typed effect capabilities, so a body cannot recover a process
 /// word, raw heap, or owning term carrier. Later root-bearing effects join this
 /// boundary through closed staged recipes.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub struct ProcessBifContext<'resident> {
     residents: &'resident mut dyn SelectedProcessBifResidents,
     effect: Option<SelectedProcessBifEffect>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'resident> ProcessBifContext<'resident> {
     /// Select one process-group host request with an optional arbitrary group.
     ///
@@ -1113,21 +1064,7 @@ impl<'resident> ProcessBifContext<'resident> {
     }
 }
 
-/// The process-aware BIF function pointer type.
-///
-/// A process BIF receives the calling process's [`Pid`], its argument slice,
-/// and a call-scoped semantic process-operation capability. It returns a
-/// [`NativeOutcome`]
-/// directly (NIF-1: the synchronous-raise path folds into
-/// [`NativeOutcome::Except`]).
-///
-/// This is the canonical definition; `dreamvm-bif-erlang` and
-/// `dreamvm-bif-ssl` re-export it rather than declaring their own clones.
-pub type ProcessBifFn =
-    fn(caller: &Pid, args: &[Term], residents: &mut ResidentOps<'_>) -> NativeOutcome;
-
 /// Selected lexical process-aware callback.
-#[cfg(feature = "term-heap-kernel-migration")]
 pub type SelectedProcessBifFn = for<'call, 'resident> fn(
     caller: &Pid,
     call: &mut NativeCall<'call>,
@@ -1135,49 +1072,8 @@ pub type SelectedProcessBifFn = for<'call, 'resident> fn(
     process: &mut ProcessBifContext<'resident>,
 ) -> SelectedNativeOutcome<'call>;
 
-/// A process-aware BIF registration, submitted via `inventory::submit!` by the
-/// `#[bif(..., wants_process)]` macro (and by the handful of hand-written
-/// process shims that the macro cannot express).
-///
-/// `ProcessBifTable::new` (in `dreamvm-bif-erlang`) walks
-/// `inventory::iter::<ProcessBifRegistration>()` at VM startup to build the
-/// process-BIF dispatch table. Because `inventory` collects per linked binary,
-/// the production node picks up both `dreamvm-bif-erlang`'s and
-/// `dreamvm-bif-ssl`'s registrations automatically -- no manual `extend_from`
-/// aggregation.
-#[derive(Clone, Copy)]
-pub struct ProcessBifRegistration {
-    /// The Erlang module name, e.g. `"erlang"`.
-    pub module: &'static str,
-    /// The Erlang function name, e.g. `"monitor"`.
-    pub function: &'static str,
-    /// The Erlang arity.
-    pub arity: u32,
-    /// Executable reduction-cost model charged to the calling process.
-    pub cost_model: BifCostModel,
-    /// Cold authoring metadata for cost audit and calibration tooling.
-    pub cost_metadata: dreamvm_error::BifCostMetadata,
-    /// The process-aware BIF body (via the per-BIF shim the macro generates,
-    /// or a hand-written shim of the same signature).
-    pub func: ProcessBifFn,
-    /// Where this registration was emitted, from `module_path!()` at the
-    /// submission site. Used to name BOTH sides of a duplicate-MFA collision
-    /// when the dispatch table is built (a collision across two crates is the
-    /// diagnostic this field exists to serve).
-    pub origin: &'static str,
-    /// Cargo package that emitted this registration.
-    pub native_impl: &'static str,
-}
-
-inventory::collect!(ProcessBifRegistration);
-
 /// One lexical process-BIF registration at the selected resident boundary.
 ///
-/// This inventory is deliberately distinct from [`ProcessBifRegistration`].
-/// Unconverted process and environment poles retain their canonical table and
-/// callback ABI while an explicitly converted MFA replaces its own producer
-/// and consumer boundary without a legacy shadow row.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 pub struct SelectedProcessBifRegistration {
     /// The Erlang module name.
@@ -1198,10 +1094,9 @@ pub struct SelectedProcessBifRegistration {
     pub native_impl: &'static str,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 inventory::collect!(SelectedProcessBifRegistration);
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_atom_intern_tests {
     use super::*;
 

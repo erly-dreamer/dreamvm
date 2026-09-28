@@ -16,12 +16,10 @@
 //! Distributed producers route the same typed values through scheduler and
 //! process-table seams; the network transport remains above this crate.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ExecutionWord;
 
 use dreamvm_term::{AtomIndex, Pid, Port, Ref};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{ResidentInboxMsgToken, ResidentSeqTraceToken};
 
 use crate::signals::ExitReason;
@@ -32,14 +30,12 @@ use crate::signals::ExitReason;
 /// installer may mint this wrapper only after the exact ProcessHeap commit;
 /// signal constructors outside this crate therefore cannot manufacture an
 /// unrooted resident address.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ResidentSignalRoot {
     word: ExecutionWord,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSignalRoot {
     pub(crate) fn unpublished(word: ExecutionWord) -> Self {
         Self { word }
@@ -162,7 +158,6 @@ impl SystemTaskKind {
 /// source against the connection before publication and retains that distinct
 /// qualification here, so the later owner-local fold does not mistake a
 /// legitimate external PID for an unvalidated local source.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ResidentSignalExitOrigin {
@@ -184,7 +179,6 @@ pub enum ResidentSignalExitOrigin {
 /// placed in `SignalQueue`'s high-priority queue and is drained before any
 /// normal-priority signal. All other variants use the normal FIFO queue.
 #[derive(Debug)]
-#[cfg_attr(not(feature = "term-heap-kernel-migration"), derive(Clone))]
 pub enum Signal {
     /// An exit signal sent directly via `erlang:exit/2` or propagated from
     /// a dying linked process.
@@ -211,7 +205,6 @@ pub enum Signal {
         from: Pid,
         /// The authority which qualified `from` before this signal entered the
         /// destination-owned queue.
-        #[cfg(feature = "term-heap-kernel-migration")]
         origin: ResidentSignalExitOrigin,
         /// The exit reason.
         reason: ExitReason,
@@ -222,7 +215,6 @@ pub enum Signal {
         normal_kills: bool,
 
         /// Resident sequential-trace token installed in the receiver heap.
-        #[cfg(feature = "term-heap-kernel-migration")]
         trace_token: Option<ResidentSeqTraceToken>,
         /// EEP-76 priority delivery flag. `true` only for a `[priority]` exit
         /// routed through an active *priority alias*
@@ -274,10 +266,8 @@ pub enum Signal {
         object: MonitorObject,
 
         /// Resident monitor-down reason.
-        #[cfg(feature = "term-heap-kernel-migration")]
         reason: ResidentSignalRoot,
         /// Optional selected custom first element for this one-shot DOWN.
-        #[cfg(feature = "term-heap-kernel-migration")]
         tag: Option<ResidentSignalRoot>,
     },
 
@@ -381,7 +371,6 @@ pub enum Signal {
     /// entry point in `erts_internal`.
     SystemTask {
         /// Resident opaque request identifier.
-        #[cfg(feature = "term-heap-kernel-migration")]
         request_id: ResidentSignalRoot,
         /// The PID that receives the tagged result tuple.
         requester: Pid,
@@ -393,7 +382,6 @@ pub enum Signal {
     ///
     /// The request carries no process term. Its allocation-complete reply
     /// route returns the boolean only through the purge caller's exact arrival.
-    #[cfg(feature = "term-heap-kernel-migration")]
     InternalSystemTask {
         /// Canonical target-owned system task.
         kind: SystemTaskKind,
@@ -407,7 +395,6 @@ pub enum Signal {
     /// target survived the prefix observed by the caller. The request retains
     /// its prebuilt caller route and defaults to `false` until the target marks
     /// it alive immediately before stable reply publication.
-    #[cfg(feature = "term-heap-kernel-migration")]
     IsProcessAlive {
         /// Allocation-complete stable reply retained until target service.
         reply: crate::PreparedResidentSignalDelivery,
@@ -417,7 +404,6 @@ pub enum Signal {
     ///
     /// This signal is admitted through the requester's arrival authority. Its
     /// fold is the only live protocol path that completes the waiting future.
-    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessLivenessReply {
         /// Unique reply terminal carrying the selected Boolean result.
         fence: dreamvm_resources::ProcessLivenessReplyFence,
@@ -429,7 +415,6 @@ pub enum Signal {
     /// `items`. The target retains the prebuilt caller reply until it serves the
     /// snapshot or exits, so either terminal reaches the same stable caller
     /// ingress in signal order.
-    #[cfg(feature = "term-heap-kernel-migration")]
     IntrospectRequest {
         /// Snapshot keys and process-independent request values.
         items: dreamvm_resources::IntrospectItems,
@@ -440,7 +425,6 @@ pub enum Signal {
     },
 
     /// Caller-owned completion of one selected process-introspection request.
-    #[cfg(feature = "term-heap-kernel-migration")]
     IntrospectReply {
         /// Unique terminal carrying either `undefined` or one detached result.
         fence: dreamvm_resources::ResidentIntrospectReplyFence,
@@ -453,7 +437,6 @@ pub enum Signal {
     /// the target is resident commits the passive provider authority to this
     /// process. Dropping the signal on target exit leaves the provider passive
     /// under the old owner and completes the caller with `badarg`.
-    #[cfg(feature = "term-heap-kernel-migration")]
     InetControlOwnerGrant {
         /// Move-only passive socket authority and caller acknowledgement.
         grant: dreamvm_resources::inet_control::SelectedInetControlGrant,
@@ -498,11 +481,9 @@ pub enum Signal {
         alias: dreamvm_term::Ref,
 
         /// Resident alias message payload.
-        #[cfg(feature = "term-heap-kernel-migration")]
         msg: ResidentSignalRoot,
 
         /// Resident three-state token installed beside the payload.
-        #[cfg(feature = "term-heap-kernel-migration")]
         token: ResidentInboxMsgToken,
         /// EEP-76 priority-alias delivery. `true` only when the `[priority]`
         /// option was passed AND the alias resolved to an active *priority
@@ -528,13 +509,11 @@ pub enum Signal {
     /// process's cold signal-fold holder while this marker occupies the exact
     /// inbox slot. A bounded owner turn either advances that holder or restores
     /// the original signal without changing queue order.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     ResidentSignalFold { generation: core::num::NonZeroU64 },
 }
 
 /// Resident term roles retained by one accepted process signal.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SignalExecutionRootKind {
     ExitReason,
@@ -548,13 +527,12 @@ pub(crate) enum SignalExecutionRootKind {
 
 impl Signal {
     /// Compile-time ownership contract for every signal field retained by an
-    /// inbox. Legacy arms are detached before enqueue; migration arms retain
-    /// opaque resident roots visited through the owning inbox.
+    /// inbox. Term-bearing arms retain opaque resident roots visited through
+    /// the owning inbox.
     pub(crate) fn assert_detached_root_contract(&self) {
         match self {
             Self::Exit {
                 from,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 origin,
                 reason,
                 link_exit,
@@ -563,13 +541,11 @@ impl Signal {
                 priority,
             } => {
                 let _: &Pid = from;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalExitOrigin = origin;
                 let _: &ExitReason = reason;
                 let _: &bool = link_exit;
                 let _: &bool = normal_kills;
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &Option<ResidentSeqTraceToken> = trace_token;
                 let _: &bool = priority;
             }
@@ -581,15 +557,12 @@ impl Signal {
                 ref_id,
                 object,
                 reason,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 tag,
             } => {
                 let _: &Ref = ref_id;
                 let _: &MonitorObject = object;
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = reason;
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &Option<ResidentSignalRoot> = tag;
             }
             Self::Monitor {
@@ -619,25 +592,20 @@ impl Signal {
                 requester,
                 kind,
             } => {
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = request_id;
                 let _: &Pid = requester;
                 let _: &SystemTaskKind = kind;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::InternalSystemTask { kind, reply } => {
                 let _: &SystemTaskKind = kind;
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::IsProcessAlive { reply } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::ProcessLivenessReply { fence } => {
                 let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::IntrospectRequest {
                 items,
                 reply,
@@ -649,11 +617,9 @@ impl Signal {
                 let _: fn(&dreamvm_resources::IntrospectItems) =
                     dreamvm_resources::IntrospectItems::assert_detached_root_contract;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::IntrospectReply { fence } => {
                 let _: &dreamvm_resources::ResidentIntrospectReplyFence = fence;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::InetControlOwnerGrant { grant } => {
                 let _: &dreamvm_resources::inet_control::SelectedInetControlGrant = grant;
             }
@@ -665,17 +631,14 @@ impl Signal {
             } => {
                 let _: &Ref = alias;
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentSignalRoot = msg;
 
-                #[cfg(feature = "term-heap-kernel-migration")]
                 let _: &ResidentInboxMsgToken = token;
                 let _: &bool = priority;
             }
             Self::DeferredMessage { id } => {
                 let _: &u64 = id;
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::ResidentSignalFold { generation } => {
                 let _: &core::num::NonZeroU64 = generation;
             }
@@ -687,7 +650,6 @@ impl Signal {
     }
 
     /// Count every resident execution-word role owned by this signal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn execution_root_count(&self, mut count: impl FnMut(SignalExecutionRootKind)) {
         match self {
             Self::Exit {
@@ -738,7 +700,6 @@ impl Signal {
     }
 
     /// Visit every resident execution-word role owned by this signal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn visit_execution_roots_mut<'roots>(
         &'roots mut self,
         mut visit: impl FnMut(SignalExecutionRootKind, &'roots mut ExecutionWord),
@@ -837,14 +798,12 @@ pub(crate) fn pending_fatal_exit_over<'a>(
         if let Signal::PortExit { reason, .. } = sig {
             match reason {
                 ExitReason::Normal => {}
-                #[cfg(feature = "term-heap-kernel-migration")]
                 ExitReason::SystemLimit | ExitReason::LinkedKill | ExitReason::Killed
                     if !trap_exit =>
                 {
                     return true;
                 }
                 ExitReason::Abnormal(_) | ExitReason::Kill if !trap_exit => return true,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 ExitReason::SystemLimit | ExitReason::LinkedKill | ExitReason::Killed => {}
                 ExitReason::Abnormal(_) | ExitReason::Kill => {}
             }
@@ -867,7 +826,6 @@ pub(crate) fn pending_fatal_exit_over<'a>(
                     }
                 }
                 // Abnormal exit: fatal unless trapped.
-                #[cfg(feature = "term-heap-kernel-migration")]
                 ExitReason::SystemLimit | ExitReason::LinkedKill | ExitReason::Killed => {
                     if !trap_exit {
                         return true;
@@ -935,7 +893,6 @@ pub(crate) fn has_pending_observable_exit_over<'a>(
                 // trap_exit becomes a message). A fatal one would kill the
                 // process before any later signal, so this is also the last
                 // signal that matters -- returning here is correct.
-                #[cfg(feature = "term-heap-kernel-migration")]
                 ExitReason::SystemLimit | ExitReason::LinkedKill | ExitReason::Killed => {
                     return true;
                 }
@@ -984,7 +941,6 @@ pub(crate) fn has_pending_trap_interrupt_exit_over<'a>(
         if !trap_exit
             && match reason {
                 ExitReason::Normal => *normal_kills,
-                #[cfg(feature = "term-heap-kernel-migration")]
                 ExitReason::SystemLimit | ExitReason::LinkedKill | ExitReason::Killed => true,
                 ExitReason::Abnormal(_) | ExitReason::Kill => true,
             }
