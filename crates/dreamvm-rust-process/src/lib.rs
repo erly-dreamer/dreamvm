@@ -3,8 +3,8 @@
 //!
 //! A [`RustProcess`] implementation is a Rust value that receives values from
 //! an ordinary process mailbox and returns zero or more replies per message.
-//! The default runtime uses `Term`; the selected term kernel uses move-only
-//! `OwnedTerm` callbacks. [`RustProcessHost`] dispatches those callbacks and
+//! The runtime uses move-only `OwnedTerm` callbacks. [`RustProcessHost`]
+//! dispatches those callbacks and
 //! owns the resource wrapper whose closure runs `T::drop` deterministically on
 //! exit. The doc-hidden [`spawn_rust_process`] adapter admits a fully prepared
 //! native process through the runtime's exact process-table authority.
@@ -24,19 +24,10 @@
 //! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_process::{ProcessTable, SpawnOpts};
 //! use dreamvm_rust_process::{RustProcess, spawn_rust_process};
-//! #[cfg(feature = "term-heap-kernel-migration")]
 //! use dreamvm_term::OwnedTerm;
-//! #[cfg(not(feature = "term-heap-kernel-migration"))]
-//! use dreamvm_term::Term;
 //!
 //! struct Echo;
 //! impl RustProcess for Echo {
-//!     #[cfg(not(feature = "term-heap-kernel-migration"))]
-//!     fn handle_message(&mut self, msg: Term) -> Vec<Term> {
-//!         vec![msg]
-//!     }
-//!
-//!     #[cfg(feature = "term-heap-kernel-migration")]
 //!     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
 //!         vec![msg]
 //!     }
@@ -85,8 +76,6 @@
 //!   wires them into the scheduler.
 //! - `dreamvm-native` is the facade re-exporting the author-facing process and
 //!   service APIs.
-//! - `dreamvm-gc` owns `ForceCloseResourceDropHook`, the deterministic
-//!   teardown hook this crate re-exports.
 //!
 //! # Runtime stance and limitations
 //!
@@ -117,21 +106,12 @@ mod host;
 mod spawn;
 mod trait_def;
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_tests;
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests;
 
-// The hook lives in dreamvm-gc so both dreamvm-process and dreamvm-sched can
-// use it without introducing an upward dependency on this host adapter.
-pub use dreamvm_gc::ForceCloseResourceDropHook;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use host::take_native_message;
 pub use host::{
     DriveOutcome, DriveRustProcess, RustProcessHost, take_native_message_with_residents,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use host::{RustHostFatalExit, SelectedNativeReceiveTrace, SelectedRustProcessDriveStop};
 #[doc(hidden)]
