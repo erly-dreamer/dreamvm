@@ -44,8 +44,8 @@
 //!   once per VM and queried by module, function, and arity.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
 //!   `public_key:pkix_ocsp_validate/5`, used by the TLS stack.
-//! - [`decode_otp_certificate`] and [`decode_otp_certificate_deep`]: helpers
-//!   that decode a DER certificate into OTP record tuples.
+//! - `decode_otp_certificate_deep_etf`: render the deep OTP certificate
+//!   callback argument from DER in the selected runtime.
 //!
 //! ## Related crates
 //!
@@ -114,7 +114,10 @@ pub mod ocsp;
 mod pbkdf2;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod pkey_selected;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod pki;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod pki_selected;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod pubkey;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -133,7 +136,10 @@ mod trap_resume;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};
+#[cfg(feature = "term-heap-kernel-migration")]
+pub use pki_selected::decode_otp_certificate_deep_etf;
 
 /// Retain the selected lexical streaming-hash NIF provider in the final binary.
 #[cfg(feature = "term-heap-kernel-migration")]

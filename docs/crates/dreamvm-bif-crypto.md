@@ -136,11 +136,11 @@ The source is split by cryptographic contract:
 - `mlkem` supplies the private `encapsulate_key_nif/2` and
   `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
   `mldsa` implements the FIPS 204 family;
-- `pki` and `ocsp` implement native `public_key` leaves for DER operations,
-  certificates, and revocation data. OTP's `public_key` and `pubkey_pem` BEAM
-  modules own `pem_decode/1`, `pem_encode/1`, `pem_entry_encode/2,3`, and
-  `pem_entry_decode/1,2`, including password handling and SPKI deep decoding;
-  no native PEM callback is registered;
+- `pki_selected` supplies the typed deep certificate value used by SSL verify
+  callbacks, while `ocsp` handles revocation data. OTP's `public_key` and
+  `pubkey_pem` BEAM modules own DER and PEM encoding and decoding, including
+  password handling and SPKI deep decoding; no native DER or PEM callback is
+  registered in the selected runtime;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `info_fips` reports the absence of a FIPS provider and handles OTP's
@@ -400,16 +400,14 @@ dependency gate is tracked explicitly in the backlog.
 
 ## PEM, DER, certificates, and CA stores
 
-`pki` translates between DER bytes and OTP's ASN.1-generated record tuples.
-The record tag, arity, field order, sentinel atoms, time strings, OIDs, and raw
-extension values are observable API. Do not normalize them to a more
-Rust-friendly shape.
-
-The crate handles RSA and EC key records, PKCS#8 envelopes, subject-public-key
-information, certificates, certificate lists, and the certificate operations
-required by TLS and SSH. OTP's BEAM modules handle encrypted PEM entries and
-delegate DER decoding and cryptographic primitives to the native leaves.
-Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
+OTP's `public_key.beam` owns `der_decode/2` and `der_encode/2`. Those functions
+use its generated ASN.1 modules and transformation code; the selected runtime
+does not override them. The selected certificate helper parses DER into a
+private typed result for SSL verification callbacks and renders the deep
+`'OTPCertificate'` value directly to host ETF. The record tag, arity, field
+order, sentinel atoms, time strings, OIDs, and raw extension values remain
+observable to the callback. OTP's BEAM modules also own PEM handling and
+higher-level path validation.
 
 The pinned OTP `public_key.beam` owns `sign/3,4` and `verify/4,5`. Its clauses
 normalize key records, preserve DSA compatibility, accept external signing
@@ -423,10 +421,10 @@ this crate does not register native callbacks for them. Its old raw callback
 and separate certificate cache duplicated the BEAM trust-store authority.
 
 The certificate DER walker produces a private, certificate-domain result.
-That result names the exact OTP certificate records, algorithm parameter
-choices, distinguished-name string choices, public-key forms, and extension
-forms this crate implements. The current PKI entry points render it to their
-term surface without reparsing a detached VM term.
+That result names the OTP certificate records, algorithm parameter choices,
+distinguished-name string choices, public-key forms, and extension forms this
+crate implements. Its selected host renderer does not create a detached VM
+term on the SSL worker.
 
 ## Error semantics
 

@@ -57,6 +57,7 @@
 
 use std::sync::Arc;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_etf::dream_to_etf;
 use dreamvm_node_substrate::NativeCallbackHandle;
 use erly_etf::Term as EtfTerm;
@@ -423,19 +424,22 @@ fn interpret_outcome(outcome: EtfTerm, event: &VerifyEvent) -> Result<EtfTerm, V
     Err(VerifyFunReject::BadReturn(outcome))
 }
 
-/// Decode a DER certificate into the deep `#'OTPCertificate'{}` ETF term OTP
-/// passes the fun as its `OtpCert` argument.
+/// Decode the deep OTP certificate callback value into host-owned ETF.
 ///
-/// Reuses `dreamvm-bif-crypto`'s deep cert decoder (the same one backing
-/// `public_key:pkix_decode_cert(_, otp)` -- deep SPKI + deep standard
-/// extensions), then converts the VM term to the `Send`-safe ETF currency the
-/// native-callback handle carries. Safe on the verifier's tokio worker: term
-/// construction here is heap-independent, exactly as the handle's own
-/// `etf_to_dream` arg conversion is.
+/// The selected path renders the crypto crate's typed certificate result
+/// directly. The callback worker never builds or borrows a process term.
 fn otp_cert_etf(der: &[u8]) -> Result<EtfTerm, String> {
-    let term = dreamvm_bif_crypto::decode_otp_certificate_deep(der)
-        .map_err(|_| "OTPCertificate decode failed".to_string())?;
-    dream_to_etf(&term).map_err(|e| format!("OTPCertificate ETF encode failed: {e}"))
+    #[cfg(feature = "term-heap-kernel-migration")]
+    {
+        dreamvm_bif_crypto::decode_otp_certificate_deep_etf(der)
+            .map_err(|_| "OTPCertificate decode failed".to_string())
+    }
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    {
+        let term = dreamvm_bif_crypto::decode_otp_certificate_deep(der)
+            .map_err(|_| "OTPCertificate decode failed".to_string())?;
+        dream_to_etf(&term).map_err(|e| format!("OTPCertificate ETF encode failed: {e}"))
+    }
 }
 
 /// Map a rustls certificate-verification error onto the OTP `{bad_cert, Reason}`

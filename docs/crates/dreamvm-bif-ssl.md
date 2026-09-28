@@ -62,6 +62,11 @@ Tokio or blocking-worker boundary. The default heap mode preserves the same
 public BIF ABI and renders the same reply description through its existing
 trap adapter.
 
+Selected `verify_fun` callbacks receive the deep `'OTPCertificate'` value
+produced by the crypto crate's typed DER walker. It renders the callback
+argument directly as host ETF on the SSL worker, with the OTP record shape
+and extension values intact. No process term is constructed on that worker.
+
 File-backed `ssl:listen/2` configuration also parks the caller. Option-shape
 validation remains synchronous, but CA, certificate, and key file reads, PEM
 parsing, trust-store construction, signing-key validation, and rustls
