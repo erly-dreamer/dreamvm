@@ -78,9 +78,9 @@ use crate::certificate_result::{
     AccessDescription, AlgorithmIdentifierResult, AlgorithmParameters, Asn1StringKind,
     AttributeTypeAndValueResult, AttributeValue, CertificateExtensionResult,
     CertificateExtensionValue, CertificateProfile, CertificatePublicKey, CertificateResult,
-    CertificateValidity, CertificateVersion, CombinedCertificateResult, DistinguishedName,
-    GeneralName, KeyUsageFlag, Oid, PolicyInformation, PolicyQualifier, PublicKeyAlgorithmResult,
-    PublicKeyParameters, SubjectPublicKeyInfoResult, TbsCertificateResult, TimeKind, TimeValue,
+    CertificateValidity, CertificateVersion, DistinguishedName, GeneralName, KeyUsageFlag, Oid,
+    PolicyInformation, PolicyQualifier, PublicKeyAlgorithmResult, PublicKeyParameters,
+    SubjectPublicKeyInfoResult, TbsCertificateResult, TimeKind, TimeValue,
 };
 use crate::hash::{atom_badarg, atom_notsup};
 
@@ -220,19 +220,6 @@ pub fn bif_pem_decode_1(pem_bin: Term) -> Result<Term, Exception> {
     entries.extend(extract_plain_pem_sections(&scan_bytes));
 
     Ok(t_list(entries))
-}
-
-pub(crate) fn combined_certificate_result_from_der(
-    der: &[u8],
-) -> Option<CombinedCertificateResult> {
-    Some(CombinedCertificateResult {
-        der: der.to_vec(),
-        certificate: otp_certificate_result_from_der(der)?,
-    })
-}
-
-pub(crate) fn otp_certificate_result_from_der(der: &[u8]) -> Option<CertificateResult> {
-    decode_certificate_result(der, CertificateProfile::OtpDeep).ok()
 }
 
 // ---------------------------------------------------------------------------

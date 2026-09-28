@@ -7,7 +7,7 @@ Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 `dreamvm-bif-crypto` implements the native leaves behind OTP's `crypto` and
 `public_key` modules. It covers hashing and MACs, random data, symmetric and
 AEAD ciphers, key derivation, public-key operations, post-quantum algorithms,
-PEM/DER handling, certificate helpers, and OS CA certificates.
+PEM/DER handling, and certificate helpers.
 
 The crate matches the module/function/arity contracts exposed by the OTP 29
 release pinned in `mise.toml`. Pure BEAM code in `crypto.beam` and
@@ -89,8 +89,8 @@ The source is split by cryptographic contract:
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
-- `pki`, `ocsp`, and `cacerts` implement the native `public_key` leaves for
-  PEM, DER, certificates, signatures, revocation data, and trust stores;
+- `pki` and `ocsp` implement native `public_key` leaves for PEM, DER,
+  certificates, signatures, and revocation data;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `info_fips` reports the absence of a FIPS provider and handles OTP's
@@ -315,58 +315,16 @@ information, certificates, certificate lists, encrypted PEM forms, signing and
 verification adapters, and the certificate operations required by TLS and SSH.
 Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
 
-`cacerts_get/0` rebuilds `#cert{}` terms from cached DER bytes so the cache never
-retains VM heap terms. The `otp` field is the deep
-`public_key:pkix_decode_cert(Der, otp)` form, including transformed
-`SignatureAlgorithm` and `OTPSubjectPublicKeyInfo` records, rather than the bare
-`der_decode('OTPCertificate', Der)` form. Each VM owns its cache through
-`VmRegistries`; sibling VMs in one Rust process can load and clear their trust
-stores independently. Readers take an `Arc` snapshot before decoding, keeping
-certificate work outside the cache lock.
+The pinned OTP `public_key.beam` owns `cacerts_get/0`, `cacerts_load/0,1`,
+and `cacerts_clear/0`. Those functions delegate to `pubkey_os_cacerts.beam`;
+this crate does not register native callbacks for them. Its old raw callback
+and separate certificate cache duplicated the BEAM trust-store authority.
 
-The certificate DER walker first produces a private, certificate-domain host
-result. That result names the exact OTP certificate records, algorithm
-parameter choices, distinguished-name string choices, public-key forms, and
-extension forms this crate implements. It is not a generic BEAM term tree.
-Existing synchronous PKI entry points render the result explicitly to their
-legacy `Term` surface, while selected parked work carries the same host result
-to a destination-scoped builder. Both renderers preserve the pinned OTP record
-shape; neither reparses a detached VM term.
-
-Cache replacement and clearing reserve from a nonwrapping transaction counter.
-Exhausting that counter returns `error:system_limit`; a load or lazy
-`cacerts_get/0` never reports success after its cache transaction was rejected.
-Reservation order does not arbitrate cache contents. Matching OTP's
-`persistent_term` calls, only a successful store or clear changes the cache,
-and concurrent successful mutations linearize in their actual publication
-order. A later failed or cancelled reservation cannot suppress an earlier
-successful store. Each operation captures one exact VM-owned cache handle, or
-one standalone fallback handle when no VM settings scope is installed, so
-worker completion cannot switch cache authority between lookup and
-publication.
-
-Filesystem traversal, PEM scanning, and deep certificate decoding run on a
-blocking worker while the caller is parked. Runtime-backed VMs use Tokio's
-configured blocking-worker population; runtimes without Tokio use DREAM's
-queue-bounded fallback. The operation captures the selected VM's cache before
-handoff. Workers return typed certificate results and raw DER bytes only. The
-selected completion recipe builds the complete `#cert{}` list after it rejoins
-the exact destination process, then uses its move-only cache intent only after
-the destination commits. Destination rejection, load failure, and cancellation
-perform no cache mutation. A successful clear and successful load take effect
-in the order their cache mutations occur, as do two successful loads. Dropping
-a pending trap cooperatively cancels the scan, and abandoned work cannot
-publish a cache replacement.
-
-`cacerts_load/1` accepts one OTP `filename_all()` path, as a charlist or native
-filename binary. A file may use any basename. A directory is non-recursive and
-loads basenames containing the case-sensitive substring `.pem`, in the host
-directory order exposed through OTP's `file:list_dir/1`; each file's
-certificates are prepended to the accumulated list. An unusable direct file
-returns `{error, enoent}`. A directory with no usable certificates returns
-`{error, no_cacerts_found}`. On Linux, `cacerts_load/0` tries the five paths in
-the pinned OTP `pubkey_os_cacerts:linux_paths/0`; it does not add
-`/etc/ssl/certs`.
+The certificate DER walker produces a private, certificate-domain result.
+That result names the exact OTP certificate records, algorithm parameter
+choices, distinguished-name string choices, public-key forms, and extension
+forms this crate implements. The current PKI entry points render it to their
+term surface without reparsing a detached VM term.
 
 ## Error semantics
 
@@ -466,7 +424,7 @@ The most useful focused suites are:
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
 - `mlkem_kat`, `mldsa_kat`, `pqc_scheduler`, and `c_openssl_backend` for
   optional and post-quantum families;
-- `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`, `cacerts`,
+- `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
   `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
 
 Any BEAM-visible change needs a value or error differential against the pinned

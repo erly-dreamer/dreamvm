@@ -92,7 +92,6 @@
 //! pinned OTP release.
 
 mod backend;
-mod cacerts;
 mod certificate_result;
 mod cipher;
 #[cfg(not(feature = "term-heap-kernel-migration"))]

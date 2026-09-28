@@ -33,26 +33,6 @@ fn selected_crypto_recipes_replace_legacy_trap_builders() {
     assert!(shared_trap.contains("let guard = CancelOnDrop::new(cancel.clone())"));
     assert!(shared_trap.contains("Poll::Ready(TrapCompletion::Resume(build(data)))"));
 
-    let cacerts = include_str!("../src/cacerts.rs");
-    assert_eq!(cacerts.matches("trap_blocking_resume_with(").count(), 2);
-    assert_eq!(cacerts.matches("trap_blocking_with(").count(), 2);
-    for forbidden in [
-        "OffHeapTerm",
-        "Arena::current",
-        "copy_into",
-        "ExecutionWord",
-        "DetachedTerm",
-    ] {
-        assert!(
-            !cacerts.contains(forbidden),
-            "selected CA worker source contains {forbidden}"
-        );
-    }
-    assert!(cacerts.contains("CancelToken"));
-    assert!(cacerts.contains("is_cancelled()"));
-    assert!(cacerts.contains("snapshot_or_lazy_fill"));
-    assert!(cacerts.contains("explicit_replace"));
-
     let certificate = include_str!("../src/certificate_result.rs");
     for rejected in ["PlainTerm", "Answer", "TermLike", "OffHeapTerm"] {
         assert!(
