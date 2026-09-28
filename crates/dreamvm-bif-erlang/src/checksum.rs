@@ -727,20 +727,49 @@ impl YieldingBifContinuation for Crc32Continuation {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn start_crc32(hasher: crc32fast::Hasher, data_argument: usize) -> YieldingBifStart {
-    YieldingBifStart::new(Crc32Seed {
-        hasher,
+    start_checksum(SelectedChecksum::Crc32(hasher), data_argument)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_checksum(checksum: SelectedChecksum, data_argument: usize) -> YieldingBifStart {
+    YieldingBifStart::new(ChecksumSeed {
+        checksum,
         data_argument,
     })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct Crc32Seed {
-    hasher: crc32fast::Hasher,
+#[derive(Clone)]
+enum SelectedChecksum {
+    Crc32(crc32fast::Hasher),
+    Adler(u32),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedChecksum {
+    fn update(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Crc32(hasher) => hasher.update(bytes),
+            Self::Adler(value) => *value = adler32_update(*value, bytes),
+        }
+    }
+
+    fn finalize(&self) -> u32 {
+        match self {
+            Self::Crc32(hasher) => hasher.clone().finalize(),
+            Self::Adler(value) => *value,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ChecksumSeed {
+    checksum: SelectedChecksum,
     data_argument: usize,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl YieldingBifSeed for Crc32Seed {
+impl YieldingBifSeed for ChecksumSeed {
     fn root_seed_count(&self) -> usize {
         1
     }
@@ -764,8 +793,8 @@ impl YieldingBifSeed for Crc32Seed {
         work.try_reserve_exact(1)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
         work.push(*data);
-        Ok(Box::new(Crc32Continuation {
-            hasher: self.hasher,
+        Ok(Box::new(ChecksumContinuation {
+            checksum: self.checksum,
             work,
             binary: None,
         }))
@@ -773,30 +802,30 @@ impl YieldingBifSeed for Crc32Seed {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct Crc32BinaryCursor {
+struct ChecksumBinaryCursor {
     root: YieldingRootId,
     len: usize,
     offset: usize,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct Crc32Continuation {
-    hasher: crc32fast::Hasher,
+struct ChecksumContinuation {
+    checksum: SelectedChecksum,
     work: Vec<YieldingRootId>,
-    binary: Option<Crc32BinaryCursor>,
+    binary: Option<ChecksumBinaryCursor>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl Crc32Continuation {
+impl ChecksumContinuation {
     fn reductions_for(bytes: usize) -> u32 {
         (bytes / CRC32_BYTES_PER_REDUCTION)
             .try_into()
-            .expect("one CRC32 slice is bounded")
+            .expect("one checksum slice is bounded")
     }
 
     fn flush_staged(&mut self, staged: &[u8; CRC32_LIST_STAGING_BYTES], staged_len: &mut usize) {
         if *staged_len != 0 {
-            self.hasher.update(&staged[..*staged_len]);
+            self.checksum.update(&staged[..*staged_len]);
             *staged_len = 0;
         }
     }
@@ -816,7 +845,7 @@ impl Crc32Continuation {
         context: &mut YieldingResumeContext<'_>,
         processed: usize,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        let checksum = i64::from(self.hasher.clone().finalize());
+        let checksum = i64::from(self.checksum.finalize());
         context.return_term(&[], |builder, roots| {
             debug_assert!(roots.is_empty());
             let checksum = builder.small(checksum)?;
@@ -829,7 +858,7 @@ impl Crc32Continuation {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl YieldingBifContinuation for Crc32Continuation {
+impl YieldingBifContinuation for ChecksumContinuation {
     fn resume(
         &mut self,
         context: &mut YieldingResumeContext<'_>,
@@ -854,7 +883,7 @@ impl YieldingBifContinuation for Crc32Continuation {
                 let take = (cursor.len - cursor.offset).min(CRC32_BYTES_PER_SLICE - processed);
                 if context
                     .with_binary_window(cursor.root, cursor.offset, take, |bytes| {
-                        self.hasher.update(bytes);
+                        self.checksum.update(bytes);
                     })?
                     .is_none()
                 {
@@ -872,7 +901,7 @@ impl YieldingBifContinuation for Crc32Continuation {
 
             let root = self.work.pop().expect("nonempty checked above");
             if let Some(len) = context.binary_len(root)? {
-                self.binary = Some(Crc32BinaryCursor {
+                self.binary = Some(ChecksumBinaryCursor {
                     root,
                     len,
                     offset: 0,
@@ -1081,6 +1110,7 @@ fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_1`.
 /// Initial value from zlib: `adler32(0, NULL, 0)` returns 1.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 1, cost = 10)]
 pub fn bif_adler32_1(data: Term) -> Result<Term, Exception> {
     let bytes = flatten_iodata(&data)?;
@@ -1093,12 +1123,61 @@ pub fn bif_adler32_1(data: Term) -> Result<Term, Exception> {
 /// Continue Adler-32 from a previous value.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 2, cost = 10)]
 pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
     let prev = term_to_u32(&prev_adler)?;
     let bytes = flatten_iodata(&data)?;
     let result = adler32_update(prev, &bytes);
     Ok(Term::int(result as i64))
+}
+
+/// Selected Adler-32 admission uses the same rooted, reduction-bounded
+/// iodata traversal as CRC32. OTP's `do_chksum` drives both BIF families.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "adler32",
+    arity = 1,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_adler32_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
+        SelectedChecksum::Adler(1),
+        0,
+    ))
+}
+
+/// Selected continuation form validates OTP's unsigned 32-bit seed before
+/// retaining the iodata root.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "adler32",
+    arity = 2,
+    cost = 10,
+    charge_owner = "continuation"
+)]
+pub fn bif_adler32_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let previous = match selected_u32_argument(args, 0) {
+        Ok(previous) => previous,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("invalid prior Adler-32 leaves the exception terminal available");
+        }
+    };
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_checksum(
+        SelectedChecksum::Adler(previous),
+        1,
+    ))
 }
 
 /// `erlang:adler32_combine(Adler1, Adler2, Len2) -> integer()`
@@ -1616,7 +1695,9 @@ mod tests {
 mod selected_crc32_tests {
     use core::num::NonZeroU64;
 
-    use super::{CRC32_BYTES_PER_SLICE, Crc32BinaryCursor, Crc32Continuation};
+    use super::{
+        CRC32_BYTES_PER_SLICE, ChecksumBinaryCursor, ChecksumContinuation, SelectedChecksum,
+    };
     use dreamvm_error::{
         YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowVisitor, YieldingBuildTarget,
         YieldingEquality, YieldingListCell, YieldingMapSnapshotId, YieldingMapSnapshotStep,
@@ -1778,8 +1859,8 @@ mod selected_crc32_tests {
             returned: false,
             visits: 0,
         };
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
+        let mut continuation = ChecksumContinuation {
+            checksum: SelectedChecksum::Crc32(crc32fast::Hasher::new()),
             work: vec![root()],
             binary: None,
         };
@@ -1791,12 +1872,12 @@ mod selected_crc32_tests {
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(
-            continuation.hasher.clone().finalize(),
+            continuation.checksum.finalize(),
             crc32fast::hash(&vec![b'x'; 40_000])
         );
         assert!(matches!(
             continuation.binary.as_ref(),
-            Some(Crc32BinaryCursor {
+            Some(ChecksumBinaryCursor {
                 offset: 40_000,
                 len: 40_001,
                 ..
@@ -1809,7 +1890,46 @@ mod selected_crc32_tests {
             YieldingBifStep::Complete { reductions: 0 }
         ));
         assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
-        assert_eq!(continuation.hasher.clone().finalize(), expected);
+        assert_eq!(continuation.checksum.finalize(), expected);
+        assert!(destination.released);
+        assert!(destination.returned);
+        assert_eq!(destination.visits, 2);
+    }
+
+    #[test]
+    fn scoped_adler32_continues_across_the_otp_slice_boundary() {
+        let bytes = vec![b'x'; CRC32_BYTES_PER_SLICE + 1];
+        let expected = super::adler32_update(1, &bytes);
+        let mut destination = Destination {
+            bytes,
+            released: false,
+            returned: false,
+            visits: 0,
+        };
+        let mut continuation = ChecksumContinuation {
+            checksum: SelectedChecksum::Adler(1),
+            work: vec![root()],
+            binary: None,
+        };
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Yielded { reductions: 4_000 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(
+            continuation.checksum.finalize(),
+            super::adler32_update(1, &vec![b'x'; CRC32_BYTES_PER_SLICE])
+        );
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert!(matches!(
+            continuation.resume(&mut context).unwrap(),
+            YieldingBifStep::Complete { reductions: 0 }
+        ));
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Returned);
+        assert_eq!(continuation.checksum.finalize(), expected);
         assert!(destination.released);
         assert!(destination.returned);
         assert_eq!(destination.visits, 2);

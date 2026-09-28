@@ -1295,6 +1295,11 @@ observations against pinned C BEAM.
 The selected continuation keeps its traversal stack as opaque root IDs, stages
 only host bytes, and classifies an improper byte tail through the resident
 small-integer projection.
+Selected `erlang:adler32/1,2` uses this same rooted iodata traversal and
+10-byte reduction budget, as OTP's `do_chksum` does for both algorithms. Its
+state is the scalar Adler accumulator; the continuation validates a `/2`
+seed as an unsigned 32-bit integer before retaining the data root. The old
+owning-term callbacks are confined to the inverse profile.
 
 `erlang:length/1` follows OTP's `erts_trapping_length_1` and the `i_length`
 opcode pair. It retains the same three values OTP keeps live across a slice
