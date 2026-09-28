@@ -7507,20 +7507,22 @@ fn selected_ioctl_sockaddr(
 ) -> Option<[u8; 16]> {
     let family = selected_ioctl_map_value(pairs, "family")?;
     let mut raw = [0_u8; 16];
-    let family_number = match family {
+    let (family_number, native_family) = match family {
         LexicalBoundedMapField::Atom(atom) => match atom.as_str() {
-            "inet" => libc::AF_INET,
-            "inet6" => libc::AF_INET6,
-            "local" => libc::AF_UNIX,
-            "unspec" => libc::AF_UNSPEC,
+            "inet" => (libc::AF_INET, false),
+            "inet6" => (libc::AF_INET6, false),
+            "local" => (libc::AF_UNIX, false),
+            "unspec" => (libc::AF_UNSPEC, true),
             _ => return None,
         },
-        LexicalBoundedMapField::Small(number) => i32::try_from(*number).ok()?,
+        // esock_decode_domain returns the native path for an integer family,
+        // even when its number names a known atom-backed family.
+        LexicalBoundedMapField::Small(number) => (i32::try_from(*number).ok()?, true),
         _ => return None,
     };
     raw[..2].copy_from_slice(&(family_number as u16).to_ne_bytes());
-    match family_number {
-        libc::AF_INET => {
+    match (native_family, family_number) {
+        (false, libc::AF_INET) => {
             let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
                 return None;
             };
@@ -7541,7 +7543,7 @@ fn selected_ioctl_sockaddr(
                 _ => return None,
             }
         }
-        libc::AF_INET6 => {
+        (false, libc::AF_INET6) => {
             let LexicalBoundedMapField::Small(port) = selected_ioctl_map_value(pairs, "port")? else {
                 return None;
             };
@@ -7571,7 +7573,7 @@ fn selected_ioctl_sockaddr(
                 _ => return None,
             }
         }
-        libc::AF_UNIX => {
+        (false, libc::AF_UNIX) => {
             let LexicalBoundedMapField::Binary(path) = selected_ioctl_map_value(pairs, "path")? else {
                 return None;
             };
