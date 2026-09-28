@@ -23,7 +23,11 @@
 //! ADR 0008: real `.beam` fixtures, no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::Term;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 // ---------------------------------------------------------------------------
 // Fixture boot
@@ -118,28 +122,17 @@ fn expect_tuple2(a: Expect, b: Expect) -> Expect {
     Expect::Tuple2(Box::new(a), Box::new(b))
 }
 
-fn to_expect(t: &Term) -> Expect {
-    match t.view() {
-        ReprView::Int(n) => Expect::Int(n),
-        ReprView::Atom(a) => Expect::Atom(a.atom().as_str().to_owned()),
-        ReprView::Binary(b) => Expect::Bin(b.to_vec()),
-        ReprView::Nil => Expect::List(Vec::new()),
-        ReprView::Cons(_, _) => {
-            let mut items = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tl) => {
-                        items.push(to_expect(h));
-                        cur = (*tl).clone();
-                    }
-                    other => panic!("improper list tail: {other:?}"),
-                }
-            }
-            Expect::List(items)
+fn to_expect(t: &EtfTerm) -> Expect {
+    match t {
+        EtfTerm::SmallInteger(n) => Expect::Int(i64::from(*n)),
+        EtfTerm::Integer(n) => Expect::Int(i64::from(*n)),
+        EtfTerm::Atom(a) => Expect::Atom(a.as_str().to_owned()),
+        EtfTerm::Binary(b) => Expect::Bin(b.to_vec()),
+        EtfTerm::Nil => Expect::List(Vec::new()),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
+            Expect::List(elements.iter().map(to_expect).collect())
         }
-        ReprView::Tuple(elems) => match elems.len() {
+        EtfTerm::Tuple(elems) => match elems.len() {
             2 => Expect::Tuple2(
                 Box::new(to_expect(&elems[0])),
                 Box::new(to_expect(&elems[1])),
@@ -150,10 +143,18 @@ fn to_expect(t: &Term) -> Expect {
     }
 }
 
+fn run_terms(vm: &Vm, f: &str, args: &[Term]) -> Result<EtfTerm, dreamvm::VmError> {
+    let args = args
+        .iter()
+        .map(dreamvm_etf::dream_to_etf)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fixture input projects to ETF");
+    selected_value::run_etf(vm, "string", f, &args).map(selected_value::into_etf)
+}
+
 fn assert_str(vm: &Vm, label: &str, f: &str, args: &[Term], expected: Expect) {
-    let got = vm
-        .run_scheduled("string", f, args)
-        .unwrap_or_else(|e| panic!("[{label}] string:{f} raised: {e:?}"));
+    let got =
+        run_terms(vm, f, args).unwrap_or_else(|e| panic!("[{label}] string:{f} raised: {e:?}"));
     let got_e = to_expect(&got);
     assert_eq!(
         got_e, expected,
@@ -1084,8 +1085,7 @@ fn next_grapheme_combining_char() {
     let vm = build_vm();
     // e + combining acute + h: first grapheme is [101,769], rest is [104].
     // OTP 29.0.5: `string:next_grapheme([101, 769, 104, 101])` -> `[[101,769],104,101]`.
-    let got = vm
-        .run_scheduled("string", "next_grapheme", &[cps(&[101, 769, 104, 101])])
+    let got = run_terms(&vm, "next_grapheme", &[cps(&[101, 769, 104, 101])])
         .unwrap_or_else(|e| panic!("[next_grapheme_combining] raised: {e:?}"));
 
     // The return is [[101,769],104,101] -- a proper list with first element being
@@ -1131,8 +1131,7 @@ fn to_graphemes_binary_ascii() {
 #[test]
 fn to_integer_basic() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled("string", "to_integer", &[str_term("42 rest")])
+    let got = run_terms(&vm, "to_integer", &[str_term("42 rest")])
         .unwrap_or_else(|e| panic!("[to_integer] raised: {e:?}"));
     let got_e = to_expect(&got);
     let expected = expect_tuple2(expect_int(42), expect_str(" rest"));
@@ -1150,19 +1149,18 @@ fn to_integer_basic() {
 fn to_float_basic() {
     let vm = build_vm();
     // OTP 29.0.5: `string:to_float("1.25 rest")` -> `{1.25," rest"}`.
-    let got = vm
-        .run_scheduled("string", "to_float", &[str_term("1.25 rest")])
+    let got = run_terms(&vm, "to_float", &[str_term("1.25 rest")])
         .unwrap_or_else(|e| panic!("[to_float] raised: {e:?}"));
     // Got is a 2-tuple {1.25, " rest"}. Check the Rest part and Float tag.
-    match got.view() {
-        ReprView::Tuple(elems) => {
+    match &got {
+        EtfTerm::Tuple(elems) => {
             assert_eq!(elems.len(), 2, "[to_float] expected 2-tuple");
-            match elems[0].view() {
-                ReprView::Float(f) => {
+            match &elems[0] {
+                EtfTerm::Float(f) => {
                     // 1.25 is exactly representable in binary floating point.
                     assert!(
-                        (f - 1.25_f64).abs() < f64::EPSILON,
-                        "[to_float] float value wrong: {f}"
+                        (f.value() - 1.25_f64).abs() < f64::EPSILON,
+                        "[to_float] float value wrong: {f:?}"
                     );
                 }
                 other => panic!("[to_float] expected Float, got {other:?}"),
@@ -1275,8 +1273,7 @@ fn trim_mixed_chardata() {
 fn slice_unicode_grapheme_cluster() {
     let vm = build_vm();
     // [101, 769, 104] = e + combining acute + h
-    let got = vm
-        .run_scheduled("string", "slice", &[cps(&[101, 769, 104]), int(0), int(1)])
+    let got = run_terms(&vm, "slice", &[cps(&[101, 769, 104]), int(0), int(1)])
         .unwrap_or_else(|e| panic!("[slice_gc] raised: {e:?}"));
     let got_e = to_expect(&got);
     // OTP: [101,769] -- the first grapheme cluster (two codepoints as one cluster)

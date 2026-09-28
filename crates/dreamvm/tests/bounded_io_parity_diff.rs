@@ -7,8 +7,12 @@
 use std::{path::Path, process::Command};
 
 use dreamvm::Vm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2), "ETF hex must have even length");
@@ -65,13 +69,30 @@ fn bounded_io_and_system_edges_match_pinned_otp() {
     let mut vm = Vm::new();
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("bounded_io_parity"))
         .expect("bounded_io_parity.beam must load");
-    let sandbox_binary = Term::binary(sandbox.path().as_os_str().as_encoded_bytes().to_vec());
+    #[cfg(feature = "term-heap-kernel-migration")]
     let actual = vm
-        .run_scheduled("bounded_io_parity", "run", &[sandbox_binary])
+        .run_scheduled_etf(
+            "bounded_io_parity",
+            "run",
+            &[erly_etf::Term::Binary(
+                sandbox.path().as_os_str().as_encoded_bytes().to_vec(),
+            )],
+        )
+        .expect("bounded_io_parity:run/1 must complete on DREAM");
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let actual = vm
+        .run_scheduled(
+            "bounded_io_parity",
+            "run",
+            &[Term::binary(
+                sandbox.path().as_os_str().as_encoded_bytes().to_vec(),
+            )],
+        )
         .expect("bounded_io_parity:run/1 must complete on DREAM");
 
     assert_eq!(
-        actual, expected,
+        selected_value::into_etf(actual),
+        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
         "OS monitor guards, prim_file edges, and service lookup semantics must match OTP"
     );
 }

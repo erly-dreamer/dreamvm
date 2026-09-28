@@ -49,7 +49,10 @@
 //! ADR 0008: real `.beam` fixtures; no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -77,54 +80,36 @@ fn build_vm() -> Vm {
 }
 
 /// Run `ho_bif_oracle:F/0` and return the result term.
-fn run(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
-    vm.run_scheduled("ho_bif_oracle", fun, &[])
-        .unwrap_or_else(|e| panic!("ho_bif_oracle:{fun}/0 failed: {e:?}"))
+fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
+    selected_value::into_etf(
+        vm.run_scheduled("ho_bif_oracle", fun, &[])
+            .unwrap_or_else(|e| panic!("ho_bif_oracle:{fun}/0 failed: {e:?}")),
+    )
 }
 
-/// Convert a DREAM proper list of integers to a `Vec<i64>`.
-fn list_to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
-    let mut v = Vec::new();
-    let mut cur = t;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(pair_h, pair_t) => {
-                let (head, tail) = (pair_h, pair_t);
-                match head.view() {
-                    ReprView::Int(n) => v.push(n),
-                    _ => panic!("expected Int list element, got {head:?}"),
-                }
-                cur = tail;
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
-    }
-    v
-}
-
-/// Extract an integer from a DREAM term.
-fn as_int(t: &dreamvm_term::Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        _ => panic!("expected integer term, got {t:?}"),
+fn proper_list(t: &EtfTerm) -> &[EtfTerm] {
+    match t {
+        EtfTerm::Nil => &[],
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        _ => panic!("expected proper list, got {t:?}"),
     }
 }
 
-/// Extract an atom name from a DREAM term.
-fn as_atom(t: &dreamvm_term::Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
-        _ => panic!("expected atom term, got {t:?}"),
+fn list_to_vec(t: &EtfTerm) -> Vec<i64> {
+    proper_list(t).iter().map(as_int).collect()
+}
+
+fn as_int(t: &EtfTerm) -> i64 {
+    selected_value::etf_int(t).unwrap_or_else(|| panic!("expected integer, got {t:?}"))
+}
+
+fn as_atom(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(atom) => atom.as_str().to_owned(),
+        _ => panic!("expected atom, got {t:?}"),
     }
 }
 
-// ---------------------------------------------------------------------------
-// lists:map/2 entries
-// ---------------------------------------------------------------------------
-
-/// lists:map(fun(X) -> X*2 end, [1,2,3,4]) = [2,4,6,8]
-/// OTP 29.0.5 verified.
 #[test]
 fn lists_map_double() {
     let mut vm = build_vm();
@@ -361,7 +346,7 @@ fn lists_any_false() {
 fn maps_map_double_values() {
     let mut vm = build_vm();
     let result = run(&mut vm, "maps_map_double_values");
-    let ReprView::Tuple(elems) = result.view() else {
+    let EtfTerm::Tuple(elems) = &result else {
         panic!("expected 2-tuple {{20, 40}}, got {result:?}");
     };
     assert_eq!(elems.len(), 2, "expected 2-tuple, got {result:?}");
@@ -453,9 +438,9 @@ fn maps_fold_empty() {
 // ---------------------------------------------------------------------------
 
 /// Helper: extract a fixed-arity tuple's elements.
-fn as_tuple(t: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
-    match t.view() {
-        ReprView::Tuple(elems) => elems.to_vec(),
+fn as_tuple(t: &EtfTerm) -> Vec<EtfTerm> {
+    match t {
+        EtfTerm::Tuple(elems) => elems.clone(),
         _ => panic!("expected tuple, got {t:?}"),
     }
 }
@@ -499,21 +484,14 @@ fn lists_sort2_stable_ties() {
 }
 
 /// Read a proper list of `{Int, Atom}` tuples.
-fn list_to_vec_pairs(t: &dreamvm_term::Term) -> Vec<(i64, String)> {
-    let mut v = Vec::new();
-    let mut cur = t;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                let elems = as_tuple(h);
-                v.push((as_int(&elems[0]), as_atom(&elems[1])));
-                cur = tl;
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
-    }
-    v
+fn list_to_vec_pairs(t: &EtfTerm) -> Vec<(i64, String)> {
+    proper_list(t)
+        .iter()
+        .map(|item| {
+            let elems = as_tuple(item);
+            (as_int(&elems[0]), as_atom(&elems[1]))
+        })
+        .collect()
 }
 
 #[test]
@@ -684,9 +662,11 @@ fn build_vm_ext() -> Vm {
 }
 
 /// Run `ho_bif_oracle_ext:F/0` and return the result term.
-fn run_ext(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
-    vm.run_scheduled("ho_bif_oracle_ext", fun, &[])
-        .unwrap_or_else(|e| panic!("ho_bif_oracle_ext:{fun}/0 failed: {e:?}"))
+fn run_ext(vm: &mut Vm, fun: &str) -> EtfTerm {
+    selected_value::into_etf(
+        vm.run_scheduled("ho_bif_oracle_ext", fun, &[])
+            .unwrap_or_else(|e| panic!("ho_bif_oracle_ext:{fun}/0 failed: {e:?}")),
+    )
 }
 
 /// Decode a `{caught, Class, Reason}` tuple into `(class_atom, reason_term)`.
@@ -694,7 +674,7 @@ fn run_ext(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
 /// Error oracle entries wrap the HO BIF call in a try/catch and return this
 /// tagged tuple so the differential compares the OTP exception class + reason
 /// without depending on OTP-internal stacktrace line numbers.
-fn as_caught(t: &dreamvm_term::Term) -> (String, dreamvm_term::Term) {
+fn as_caught(t: &EtfTerm) -> (String, EtfTerm) {
     let elems = as_tuple(t);
     assert!(
         elems.len() == 3 || elems.len() == 4,
@@ -709,7 +689,7 @@ fn as_caught(t: &dreamvm_term::Term) -> (String, dreamvm_term::Term) {
 }
 
 /// Assert a `{caught, Class, Reason}` where Reason is a bare atom.
-fn assert_caught_atom(t: &dreamvm_term::Term, class: &str, reason: &str) {
+fn assert_caught_atom(t: &EtfTerm, class: &str, reason: &str) {
     let (c, r) = as_caught(t);
     assert_eq!(c, class, "exception class mismatch in {t:?}");
     assert_eq!(as_atom(&r), reason, "exception reason mismatch in {t:?}");
@@ -717,7 +697,7 @@ fn assert_caught_atom(t: &dreamvm_term::Term, class: &str, reason: &str) {
 
 /// Assert a `{caught, error, {Tag, Inner}}` reason 2-tuple (e.g. bad_filter,
 /// case_clause, badkey). `inner` is matched against the second element's atom.
-fn assert_caught_tagged(t: &dreamvm_term::Term, tag: &str, inner: &str) {
+fn assert_caught_tagged(t: &EtfTerm, tag: &str, inner: &str) {
     let (c, r) = as_caught(t);
     assert_eq!(c, "error", "exception class must be error in {t:?}");
     let re = as_tuple(&r);
@@ -1103,21 +1083,14 @@ fn ext_maps_foreach_ok() {
 }
 
 /// Read a proper list of `{Int, Int}` tuples.
-fn list_to_vec_int_pairs(t: &dreamvm_term::Term) -> Vec<(i64, i64)> {
-    let mut v = Vec::new();
-    let mut cur = t;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                let e = as_tuple(h);
-                v.push((as_int(&e[0]), as_int(&e[1])));
-                cur = tl;
-            }
-            other => panic!("expected proper list of {{Int, Int}}, got {other:?}"),
-        }
-    }
-    v
+fn list_to_vec_int_pairs(t: &EtfTerm) -> Vec<(i64, i64)> {
+    proper_list(t)
+        .iter()
+        .map(|item| {
+            let elems = as_tuple(item);
+            (as_int(&elems[0]), as_int(&elems[1]))
+        })
+        .collect()
 }
 
 #[test]

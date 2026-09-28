@@ -7,13 +7,14 @@
 //! past the `ExtRawFixnumOp` summary (a multi-op body), so a lowered site is
 //! an epoch guard + slot-entry load + `call_indirect` under the default slot
 //! mode -- not inlined arithmetic. This test drives the SAME committed
-//! fixtures through `Vm::call` and asserts `ext_caller_lowerings()` increased
+//! fixtures through `Vm::run_scheduled` and asserts `ext_caller_lowerings()` increased
 //! under `--features unsafe-jit`, with the result pinned against the closed
 //! form. Without it, a silent activation miss would make the bench's `/jit`
 //! leg measure the interpreter.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// Rust mirror of `jit_slot_callee:mix/2` (masked multi-op integer body).
 fn mix(a: i64, b: i64) -> i64 {
@@ -51,23 +52,21 @@ fn slot_dispatch_bench_workload_activates_the_native_path() {
     // hotness threshold, so both compile and hot lowers its sites through the
     // dispatch slots.
     let n = 2000_i64;
-    let arg = Term::from(n);
 
     #[cfg(feature = "unsafe-jit")]
     {
         dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
         let before = dreamvm_jit_cranelift::ext_caller_lowerings();
-        let r = vm
-            .call("jit_slot_drv", "run", std::slice::from_ref(&arg))
-            .expect("run/1 must not fail");
+        let r =
+            selected_value::run_i64(&vm, "jit_slot_drv", "run", &[n]).expect("run/1 must not fail");
         let after = dreamvm_jit_cranelift::ext_caller_lowerings();
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(
                 got,
                 expected(n),
                 "run/1 result must match the mirrored closed form"
             ),
-            other => panic!("run/1 must return an int, got {other:?}"),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
         assert!(
             after > before,
@@ -79,12 +78,11 @@ fn slot_dispatch_bench_workload_activates_the_native_path() {
 
     #[cfg(not(feature = "unsafe-jit"))]
     {
-        let r = vm
-            .call("jit_slot_drv", "run", std::slice::from_ref(&arg))
-            .expect("run/1 must not fail");
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(got, expected(n)),
-            other => panic!("run/1 must return an int, got {other:?}"),
+        let r =
+            selected_value::run_i64(&vm, "jit_slot_drv", "run", &[n]).expect("run/1 must not fail");
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(got, expected(n)),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
     }
 }

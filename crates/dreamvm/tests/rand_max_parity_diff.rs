@@ -12,6 +12,9 @@ use dreamvm::Vm;
 use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 
+#[path = "support/selected_value.rs"]
+mod selected_value;
+
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2), "ETF hex must have even length");
     (0..hex.len())
@@ -60,7 +63,8 @@ fn public_rand_max_handler_semantics_match_pinned_otp() {
         .expect("rand_max_parity:run/0 must complete on DREAM");
 
     assert_eq!(
-        actual, expected,
+        selected_value::into_etf(actual),
+        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
         "max-based rand algorithms must match OTP's exact refill, normal, and state semantics"
     );
 }

@@ -23,8 +23,11 @@ use std::process::Command;
 
 use dreamvm::Vm;
 use dreamvm_code_server::CodePath;
-use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// Marker prefix for the oracle's payload line.
 ///
@@ -48,7 +51,7 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 
 /// Run `Module:run/0` (or `run/N` with the given literal argument source) on
 /// the pinned OTP release and decode its `term_to_binary/1` result.
-fn otp_oracle(call: &str) -> Term {
+fn otp_oracle(call: &str) -> EtfTerm {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     // `require_canonical_beam` is what stops the "oracle" from silently being
     // DREAM's own `erl` shim resolved from PATH.
@@ -85,7 +88,8 @@ fn otp_oracle(call: &str) -> Term {
         .lines()
         .find_map(|line| line.trim().strip_prefix(ORACLE_MARKER))
         .unwrap_or_else(|| panic!("OTP oracle emitted no marked ETF line for {call}:\n{stdout}"));
-    dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP oracle ETF")
+    let decoded = dreamvm_etf::binary_to_term(&decode_hex(hex)).expect("decode OTP oracle ETF");
+    dreamvm_etf::dream_to_etf(&decoded).expect("OTP result projects to ETF")
 }
 
 /// Run the same fixture inside DREAM.
@@ -94,7 +98,7 @@ fn otp_oracle(call: &str) -> Term {
 /// (`lists`, `code`) lazy-load exactly as they do under `erl -pz`. The entry
 /// module itself is still loaded explicitly: lazy load covers callees, not the
 /// process's entry point.
-fn dream_result(fixture: &str, function: &str, args: &[Term]) -> Term {
+fn dream_result(fixture: &str, function: &str) -> EtfTerm {
     let otp = OtpInstallation::discover().expect("pinned OTP must be installed");
     let otp_ebins = otp.ebin_dirs().expect("pinned OTP code path must exist");
 
@@ -102,8 +106,10 @@ fn dream_result(fixture: &str, function: &str, args: &[Term]) -> Term {
     vm.configure_code_path(CodePath::from_dirs(otp_ebins));
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(fixture))
         .unwrap_or_else(|error| panic!("{fixture}.beam must load: {error}"));
-    vm.run_scheduled(fixture, function, args)
-        .unwrap_or_else(|error| panic!("{fixture}:{function} must complete on DREAM: {error}"))
+    selected_value::into_etf(
+        vm.run_scheduled(fixture, function, &[])
+            .unwrap_or_else(|error| panic!("{fixture}:{function} must complete on DREAM: {error}")),
+    )
 }
 
 fn assert_matches_otp(fixture: &str, call: &str, note: &str) {
@@ -126,7 +132,7 @@ fn assert_matches_otp_except(
     recorded_divergences: &[(&str, &str)],
 ) {
     let expected = otp_oracle(call);
-    let actual = dream_result(fixture, "run", &[]);
+    let actual = dream_result(fixture, "run");
     if recorded_divergences.is_empty() {
         assert_eq!(
             actual, expected,
@@ -174,20 +180,20 @@ fn assert_matches_otp_except(
 }
 
 /// Split a `{{Label, Value}, ...}` fixture result into its labelled rows.
-fn labelled_rows(term: &Term, fixture: &str, side: &str) -> Vec<(String, Term)> {
-    let rows = term.as_tuple().unwrap_or_else(|| {
+fn labelled_rows(term: &EtfTerm, fixture: &str, side: &str) -> Vec<(String, EtfTerm)> {
+    let EtfTerm::Tuple(rows) = term else {
         panic!("{fixture} ({side}) must return a tuple of labelled rows, got {term:?}")
-    });
+    };
     rows.iter()
         .map(|row| {
-            let pair = row
-                .as_tuple()
-                .unwrap_or_else(|| panic!("{fixture} ({side}) row must be a 2-tuple, got {row:?}"));
+            let EtfTerm::Tuple(pair) = row else {
+                panic!("{fixture} ({side}) row must be a 2-tuple, got {row:?}")
+            };
             assert_eq!(pair.len(), 2, "{fixture} ({side}) row must be a 2-tuple");
-            let label = pair[0].as_atom().unwrap_or_else(|| {
+            let EtfTerm::Atom(label) = &pair[0] else {
                 panic!("{fixture} ({side}) row label must be an atom, got {row:?}")
-            });
-            (label.atom().as_str().to_owned(), pair[1].clone())
+            };
+            (label.as_str().to_owned(), pair[1].clone())
         })
         .collect()
 }

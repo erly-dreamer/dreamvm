@@ -12,6 +12,9 @@ use dreamvm_code_server::CodePath;
 use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 
+#[path = "support/selected_value.rs"]
+mod selected_value;
+
 fn decode_hex(hex: &str) -> Vec<u8> {
     assert!(hex.len().is_multiple_of(2), "ETF hex must have even length");
     (0..hex.len())
@@ -72,7 +75,8 @@ fn every_advertised_hash_and_cipher_info_matches_pinned_otp() {
         .expect("crypto_info_completeness:run/0 must complete on DREAM");
 
     assert_eq!(
-        actual, expected,
+        selected_value::into_etf(actual),
+        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF"),
         "every algorithm advertised by crypto:supports/1 must have the exact \
          pinned-OTP hash_info/1 or cipher_info/1 map"
     );

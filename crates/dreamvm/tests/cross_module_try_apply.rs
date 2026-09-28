@@ -20,7 +20,10 @@
 //! goes green, the apply/3 propagation fix is in.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn load_pair() -> Vm {
     let mut vm = Vm::new();
@@ -35,13 +38,10 @@ fn load_pair() -> Vm {
     vm
 }
 
-fn atom(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"))
-}
-
 /// Assert the result is `{caught, ExpectedClass, ExpectedReason}`.
-fn assert_caught(result: Term, expected_class: &str, expected_reason: &str) {
-    let ReprView::Tuple(elems) = result.view() else {
+fn assert_caught(result: dreamvm::VmRunValue, expected_class: &str, expected_reason: &str) {
+    let result = selected_value::into_etf(result);
+    let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, {expected_class}, {expected_reason}}}`, got {result:?} \
              -- the catch arm did not fire (iter-11 bug: cross-module apply/3 \
@@ -49,22 +49,21 @@ fn assert_caught(result: Term, expected_class: &str, expected_reason: &str) {
         );
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
-    let tag = match elems[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let tag = match &elems[0] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(tag, "caught", "expected `caught` tag, got {tag:?}");
-    let class = match elems[1].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let class = match &elems[1] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, expected_class, "wrong class in {result:?}");
-    let reason = match elems[2].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let reason = match &elems[2] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         other => format!("{other:?}"),
     };
     assert_eq!(reason, expected_reason, "wrong reason in {result:?}");
-    let _ = atom; // silence unused-import in some configurations
 }
 
 #[test]
@@ -107,29 +106,30 @@ fn cross_module_apply_propagates_case_clause_to_try_catch() {
 
     // The reason here is a compound term, so match the 3-tuple shape and
     // probe the class atom directly rather than reusing assert_caught.
-    let ReprView::Tuple(elems) = result.view() else {
+    let result = selected_value::into_etf(result);
+    let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
              -- the catch arm did not fire (iter-11 bug)"
         );
     };
     assert_eq!(elems.len(), 3, "expected 3-tuple, got {result:?}");
-    let tag = match elems[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let tag = match &elems[0] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(tag, "caught");
-    let class = match elems[1].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let class = match &elems[1] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");
     // The reason must be `{case_clause, _}` (the value that didn't match).
-    let ReprView::Tuple(reason_elems) = elems[2].view() else {
+    let EtfTerm::Tuple(reason_elems) = &elems[2] else {
         panic!("reason was not a tuple: {result:?}");
     };
-    let reason_tag = match reason_elems[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let reason_tag = match &reason_elems[0] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("reason head not atom: {result:?}"),
     };
     assert_eq!(
@@ -153,16 +153,17 @@ fn cross_module_call_propagates_case_clause_through_inner_throw_only_try() {
         )
         .expect("call returns normally");
 
-    let ReprView::Tuple(elems) = result.view() else {
+    let result = selected_value::into_etf(result);
+    let EtfTerm::Tuple(elems) = &result else {
         panic!("expected `{{caught, error, _}}`, got {result:?}");
     };
-    let tag = match elems[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let tag = match &elems[0] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(tag, "caught");
-    let class = match elems[1].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let class = match &elems[1] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");
@@ -187,14 +188,15 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
         )
         .expect("call returns normally");
 
-    let ReprView::Tuple(elems) = result.view() else {
+    let result = selected_value::into_etf(result);
+    let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{caught, error, {{case_clause, _}}}}`, got {result:?} \
              -- iter-11 inner-try propagation broken"
         );
     };
-    let tag = match elems[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let tag = match &elems[0] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom tag, got {:?}", elems[0]),
     };
     assert_eq!(
@@ -203,8 +205,8 @@ fn cross_module_apply_propagates_case_clause_through_inner_throw_only_try() {
          A `wrong_clause_fired` tag here would mean the inner throw-only \
          catch accidentally matched an error-class exception."
     );
-    let class = match elems[1].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
+    let class = match &elems[1] {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
         _ => panic!("expected atom class, got {:?}", elems[1]),
     };
     assert_eq!(class, "error");

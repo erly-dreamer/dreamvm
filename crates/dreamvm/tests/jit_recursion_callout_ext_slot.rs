@@ -14,7 +14,8 @@
 //! so `run/1` returns the exact interpreter result.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn load_and_warm() -> Vm {
     let mut vm = Vm::new();
@@ -34,20 +35,22 @@ fn load_and_warm() -> Vm {
     // hotness threshold. wrap/1 makes a cross-module call, so the SCC stays on
     // the interpreter -- but only if the admission guard holds; a miscompile
     // surfaces below as a wrong element.
-    let warm = vm
-        .run_scheduled("jit_recursion_callout_ext", "warm", &[Term::from(64_i64)])
+    let warm = selected_value::run_i64(&vm, "jit_recursion_callout_ext", "warm", &[64])
         .expect("warm/1 must not fail");
-    assert_eq!(format!("{warm}"), "ok", "warmup must complete");
+    assert_eq!(
+        selected_value::atom(&warm),
+        Some("ok"),
+        "warmup must complete"
+    );
     vm
 }
 
 fn run_len(vm: &mut Vm, len: i64) {
-    let r = vm
-        .run_scheduled("jit_recursion_callout_ext", "run", &[Term::from(len)])
+    let r = selected_value::run_i64(vm, "jit_recursion_callout_ext", "run", &[len])
         .expect("run/1 must not fail");
     assert_eq!(
-        format!("{r}"),
-        len.to_string(),
+        selected_value::small(&r),
+        Some(len),
         "every element must be exactly {{tag, x}} so run/1 counts all {len} of \
          them; a {{bug, E}} or short count means the recursion call-out's \
          cross-module argument was clobbered (the hexstr/io_lib:format miscompile)"

@@ -39,7 +39,11 @@
 //! ADR 0008: real `.beam` fixtures, no mocks.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::Term;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 // ---------------------------------------------------------------------------
 // Fixture boot
@@ -102,37 +106,39 @@ fn expect_atom(s: &str) -> Expect {
 
 /// Render a DREAM term into the `Expect` shape for an exact structural
 /// comparison. Panics on a term type these oracles never produce.
-fn to_expect(t: &Term) -> Expect {
-    match t.view() {
-        ReprView::Int(n) => Expect::Int(n),
-        ReprView::Atom(a) => Expect::Atom(a.atom().as_str().to_owned()),
-        ReprView::Binary(b) => Expect::Bin(b.to_vec()),
-        ReprView::Nil => Expect::List(Vec::new()),
-        ReprView::Cons(_, _) => {
-            let mut items = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tl) => {
-                        items.push(to_expect(h));
-                        cur = (*tl).clone();
-                    }
-                    other => panic!("improper list tail not expected here: {other:?}"),
-                }
-            }
-            Expect::List(items)
+fn to_expect(t: &EtfTerm) -> Expect {
+    match t {
+        EtfTerm::SmallInteger(n) => Expect::Int(i64::from(*n)),
+        EtfTerm::Integer(n) => Expect::Int(i64::from(*n)),
+        EtfTerm::Atom(a) => Expect::Atom(a.as_str().to_owned()),
+        EtfTerm::Binary(b) => Expect::Bin(b.to_vec()),
+        EtfTerm::Nil => Expect::List(Vec::new()),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
+            Expect::List(elements.iter().map(to_expect).collect())
         }
         other => panic!("unexpected term shape in normalization oracle: {other:?}"),
     }
 }
 
+fn run_terms(
+    vm: &Vm,
+    module: &str,
+    function: &str,
+    args: &[Term],
+) -> Result<EtfTerm, dreamvm::VmError> {
+    let args = args
+        .iter()
+        .map(dreamvm_etf::dream_to_etf)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fixture input projects to ETF");
+    selected_value::run_etf(vm, module, function, &args).map(selected_value::into_etf)
+}
+
 /// Run an MFA through the scheduler and assert the result matches the OTP
 /// golden `expected`. `label` names the case in the failure message.
 fn assert_norm(vm: &Vm, label: &str, m: &str, f: &str, args: &[Term], expected: Expect) {
-    let got = vm
-        .run_scheduled(m, f, args)
-        .unwrap_or_else(|e| panic!("[{label}] {m}:{f} raised: {e:?}"));
+    let got =
+        run_terms(vm, m, f, args).unwrap_or_else(|e| panic!("[{label}] {m}:{f} raised: {e:?}"));
     let got_e = to_expect(&got);
     assert_eq!(
         got_e, expected,
@@ -156,11 +162,9 @@ fn list(items: &[i64]) -> Expect {
 #[test]
 fn spec_version_is_unicode_17_0() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled("unicode_util", "spec_version", &[])
-        .expect("spec_version/0");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
+    let got = run_terms(&vm, "unicode_util", "spec_version", &[]).expect("spec_version/0");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
             assert_eq!(to_expect(&e[0]), Expect::Int(17), "major Unicode version");
             assert_eq!(to_expect(&e[1]), Expect::Int(0), "minor Unicode version");
         }
@@ -496,9 +500,8 @@ fn nfkc_roman_numeral_nine_to_ix() {
 #[test]
 fn nfkc_fdfa_long_ligature_expands_to_18() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled("unicode", "characters_to_nfkc_list", &[cps(&[0xFDFA])])
-        .expect("nfkc FDFA");
+    let got =
+        run_terms(&vm, "unicode", "characters_to_nfkc_list", &[cps(&[0xFDFA])]).expect("nfkc FDFA");
     let n = match to_expect(&got) {
         Expect::List(items) => items.len(),
         other => panic!("expected a list, got {other:?}"),
@@ -723,19 +726,26 @@ fn nfc_equal_class_marks_keep_input_order() {
 /// Drive an iterator-style `unicode_util` function (`gc`/`cp`) to exhaustion.
 /// Each step returns `[]`, `{Elem, Rest}`, or `[Elem | Rest]`; flatten every
 /// `Elem` into a codepoint group.
-fn drive_iter(vm: &Vm, func: &str, mut s: Term) -> Vec<Vec<i64>> {
+fn drive_iter(vm: &Vm, func: &str, s: Term) -> Vec<Vec<i64>> {
     let mut clusters = Vec::new();
+    let mut s = dreamvm_etf::dream_to_etf(&s).expect("fixture input projects to ETF");
     loop {
-        let r = vm
-            .run_scheduled("unicode_util", func, &[s.clone()])
-            .unwrap_or_else(|e| panic!("unicode_util:{func} raised: {e:?}"));
-        match r.view() {
-            ReprView::Nil => return clusters,
-            ReprView::Cons(elem, rest) => {
-                clusters.push(flatten_cps(elem));
-                s = (*rest).clone();
+        let r = selected_value::into_etf(
+            selected_value::run_etf(vm, "unicode_util", func, &[s.clone()])
+                .unwrap_or_else(|e| panic!("unicode_util:{func} raised: {e:?}")),
+        );
+        match r {
+            EtfTerm::Nil => return clusters,
+            EtfTerm::List { mut elements, tail } if !elements.is_empty() => {
+                let elem = elements.remove(0);
+                clusters.push(flatten_cps(&elem));
+                s = if elements.is_empty() {
+                    *tail
+                } else {
+                    EtfTerm::List { elements, tail }
+                };
             }
-            ReprView::Tuple(e) if e.len() == 2 => {
+            EtfTerm::Tuple(e) if e.len() == 2 => {
                 clusters.push(flatten_cps(&e[0]));
                 s = e[1].clone();
             }
@@ -745,18 +755,21 @@ fn drive_iter(vm: &Vm, func: &str, mut s: Term) -> Vec<Vec<i64>> {
 }
 
 /// Flatten chardata (int cons / nested lists / utf-8 binaries) into codepoints.
-fn flatten_cps(t: &Term) -> Vec<i64> {
-    fn go(t: &Term, out: &mut Vec<i64>) {
-        match t.view() {
-            ReprView::Nil => {}
-            ReprView::Int(n) => out.push(n),
-            ReprView::Binary(b) => {
+fn flatten_cps(t: &EtfTerm) -> Vec<i64> {
+    fn go(t: &EtfTerm, out: &mut Vec<i64>) {
+        match t {
+            EtfTerm::Nil => {}
+            EtfTerm::SmallInteger(n) => out.push(i64::from(*n)),
+            EtfTerm::Integer(n) => out.push(i64::from(*n)),
+            EtfTerm::Binary(b) => {
                 let s = std::str::from_utf8(b).expect("utf-8 chardata");
                 out.extend(s.chars().map(|c| c as i64));
             }
-            ReprView::Cons(h, tl) => {
-                go(h, out);
-                go(tl, out);
+            EtfTerm::List { elements, tail } => {
+                for element in elements {
+                    go(element, out);
+                }
+                go(tail, out);
             }
             other => panic!("flatten: unexpected term {other:?}"),
         }
@@ -826,8 +839,7 @@ fn is_whitespace_codepoint_boundary() {
         (0x41, false),
         (0x200B, false),
     ] {
-        let got = vm
-            .run_scheduled("unicode_util", "is_whitespace", &[Term::int(cp)])
+        let got = run_terms(&vm, "unicode_util", "is_whitespace", &[Term::int(cp)])
             .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
         let got = to_expect(&got);
         assert_eq!(
@@ -845,14 +857,12 @@ fn is_whitespace_codepoint_boundary() {
 fn uppercase_full_mapping_expansions() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0xDF])])
-            .expect("uppercase sharp-s"),
+        &run_terms(&vm, "unicode_util", "uppercase", &[cps(&[0xDF])]).expect("uppercase sharp-s"),
     );
     assert_eq!(got, vec![83, 83], "uppercase(sharp-s) diverged from OTP");
 
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0xFB01])])
-            .expect("uppercase fi"),
+        &run_terms(&vm, "unicode_util", "uppercase", &[cps(&[0xFB01])]).expect("uppercase fi"),
     );
     assert_eq!(
         got,
@@ -869,7 +879,7 @@ fn uppercase_full_mapping_expansions() {
 fn titlecase_uses_title_specific_mapping() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "titlecase", &[cps(&[0x1F88])])
+        &run_terms(&vm, "unicode_util", "titlecase", &[cps(&[0x1F88])])
             .expect("titlecase prosgegrammeni"),
     );
     assert_eq!(got, vec![8072], "titlecase diverged from OTP 29.0.5");
@@ -883,13 +893,12 @@ fn titlecase_uses_title_specific_mapping() {
 fn casefold_folds_ligature_and_capital_sharp_s() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0xFB01])])
-            .expect("casefold fi"),
+        &run_terms(&vm, "unicode_util", "casefold", &[cps(&[0xFB01])]).expect("casefold fi"),
     );
     assert_eq!(got, vec![102, 105], "casefold(fi) diverged from OTP");
 
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0x1E9E])])
+        &run_terms(&vm, "unicode_util", "casefold", &[cps(&[0x1E9E])])
             .expect("casefold capital sharp-s"),
     );
     assert_eq!(
@@ -965,15 +974,15 @@ fn nfkd_o_double_acute_decomposes() {
 #[test]
 fn bom_to_encoding_utf8_bom() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(vec![239, 187, 191])],
-        )
-        .expect("bom_to_encoding utf8 BOM");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(vec![239, 187, 191])],
+    )
+    .expect("bom_to_encoding utf8 BOM");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
             assert_eq!(to_expect(&e[0]), Expect::Atom("utf8".to_owned()));
             assert_eq!(to_expect(&e[1]), Expect::Int(3));
         }
@@ -986,18 +995,18 @@ fn bom_to_encoding_utf8_bom() {
 #[test]
 fn bom_to_encoding_utf32_be() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(vec![0, 0, 254, 255])],
-        )
-        .expect("bom_to_encoding utf32-be");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(vec![0, 0, 254, 255])],
+    )
+    .expect("bom_to_encoding utf32-be");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
             // Inner tuple: {utf32, big}
-            match e[0].view() {
-                ReprView::Tuple(inner) if inner.len() == 2 => {
+            match &e[0] {
+                EtfTerm::Tuple(inner) if inner.len() == 2 => {
                     assert_eq!(to_expect(&inner[0]), Expect::Atom("utf32".to_owned()));
                     assert_eq!(to_expect(&inner[1]), Expect::Atom("big".to_owned()));
                 }
@@ -1016,17 +1025,17 @@ fn bom_to_encoding_utf32_be() {
 #[test]
 fn bom_to_encoding_utf32_le() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(vec![255, 254, 0, 0])],
-        )
-        .expect("bom_to_encoding utf32-le");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
-            match e[0].view() {
-                ReprView::Tuple(inner) if inner.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(vec![255, 254, 0, 0])],
+    )
+    .expect("bom_to_encoding utf32-le");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
+            match &e[0] {
+                EtfTerm::Tuple(inner) if inner.len() == 2 => {
                     assert_eq!(to_expect(&inner[0]), Expect::Atom("utf32".to_owned()));
                     assert_eq!(to_expect(&inner[1]), Expect::Atom("little".to_owned()));
                 }
@@ -1045,17 +1054,17 @@ fn bom_to_encoding_utf32_le() {
 #[test]
 fn bom_to_encoding_utf16_be() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(vec![254, 255])],
-        )
-        .expect("bom_to_encoding utf16-be");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
-            match e[0].view() {
-                ReprView::Tuple(inner) if inner.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(vec![254, 255])],
+    )
+    .expect("bom_to_encoding utf16-be");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
+            match &e[0] {
+                EtfTerm::Tuple(inner) if inner.len() == 2 => {
                     assert_eq!(to_expect(&inner[0]), Expect::Atom("utf16".to_owned()));
                     assert_eq!(to_expect(&inner[1]), Expect::Atom("big".to_owned()));
                 }
@@ -1074,17 +1083,17 @@ fn bom_to_encoding_utf16_be() {
 #[test]
 fn bom_to_encoding_utf16_le() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(vec![255, 254])],
-        )
-        .expect("bom_to_encoding utf16-le");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
-            match e[0].view() {
-                ReprView::Tuple(inner) if inner.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(vec![255, 254])],
+    )
+    .expect("bom_to_encoding utf16-le");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
+            match &e[0] {
+                EtfTerm::Tuple(inner) if inner.len() == 2 => {
                     assert_eq!(to_expect(&inner[0]), Expect::Atom("utf16".to_owned()));
                     assert_eq!(to_expect(&inner[1]), Expect::Atom("little".to_owned()));
                 }
@@ -1103,15 +1112,15 @@ fn bom_to_encoding_utf16_le() {
 #[test]
 fn bom_to_encoding_no_bom_returns_latin1_zero() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled(
-            "unicode",
-            "bom_to_encoding",
-            &[Term::binary(b"ABC".to_vec())],
-        )
-        .expect("bom_to_encoding no bom");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
+    let got = run_terms(
+        &vm,
+        "unicode",
+        "bom_to_encoding",
+        &[Term::binary(b"ABC".to_vec())],
+    )
+    .expect("bom_to_encoding no bom");
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
             assert_eq!(to_expect(&e[0]), Expect::Atom("latin1".to_owned()));
             assert_eq!(to_expect(&e[1]), Expect::Int(0));
         }
@@ -1124,11 +1133,10 @@ fn bom_to_encoding_no_bom_returns_latin1_zero() {
 #[test]
 fn bom_to_encoding_empty_returns_latin1_zero() {
     let vm = build_vm();
-    let got = vm
-        .run_scheduled("unicode", "bom_to_encoding", &[Term::binary(vec![])])
+    let got = run_terms(&vm, "unicode", "bom_to_encoding", &[Term::binary(vec![])])
         .expect("bom_to_encoding empty");
-    match got.view() {
-        ReprView::Tuple(e) if e.len() == 2 => {
+    match &got {
+        EtfTerm::Tuple(e) if e.len() == 2 => {
             assert_eq!(to_expect(&e[0]), Expect::Atom("latin1".to_owned()));
             assert_eq!(to_expect(&e[1]), Expect::Int(0));
         }
@@ -1175,9 +1183,13 @@ fn encoding_to_bom_all_encodings() {
     ];
 
     for (label, enc_term, expected_bytes) in cases {
-        let got = vm
-            .run_scheduled("unicode", "encoding_to_bom", std::slice::from_ref(enc_term))
-            .unwrap_or_else(|e| panic!("encoding_to_bom({label}) raised: {e:?}"));
+        let got = run_terms(
+            &vm,
+            "unicode",
+            "encoding_to_bom",
+            std::slice::from_ref(enc_term),
+        )
+        .unwrap_or_else(|e| panic!("encoding_to_bom({label}) raised: {e:?}"));
         assert_eq!(
             to_expect(&got),
             Expect::Bin(expected_bytes.to_vec()),
@@ -1226,8 +1238,7 @@ fn is_whitespace_extended_matrix() {
         (0x0041, false), // LATIN CAPITAL LETTER A
     ];
     for &(cp, expected) in cases {
-        let got = vm
-            .run_scheduled("unicode_util", "is_whitespace", &[Term::int(cp)])
+        let got = run_terms(&vm, "unicode_util", "is_whitespace", &[Term::int(cp)])
             .unwrap_or_else(|e| panic!("is_whitespace({cp:#x}) raised: {e:?}"));
         let got_bool = matches!(to_expect(&got), Expect::Atom(ref s) if s == "true");
         assert_eq!(
@@ -1250,13 +1261,12 @@ fn is_whitespace_extended_matrix() {
 fn uppercase_greek_sigma_variants() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0x03C3])])
-            .expect("uppercase sigma"),
+        &run_terms(&vm, "unicode_util", "uppercase", &[cps(&[0x03C3])]).expect("uppercase sigma"),
     );
     assert_eq!(got, vec![931], "uppercase(sigma U+03C3) diverged from OTP");
 
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "uppercase", &[cps(&[0x03C2])])
+        &run_terms(&vm, "unicode_util", "uppercase", &[cps(&[0x03C2])])
             .expect("uppercase final-sigma"),
     );
     assert_eq!(
@@ -1272,8 +1282,7 @@ fn uppercase_greek_sigma_variants() {
 fn lowercase_greek_capital_sigma() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "lowercase", &[cps(&[0x03A3])])
-            .expect("lowercase SIGMA"),
+        &run_terms(&vm, "unicode_util", "lowercase", &[cps(&[0x03A3])]).expect("lowercase SIGMA"),
     );
     assert_eq!(got, vec![963], "lowercase(SIGMA U+03A3) diverged from OTP");
 }
@@ -1284,8 +1293,7 @@ fn lowercase_greek_capital_sigma() {
 fn casefold_uppercase_sigma_to_lowercase() {
     let vm = build_vm();
     let got = flatten_cps(
-        &vm.run_scheduled("unicode_util", "casefold", &[cps(&[0x03A3])])
-            .expect("casefold SIGMA"),
+        &run_terms(&vm, "unicode_util", "casefold", &[cps(&[0x03A3])]).expect("casefold SIGMA"),
     );
     assert_eq!(
         got,

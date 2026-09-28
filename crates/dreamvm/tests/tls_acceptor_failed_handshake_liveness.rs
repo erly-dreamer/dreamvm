@@ -55,8 +55,11 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_sched::{EntryPoint, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_sched::EntryPoint;
+use dreamvm_sched::{Scheduler, SpawnOpts};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use rcgen::{CertificateParams, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, SanType};
 
 fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
@@ -131,17 +134,28 @@ fn tls_acceptor_survives_failed_handshake() {
         let _guard = runtime.handle().enter();
 
         let run_fn = sched.atom_table().intern("run").expect("intern run");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let cert_arg = Term::binary(cert_pem.to_string_lossy().as_bytes().to_vec());
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let key_arg = Term::binary(key_pem.to_string_lossy().as_bytes().to_vec());
 
-        let entry = sched.spawn_activated_module(
-            module,
-            EntryPoint {
-                function: run_fn,
-                args: vec![cert_arg, key_arg],
-            },
-            SpawnOpts::default(),
-        );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let entry_point = sched
+            .prepare_selected_direct_entry(
+                run_fn,
+                &[
+                    erly_etf::Term::Binary(cert_pem.to_string_lossy().as_bytes().to_vec()),
+                    erly_etf::Term::Binary(key_pem.to_string_lossy().as_bytes().to_vec()),
+                ],
+            )
+            .expect("TLS fixture paths prepare as selected arguments");
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let entry_point = EntryPoint {
+            function: run_fn,
+            args: vec![cert_arg, key_arg],
+        };
+
+        let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
         let result = match sched.run_entry(&entry) {
             Ok(_value) => Ok(()),
@@ -197,22 +211,4 @@ fn tls_acceptor_survives_failed_handshake() {
             );
         }
     }
-}
-
-/// Walk a proper list term to a Vec (kept for potential richer assertions).
-#[allow(dead_code)]
-fn list_to_vec(t: &Term) -> Vec<Term> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                out.push(h.clone());
-                cur = tl.clone();
-            }
-            _ => break,
-        }
-    }
-    out
 }

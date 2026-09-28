@@ -16,7 +16,8 @@
 //! instruction offsets, and scans every element for the double-wrap.
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn check(rounds: i64, len: i64) {
     let mut vm = Vm::new();
@@ -29,23 +30,21 @@ fn check(rounds: i64, len: i64) {
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
     // Warm wrap/1 and wrap_all/1 past the JIT hotness threshold.
-    let warm = vm
-        .run_scheduled("jit_heap_exit_call_args", "warm", &[Term::from(64_i64)])
+    let warm = selected_value::run_i64(&vm, "jit_heap_exit_call_args", "warm", &[64])
         .expect("warm/1 must not fail");
-    assert_eq!(format!("{warm}"), "ok", "warmup must complete");
+    assert_eq!(
+        selected_value::atom(&warm),
+        Some("ok"),
+        "warmup must complete"
+    );
 
     // Long homogeneous runs under natural GC pressure. Any element that is
     // not exactly single-wrapped surfaces as {bug, Index, Element}.
-    let r = vm
-        .run_scheduled(
-            "jit_heap_exit_call_args",
-            "check",
-            &[Term::from(rounds), Term::from(len)],
-        )
+    let r = selected_value::run_i64(&vm, "jit_heap_exit_call_args", "check", &[rounds, len])
         .expect("check/2 must not fail");
     assert_eq!(
-        format!("{r}"),
-        "ok",
+        selected_value::atom(&r),
+        Some("ok"),
         "every wrapped element must be exactly single-wrapped; a {{bug, I, E}} \
          result means a heap-exit resume corrupted a call argument (the \
          dialyzer erl_types t_atom double-wrap miscompile)"

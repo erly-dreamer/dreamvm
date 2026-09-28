@@ -37,17 +37,19 @@
 #![cfg(feature = "unsafe-jit")]
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// Proper-list length via an iterative cons walk (the result itself can be long;
 /// no native recursion in the checker).
-fn list_len(mut t: Term) -> usize {
-    let mut n = 0;
-    while let ReprView::Cons(_, tail) = t.view() {
-        n += 1;
-        t = tail.clone();
+fn list_len(t: dreamvm::VmRunValue) -> usize {
+    match selected_value::into_etf(t) {
+        EtfTerm::Nil => 0,
+        EtfTerm::List { elements, tail } if matches!(*tail, EtfTerm::Nil) => elements.len(),
+        other => panic!("sieve must return a proper list, got {other:?}"),
     }
-    n
 }
 
 /// pi(N): count primes up to N by an independent trial-division sieve, so the
@@ -121,8 +123,7 @@ fn deep_sieve_recursion_under_scheduler_does_not_overflow_the_stack() {
             let mut vm = Vm::new();
             vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("sieve"))
                 .expect("sieve.beam must load");
-            let result = vm
-                .run_scheduled("sieve", "run", &[Term::from(n)])
+            let result = selected_value::run_i64(&vm, "sieve", "run", &[n])
                 .expect("sieve:run/1 must not overflow the stack or raise");
             list_len(result)
         })

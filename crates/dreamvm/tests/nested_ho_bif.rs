@@ -41,26 +41,8 @@
 //!   % [180,120,60]
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
-
-fn list_to_ints(term: &dreamvm_term::Term) -> Vec<i64> {
-    let mut values = Vec::new();
-    let mut current = term;
-    loop {
-        match current.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                match head.view() {
-                    ReprView::Int(value) => values.push(value),
-                    _ => panic!("expected Int head, got {head:?}"),
-                }
-                current = tail;
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
-    }
-    values
-}
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 #[test]
 fn nested_foldl_inner_outer_both_complete() {
@@ -83,7 +65,7 @@ fn nested_foldl_inner_outer_both_complete() {
     // Expected: [180, 120, 60] as a proper list.
     // ordered_set outer: keys 1,2,3 ascending; each [OutVal*InnerSum | Acc]
     // prepends so final order is [180, 120, 60].
-    let got = list_to_ints(&result);
+    let got = selected_value::int_list(result);
     assert_eq!(
         got,
         vec![180, 120, 60],
@@ -107,7 +89,7 @@ fn foldr_uses_the_selected_parked_call_fun_continuation() {
         .expect("foldr_receive_park/0 must complete through the selected scheduler");
 
     assert_eq!(
-        list_to_ints(&result),
+        selected_value::int_list(result),
         vec![10, 20, 30],
         "ordered_set foldr must visit keys in descending order and resume every callback"
     );

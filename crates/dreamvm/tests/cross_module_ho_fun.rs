@@ -29,7 +29,10 @@
 //! element-wise min; before the fix DREAM returned garbage / faulted.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn load_pair() -> Vm {
     let mut vm = Vm::new();
@@ -44,13 +47,6 @@ fn load_pair() -> Vm {
     vm
 }
 
-fn small_int(t: &Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        other => panic!("expected a small integer, got {other:?}"),
-    }
-}
-
 #[test]
 fn tail_ho_bif_closure_resumes_in_closure_module() {
     let vm = load_pair();
@@ -60,7 +56,8 @@ fn tail_ho_bif_closure_resumes_in_closure_module() {
         .run_scheduled("cross_module_ho_fun_caller", "min_clock_two_keys", &[])
         .expect("call returns normally");
 
-    let ReprView::Tuple(elems) = result.view() else {
+    let result = selected_value::into_etf(result);
+    let EtfTerm::Tuple(elems) = &result else {
         panic!(
             "expected `{{3, 1}}`, got {result:?} -- the closure ran against \
              the caller's module instead of its own (tail-HO-BIF cross-module \
@@ -69,13 +66,13 @@ fn tail_ho_bif_closure_resumes_in_closure_module() {
     };
     assert_eq!(elems.len(), 2, "expected a 2-tuple, got {result:?}");
     assert_eq!(
-        small_int(&elems[0]),
-        3,
+        selected_value::etf_int(&elems[0]),
+        Some(3),
         "min(5,3) should be 3, got {result:?}"
     );
     assert_eq!(
-        small_int(&elems[1]),
-        1,
+        selected_value::etf_int(&elems[1]),
+        Some(1),
         "min(9,1) should be 1, got {result:?}"
     );
 }

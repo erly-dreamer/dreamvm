@@ -38,7 +38,11 @@
 //! The UTF-16 / UTF-32 cases below pin those split points.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::Term;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 // ---------------------------------------------------------------------------
 // Fixture boot
@@ -98,35 +102,24 @@ enum E {
 }
 
 /// Render a DREAM term into the `E` shape for an exact structural comparison.
-fn to_e(t: &Term) -> E {
-    match t.view() {
-        ReprView::Int(n) => E::Int(n),
-        ReprView::Atom(a) => match a.atom().as_str() {
+fn to_e(t: &EtfTerm) -> E {
+    match t {
+        EtfTerm::SmallInteger(n) => E::Int(i64::from(*n)),
+        EtfTerm::Integer(n) => E::Int(i64::from(*n)),
+        EtfTerm::Atom(a) => match a.as_str() {
             "error" => E::Atom("error"),
             "incomplete" => E::Atom("incomplete"),
             other => panic!("unexpected atom in conversion oracle: {other}"),
         },
-        ReprView::Binary(b) => E::Bin(b.to_vec()),
-        ReprView::Nil => E::List(Vec::new()),
-        ReprView::Tuple(elems) => E::Tuple(elems.iter().map(to_e).collect()),
-        ReprView::Cons(_, _) => {
+        EtfTerm::Binary(b) => E::Bin(b.to_vec()),
+        EtfTerm::Nil => E::List(Vec::new()),
+        EtfTerm::Tuple(elems) => E::Tuple(elems.iter().map(to_e).collect()),
+        EtfTerm::List { elements, tail } => {
             // Walk the (possibly improper) list; an improper tail is appended as
             // its own item so `[<<195>>, [<<98>>]]`-style Rests compare exactly.
-            let mut items = Vec::new();
-            let mut cur = t.clone();
-            loop {
-                match cur.view() {
-                    ReprView::Nil => break,
-                    ReprView::Cons(h, tl) => {
-                        items.push(to_e(h));
-                        cur = (*tl).clone();
-                    }
-                    _ => {
-                        // Improper tail: fold it in as a trailing item.
-                        items.push(to_e(&cur));
-                        break;
-                    }
-                }
+            let mut items = elements.iter().map(to_e).collect::<Vec<_>>();
+            if !matches!(tail.as_ref(), EtfTerm::Nil) {
+                items.push(to_e(tail));
             }
             E::List(items)
         }
@@ -137,11 +130,15 @@ fn to_e(t: &Term) -> E {
 /// Run `unicode_conv_wrapper:Fun(Args)` through the scheduler and assert the
 /// result matches the OTP golden `expected`.
 fn assert_conv(vm: &Vm, label: &str, fun: &str, args: &[Term], expected: E) {
-    let got = vm
-        .run_scheduled("unicode_conv_wrapper", fun, args)
+    let args = args
+        .iter()
+        .map(dreamvm_etf::dream_to_etf)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fixture input projects to ETF");
+    let got = selected_value::run_etf(vm, "unicode_conv_wrapper", fun, &args)
         .unwrap_or_else(|e| panic!("[{label}] {fun} raised (OTP returns a value here): {e:?}"));
     assert_eq!(
-        to_e(&got),
+        to_e(&selected_value::into_etf(got)),
         expected,
         "[{label}] unicode_conv_wrapper:{fun} diverged from OTP 29.0.5"
     );
@@ -506,11 +503,12 @@ fn utf32_truncated_tail_incomplete() {
 #[test]
 fn bad_encoding_atom_raises_badarg() {
     let vm = build_vm();
-    let r = vm.run_scheduled(
-        "unicode_conv_wrapper",
-        "ctb3",
-        &[bin(&[1]), atom("utf7"), atom("utf8")],
-    );
+    let args = [bin(&[1]), atom("utf7"), atom("utf8")]
+        .iter()
+        .map(dreamvm_etf::dream_to_etf)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fixture input projects to ETF");
+    let r = selected_value::run_etf(&vm, "unicode_conv_wrapper", "ctb3", &args);
     assert!(
         r.is_err(),
         "a junk in-encoding must raise badarg, got {r:?}"

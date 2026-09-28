@@ -34,8 +34,12 @@
 //! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+use dreamvm_term::Term;
+use erly_etf::Term as EtfTerm;
 use std::process::Command;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
@@ -48,29 +52,35 @@ fn build_vm() -> Vm {
     vm
 }
 
-fn run(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
-    vm.run_scheduled("bif_reduction_cost", fun, &[])
+fn run_terms(vm: &Vm, module: &str, fun: &str, args: &[Term]) -> Result<EtfTerm, dreamvm::VmError> {
+    let args = args
+        .iter()
+        .map(dreamvm_etf::dream_to_etf)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("fixture input projects to ETF");
+    selected_value::run_etf(vm, module, fun, &args).map(selected_value::into_etf)
+}
+
+fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
+    run_terms(vm, "bif_reduction_cost", fun, &[])
         .unwrap_or_else(|e| panic!("bif_reduction_cost:{fun}/0 failed: {e:?}"))
 }
 
-fn tuple(t: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
-    match t.view() {
-        ReprView::Tuple(e) => e.to_vec(),
+fn tuple(t: &EtfTerm) -> Vec<EtfTerm> {
+    match t {
+        EtfTerm::Tuple(e) => e.clone(),
         other => panic!("expected tuple, got {other:?}"),
     }
 }
 
-fn int(t: &dreamvm_term::Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        other => panic!("expected int, got {other:?}"),
-    }
+fn int(t: &EtfTerm) -> i64 {
+    selected_value::etf_int(t).unwrap_or_else(|| panic!("expected int, got {t:?}"))
 }
 
-fn bool_atom(t: &dreamvm_term::Term) -> bool {
-    match t.view() {
-        ReprView::Atom(atom) if atom.atom().as_str() == "true" => true,
-        ReprView::Atom(atom) if atom.atom().as_str() == "false" => false,
+fn bool_atom(t: &EtfTerm) -> bool {
+    match t {
+        EtfTerm::Atom(atom) if atom.as_str() == "true" => true,
+        EtfTerm::Atom(atom) if atom.as_str() == "false" => false,
         other => panic!("expected boolean atom, got {other:?}"),
     }
 }
@@ -104,45 +114,27 @@ fn term_list(values: impl IntoIterator<Item = dreamvm_term::Term>) -> dreamvm_te
         })
 }
 
-fn proper_list_len(term: &dreamvm_term::Term) -> usize {
-    let mut current = term;
-    let mut count = 0usize;
-    loop {
-        match current.view() {
-            ReprView::Nil => return count,
-            ReprView::Cons(_, tail) => {
-                count += 1;
-                current = tail;
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
+fn proper_list_len(term: &EtfTerm) -> usize {
+    match term {
+        EtfTerm::Nil => 0,
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements.len(),
+        other => panic!("expected proper list, got {other:?}"),
     }
 }
 
-fn byte_list_edges(term: &dreamvm_term::Term) -> (usize, i64, i64) {
-    let mut current = term;
-    let mut count = 0usize;
-    let mut first = None;
-    let mut last = None;
-    loop {
-        match current.view() {
-            ReprView::Nil => {
-                return (
-                    count,
-                    first.expect("byte list must be non-empty"),
-                    last.expect("byte list must be non-empty"),
-                );
-            }
-            ReprView::Cons(head, tail) => {
-                let value = int(head);
-                first.get_or_insert(value);
-                last = Some(value);
-                count += 1;
-                current = tail;
-            }
-            other => panic!("expected proper byte list, got {other:?}"),
-        }
-    }
+fn byte_list_edges(term: &EtfTerm) -> (usize, i64, i64) {
+    let EtfTerm::List { elements, tail } = term else {
+        panic!("expected proper byte list, got {term:?}")
+    };
+    assert!(
+        matches!(tail.as_ref(), EtfTerm::Nil),
+        "expected proper byte list"
+    );
+    (
+        elements.len(),
+        int(elements.first().expect("byte list must be non-empty")),
+        int(elements.last().expect("byte list must be non-empty")),
+    )
 }
 
 /// The reduction-count delta over a 10x-larger input must grow by a clear
@@ -216,9 +208,13 @@ fn yielding_binary_to_list_interleaves_and_completes() {
     const SIZE: usize = (4_000 + 1) * 256 + 17;
     let vm = build_vm();
     let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "binary_to_list_interleave", &[binary])
-        .expect("multi-slice binary_to_list completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "binary_to_list_interleave",
+        &[binary],
+    )
+    .expect("multi-slice binary_to_list completes");
     let values = tuple(&result);
     assert_eq!(int(&values[0]), 0);
     assert_eq!(int(&values[1]), (SIZE - 1) as u8 as i64);
@@ -233,20 +229,19 @@ fn yielding_binary_to_list_preserves_tail_return_and_upfront_badarg() {
     const SIZE: usize = (4_000 + 1) * 256 + 17;
     let vm = build_vm();
     let binary = dreamvm_term::Term::binary((0..SIZE).map(|i| i as u8).collect());
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "binary_to_list_tail", &[binary])
+    let result = run_terms(&vm, "bif_reduction_cost", "binary_to_list_tail", &[binary])
         .expect("multi-slice binary_to_list completes through tail position");
     assert_eq!(byte_list_edges(&result), (SIZE, 0, (SIZE - 1) as u8 as i64));
 
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "binary_to_list_catch",
-            &[dreamvm_term::Term::int(9)],
-        )
-        .expect("non-bitstring badarg re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "binary_to_list_catch",
+        &[dreamvm_term::Term::int(9)],
+    )
+    .expect("non-bitstring badarg re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -265,13 +260,13 @@ fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
             dreamvm_term::Term::nil(),
         ),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "common_prefix_interleave",
-            &[prefix_bins],
-        )
-        .expect("multi-slice common prefix completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "common_prefix_interleave",
+        &[prefix_bins],
+    )
+    .expect("multi-slice common prefix completes");
     let values = tuple(&result);
     assert_eq!(int(&values[0]), 5_001);
     assert!(
@@ -290,9 +285,13 @@ fn yielding_longest_common_binary_interleaves_and_preserves_direction() {
             dreamvm_term::Term::nil(),
         ),
     );
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "common_suffix_tail", &[suffix_bins])
-        .expect("multi-slice common suffix completes through tail position");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "common_suffix_tail",
+        &[suffix_bins],
+    )
+    .expect("multi-slice common suffix completes through tail position");
     assert_eq!(int(&result), 5_001);
 }
 
@@ -304,15 +303,15 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
     let large = dreamvm_term::Term::binary(vec![b'a'; JOIN_SLICE_BYTES + 1]);
     let parts = term_list([large.clone(), dreamvm_term::Term::binary(vec![b'b'])]);
     let separator = dreamvm_term::Term::binary(vec![b',']);
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "binary_join_interleave",
-            &[parts, separator.clone()],
-        )
-        .expect("multi-slice binary join completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "binary_join_interleave",
+        &[parts, separator.clone()],
+    )
+    .expect("multi-slice binary join completes");
     let values = tuple(&result);
-    let ReprView::Binary(bytes) = values[0].view() else {
+    let EtfTerm::Binary(bytes) = &values[0] else {
         panic!("expected joined binary");
     };
     assert_eq!(bytes.len(), JOIN_SLICE_BYTES + 3);
@@ -323,36 +322,36 @@ fn yielding_binary_join_interleaves_and_reports_late_badarg() {
         "the installed join continuation must permit sibling progress"
     );
 
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "binary_join_tail",
-            &[
-                term_list([
-                    dreamvm_term::Term::binary(vec![b'a']),
-                    dreamvm_term::Term::binary(vec![b'b']),
-                ]),
-                separator.clone(),
-            ],
-        )
-        .expect("tail-position binary join completes");
-    let ReprView::Binary(bytes) = result.view() else {
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "binary_join_tail",
+        &[
+            term_list([
+                dreamvm_term::Term::binary(vec![b'a']),
+                dreamvm_term::Term::binary(vec![b'b']),
+            ]),
+            separator.clone(),
+        ],
+    )
+    .expect("tail-position binary join completes");
+    let EtfTerm::Binary(bytes) = &result else {
         panic!("expected joined binary");
     };
     assert_eq!(bytes, b"a,b");
 
     let improper = dreamvm_term::Term::cons(large, dreamvm_term::Term::int(9));
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "binary_join_catch",
-            &[improper, separator],
-        )
-        .expect("late binary join badarg re-enters catch");
-    let ReprView::Atom(atom) = result.view() else {
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "binary_join_catch",
+        &[improper, separator],
+    )
+    .expect("late binary join badarg re-enters catch");
+    let EtfTerm::Atom(atom) = &result else {
         panic!("expected caught atom");
     };
-    assert_eq!(atom.atom().as_str(), "caught");
+    assert_eq!(atom.as_str(), "caught");
 }
 
 /// The native suffix override reverses owned list spines in bounded chunks,
@@ -362,9 +361,13 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
     let vm = build_vm();
     let suffix = int_list(&[2, 3]);
     let list = repeated_list(64_001, dreamvm_term::Term::int(1), int_list(&[2, 3]));
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "suffix_interleave", &[suffix, list])
-        .expect("multi-slice suffix check completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "suffix_interleave",
+        &[suffix, list],
+    )
+    .expect("multi-slice suffix check completes");
     let values = tuple(&result);
     assert!(bool_atom(&values[0]));
     assert!(
@@ -372,13 +375,13 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
         "the installed suffix continuation must permit sibling progress"
     );
 
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "suffix_tail",
-            &[int_list(&[1]), int_list(&[1, 2, 3])],
-        )
-        .expect("tail-position suffix check completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "suffix_tail",
+        &[int_list(&[1]), int_list(&[1, 2, 3])],
+    )
+    .expect("tail-position suffix check completes");
     assert!(!bool_atom(&result));
 
     let improper = repeated_list(
@@ -386,17 +389,17 @@ fn yielding_suffix_interleaves_and_reports_late_badarg() {
         dreamvm_term::Term::int(1),
         dreamvm_term::Term::int(9),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "suffix_catch",
-            &[dreamvm_term::Term::nil(), improper],
-        )
-        .expect("late suffix badarg re-enters catch");
-    let ReprView::Atom(atom) = result.view() else {
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "suffix_catch",
+        &[dreamvm_term::Term::nil(), improper],
+    )
+    .expect("late suffix badarg re-enters catch");
+    let EtfTerm::Atom(atom) = &result else {
         panic!("expected caught atom");
     };
-    assert_eq!(atom.atom().as_str(), "caught");
+    assert_eq!(atom.as_str(), "caught");
 }
 
 /// OTP processes at most 40,000 CRC32 bytes per scheduler turn. This fixture
@@ -407,15 +410,14 @@ fn yielding_crc32_interleaves_and_completes() {
     const SIZE: usize = 40_000 + 17;
     let vm = build_vm();
     let binary = dreamvm_term::Term::binary(vec![b'x'; SIZE]);
-    let expected = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "crc32_tail",
-            std::slice::from_ref(&binary),
-        )
-        .expect("multi-slice CRC32 completes through tail position");
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "crc32_interleave", &[binary])
+    let expected = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "crc32_tail",
+        std::slice::from_ref(&binary),
+    )
+    .expect("multi-slice CRC32 completes through tail position");
+    let result = run_terms(&vm, "bif_reduction_cost", "crc32_interleave", &[binary])
         .expect("multi-slice CRC32 completes");
     let values = tuple(&result);
     assert_eq!(values[0], expected);
@@ -432,11 +434,10 @@ fn yielding_crc32_preserves_late_badarg() {
         dreamvm_term::Term::binary(vec![b'x'; 40_000]),
         dreamvm_term::Term::atom("bad".parse().expect("test atom")),
     );
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "crc32_catch", &[invalid])
+    let result = run_terms(&vm, "bif_reduction_cost", "crc32_catch", &[invalid])
         .expect("late CRC32 badarg re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -490,7 +491,10 @@ fn crc32_observable_contract_matches_pinned_otp() {
 
     let mut vm = build_vm();
     let actual = run(&mut vm, "crc32_oracle");
-    assert_eq!(actual, expected);
+    assert_eq!(
+        actual,
+        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF")
+    );
 }
 
 /// Direct tests establish the stage boundary and exact root enumeration; this
@@ -503,9 +507,13 @@ fn yielding_subtract_interleaves_and_completes() {
         dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
     });
     let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(2), dreamvm_term::Term::nil());
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "subtract_interleave", &[lhs, rhs])
-        .expect("multi-stage subtract completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "subtract_interleave",
+        &[lhs, rhs],
+    )
+    .expect("multi-stage subtract completes");
     let values = tuple(&result);
     assert_eq!(int(&values[0]), 1);
     assert!(
@@ -521,23 +529,22 @@ fn yielding_subtract_preserves_tail_return_and_late_badarg() {
         dreamvm_term::Term::cons(dreamvm_term::Term::int(1), tail)
     });
     let rhs = dreamvm_term::Term::cons(dreamvm_term::Term::int(1), dreamvm_term::Term::nil());
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "subtract_tail", &[lhs, rhs])
+    let result = run_terms(&vm, "bif_reduction_cost", "subtract_tail", &[lhs, rhs])
         .expect("multi-slice subtract completes through tail position");
     assert_eq!(proper_list_len(&result), 199_999);
 
     let improper_rhs = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(dreamvm_term::Term::int(2), tail)
     });
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "subtract_catch",
-            &[dreamvm_term::Term::nil(), improper_rhs],
-        )
-        .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "subtract_catch",
+        &[dreamvm_term::Term::nil(), improper_rhs],
+    )
+    .expect("late improper-tail exception re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -552,8 +559,7 @@ fn yielding_reverse_interleaves_and_completes() {
     let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(element.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "reverse_interleave", &[list])
+    let result = run_terms(&vm, "bif_reduction_cost", "reverse_interleave", &[list])
         .expect("large reverse/1 completes");
     let values = tuple(&result);
     assert_eq!(int(&values[0]), 1);
@@ -570,19 +576,17 @@ fn yielding_reverse_preserves_tail_return_and_late_badarg() {
     let proper = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(element.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "reverse_tail", &[proper])
+    let result = run_terms(&vm, "bif_reduction_cost", "reverse_tail", &[proper])
         .expect("multi-slice reverse completes through tail position");
     assert_eq!(proper_list_len(&result), 200_000);
 
     let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(element.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "reverse_catch", &[improper])
+    let result = run_terms(&vm, "bif_reduction_cost", "reverse_catch", &[improper])
         .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -634,7 +638,10 @@ fn native_exception_argument_frames_match_pinned_otp() {
 
     let mut vm = build_vm();
     let actual = run(&mut vm, "argument_pin_oracle");
-    assert_eq!(actual, expected);
+    assert_eq!(
+        actual,
+        dreamvm_etf::dream_to_etf(&expected).expect("OTP result projects to ETF")
+    );
 }
 
 /// OTP's pure-Erlang sequence loop consumes four elements per recursive call.
@@ -643,17 +650,17 @@ fn native_exception_argument_frames_match_pinned_otp() {
 #[test]
 fn yielding_seq_interleaves_and_preserves_result() {
     let vm = build_vm();
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "seq_interleave",
-            &[
-                dreamvm_term::Term::int(40_000),
-                dreamvm_term::Term::int(0),
-                dreamvm_term::Term::int(-2),
-            ],
-        )
-        .expect("multi-slice lists:seq/3 completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "seq_interleave",
+        &[
+            dreamvm_term::Term::int(40_000),
+            dreamvm_term::Term::int(0),
+            dreamvm_term::Term::int(-2),
+        ],
+    )
+    .expect("multi-slice lists:seq/3 completes");
     let values = tuple(&result);
     assert_eq!(int(&values[0]), 40_000);
     assert_eq!(int(&values[1]), 0);
@@ -663,17 +670,17 @@ fn yielding_seq_interleaves_and_preserves_result() {
         "the installed sequence continuation must permit sibling progress"
     );
 
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "seq_tail",
-            &[
-                dreamvm_term::Term::int(1),
-                dreamvm_term::Term::int(16_001),
-                dreamvm_term::Term::int(1),
-            ],
-        )
-        .expect("multi-slice lists:seq/3 completes through tail position");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "seq_tail",
+        &[
+            dreamvm_term::Term::int(1),
+            dreamvm_term::Term::int(16_001),
+            dreamvm_term::Term::int(1),
+        ],
+    )
+    .expect("multi-slice lists:seq/3 completes through tail position");
     assert_eq!(proper_list_len(&result), 16_001);
 }
 
@@ -694,9 +701,13 @@ fn yielding_keyfind_interleaves_and_completes() {
     let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(row.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "keyfind_interleave", &[missing, list])
-        .expect("large keyfind/3 miss completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keyfind_interleave",
+        &[missing, list],
+    )
+    .expect("large keyfind/3 miss completes");
     let values = tuple(&result);
     assert!(!bool_atom(&values[0]));
     assert!(
@@ -718,24 +729,31 @@ fn yielding_keyfind_preserves_tail_return_and_late_badarg() {
         dreamvm_term::Term::cons(target_row, dreamvm_term::Term::nil()),
         |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "keyfind_tail",
-            &[target.clone(), proper],
-        )
-        .expect("late keyfind match completes through tail position");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keyfind_tail",
+        &[target.clone(), proper],
+    )
+    .expect("late keyfind match completes through tail position");
     let result_tuple = tuple(&result);
-    assert_eq!(result_tuple[0], target);
+    assert_eq!(
+        result_tuple[0],
+        dreamvm_etf::dream_to_etf(&target).expect("fixture target projects to ETF")
+    );
 
     let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(ordinary.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "keyfind_catch", &[target, improper])
-        .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keyfind_catch",
+        &[target, improper],
+    )
+    .expect("late improper-tail exception re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -756,13 +774,13 @@ fn yielding_keymember_interleaves_and_completes() {
     let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(row.clone(), tail)
     });
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "keymember_interleave",
-            &[missing, list],
-        )
-        .expect("large keymember/3 miss completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keymember_interleave",
+        &[missing, list],
+    )
+    .expect("large keymember/3 miss completes");
     let values = tuple(&result);
     assert!(!bool_atom(&values[0]));
     assert!(
@@ -784,23 +802,27 @@ fn yielding_keymember_preserves_first_match_and_late_badarg() {
         dreamvm_term::Term::cons(target_row, dreamvm_term::Term::int(9)),
         |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "keymember_tail",
-            &[target.clone(), proper],
-        )
-        .expect("late keymember match must return before inspecting an improper suffix");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keymember_tail",
+        &[target.clone(), proper],
+    )
+    .expect("late keymember match must return before inspecting an improper suffix");
     assert!(bool_atom(&result));
 
     let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(ordinary.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "keymember_catch", &[target, improper])
-        .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keymember_catch",
+        &[target, improper],
+    )
+    .expect("late improper-tail exception re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -821,13 +843,13 @@ fn yielding_keysearch_interleaves_and_completes() {
     let list = (0..100_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(row.clone(), tail)
     });
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "keysearch_interleave",
-            &[missing, list],
-        )
-        .expect("large keysearch/3 miss completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keysearch_interleave",
+        &[missing, list],
+    )
+    .expect("large keysearch/3 miss completes");
     let values = tuple(&result);
     assert!(!bool_atom(&values[0]));
     assert!(
@@ -849,29 +871,36 @@ fn yielding_keysearch_preserves_wrapped_first_match_and_late_badarg() {
         dreamvm_term::Term::cons(target_row, dreamvm_term::Term::int(9)),
         |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "keysearch_tail",
-            &[target.clone(), proper],
-        )
-        .expect("late keysearch match must return before inspecting an improper suffix");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keysearch_tail",
+        &[target.clone(), proper],
+    )
+    .expect("late keysearch match must return before inspecting an improper suffix");
     let wrapped = tuple(&result);
-    match wrapped[0].view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "value"),
+    match &wrapped[0] {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "value"),
         other => panic!("expected value atom, got {other:?}"),
     }
     let matched = tuple(&wrapped[1]);
-    assert_eq!(matched[0], target);
+    assert_eq!(
+        matched[0],
+        dreamvm_etf::dream_to_etf(&target).expect("fixture target projects to ETF")
+    );
 
     let improper = (0..100_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(ordinary.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "keysearch_catch", &[target, improper])
-        .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "keysearch_catch",
+        &[target, improper],
+    )
+    .expect("late improper-tail exception re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -891,8 +920,7 @@ fn yielding_lists_member_interleaves_and_completes() {
     let list = (0..200_000).fold(dreamvm_term::Term::nil(), |tail, _| {
         dreamvm_term::Term::cons(element.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "member_interleave", &[list])
+    let result = run_terms(&vm, "bif_reduction_cost", "member_interleave", &[list])
         .expect("large lists:member/2 miss completes");
     let values = tuple(&result);
     assert!(!bool_atom(&values[0]), "the absent member remains a miss");
@@ -913,23 +941,27 @@ fn yielding_lists_member_preserves_tail_return_and_late_badarg() {
         dreamvm_term::Term::cons(target.clone(), dreamvm_term::Term::nil()),
         |tail, _| dreamvm_term::Term::cons(ordinary.clone(), tail),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "member_tail",
-            &[target.clone(), proper],
-        )
-        .expect("late member hit completes through tail position");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "member_tail",
+        &[target.clone(), proper],
+    )
+    .expect("late member hit completes through tail position");
     assert!(bool_atom(&result), "the late target is found");
 
     let improper = (0..200_000).fold(dreamvm_term::Term::int(9), |tail, _| {
         dreamvm_term::Term::cons(ordinary.clone(), tail)
     });
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "member_catch", &[target, improper])
-        .expect("late improper-tail exception re-enters catch");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "member_catch",
+        &[target, improper],
+    )
+    .expect("late improper-tail exception re-enters catch");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -948,9 +980,13 @@ fn jiffy_encode_slices_interleave_before_the_bif_returns() {
     for _ in 0..50_000 {
         document = dreamvm_term::Term::cons(item.clone(), document);
     }
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "jiffy_encode_interleave", &[document])
-        .unwrap_or_else(|e| panic!("bif_reduction_cost:jiffy_encode_interleave/1 failed: {e:?}"));
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "jiffy_encode_interleave",
+        &[document],
+    )
+    .unwrap_or_else(|e| panic!("bif_reduction_cost:jiffy_encode_interleave/1 failed: {e:?}"));
     let e = tuple(&result);
     assert_eq!(
         int(&e[0]),
@@ -973,11 +1009,10 @@ fn repeated_binary_list(count: usize, tail: dreamvm_term::Term) -> dreamvm_term:
 fn yielding_jiffy_encode_preserves_top_level_tail_return() {
     let vm = build_vm();
     let document = repeated_binary_list(50_000, dreamvm_term::Term::nil());
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "jiffy_encode_tail", &[document])
+    let result = run_terms(&vm, "bif_reduction_cost", "jiffy_encode_tail", &[document])
         .expect("top-level tail encode completes");
-    match result.view() {
-        ReprView::Binary(bytes) => assert_eq!(bytes.len(), 200_001),
+    match &result {
+        EtfTerm::Binary(bytes) => assert_eq!(bytes.len(), 200_001),
         other => panic!("expected encoded binary, got {other:?}"),
     }
 }
@@ -991,11 +1026,10 @@ fn late_yielding_jiffy_exception_reenters_try_catch() {
         50_000,
         dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
     );
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "jiffy_encode_catch", &[document])
+    let result = run_terms(&vm, "bif_reduction_cost", "jiffy_encode_catch", &[document])
         .expect("late encode exception is caught");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -1009,15 +1043,15 @@ fn spawned_yielding_jiffy_bif_runs_to_its_late_exception() {
         50_000,
         dreamvm_term::Term::cons(invalid, dreamvm_term::Term::nil()),
     );
-    let result = vm
-        .run_scheduled(
-            "bif_reduction_cost",
-            "jiffy_encode_spawn_catch",
-            &[document],
-        )
-        .expect("spawned yielding BIF reports its late exception");
-    match result.view() {
-        ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "jiffy_encode_spawn_catch",
+        &[document],
+    )
+    .expect("spawned yielding BIF reports its late exception");
+    match &result {
+        EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
         other => panic!("expected caught atom, got {other:?}"),
     }
 }
@@ -1043,9 +1077,13 @@ fn repeated_json_numbers(count: usize, valid: bool) -> dreamvm_term::Term {
 fn jiffy_decode_slices_interleave_before_the_bif_returns() {
     let vm = build_vm();
     let document = repeated_json_numbers(50_000, true);
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "jiffy_decode_interleave", &[document])
-        .expect("large decode completes");
+    let result = run_terms(
+        &vm,
+        "bif_reduction_cost",
+        "jiffy_decode_interleave",
+        &[document],
+    )
+    .expect("large decode completes");
     let values = tuple(&result);
     assert_eq!(
         int(&values[0]),
@@ -1062,25 +1100,24 @@ fn jiffy_decode_slices_interleave_before_the_bif_returns() {
 fn yielding_jiffy_decode_preserves_tail_catch_and_spawn_control_flow() {
     let vm = build_vm();
     let valid = repeated_json_numbers(50_000, true);
-    let result = vm
-        .run_scheduled("bif_reduction_cost", "jiffy_decode_tail", &[valid])
+    let result = run_terms(&vm, "bif_reduction_cost", "jiffy_decode_tail", &[valid])
         .expect("top-level tail decode completes");
-    match result.view() {
-        ReprView::Cons(_, _) => {}
+    match &result {
+        EtfTerm::List { elements, .. } if !elements.is_empty() => {}
         other => panic!("expected decoded list, got {other:?}"),
     }
 
     let invalid = repeated_json_numbers(50_000, false);
     for function in ["jiffy_decode_catch", "jiffy_decode_spawn_catch"] {
-        let result = vm
-            .run_scheduled(
-                "bif_reduction_cost",
-                function,
-                std::slice::from_ref(&invalid),
-            )
-            .unwrap_or_else(|error| panic!("{function}/1 failed: {error:?}"));
-        match result.view() {
-            ReprView::Atom(atom) => assert_eq!(atom.atom().as_str(), "caught"),
+        let result = run_terms(
+            &vm,
+            "bif_reduction_cost",
+            function,
+            std::slice::from_ref(&invalid),
+        )
+        .unwrap_or_else(|error| panic!("{function}/1 failed: {error:?}"));
+        match &result {
+            EtfTerm::Atom(atom) => assert_eq!(atom.as_str(), "caught"),
             other => panic!("expected caught atom from {function}, got {other:?}"),
         }
     }

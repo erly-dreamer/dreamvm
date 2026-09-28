@@ -38,7 +38,8 @@
 //!   % [50,40,30,20,10]
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 #[test]
 fn ets_foldl_closure_receive_after_zero_parks_and_resumes() {
@@ -64,27 +65,7 @@ fn ets_foldl_closure_receive_after_zero_parks_and_resumes() {
     // Expected: [50, 40, 30, 20, 10] as a proper list.
     // ordered_set walks keys 1..5 in ascending order; each [Val | Acc]
     // prepend reverses the fold, yielding [50, 40, 30, 20, 10].
-    fn to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
-        let mut v = Vec::new();
-        let mut cur = t;
-        loop {
-            match cur.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(pair_h, pair_t) => {
-                    let (head, tail) = (pair_h, pair_t);
-                    match head.view() {
-                        ReprView::Int(n) => v.push(n),
-                        _ => panic!("expected Int head, got {head:?}"),
-                    }
-                    cur = tail;
-                }
-                other => panic!("expected proper list, got {other:?}"),
-            }
-        }
-        v
-    }
-
-    let got = to_vec(&result);
+    let got = selected_value::int_list(result);
     assert_eq!(
         got,
         vec![50, 40, 30, 20, 10],

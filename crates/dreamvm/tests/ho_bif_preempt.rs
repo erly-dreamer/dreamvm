@@ -26,7 +26,10 @@
 //! ADR 0008: real `.beam` fixture compiled against OTP 29.0.5.
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
@@ -43,54 +46,43 @@ fn build_vm() -> Vm {
     vm
 }
 
-fn run(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
-    vm.run_scheduled("ho_bif_preempt", fun, &[])
-        .unwrap_or_else(|e| {
-            panic!(
-                "ho_bif_preempt:{fun}/0 failed: {e:?}\n\
+fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
+    selected_value::into_etf(
+        vm.run_scheduled("ho_bif_preempt", fun, &[])
+            .unwrap_or_else(|e| {
+                panic!(
+                    "ho_bif_preempt:{fun}/0 failed: {e:?}\n\
              A crash here means the receive-park inside the HO BIF still \
              promotes to apply_fun_interp_fault (pre-#54 bug)."
-            )
-        })
+                )
+            }),
+    )
 }
 
-fn list_to_vec(t: &dreamvm_term::Term) -> Vec<i64> {
-    let mut v = Vec::new();
-    let mut cur = t;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tl) => {
-                match h.view() {
-                    ReprView::Int(n) => v.push(n),
-                    other => panic!("expected Int element, got {other:?}"),
-                }
-                cur = tl;
-            }
-            other => panic!("expected proper list, got {other:?}"),
-        }
-    }
-    v
+fn list_to_vec(t: &EtfTerm) -> Vec<i64> {
+    let elements = match t {
+        EtfTerm::Nil => return Vec::new(),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        _ => panic!("expected proper list, got {t:?}"),
+    };
+    elements.iter().map(int).collect()
 }
 
-fn tuple(t: &dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
-    match t.view() {
-        ReprView::Tuple(e) => e.to_vec(),
-        other => panic!("expected tuple, got {other:?}"),
+fn tuple(t: &EtfTerm) -> Vec<EtfTerm> {
+    match t {
+        EtfTerm::Tuple(e) => e.clone(),
+        _ => panic!("expected tuple, got {t:?}"),
     }
 }
 
-fn int(t: &dreamvm_term::Term) -> i64 {
-    match t.view() {
-        ReprView::Int(n) => n,
-        other => panic!("expected int, got {other:?}"),
-    }
+fn int(t: &EtfTerm) -> i64 {
+    selected_value::etf_int(t).unwrap_or_else(|| panic!("expected int, got {t:?}"))
 }
 
-fn atom(t: &dreamvm_term::Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
-        other => panic!("expected atom, got {other:?}"),
+fn atom(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
+        _ => panic!("expected atom, got {t:?}"),
     }
 }
 
@@ -305,8 +297,6 @@ fn filtermap_callback_raise_propagates_error_splat() {
 /// trap+resume path -- the constant-folding fixture lesson).
 #[test]
 fn filtermap_cons_gc_survives_no_dangling_under_flip() {
-    use dreamvm_term::Term;
-
     let vm = build_vm();
 
     // Pairs = [{1, [10, 20]}, {2, [30]}, {3, [40, 50]}].
@@ -316,12 +306,19 @@ fn filtermap_cons_gc_survives_no_dangling_under_flip() {
     //   values (with prepended 99 each): (99+10+20) + (99+30) + (99+40+50)
     //         = 129 + 129 + 189 = 447
     //   total = 6 + 447 = 453
+    let int_term = |value: i64| {
+        if let Ok(small) = u8::try_from(value) {
+            EtfTerm::SmallInteger(small)
+        } else {
+            EtfTerm::Integer(i32::try_from(value).expect("fixture integer"))
+        }
+    };
     let pair = |k: i64, vals: &[i64]| {
-        let value_list = vals
-            .iter()
-            .rev()
-            .fold(Term::nil(), |acc, &v| Term::cons(Term::int(v), acc));
-        Term::tuple(vec![Term::int(k), value_list])
+        let value_list = EtfTerm::List {
+            elements: vals.iter().copied().map(int_term).collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        EtfTerm::Tuple(vec![int_term(k), value_list])
     };
     // Many elements, each with a small cons value, so a slot-boundary GC fires
     // on essentially every park -- including the FIRST (pre-install) park, the
@@ -330,23 +327,27 @@ fn filtermap_cons_gc_survives_no_dangling_under_flip() {
     //   values: each element i carries [i*10] -> with the closure's prepended 99
     //           the consumed value sum is sum_i (99 + i*10).
     const N: i64 = 40;
-    let pairs = (1..=N)
-        .rev()
-        .map(|k| pair(k, &[k * 10]))
-        .fold(Term::nil(), |acc, p| Term::cons(p, acc));
+    let pairs = EtfTerm::List {
+        elements: (1..=N).map(|k| pair(k, &[k * 10])).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    };
     let key_sum: i64 = (1..=N).sum();
     let value_sum: i64 = (1..=N).map(|i| 99 + i * 10).sum();
     let expected = key_sum + value_sum;
 
-    let result = vm
-        .run_scheduled("ho_bif_preempt", "filtermap_cons_gc_survives", &[pairs])
-        .expect(
-            "filtermap_cons_gc_survives/1 must not crash -- a crash here is the C11 \
+    let result = selected_value::run_etf(
+        &vm,
+        "ho_bif_preempt",
+        "filtermap_cons_gc_survives",
+        &[pairs],
+    )
+    .expect(
+        "filtermap_cons_gc_survives/1 must not crash -- a crash here is the C11 \
              inets_probe filtermap-continuation use-after-free under the copying collector",
-        );
+    );
 
     assert_eq!(
-        result.as_int(),
+        selected_value::small(&result),
         Some(expected),
         "filtermap-over-cons result must be byte-correct (a wrong value is silent \
          corruption of the customised list spine -- the C11 UAF)"

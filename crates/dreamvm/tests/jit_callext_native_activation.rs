@@ -5,7 +5,7 @@
 //! only a meaningful A/B if the workload actually native-lowers its cross-module
 //! `CallExt` sites (an acyclic caller head, unlike `jit_callext_a:run/2` whose
 //! recursion-mode body + CallExt CANNOT coexist and stays on deopt). This test
-//! drives the SAME committed fixtures through `Vm::call` and asserts the global
+//! drives the SAME committed fixtures through `Vm::run_scheduled` and asserts the global
 //! `ext_caller_lowerings()` counter INCREASED under `--features unsafe-jit` --
 //! i.e. the hook really did take the P1/P2 native cross-module path, not the
 //! interpreter fallback. Without this, a silent activation miss would make the
@@ -17,7 +17,8 @@
 //! multi-CallExt `hot/1` shape the bench exercises.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// run(N) = sum(k + 10 for k in 1..N) = N*(N+1)/2 + 10*N.
 fn expected(n: i64) -> i64 {
@@ -39,23 +40,21 @@ fn callext_native_bench_workload_activates_the_native_path() {
     // A modest N warms b:add (4 calls per hot invocation) and hot past the JIT
     // hotness threshold, so both compile and hot native-lowers its CallExt sites.
     let n = 2000_i64;
-    let arg = Term::from(n);
 
     #[cfg(feature = "unsafe-jit")]
     {
         dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
         let before = dreamvm_jit_cranelift::ext_caller_lowerings();
-        let r = vm
-            .call("jit_callext_native_drv", "run", std::slice::from_ref(&arg))
+        let r = selected_value::run_i64(&vm, "jit_callext_native_drv", "run", &[n])
             .expect("run/1 must not fail");
         let after = dreamvm_jit_cranelift::ext_caller_lowerings();
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(
                 got,
                 expected(n),
                 "run/1 result must match the documented closed form"
             ),
-            other => panic!("run/1 must return an int, got {other:?}"),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
         assert!(
             after > before,
@@ -67,12 +66,11 @@ fn callext_native_bench_workload_activates_the_native_path() {
 
     #[cfg(not(feature = "unsafe-jit"))]
     {
-        let r = vm
-            .call("jit_callext_native_drv", "run", std::slice::from_ref(&arg))
+        let r = selected_value::run_i64(&vm, "jit_callext_native_drv", "run", &[n])
             .expect("run/1 must not fail");
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(got, expected(n)),
-            other => panic!("run/1 must return an int, got {other:?}"),
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(got, expected(n)),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
     }
 }

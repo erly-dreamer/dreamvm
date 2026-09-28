@@ -38,7 +38,10 @@
 //! (`dist_entry_channel_no`). OTP version: 29.0.5.
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+use erly_etf::Term as EtfTerm;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// Boot a fresh VM with the conversion-BIF oracle fixture loaded.
 fn build_vm() -> Vm {
@@ -49,37 +52,34 @@ fn build_vm() -> Vm {
 }
 
 /// Run `conv_bif_oracle:F/0` and return the result term.
-fn run(vm: &mut Vm, fun: &str) -> dreamvm_term::Term {
-    vm.run_scheduled("conv_bif_oracle", fun, &[])
-        .unwrap_or_else(|e| panic!("conv_bif_oracle:{fun}/0 failed: {e:?}"))
+fn run(vm: &mut Vm, fun: &str) -> EtfTerm {
+    selected_value::into_etf(
+        vm.run_scheduled("conv_bif_oracle", fun, &[])
+            .unwrap_or_else(|e| panic!("conv_bif_oracle:{fun}/0 failed: {e:?}")),
+    )
 }
 
 /// Collect a DREAM charlist (proper list of small integers) into a String.
-fn charlist_to_string(t: &dreamvm_term::Term) -> String {
+fn charlist_to_string(t: &EtfTerm) -> String {
     let mut s = String::new();
-    let mut cur = t;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(h, tail) => {
-                match h.view() {
-                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                        s.push(char::from_u32(n as u32).expect("valid codepoint"));
-                    }
-                    other => panic!("expected charlist element, got {other:?}"),
-                }
-                cur = tail;
-            }
-            other => panic!("expected charlist, got {other:?}"),
-        }
+    let elements = match t {
+        EtfTerm::Nil => return s,
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        _ => panic!("expected charlist, got {t:?}"),
+    };
+    for element in elements {
+        let codepoint = selected_value::etf_int(element)
+            .unwrap_or_else(|| panic!("expected codepoint, got {element:?}"));
+        assert!((0..=0x10FFFF).contains(&codepoint));
+        s.push(char::from_u32(codepoint as u32).expect("valid codepoint"));
     }
     s
 }
 
 /// Extract an atom name from a DREAM term.
-fn as_atom(t: &dreamvm_term::Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_owned(),
+fn as_atom(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_owned(),
         _ => panic!("expected atom term, got {t:?}"),
     }
 }

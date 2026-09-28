@@ -21,7 +21,8 @@
 //! as a corrupted element (`{bug, Index, Element}`).
 
 use dreamvm::Vm;
-use dreamvm_term::Term;
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 fn check(rounds: i64, len: i64) {
     let mut vm = Vm::new();
@@ -35,24 +36,22 @@ fn check(rounds: i64, len: i64) {
 
     // Warm wrap/1 and BOTH comprehensions past the JIT hotness threshold, so the
     // two SCCs each compile a native copy of the shared wrap/1 call-out.
-    let warm = vm
-        .run_scheduled("jit_shared_callout_literals", "warm", &[Term::from(64_i64)])
+    let warm = selected_value::run_i64(&vm, "jit_shared_callout_literals", "warm", &[64])
         .expect("warm/1 must not fail");
-    assert_eq!(format!("{warm}"), "ok", "warmup must complete");
+    assert_eq!(
+        selected_value::atom(&warm),
+        Some("ok"),
+        "warmup must complete"
+    );
 
     // Long homogeneous runs over both comprehensions under natural GC / compile
     // pressure. Any wrap tuple whose literals were freed surfaces as
     // `{bug, Index, Element}`.
-    let r = vm
-        .run_scheduled(
-            "jit_shared_callout_literals",
-            "check",
-            &[Term::from(rounds), Term::from(len)],
-        )
+    let r = selected_value::run_i64(&vm, "jit_shared_callout_literals", "check", &[rounds, len])
         .expect("check/2 must not fail");
     assert_eq!(
-        format!("{r}"),
-        "ok",
+        selected_value::atom(&r),
+        Some("ok"),
         "every wrapped element must be exactly {{tag, marker, leaf, done}}; a \
          {{bug, I, E}} result means a shared recursion call-out's pinned literals \
          were freed while its baked code still referenced them (the dialyzer \

@@ -91,7 +91,8 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, InterpError, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 
@@ -142,12 +143,19 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// that use this driver contain no pattern matches that could raise an
 /// exit-class exception of their own, so any exit-class exception is node-down.
 /// A non-exit (error/throw) exception is a genuine probe failure.
-fn drive_entry_node_aware(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> (Term, bool) {
+fn drive_entry_node_aware(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> (dreamvm::VmRunValue, bool) {
     match sched.run_entry(entry) {
         Ok(value) => (value, false),
         Err(InterpError::Exception(exc)) => {
             if exc.class.as_str() == "exit" {
-                (Term::nil(), true)
+                #[cfg(feature = "term-heap-kernel-migration")]
+                let nil = dreamvm::OwnedTerm::portable_nil();
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                let nil = Term::nil();
+                (nil, true)
             } else {
                 panic!("probe process raised an exception: {exc:?}")
             }
@@ -203,7 +211,7 @@ fn run_probe_module(
     erlc: &Path,
     module_name: &str,
     src: &str,
-) -> (Term, bool) {
+) -> (dreamvm::VmRunValue, bool) {
     let probe_dir = unique_tmpdir("app-deep-probe");
     compile_erl(erlc, &probe_dir, module_name, src);
 
@@ -239,13 +247,16 @@ fn assert_pass(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str)
         !node_down,
         "{module_name}:run/0 unexpectedly took the node down"
     );
-    match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
-        other => panic!(
-            "{module_name}:run/0 expected atom `pass`; got: {other:?}\n\
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let atom = value.as_portable_atom().map(erly_symbols::Atom::as_str);
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let atom = value.as_atom().map(|index| index.atom().as_str());
+    if atom != Some("pass") {
+        panic!(
+            "{module_name}:run/0 expected atom `pass`; got: {value:?}\n\
              A deep application-lifecycle call diverged from OTP 29.0.5 \
              (see the probe's docstring transcript)."
-        ),
+        );
     }
 }
 

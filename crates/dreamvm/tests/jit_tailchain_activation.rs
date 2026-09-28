@@ -8,7 +8,7 @@
 //! rejected the cycle); now `ping`/`pong` form a recursion SCC and batch-compile
 //! native (budget-checked native tail calls with burst-unwind-to-interp).
 //!
-//! This test drives the SAME committed fixture through `Vm::call` and asserts
+//! This test drives the SAME committed fixture through `Vm::run_scheduled` and asserts
 //! the global `recursive_scc_lowerings()` counter INCREASED under
 //! `--features unsafe-jit` -- i.e. the hook really did batch-compile the
 //! `ping`/`pong` SCC, not silently fall back to the interpreter. Without this,
@@ -16,7 +16,8 @@
 //! interpreter and the A/B would be flat for the wrong reason.
 
 use dreamvm::Vm;
-use dreamvm_term::{ReprView, Term};
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// run(N) = N (each ping/pong step adds 1 to the accumulator, N steps total).
 #[test]
@@ -29,22 +30,20 @@ fn tailchain_bench_workload_activates_the_native_recursion_path() {
     // hotness threshold, so the SCC batch-compiles and the cycle runs native
     // (with burst unwinds) for the bulk of the work.
     let n = 200_000_i64;
-    let arg = Term::from(n);
 
     #[cfg(feature = "unsafe-jit")]
     {
         dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
         let before = dreamvm_jit_cranelift::recursive_scc_lowerings();
-        let r = vm
-            .call("jit_tailchain", "run", std::slice::from_ref(&arg))
+        let r = selected_value::run_i64(&vm, "jit_tailchain", "run", &[n])
             .expect("run/1 must not fail");
         let after = dreamvm_jit_cranelift::recursive_scc_lowerings();
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(
                 got, n,
                 "run/1 result must equal N (each step adds 1 to the accumulator)"
             ),
-            other => panic!("run/1 must return an int, got {other:?}"),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
         assert!(
             after > before,
@@ -56,12 +55,11 @@ fn tailchain_bench_workload_activates_the_native_recursion_path() {
 
     #[cfg(not(feature = "unsafe-jit"))]
     {
-        let r = vm
-            .call("jit_tailchain", "run", std::slice::from_ref(&arg))
+        let r = selected_value::run_i64(&vm, "jit_tailchain", "run", &[n])
             .expect("run/1 must not fail");
-        match r.view() {
-            ReprView::Int(got) => assert_eq!(got, n),
-            other => panic!("run/1 must return an int, got {other:?}"),
+        match selected_value::small(&r) {
+            Some(got) => assert_eq!(got, n),
+            None => panic!("run/1 must return an int, got {r:?}"),
         }
     }
 }

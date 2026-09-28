@@ -23,7 +23,9 @@
 //! expectation to match a DREAM result -- fix the comparator (ADR 0008).
 
 use dreamvm::Vm;
-use dreamvm_term::ReprView;
+
+#[path = "support/selected_value.rs"]
+mod selected_value;
 
 /// Boot a VM with the ordered containers the differential drives.
 ///
@@ -48,11 +50,10 @@ fn map_ordering_matches_otp_across_every_ordered_surface() {
         .run_scheduled("map_term_order_diff", "check", &[])
         .expect("map_term_order_diff:check/0 must run");
 
-    match result.view() {
-        ReprView::Atom(atom) if atom.atom().as_str() == "ok" => {}
-        _ => panic!(
+    if selected_value::atom(&result) != Some("ok") {
+        panic!(
             "map order diverged from OTP 29.0.5; each entry is \
-             {{Probe, OtpResult, DreamResult}}:\n{result}"
-        ),
+             {{Probe, OtpResult, DreamResult}}:\n{result:?}"
+        );
     }
 }
