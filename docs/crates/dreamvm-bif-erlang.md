@@ -279,6 +279,11 @@ narrow host `mktime` and `gmtime_r` wrapper, matching OTP's forced DST hint,
 spring-gap normalization, and large-year handling. The wrapper initializes
 every C field, checks both return values, and is the crate's necessary-FFI
 exception for this host calendar contract.
+Selected `erlang:universaltime_to_localtime/1` uses the same lexical calendar
+validation and destination tuple builder. On Unix, a narrow `localtime_r`
+wrapper converts the validated UTC instant using the host timezone, including
+years beyond chrono's range; a failed host conversion raises `badarg` as in
+OTP's `univ_to_local`.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return

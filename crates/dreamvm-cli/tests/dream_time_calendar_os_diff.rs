@@ -601,7 +601,8 @@ main(_) ->
     p("spring_false", erlang:localtime_to_universaltime({{2024,3,10},{2,30,0}}, false)),
     p("ramadan_true", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, true)),
     p("ramadan_false", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, false)),
-    p("large_year", erlang:localtime_to_universaltime({{300000,1,1},{0,0,0}}, undefined)).
+    p("large_year", erlang:localtime_to_universaltime({{300000,1,1},{0,0,0}}, undefined)),
+    p("utc_to_local_large", erlang:universaltime_to_localtime({{300000,1,1},{0,0,0}})).
 p(Key, Value) -> io:format("~s=~0p~n", [Key, Value]).
 "#;
 

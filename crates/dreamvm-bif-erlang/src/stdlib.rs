@@ -4082,16 +4082,13 @@ pub fn bif_erlang_posixtime_to_universaltime_1(seconds: Term) -> Result<Term, Ex
 /// `erlang:universaltime_to_localtime/1` -- convert a UTC calendar tuple
 /// `{{Y,M,D},{H,Mi,S}}` to local time per the host's timezone.
 ///
-/// Previously stubbed as `local == UTC`. Fixed in the v0.6 calendar BIF
-/// sweep: now uses `chrono::DateTime::<Utc>` -> `DateTime::<Local>` for
-/// the conversion (same timezone backend as `dreamvm-bif-file`). A missing
-/// `TZ` env var falls back to UTC -- chrono's documented behaviour.
-///
 /// Raises `badarg` on a structurally invalid `{{Y,M,D},{H,Mi,S}}` tuple
-/// or on out-of-range field values.
+/// or on out-of-range field values. The selected Unix implementation uses
+/// `localtime_r` after the same Gregorian validation and year bound as OTP.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl:5086` (NIF stub);
-/// real body in `erts/emulator/beam/bif.c` `universaltime_to_localtime_1`.
+/// OTP source: `erts/emulator/beam/bif.c` `universaltime_to_localtime_1`
+/// and `erl_time_sup.c` `univ_to_local`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "universaltime_to_localtime",
@@ -4130,6 +4127,93 @@ pub fn bif_erlang_universaltime_to_localtime_1(dt: Term) -> Result<Term, Excepti
             Term::int(local_dt.second() as i64),
         ]),
     ]))
+}
+
+/// Convert a borrowed UTC calendar tuple through the host timezone and build
+/// the local calendar in the destination region. No owning term leaves the
+/// argument cohort.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "universaltime_to_localtime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_universaltime_to_localtime_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let fields = match args.with_term_ref(0, crate::time_calendar::selected_datetime_fields) {
+        Ok(Ok(Some(fields))) => fields,
+        Ok(Ok(None)) => return selected_utc_local_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_utc_local_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_utc_local_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    if !(1902..=i64::from(i32::MAX - 1)).contains(&fields.0) {
+        return selected_utc_local_exception(call, ExceptionSpec::Badarg);
+    }
+    #[cfg(unix)]
+    let local = crate::time_calendar_ffi::utc_to_local_fields(fields);
+    #[cfg(not(unix))]
+    let local = selected_utc_to_local_fields_nonunix(fields);
+    let Some(local) = local else {
+        return selected_utc_local_exception(call, ExceptionSpec::Badarg);
+    };
+    crate::time_calendar::selected_datetime_result(call, args, local)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_utc_local_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("rejected UTC conversion leaves the exception terminal available")
+}
+
+/// Preserve the earlier chrono conversion on hosts without `localtime_r`.
+#[cfg(all(feature = "term-heap-kernel-migration", not(unix)))]
+fn selected_utc_to_local_fields_nonunix(
+    fields: (i64, u32, u32, u32, u32, u32),
+) -> Option<[i64; 6]> {
+    use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
+
+    let (year, month, day, hour, minute, second) = fields;
+    if !(1902..=i64::from(i32::MAX - 1)).contains(&year) {
+        return None;
+    }
+    let utc = match Utc.with_ymd_and_hms(year as i32, month, day, hour, minute, second) {
+        chrono::LocalResult::Single(value) | chrono::LocalResult::Ambiguous(value, _) => value,
+        chrono::LocalResult::None => {
+            return Some([
+                year,
+                i64::from(month),
+                i64::from(day),
+                i64::from(hour),
+                i64::from(minute),
+                i64::from(second),
+            ]);
+        }
+    };
+    let local = utc.with_timezone(&Local);
+    Some([
+        i64::from(local.year()),
+        i64::from(local.month()),
+        i64::from(local.day()),
+        i64::from(local.hour()),
+        i64::from(local.minute()),
+        i64::from(local.second()),
+    ])
 }
 
 /// Convert days-since-1970-01-01 to (year, month, day) on the proleptic
@@ -15076,6 +15160,7 @@ mod phase4_iter_tests {
     // `localtime_to_universaltime` already enforces.
 
     /// Build `{{Y,Mo,D},{H,Mi,S}}`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn datetime(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
         Term::tuple(vec![
             Term::tuple(vec![Term::int(y), Term::int(mo), Term::int(d)]),
@@ -15083,6 +15168,7 @@ mod phase4_iter_tests {
         ])
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn universaltime_to_localtime_below_1902_is_badarg() {
         // OTP 29.0.5: universaltime_to_localtime({{1901,12,31},{23,59,59}})
@@ -15091,6 +15177,7 @@ mod phase4_iter_tests {
         assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn universaltime_to_localtime_year_1900_is_badarg() {
         // OTP 29.0.5: universaltime_to_localtime({{1900,1,1},{0,0,0}}) -> badarg.
@@ -15098,6 +15185,7 @@ mod phase4_iter_tests {
         assert!(super::bif_erlang_universaltime_to_localtime_1_inner(dt).is_err());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn universaltime_to_localtime_1902_is_accepted() {
         // OTP 29.0.5: the year-1902 floor is inclusive -- {{1902,1,1},{0,0,0}}
