@@ -2032,7 +2032,10 @@ pub(crate) struct PreparedSelectedProcessBifEffect {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedProcessBifRelationship {
-    Monitor { reference: DreamRef, target: DreamPid },
+    Monitor {
+        reference: DreamRef,
+        target: DreamPid,
+    },
     Demonitor {
         reference: DreamRef,
         target: Option<DreamPid>,
@@ -21786,6 +21789,110 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
             }
+            Action::NeedPointRemove {
+                selection,
+                current_map_role,
+                key_role,
+                hash,
+                route,
+            } => {
+                use dreamvm_gc::ProcessRegionMapUpdatePointFailure as PointFailure;
+                use dreamvm_term::RegionSetMapUpdatePointRejection as PointRejection;
+
+                let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                let root_plan =
+                    RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+                let installed = self.with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory.install_map_remove_point(
+                            heap_scope,
+                            term_lease,
+                            request.update_generation(),
+                            current_map_role,
+                            key_role,
+                            hash,
+                            route,
+                        )
+                    },
+                );
+                let commit = match installed {
+                    Ok(Ok(commit)) => commit,
+                    Ok(Err(PointFailure::RootScratchAllocationFailure { .. }))
+                    | Ok(Err(PointFailure::Prepare {
+                        rejection: PointRejection::Allocation,
+                        ..
+                    })) => {
+                        return RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        };
+                    }
+                    Ok(Err(PointFailure::Install(failure)))
+                        if failure.rejection == PointRejection::Allocation =>
+                    {
+                        return RunningMapUpdateSettlement::Retry {
+                            allocation_retry: true,
+                        };
+                    }
+                    Ok(Err(failure)) => {
+                        let failure = match failure {
+                            PointFailure::Inventory { .. }
+                            | PointFailure::CommitInvariant { .. } => Failure::RootInventory,
+                            PointFailure::TermDomain { .. }
+                            | PointFailure::Prepare { .. }
+                            | PointFailure::Install(_) => Failure::StaleRequest,
+                            PointFailure::RootScratchAllocationFailure { .. } => {
+                                unreachable!("root scratch allocation settled in the retry arm")
+                            }
+                        };
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        return RunningMapUpdateSettlement::Fatal(failure);
+                    }
+                    Err(_) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => Failure::RootInventory,
+                            Err(abort) => abort,
+                        };
+                        return RunningMapUpdateSettlement::Fatal(failure);
+                    }
+                };
+                if commit.retirement_incident {
+                    let failure = match task.interp.abort_map_update_settlement(request) {
+                        Ok(()) => Failure::InvalidInstruction,
+                        Err(abort) => abort,
+                    };
+                    return RunningMapUpdateSettlement::Fatal(failure);
+                }
+                match task
+                    .interp
+                    .finish_map_update_point_install(&request, selection)
+                {
+                    Ok(true) => match task.interp.finish_map_update_settlement(&request) {
+                        Ok(()) => RunningMapUpdateSettlement::Completed,
+                        Err(failure) => {
+                            let failure = match task.interp.abort_map_update_settlement(request) {
+                                Ok(()) => failure,
+                                Err(abort) => abort,
+                            };
+                            RunningMapUpdateSettlement::Fatal(failure)
+                        }
+                    },
+                    Ok(false) => RunningMapUpdateSettlement::Continue,
+                    Err(failure) => {
+                        let failure = match task.interp.abort_map_update_settlement(request) {
+                            Ok(()) => failure,
+                            Err(abort) => abort,
+                        };
+                        RunningMapUpdateSettlement::Fatal(failure)
+                    }
+                }
+            }
             Action::NeedActivatedOperand {
                 mut admission,
                 literals,
@@ -28835,10 +28942,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 })
             }
             dreamvm_process::SelectedProcessBifEffect::Monitor { reference, target } => {
-                let dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target) = target else {
+                let dreamvm_process::process_bif::SelectedMonitorTarget::Pid(target) = target
+                else {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 };
-                if target.local_parts(self.context.state.identity_domain()).is_none() {
+                if target
+                    .local_parts(self.context.state.identity_domain())
+                    .is_none()
+                {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
                 let observer = self.process().pid.clone();
@@ -28884,9 +28995,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .cloned();
                 let target = match target {
                     Some(dreamvm_process::OutgoingMonitorTarget::Pid(target)) => {
-                        if target.local_parts(self.context.state.identity_domain()).is_none()
+                        if target
+                            .local_parts(self.context.state.identity_domain())
+                            .is_none()
                             || (target != self.process().pid.clone()
-                                && !self.context.read_process(&target, |process| process.is_some()))
+                                && !self
+                                    .context
+                                    .read_process(&target, |process| process.is_some()))
                         {
                             return Err(ResidentStatelessBifFailure::Dispatch);
                         }
