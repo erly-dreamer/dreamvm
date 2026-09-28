@@ -5,19 +5,15 @@
 //! admission, and publication stay behind `YieldingResumeContext`.
 
 use dreamvm_error::{
-    NativeOutcome, YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
-    YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
-    YieldingMapSnapshotBatchStep, YieldingMapSnapshotSeed, YieldingResumeContext,
-    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingMapSnapshotBatchStep, YieldingMapSnapshotDirection, YieldingMapSnapshotId,
+    YieldingMapSnapshotRole, YieldingMapSnapshotSeed, YieldingResumeContext, YieldingResumeFailure,
+    YieldingRootId, YieldingRootSeed,
 };
 
 const REDUCTIONS_PER_ASSOCIATION: u32 = 4;
 const REDUCTIONS_PER_SLICE: usize = 4_000;
 const ASSOCIATIONS_PER_SLICE: usize = REDUCTIONS_PER_SLICE / REDUCTIONS_PER_ASSOCIATION as usize;
-
-pub(crate) fn start_map_snapshot(role: YieldingMapSnapshotRole) -> NativeOutcome {
-    NativeOutcome::Yielding(selected_map_snapshot_start(role))
-}
 
 pub(crate) fn selected_map_snapshot_start(role: YieldingMapSnapshotRole) -> YieldingBifStart {
     YieldingBifStart::new(MapSnapshotSeed { role })
@@ -84,9 +80,8 @@ impl YieldingBifContinuation for MapSnapshotContinuation {
             match context.advance_map_snapshot_batch(self.snapshot, self.accumulator, limit)? {
                 YieldingMapSnapshotBatchStep::Pending { reductions } => {
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: reductions_for(completed).saturating_add(
-                            u32::try_from(reductions.max(1)).unwrap_or(u32::MAX),
-                        ),
+                        reductions: reductions_for(completed)
+                            .saturating_add(u32::try_from(reductions.max(1)).unwrap_or(u32::MAX)),
                     });
                 }
                 YieldingMapSnapshotBatchStep::End => {
@@ -281,9 +276,7 @@ mod tests {
     }
 
     fn continuation(role: YieldingMapSnapshotRole) -> Box<dyn YieldingBifContinuation> {
-        let NativeOutcome::Yielding(start) = start_map_snapshot(role) else {
-            panic!("selected map snapshots always yield an admission")
-        };
+        let start = selected_map_snapshot_start(role);
         assert_eq!(start.root_seed_count(), 2);
         assert_eq!(start.root_seed(0), Some(YieldingRootSeed::Argument(0)));
         assert_eq!(start.root_seed(1), Some(YieldingRootSeed::Nil));
