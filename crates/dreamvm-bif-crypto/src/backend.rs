@@ -45,24 +45,24 @@
 //! plus the stable OpenSSL numeric NIDs reaches `EC_GROUP_new_by_curve_name`
 //! with no `unsafe`; see `curve_nid`.
 
-#[cfg(feature = "c-openssl")]
-use crate::hash::atom_badarg;
-use crate::hash::atom_notsup;
-use dreamvm_error::Exception;
-use dreamvm_term::Term;
+/// Typed failure at the optional OpenSSL boundary. The selected private NIF
+/// owns the BEAM exception shape and argument attribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackendFailure {
+    Badarg,
+    Notsup,
+}
 
 /// `(public, private)` key material as raw byte encodings.
 type KeyPair = (Vec<u8>, Vec<u8>);
 
-fn notsup() -> Exception {
-    Exception::error(Term::atom(atom_notsup().clone()))
+fn notsup() -> BackendFailure {
+    BackendFailure::Notsup
 }
 
-// Only the OpenSSL-backed `imp` maps errors to `badarg`; the feature-off stubs
-// never do (they return `Ok(None)` / `notsup`).
 #[cfg(feature = "c-openssl")]
-fn badarg() -> Exception {
-    Exception::error(Term::atom(atom_badarg().clone()))
+fn badarg() -> BackendFailure {
+    BackendFailure::Badarg
 }
 
 /// True when the C backend is compiled in. Drives `crypto:supports/*`
@@ -99,7 +99,7 @@ pub(crate) fn ecdsa_sign(
     curve: &str,
     prehash: &[u8],
     priv_be: &[u8],
-) -> Result<Option<Vec<u8>>, Exception> {
+) -> Result<Option<Vec<u8>>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ecdsa_sign(curve, prehash, priv_be)
@@ -117,7 +117,7 @@ pub(crate) fn ecdsa_verify(
     prehash: &[u8],
     sig_der: &[u8],
     point_bytes: &[u8],
-) -> Result<Option<bool>, Exception> {
+) -> Result<Option<bool>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ecdsa_verify(curve, prehash, sig_der, point_bytes)
@@ -134,7 +134,7 @@ pub(crate) fn ecdsa_verify(
 pub(crate) fn ecdh_generate(
     curve: &str,
     priv_be: Option<&[u8]>,
-) -> Result<Option<KeyPair>, Exception> {
+) -> Result<Option<KeyPair>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ecdh_generate(curve, priv_be)
@@ -152,7 +152,7 @@ pub(crate) fn ecdh_compute(
     curve: &str,
     others_pub: &[u8],
     my_priv: &[u8],
-) -> Result<Option<Vec<u8>>, Exception> {
+) -> Result<Option<Vec<u8>>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ecdh_compute(curve, others_pub, my_priv)
@@ -173,7 +173,7 @@ pub(crate) fn rsa_x931_sign(
     digest: &str,
     prehash: &[u8],
     private_der: &[u8],
-) -> Result<Vec<u8>, Exception> {
+) -> Result<Vec<u8>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::rsa_x931_sign(digest, prehash, private_der)
@@ -191,7 +191,7 @@ pub(crate) fn rsa_x931_verify(
     prehash: &[u8],
     signature: &[u8],
     public_der: &[u8],
-) -> Result<bool, Exception> {
+) -> Result<bool, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::rsa_x931_verify(digest, prehash, signature, public_der)
@@ -208,7 +208,7 @@ pub(crate) fn rsa_x931_verify(
 // ---------------------------------------------------------------------------
 
 /// Ed448 sign the whole message with the 57-byte raw private key.
-pub(crate) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {
+pub(crate) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ed448_sign(msg, priv_be)
@@ -221,7 +221,7 @@ pub(crate) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exceptio
 }
 
 /// Ed448 verify. Fail-closed to `false` on a malformed signature.
-pub(crate) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool, Exception> {
+pub(crate) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ed448_verify(msg, sig, pub_be)
@@ -235,7 +235,7 @@ pub(crate) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool
 
 /// Ed448 keypair -> `(raw_public, raw_private)` (57 bytes each). `seed = None`
 /// generates fresh; `Some(seed)` re-derives the public from a 57-byte private.
-pub(crate) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+pub(crate) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::ed448_generate(seed)
@@ -266,7 +266,7 @@ pub(crate) fn dss_sign(
     q: &[u8],
     g: &[u8],
     x: &[u8],
-) -> Result<Vec<u8>, Exception> {
+) -> Result<Vec<u8>, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::dss_sign(digest, msg, prehashed, p, q, g, x)
@@ -290,7 +290,7 @@ pub(crate) fn dss_verify(
     q: &[u8],
     g: &[u8],
     y: &[u8],
-) -> Result<bool, Exception> {
+) -> Result<bool, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::dss_verify(digest, msg, prehashed, sig_der, p, q, g, y)
@@ -303,7 +303,7 @@ pub(crate) fn dss_verify(
 }
 
 /// DSA keygen over domain params `[p, q, g]` -> `(public_y, private_x)`.
-pub(crate) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, Exception> {
+pub(crate) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, BackendFailure> {
     #[cfg(feature = "c-openssl")]
     {
         imp::dss_generate(p, q, g)
@@ -386,8 +386,8 @@ pub(crate) fn srp_host_secret(
 
 #[cfg(feature = "c-openssl")]
 mod imp {
+    use super::BackendFailure;
     use super::{KeyPair, badarg, notsup};
-    use dreamvm_error::Exception;
     use openssl::bn::{BigNum, BigNumContext};
     use openssl::derive::Deriver;
     use openssl::dsa::Dsa;
@@ -562,7 +562,7 @@ mod imp {
     fn private_eckey(
         group: &EcGroup,
         priv_be: &[u8],
-    ) -> Result<EcKey<openssl::pkey::Private>, Exception> {
+    ) -> Result<EcKey<openssl::pkey::Private>, BackendFailure> {
         let priv_bn = BigNum::from_slice(priv_be).map_err(|_| badarg())?;
         let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
         let mut point = EcPoint::new(group).map_err(|_| badarg())?;
@@ -576,7 +576,7 @@ mod imp {
         curve: &str,
         prehash: &[u8],
         priv_be: &[u8],
-    ) -> Result<Option<Vec<u8>>, Exception> {
+    ) -> Result<Option<Vec<u8>>, BackendFailure> {
         let Some(nid) = curve_nid(curve) else {
             return Ok(None);
         };
@@ -591,7 +591,7 @@ mod imp {
         prehash: &[u8],
         sig_der: &[u8],
         point_bytes: &[u8],
-    ) -> Result<Option<bool>, Exception> {
+    ) -> Result<Option<bool>, BackendFailure> {
         let Some(nid) = curve_nid(curve) else {
             return Ok(None);
         };
@@ -610,7 +610,7 @@ mod imp {
     pub(super) fn ecdh_generate(
         curve: &str,
         priv_be: Option<&[u8]>,
-    ) -> Result<Option<KeyPair>, Exception> {
+    ) -> Result<Option<KeyPair>, BackendFailure> {
         let Some(nid) = curve_nid(curve) else {
             return Ok(None);
         };
@@ -632,7 +632,7 @@ mod imp {
         curve: &str,
         others_pub: &[u8],
         my_priv: &[u8],
-    ) -> Result<Option<Vec<u8>>, Exception> {
+    ) -> Result<Option<Vec<u8>>, BackendFailure> {
         let Some(nid) = curve_nid(curve) else {
             return Ok(None);
         };
@@ -654,7 +654,7 @@ mod imp {
         digest: &str,
         prehash: &[u8],
         private_der: &[u8],
-    ) -> Result<Vec<u8>, Exception> {
+    ) -> Result<Vec<u8>, BackendFailure> {
         let rsa = Rsa::private_key_from_der(private_der).map_err(|_| badarg())?;
         let key = PKey::from_rsa(rsa).map_err(|_| badarg())?;
         let md = rsa_signature_digest(digest).ok_or_else(notsup)?;
@@ -679,7 +679,7 @@ mod imp {
         prehash: &[u8],
         signature: &[u8],
         public_der: &[u8],
-    ) -> Result<bool, Exception> {
+    ) -> Result<bool, BackendFailure> {
         let rsa = Rsa::public_key_from_der_pkcs1(public_der).map_err(|_| badarg())?;
         let key = PKey::from_rsa(rsa).map_err(|_| badarg())?;
         let md = rsa_signature_digest(digest).ok_or_else(notsup)?;
@@ -692,19 +692,23 @@ mod imp {
         Ok(context.verify(prehash, signature).unwrap_or(false))
     }
 
-    pub(super) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {
+    pub(super) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, BackendFailure> {
         let pkey = PKey::private_key_from_raw_bytes(priv_be, Id::ED448).map_err(|_| badarg())?;
         let mut signer = Signer::new_without_digest(&pkey).map_err(|_| notsup())?;
         signer.sign_oneshot_to_vec(msg).map_err(|_| badarg())
     }
 
-    pub(super) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool, Exception> {
+    pub(super) fn ed448_verify(
+        msg: &[u8],
+        sig: &[u8],
+        pub_be: &[u8],
+    ) -> Result<bool, BackendFailure> {
         let pkey = PKey::public_key_from_raw_bytes(pub_be, Id::ED448).map_err(|_| badarg())?;
         let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| notsup())?;
         Ok(verifier.verify_oneshot(sig, msg).unwrap_or(false))
     }
 
-    pub(super) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+    pub(super) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, BackendFailure> {
         let pkey = match seed {
             None => PKey::generate_ed448().map_err(|_| notsup())?,
             Some(s) => PKey::private_key_from_raw_bytes(s, Id::ED448).map_err(|_| badarg())?,
@@ -715,7 +719,7 @@ mod imp {
     }
 
     /// Derive the DSA public component `y = g^x mod p`.
-    fn dsa_pub_from_priv(p: &BigNum, g: &BigNum, x: &BigNum) -> Result<BigNum, Exception> {
+    fn dsa_pub_from_priv(p: &BigNum, g: &BigNum, x: &BigNum) -> Result<BigNum, BackendFailure> {
         let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
         let mut y = BigNum::new().map_err(|_| badarg())?;
         y.mod_exp(g, x, p, &mut ctx).map_err(|_| badarg())?;
@@ -730,7 +734,7 @@ mod imp {
         q: &[u8],
         g: &[u8],
         x: &[u8],
-    ) -> Result<Vec<u8>, Exception> {
+    ) -> Result<Vec<u8>, BackendFailure> {
         let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
         let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
         let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
@@ -760,7 +764,7 @@ mod imp {
         q: &[u8],
         g: &[u8],
         y: &[u8],
-    ) -> Result<bool, Exception> {
+    ) -> Result<bool, BackendFailure> {
         let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
         let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
         let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
@@ -777,7 +781,7 @@ mod imp {
         }
     }
 
-    pub(super) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, Exception> {
+    pub(super) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, BackendFailure> {
         let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
         let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
         let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;

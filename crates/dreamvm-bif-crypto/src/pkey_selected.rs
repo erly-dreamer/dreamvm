@@ -61,6 +61,13 @@ fn build_failure(error: NativeCallInstallRejection) -> PkeyFailure {
     }
 }
 
+fn backend_failure(error: crate::backend::BackendFailure) -> PkeyFailure {
+    match error {
+        crate::backend::BackendFailure::Badarg => PkeyFailure::Badarg,
+        crate::backend::BackendFailure::Notsup => PkeyFailure::Notsup,
+    }
+}
+
 fn atom_at(args: BifArgs<'_>, index: usize) -> Result<String, PkeyFailure> {
     match args.with_term_ref(index, |value| value.as_atom()) {
         Ok(Ok(Some(atom))) => Ok(atom.as_str().to_owned()),
@@ -469,7 +476,7 @@ fn eddsa_sign(message: &[u8], curve: &str, private: &[u8]) -> Result<Vec<u8>, Pk
                 .to_bytes()
                 .to_vec())
         }
-        "ed448" => Err(PkeyFailure::Notsup),
+        "ed448" => crate::backend::ed448_sign(message, private).map_err(backend_failure),
         _ => Err(PkeyFailure::Badarg),
     }
 }
@@ -490,7 +497,9 @@ fn eddsa_verify(
             };
             Ok(key.verify(message, &signature).is_ok())
         }
-        "ed448" => Err(PkeyFailure::Notsup),
+        "ed448" => {
+            crate::backend::ed448_verify(message, signature, public).map_err(backend_failure)
+        }
         _ => Err(PkeyFailure::Badarg),
     }
 }
@@ -536,7 +545,9 @@ fn ecdsa_sign(curve: &str, hashed: &[u8], private: &[u8]) -> Result<Vec<u8>, Pke
         "secp384r1" => sign!(p384, 48),
         "secp521r1" => sign!(p521, 66),
         "secp256k1" => sign!(k256, 32),
-        _ => Err(PkeyFailure::Notsup),
+        _ => crate::backend::ecdsa_sign(curve, hashed, private)
+            .map_err(backend_failure)?
+            .ok_or(PkeyFailure::Notsup),
     }
 }
 
@@ -563,7 +574,9 @@ fn ecdsa_verify(
         "secp384r1" => verify!(p384, 48),
         "secp521r1" => verify!(p521, 66),
         "secp256k1" => verify!(k256, 32),
-        _ => Err(PkeyFailure::Notsup),
+        _ => crate::backend::ecdsa_verify(curve, hashed, signature, public)
+            .map_err(backend_failure)?
+            .ok_or(PkeyFailure::Notsup),
     }
 }
 
@@ -915,7 +928,14 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
     let algorithm = atom_at(args, 0)?;
     check_algorithm(&algorithm)?;
     let digest = atom_at(args, 1)?;
-    let input = resolve_input(&algorithm, &digest, read_input(args, 2)?)?;
+    let source = read_input(args, 2)?;
+    let input = if algorithm == "dss" {
+        // The OpenSSL DSA adapter owns its digest context for plaintext and
+        // consumes prehashed bytes unchanged for OTP's {digest, Data} form.
+        source.bytes.clone()
+    } else {
+        resolve_input(&algorithm, &digest, source.clone())?
+    };
     let options = read_options(args, 4, &algorithm, &digest, false)?;
     match algorithm.as_str() {
         "rsa" => {
@@ -930,8 +950,12 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
                     Some(mgf) if mgf == digest => rsa_sign_pss(&digest, &input, key, salt_len),
                     Some(mgf) => rsa_sign_pss_custom(&digest, &mgf, &input, &key, salt_len),
                 },
-                RsaPadding::Pss { salt_len: None, .. } | RsaPadding::X931 => {
-                    Err(PkeyFailure::Notsup)
+                RsaPadding::Pss { salt_len: None, .. } => Err(PkeyFailure::Notsup),
+                RsaPadding::X931 => {
+                    use rsa::pkcs1::EncodeRsaPrivateKey;
+                    let der = key.to_pkcs1_der().map_err(|_| PkeyFailure::Badarg)?;
+                    crate::backend::rsa_x931_sign(&digest, &input, der.as_bytes())
+                        .map_err(backend_failure)
                 }
             }
         }
@@ -943,7 +967,22 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
             let (curve, private) = read_eddsa_key(args, 3)?;
             eddsa_sign(&input, &curve, &private)
         }
-        "dss" => Err(PkeyFailure::Notsup),
+        "dss" => {
+            let components = read_binary_list(args, 3, 4)?;
+            if components.len() != 4 {
+                return Err(PkeyFailure::Badarg);
+            }
+            crate::backend::dss_sign(
+                &digest,
+                &input,
+                source.prehashed,
+                &components[0],
+                &components[1],
+                &components[2],
+                &components[3],
+            )
+            .map_err(backend_failure)
+        }
         _ => {
             let variant =
                 crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;
@@ -957,7 +996,12 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
     let algorithm = atom_at(args, 0)?;
     check_algorithm(&algorithm)?;
     let digest = atom_at(args, 1)?;
-    let input = resolve_input(&algorithm, &digest, read_input(args, 2)?)?;
+    let source = read_input(args, 2)?;
+    let input = if algorithm == "dss" {
+        source.bytes.clone()
+    } else {
+        resolve_input(&algorithm, &digest, source.clone())?
+    };
     let options = read_options(args, 5, &algorithm, &digest, true)?;
     // pkey.c validates options before inspecting the signature binary.
     let signature = binary_at(args, 3)?;
@@ -994,7 +1038,12 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
                     &key,
                     None,
                 ),
-                RsaPadding::X931 => Err(PkeyFailure::Notsup),
+                RsaPadding::X931 => {
+                    use rsa::pkcs1::EncodeRsaPublicKey;
+                    let der = key.to_pkcs1_der().map_err(|_| PkeyFailure::Badarg)?;
+                    crate::backend::rsa_x931_verify(&digest, &input, &signature, der.as_bytes())
+                        .map_err(backend_failure)
+                }
             }
         }
         "ecdsa" => {
@@ -1005,7 +1054,23 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
             let (curve, public) = read_eddsa_key(args, 4)?;
             eddsa_verify(&input, &signature, &curve, &public)
         }
-        "dss" => Err(PkeyFailure::Notsup),
+        "dss" => {
+            let components = read_binary_list(args, 4, 4)?;
+            if components.len() != 4 {
+                return Err(PkeyFailure::Badarg);
+            }
+            crate::backend::dss_verify(
+                &digest,
+                &input,
+                source.prehashed,
+                &signature,
+                &components[0],
+                &components[1],
+                &components[2],
+                &components[3],
+            )
+            .map_err(backend_failure)
+        }
         _ => {
             let variant =
                 crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;

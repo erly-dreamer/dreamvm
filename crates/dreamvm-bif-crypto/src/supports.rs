@@ -58,8 +58,6 @@ use dreamvm_bif_traits::{
 use dreamvm_term::RegionSetTermBuildRejection;
 use erly_symbols::Atom;
 
-use crate::backend;
-
 /// Build a cached `Atom` once per `(slot, str)`. Reusing one slot per call
 /// site avoids per-call allocation while keeping the canonical atom
 /// identity stable across algorithm discovery calls.
@@ -250,8 +248,7 @@ fn public_key_atoms() -> Vec<Atom> {
     //
     // `mldsa44`/`mldsa65`/`mldsa87` (FIPS 204 ML-DSA): genuinely backed by
     // `crypto:generate_key(mldsaNN, [])` + `crypto:sign/verify(mldsaNN, ...)`
-    // (mldsa.rs, RustCrypto ml-dsa), OTP-cross-verified. `dss` is added to this
-    // list under the `c-openssl` feature (below).
+    // (mldsa.rs, RustCrypto ml-dsa), OTP-cross-verified.
     //
     // The SLH-DSA family (FIPS 205: `slh_dsa_sha2_*` / `slh_dsa_shake_*`, 12
     // parameter sets in OTP 29's `supports(public_keys)`) is the one exotic
@@ -272,9 +269,8 @@ fn public_key_atoms() -> Vec<Atom> {
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
     static G: OnceLock<Atom> = OnceLock::new();
-    static H: OnceLock<Atom> = OnceLock::new();
     static I: OnceLock<Atom> = OnceLock::new();
-    let mut v = vec![
+    let v = vec![
         cached_atom(&A, "ecdh"),
         cached_atom(&B, "ecdsa"),
         cached_atom(&C, "eddsa"),
@@ -290,20 +286,9 @@ fn public_key_atoms() -> Vec<Atom> {
         cached_atom(&F, "mldsa65"),
         cached_atom(&G, "mldsa87"),
     ];
-    // The optional OpenSSL C backend (ADR 0026) adds DSS/DSA and binary-curve
-    // (`ec_gf2m`) support. Advertised ONLY in a `c-openssl` build, and only
-    // because DREAM actually backs them there -- never wider than capability.
-    if crate::backend::c_openssl_enabled() {
-        static DSS: OnceLock<Atom> = OnceLock::new();
-        static EC_GF2M: OnceLock<Atom> = OnceLock::new();
-        v.push(cached_atom(&DSS, "dss"));
-        v.push(cached_atom(&EC_GF2M, "ec_gf2m"));
-    }
-    // SRP requires OpenSSL's constant-time runtime-sized BIGNUM operations.
-    // OTP places the family last.
-    if backend::c_openssl_enabled() {
-        v.push(cached_atom(&H, "srp"));
-    }
+    // The optional C backend signs/verifies DSS and binary EC curves, but the
+    // selected key-generation and agreement leaves do not yet reach them.
+    // Keep this capability list limited to complete public families.
     v
 }
 
@@ -325,7 +310,7 @@ fn curve_atoms() -> Vec<Atom> {
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
     static G: OnceLock<Atom> = OnceLock::new();
-    let mut v = vec![
+    let v = vec![
         cached_atom(&A, "secp256r1"),
         cached_atom(&B, "secp384r1"),
         cached_atom(&E, "secp521r1"),
@@ -336,16 +321,8 @@ fn curve_atoms() -> Vec<Atom> {
         // build, alongside x25519.
         cached_atom(&G, "x448"),
     ];
-    // The optional OpenSSL C backend (ADR 0026) adds Ed448 and the brainpool and
-    // binary (`sect*`/`c2*`) curves it can actually operate over. Advertised
-    // ONLY in a `c-openssl` build. (X448 moved to the safe-Rust default above.)
-    if crate::backend::c_openssl_enabled() {
-        static ED448: OnceLock<Atom> = OnceLock::new();
-        v.push(cached_atom(&ED448, "ed448"));
-        for name in crate::backend::backed_ec_curve_names() {
-            v.push(name.parse::<Atom>().expect("valid curve atom"));
-        }
-    }
+    // Optional OpenSSL signing reaches Ed448 and exotic EC curves, but the
+    // selected key-generation/agreement leaves cannot execute them yet.
     v
 }
 
