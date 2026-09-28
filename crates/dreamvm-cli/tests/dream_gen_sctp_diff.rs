@@ -264,6 +264,21 @@ active_association() ->
     emit("active_client_data", await(Srv)),
     ok = gen_sctp:close(Cli2),
     ok = gen_sctp:close(Cli),
+    %% connect/4 consumes its own association notification. OTP re-arms
+    %% active once, while an active-N budget spends one credit and emits the
+    %% passive notice when that was the last credit.
+    {ok, CliOnce} = gen_sctp:open([{active, once} | loopback()]),
+    {ok, #sctp_assoc_change{state = comm_up}} =
+        gen_sctp:connect(CliOnce, {127,0,0,1}, Port, []),
+    emit("connect_once_active", inet:getopts(CliOnce, [active])),
+    ok = gen_sctp:close(CliOnce),
+    {ok, CliCount} = gen_sctp:open([{active, 1} | loopback()]),
+    {ok, #sctp_assoc_change{state = comm_up}} =
+        gen_sctp:connect(CliCount, {127,0,0,1}, Port, []),
+    emit("connect_count_active", inet:getopts(CliCount, [active])),
+    emit("connect_count_passive_notice",
+         receive {sctp_passive, CliCount} -> true after 5000 -> timeout end),
+    ok = gen_sctp:close(CliCount),
     ok = gen_sctp:close(Srv).
 
 await(S) ->
