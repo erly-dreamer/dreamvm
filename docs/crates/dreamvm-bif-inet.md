@@ -738,6 +738,13 @@ detached binary, issues one nonblocking stream send, and retains a blocked
 writer in the existing per-socket FIFO. A partial result reports only the
 written byte count; the loaded `prim_socket.erl` wrapper retains the unsent
 binary and retries after the readiness notification.
+The private `nif_recv/4` path accepts OTP's select reference or poll-only
+`zero` marker, reads the connected stream without blocking, and builds its
+binary or partial/error terminal under the caller's destination owner. Its
+select wait uses the existing reader FIFO. Private `nif_cancel/3` removes an
+exact owner/reference registration for accept, connect, send, or recv and
+stops the readiness watcher; queue promotion and `select_sent` follow the
+socket's existing cancellation protocol.
 The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
 and build IPv4, IPv6, or local sockaddr maps under the destination owner.
 The selected `nif_bind/2` projects the already encoded sockaddr map into a

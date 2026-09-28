@@ -9239,6 +9239,339 @@ pub fn bif_ps_nif_send_4_selected<'call>(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_recv_bytes_result<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    tag: &'static str,
+    bytes: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let tag = builder.atom(Atom::known(tag))?;
+        let bytes = builder.binary(bytes)?;
+        let result = builder.tuple(&[tag, bytes])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_recv_partial<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    tag: &'static str,
+    bytes: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if bytes.is_empty() {
+        call.return_atom(args, Atom::known(tag))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            })
+    } else {
+        selected_recv_bytes_result(call, args, tag, bytes)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_recv_error<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reason: &'static str,
+    bytes: Vec<u8>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if bytes.is_empty() {
+        return selected_open_result(call, args, "error", reason);
+    }
+    call.return_built(args, &[], move |builder| {
+        let error = builder.atom(Atom::known("error"))?;
+        let reason = builder.atom(Atom::known(reason))?;
+        let bytes = builder.binary(bytes)?;
+        let detail = builder.tuple(&[reason, bytes])?;
+        let result = builder.tuple(&[error, detail])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedRecvHandle {
+    Poll,
+    Select {
+        reference: dreamvm_term::Ref,
+        key: RefKey,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_recv_handle_arg(
+    args: BifArgs<'_>,
+    registry: &PrimSocketRegistry,
+) -> Result<SelectedRecvHandle, ExceptionSpec> {
+    if selected_socket_atom_arg(args, 3)?.is_some_and(|atom| atom.as_str() == "zero") {
+        return Ok(SelectedRecvHandle::Poll);
+    }
+    let reference = selected_select_handle_arg(args, 3)?.ok_or(ExceptionSpec::Badarg)?;
+    let key = selected_socket_select_ref_key(&reference, registry)?;
+    Ok(SelectedRecvHandle::Select { reference, key })
+}
+
+/// Private OTP receive leaf. A select request retains only its canonical
+/// handle and source-free stream owner while the caller waits; bytes returned
+/// by the host syscall enter the destination builder as owned binary data.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_recv",
+    arity = 4,
+    cost = 20,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_recv_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let handle = match selected_recv_handle_arg(args, &registry) {
+        Ok(handle) => handle,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let length = match args.with_term_ref(1, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(length))) => match isize::try_from(length) {
+            Ok(length) => length as usize,
+            Err(_) => return selected_socket_integer_range(call, args, 1),
+        },
+        Ok(Ok(
+            TermIntegerSignMagnitude::Negative(_)
+            | TermIntegerSignMagnitude::PositiveOverflow
+            | TermIntegerSignMagnitude::NegativeOverflow,
+        )) => {
+            return selected_socket_integer_range(call, args, 1);
+        }
+        Ok(Ok(_)) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let flags = match selected_socket_option_number(args, 2) {
+        Ok(Some(flags)) => flags,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let rd = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Stream(stream) => Arc::clone(&stream.rd),
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            _ => return selected_open_result(call, args, "error", "enotconn"),
+        }
+    };
+    let zero_plan = slot.zero_length_read_plan();
+    if length > isize::MAX as usize || zero_plan.1 > isize::MAX as usize {
+        return selected_open_result(call, args, "error", "system_limit");
+    }
+    let owner = async_bif::owning_pid_attribution();
+    let admission = match handle {
+        SelectedRecvHandle::Poll => None,
+        SelectedRecvHandle::Select { reference, key } => {
+            if tokio::runtime::Handle::try_current().is_err() {
+                return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+            }
+            let Some(owner) = owner.as_ref() else {
+                return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+            };
+            if owner.local_parts(&registry.identity_domain).is_none() {
+                return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+            }
+            match admit_operation_ref(
+                &slot.read_queue,
+                &slot.pending_recv,
+                key,
+                reference,
+                owner.clone(),
+            ) {
+                QueueAdmission::Waiting(registration) => {
+                    let outcome = match call.return_atom(args, Atom::known("select")) {
+                        Ok(outcome) => outcome,
+                        Err(failure) => {
+                            if let Some(registration) = take_owned_queued_select(
+                                &slot.read_queue,
+                                &slot.pending_recv,
+                                &key,
+                                Some(owner),
+                            ) {
+                                cancel_select_registration(&registration);
+                            }
+                            return selected_socket_raise(
+                                call,
+                                selected_socket_install_failure(failure),
+                            );
+                        }
+                    };
+                    arm_queued_recv_ready_ref(slot.registry.socket_ref.clone(), registration, rd);
+                    return outcome;
+                }
+                QueueAdmission::SystemLimit => {
+                    return selected_open_result(call, args, "error", "system_limit");
+                }
+                QueueAdmission::Active(registration) => Some(registration),
+            }
+        }
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .read_tries += 1;
+    let attempt = try_read_now(&rd, length, zero_plan, flags);
+    match attempt {
+        ReadNow::Data(bytes) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_success(bytes.len());
+            if admission.is_some() {
+                complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            }
+            selected_recv_bytes_result(call, args, "ok", bytes)
+        }
+        ReadNow::Eof(bytes) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            if admission.is_some() {
+                complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            }
+            selected_recv_error(call, args, "closed", bytes)
+        }
+        ReadNow::Error(reason, bytes) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .read_fails += 1;
+            if admission.is_some() {
+                complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+            }
+            selected_recv_error(call, args, reason, bytes)
+        }
+        ReadNow::WouldBlock(bytes) => {
+            if let Some(registration) = admission {
+                slot.counters
+                    .lock()
+                    .expect("socket counters poisoned")
+                    .read_waits += 1;
+                let outcome = selected_recv_partial(call, args, "select", bytes);
+                if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                    arm_queued_recv_ready_ref(slot.registry.socket_ref.clone(), registration, rd);
+                } else {
+                    complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+                }
+                outcome
+            } else {
+                selected_recv_partial(call, args, "timeout", bytes)
+            }
+        }
+    }
+}
+
+/// The selected timeout and explicit-cancel terminal for the private stream
+/// select leaves. Removing the exact owner/ref registration also stops its
+/// Tokio watcher and advances a queued successor where that operation has a
+/// FIFO. `socket.erl` flushes an already sent select after `select_sent`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_cancel",
+    arity = 3,
+    cost = 3,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_cancel_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let operation = match selected_socket_atom_arg(args, 1) {
+        Ok(Some(operation)) => operation,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let handle = match selected_select_handle_arg(args, 2) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let handle_key = match selected_socket_select_ref_key(&handle, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let owner = async_bif::owning_pid_attribution();
+    let registration = match operation.as_str() {
+        "accept" => take_owned_queued_select(
+            &slot.accept_queue,
+            &slot.pending_accept,
+            &handle_key,
+            owner.as_ref(),
+        ),
+        "connect" => take_owned_select(&slot.pending_connect, &handle_key, owner.as_ref()),
+        "recv" => take_owned_queued_select(
+            &slot.read_queue,
+            &slot.pending_recv,
+            &handle_key,
+            owner.as_ref(),
+        ),
+        "send" => take_owned_queued_select(
+            &slot.write_queue,
+            &slot.pending_send,
+            &handle_key,
+            owner.as_ref(),
+        ),
+        _ => None,
+    };
+    let result = registration
+        .map(|registration| cancel_select_registration(&registration))
+        .unwrap_or(CancelSelectResult::NotFound);
+    if operation.as_str() == "connect" && result != CancelSelectResult::NotFound {
+        reset_cancelled_connect(&slot);
+    }
+    let atom = match result {
+        CancelSelectResult::Ok => "ok",
+        CancelSelectResult::SelectSent => "select_sent",
+        CancelSelectResult::NotFound => "not_found",
+    };
+    call.return_atom(args, Atom::known(atom))
+        .unwrap_or_else(|failure| {
+            selected_socket_raise(call, selected_socket_install_failure(failure))
+        })
+}
+
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]
