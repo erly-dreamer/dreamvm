@@ -23,7 +23,6 @@ use crate::generate_key::{
 };
 use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
-use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
@@ -44,11 +43,6 @@ pub use dreamvm_error::BifFn;
 
 /// Baseline cost for HMAC (two hash passes over the data).
 const CRYPTO_MAC_COST: u32 = 20;
-
-/// Admission cost for `pbkdf2_hmac/5`. OTP-sized small requests run directly;
-/// requests above 100 iterations or 64 output bytes park on the bounded
-/// blocking-worker pool, so their CPU time no longer monopolizes a scheduler.
-const CRYPTO_PBKDF2_HMAC_COST: u32 = 100;
 
 /// Baseline cost for `crypto_init/{3,4}` (state allocation + key schedule).
 const CRYPTO_CIPHER_INIT_COST: u32 = 10;
@@ -124,13 +118,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_MAC_COST,
         func: bif_mac_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "pbkdf2_hmac",
-        arity: 5,
-        cost: CRYPTO_PBKDF2_HMAC_COST,
-        func: bif_pbkdf2_hmac_5_shim,
     },
     // ---------------------------------------------------------------------------
     // v0.6 streaming cipher API (OTP 22+; replaces deprecated block_encrypt/decrypt)

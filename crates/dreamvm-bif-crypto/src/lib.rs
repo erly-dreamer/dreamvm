@@ -106,6 +106,7 @@ mod mlkem;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod mod_exp_selected;
 pub mod ocsp;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod pbkdf2;
 mod pki;
 mod pubkey;
@@ -152,6 +153,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         supports::bif_curve_algorithms_0_selected_shim as *const (),
         supports::bif_rsa_opts_algorithms_0_selected_shim as *const (),
         mod_exp_selected::bif_mod_exp_nif_4_selected_shim as *const (),
+        pbkdf2::bif_pbkdf2_hmac_nif_5_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

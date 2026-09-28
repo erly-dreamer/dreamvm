@@ -159,7 +159,9 @@ Cipher states differ: `crypto_update/2` mutates the resource in place, matching
 OTP's stateful NIF contract. Code must not assume all crypto resources share one
 update model.
 
-`pbkdf2_hmac/5` accepts the narrower SHA-1/SHA-2 digest set OTP marks eligible.
+OTP's public `crypto:pbkdf2_hmac/5` stays in `crypto.beam`; DREAM provides its
+private `pbkdf2_hmac_nif/5` leaf. It accepts the narrower SHA-1/SHA-2 digest
+set OTP marks eligible.
 Its password and salt arguments are binaries, not arbitrary iodata. Public API
 atoms also follow OTP exactly: SHA-1 is named `sha`; the atom `sha1` is not a
 public alias. OTP runs requests through 100 iterations and 64 output bytes
@@ -167,6 +169,15 @@ directly, then moves larger work to a dirty CPU scheduler. DREAM uses the same
 threshold with its bounded blocking-trap pool. The worker fills one output
 allocation through RustCrypto's PBKDF2 implementation, and the resumed process
 constructs the BEAM binary; no digest-sized heap allocation occurs per round.
+
+The selected leaf preserves OTP's error class and validation order, but exact
+EEP-54 reasons remain an acceptance blocker. The pinned
+`lib/crypto/c_src/pbkdf2_hmac.c` uses `EXCP_BADARG_N` for indexed argument
+failures and `EXCP_ERROR` for allocation or low-level failures. The selected
+`NativeCall` currently offers `ExceptionSpec::Badarg` and
+`ExceptionSpec::ErrorName("error")`, while the blocking resume recipe raises
+the `error` atom. A later error-installer cut must carry OTP's location and
+message fields through both direct and worker terminals.
 
 `hash_equals/2` delegates through OTP's private `hash_equals_nif/2` stub. The
 selected leaf requires equal-length binaries and compares the full payload
@@ -427,7 +438,8 @@ The most useful focused suites are:
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
   `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
-- `pbkdf2_oracle` and `oneshot_sweep_oracle` for utility operations;
+- `oneshot_sweep_oracle` for utility operations; PBKDF2's pinned OTP byte
+  vectors and direct/worker threshold have focused owner tests;
 - `generate_key`, `key_agreement_oracle`, `pss`, `oaep_padding`,
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
 - `mlkem_kat`, `mldsa_kat`, `pqc_scheduler`, and `c_openssl_backend` for

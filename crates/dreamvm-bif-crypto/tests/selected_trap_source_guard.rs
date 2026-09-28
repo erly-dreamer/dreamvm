@@ -3,10 +3,7 @@
 #[test]
 fn selected_crypto_recipes_replace_legacy_trap_builders() {
     let shared_trap = include_str!("../../dreamvm-resources/src/native_trap.rs");
-    let rows = [
-        (include_str!("../src/pbkdf2.rs"), 1_usize, 1_usize),
-        (include_str!("../src/generate_key.rs"), 1, 1),
-    ];
+    let rows = [(include_str!("../src/generate_key.rs"), 1, 1)];
     for (source, resume_calls, legacy_calls) in rows {
         assert_eq!(
             source.matches("trap_blocking_resume_with(").count(),
