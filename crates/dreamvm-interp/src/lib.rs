@@ -38048,6 +38048,127 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         })
     }
 
+    /// Validate and charge the selected `erlang:raise/3` row before its
+    /// inventory-only body can run. The exact arguments remain in the holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn decide_resident_raise_3(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        bif: BifRef,
+    ) -> Result<dreamvm_bif_erlang::SelectedRaise3Decision, ResidentStatelessBifFailure> {
+        let Self {
+            resident_stateless_bif,
+            fcalls,
+            ..
+        } = self;
+        let holder = resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.target != ResidentBifTarget::Stateless(bif)
+            || holder.arguments.len() != 3
+            || holder.terminal.is_some()
+            || holder.once_terminal.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let backend = ResidentStatelessBifTermBackend {
+            arguments: &holder.arguments,
+            scope: std::cell::RefCell::new(scope),
+        };
+        let brand = NativeCallBrand::new();
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+        let cost = table
+            .reduction_cost(bif, args)
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+        let decision = dreamvm_bif_erlang::selected_raise_3_decision(args);
+        if matches!(
+            decision,
+            dreamvm_bif_erlang::SelectedRaise3Decision::StorageFault
+        ) {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let scaled = cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        *fcalls = fcalls.saturating_sub(scaled);
+        Ok(decision)
+    }
+
+    /// Prepare OTP's supplied-trace cap and legacy-frame normalization while
+    /// the original trace is still a complete resident holder root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_raise_3_trace(
+        &self,
+        target: PreparedResidentStatelessBifTarget,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        frame_count: usize,
+        has_legacy_frames: bool,
+        backtrace_depth: usize,
+    ) -> Result<
+        Option<dreamvm_gc::PreparedProvidedStacktraceNormalization>,
+        ResidentStatelessBifFailure,
+    > {
+        let holder = self
+            .resident_stateless_bif
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.arguments.len() != 3
+            || holder.terminal.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        scope
+            .prepare_provided_stacktrace_normalization(
+                holder.arguments[2],
+                frame_count,
+                has_legacy_frames,
+                backtrace_depth,
+            )
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
+    /// Publish a validated re-raise with the supplied reason and exact or
+    /// normalized trace. Both roles enter the existing exception root holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_resident_raise_3(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        class: dreamvm_error::Class,
+        normalized_trace: Option<dreamvm_gc::ProcessBuiltTerm>,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        if holder.generation != target.generation
+            || holder.arguments.len() != 3
+            || holder.fail != Label::NO_FAIL
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        let mut roles = [self.nil_word; dreamvm_error::RESIDENT_EXCEPTION_TERM_CAPACITY];
+        roles[0] = holder.arguments[1];
+        roles[1] = holder.arguments[2];
+        if let Some(built) = normalized_trace {
+            built.publish_into(&mut roles[1]);
+        }
+        let metadata = ResidentExceptionInstallMetadata::reraised_with_provided_stacktrace(class);
+        holder.exception = Some(metadata.finish_installed(roles, self.nil_word));
+        holder.terminal = Some(ResidentStatelessBifTerminal::Exception);
+        Ok(())
+    }
+
     /// Evaluate cost and invoke one selected body over the same lexical args.
     ///
     /// The holder and reduction counter are split as disjoint process fields,

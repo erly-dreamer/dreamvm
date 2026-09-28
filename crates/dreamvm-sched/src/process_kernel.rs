@@ -25681,6 +25681,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             _ => false,
         };
+        let raise_3_bif = match request.target() {
+            dreamvm_interp::ResidentBifTarget::Stateless(bif) => table
+                .entry_view(bif)
+                .filter(|entry| {
+                    entry.module == "erlang" && entry.function == "raise" && entry.arity == 3
+                })
+                .map(|_| bif),
+            _ => None,
+        };
         let mut region_published = false;
         let mut once_terminal_retry = false;
         let mut map_size_badmap_once_terminal = false;
@@ -25765,6 +25774,69 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
             if process_dictionary {
                 self.settle_running_resident_process_dictionary(task, heap_scope, table, target)?;
+                return Ok(());
+            }
+
+            if let Some(bif) = raise_3_bif {
+                use dreamvm_bif_erlang::SelectedRaise3Decision;
+
+                match task
+                    .interp
+                    .decide_resident_raise_3(target, heap_scope, table, bif)?
+                {
+                    SelectedRaise3Decision::ReturnBadarg => {
+                        // OTP bif.c::raise_3 returns badarg as an ordinary
+                        // value when class or stacktrace syntax is invalid.
+                        let badarg = self
+                            .context
+                            .state
+                            .arc_atom_table()
+                            .intern("badarg")
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let word = heap_scope
+                            .atom(&badarg)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        task.interp
+                            .finish_resident_stateless_bif_return_fixed_atom(target, word)?;
+                    }
+                    SelectedRaise3Decision::Raise {
+                        class,
+                        frame_count,
+                        has_legacy_frames,
+                    } => {
+                        let backtrace_depth =
+                            dreamvm_bif_erlang::vm_registries::spawn_defaults_snapshot()
+                                .backtrace_depth;
+                        let prepared = task.interp.prepare_resident_raise_3_trace(
+                            target,
+                            heap_scope,
+                            frame_count,
+                            has_legacy_frames,
+                            backtrace_depth,
+                        )?;
+                        let built = if let Some(prepared) = prepared {
+                            let (plan, pins) = prepared.into_parts();
+                            let RunningResidentStatelessBuild {
+                                built,
+                                retirement_incident,
+                            } = self.build_running_resident_stateless_term(
+                                task, heap_scope, plan, pins,
+                            )?;
+                            region_published = true;
+                            report_running_resident_stateless_build_retirement(
+                                retirement_incident,
+                                "ordinary-raise-provided-trace",
+                            );
+                            Some(built)
+                        } else {
+                            None
+                        };
+                        task.interp.finish_resident_raise_3(target, class, built)?;
+                    }
+                    SelectedRaise3Decision::StorageFault => {
+                        return Err(ResidentStatelessBifFailure::Dispatch);
+                    }
+                }
                 return Ok(());
             }
 

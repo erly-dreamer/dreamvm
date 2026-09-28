@@ -271,6 +271,9 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
 #[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
 #[doc(hidden)]
 pub use stdlib::test_take_selected_map_size_invocations;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use stdlib::{SelectedRaise3Decision, selected_raise_3_decision};
 
 #[doc(hidden)]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
