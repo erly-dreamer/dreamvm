@@ -43,9 +43,6 @@ fn inet_producers_carry_typed_frame_bytes_and_header() {
         "raw-with-header and framed binary paths are the complete producers"
     );
     assert!(!producer.contains("OffHeapTerm::detach"));
-
-    let ssl = include_str!("../../dreamvm-bif-ssl/src/resource.rs");
-    assert!(!ssl.contains("SocketMessage::Framed {"));
 }
 
 #[test]

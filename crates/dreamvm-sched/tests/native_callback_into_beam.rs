@@ -3,8 +3,8 @@
 //! applier -> one-shot result sink).
 //!
 //! This exercises the SUBSTRATE PRIMITIVE the same shape a real native consumer
-//! (a rustls `sni_fun` hook, the dist coordinator's `epmd_module` dispatch, a
-//! socket `select` resolver) uses: a native site holds a `NativeCallbackHandle`,
+//! (the dist coordinator's `epmd_module` dispatch or a socket `select`
+//! resolver) uses: a native site holds a `NativeCallbackHandle`,
 //! calls it mid-operation to apply an Erlang MFA on the VM, and resumes with the
 //! result. Here the "native site" is the test body driving the run loop; the
 //! applied code is a REAL `.beam` fixture compiled by the `mise`-pinned OTP 29

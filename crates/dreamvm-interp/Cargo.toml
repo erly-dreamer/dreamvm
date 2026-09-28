@@ -23,7 +23,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-maps/term-heap-kernel-migration",
     "dreamvm-bif-os-mon/term-heap-kernel-migration",
     "dreamvm-bif-password/term-heap-kernel-migration",
-    "dreamvm-bif-ssl/term-heap-kernel-migration",
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
@@ -78,10 +77,6 @@ dreamvm-bif-password = { path = "../dreamvm-bif-password" }
 # consumes its module list and routes those callbacks through the aggregate
 # BifTable. Public metric calls stay in OTP bytecode.
 dreamvm-bif-os-mon = { path = "../dreamvm-bif-os-mon" }
-# ssl:filter_cipher_suites/2 HO dispatch: the SslHoBifTable routes
-# ssl:filter_cipher_suites/2 through apply_fun (synchronous, no trap).
-# Same layer (7); dreamvm-bif-ssl does not depend on dreamvm-interp -- no cycle.
-dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 # D1b: the dispatch loop intercepts `code:*` external calls and routes them
 # into the scheduler-owned CodeServer + CodePath (the analogue of the `ets:*`

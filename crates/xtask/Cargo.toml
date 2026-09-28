@@ -33,7 +33,6 @@ dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-bif-asn1 = { path = "../dreamvm-bif-asn1" }
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
-dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl" }
 dreamvm-bif-file = { path = "../dreamvm-bif-file" }
 # dreamvm-bif-jiffy is included so duplicate checks and the BIF gap sweep cover
 # its registry.

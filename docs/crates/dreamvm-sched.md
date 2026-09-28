@@ -29,6 +29,12 @@ with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
 
+OTP's `ssl.beam` owns TLS connection processes and uses the selected inet
+substrate. The scheduler carries no native TLS registry, owner-exit cleanup,
+thread-local registry, or higher-order `ssl:*` BIF table. Its native callback
+handle remains for other selected consumers; the old rustls-specific SNI and
+verification scheduler tests do not describe this runtime authority.
+
 The selected scheduler constructor does not create the retired `EtsRegistry`
 or expose its direct accessor. `ResidentEtsRegistry` is the selected table
 directory. Application status and kernel shutdown environment point reads use

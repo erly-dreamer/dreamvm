@@ -17,7 +17,6 @@ beam = [
     "dep:dreamvm-bif-inet",
     "dep:dreamvm-bif-lists",
     "dep:dreamvm-bif-maps",
-    "dep:dreamvm-bif-ssl",
     "dep:dreamvm-code-server",
     "dep:dreamvm-config",
     "dep:dreamvm-etf",
@@ -37,7 +36,6 @@ beam = [
     "dreamvm-rust-process/beam",
     "dreamvm-bif-erlang/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-bif-ssl/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-bif-lists/term-heap-kernel-migration",
     "dreamvm-test-harness/term-heap-kernel-migration",
@@ -126,12 +124,10 @@ dreamvm-loader = { path = "../dreamvm-loader", optional = true }
 dreamvm-port = { path = "../dreamvm-port", optional = true }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # Owner-EOL socket/listener cleanup: the scheduler's process-exit path calls
-# these crates' `close_owned_sockets_for_owner` (the socket counterpart of
-# `PortTable::close_ports_for_owner`). inet is layer 6, ssl layer 7 (same-layer
-# DAG, no cycle: neither depends on dreamvm-sched). The K1 trap/resume tests
-# also drive the real `gen_tcp:*` BIFs through these crates.
+# `close_owned_sockets_for_owner` (the socket counterpart of
+# `PortTable::close_ports_for_owner`). The K1 trap/resume tests also drive
+# the real `gen_tcp:*` BIFs through inet.
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
-dreamvm-bif-ssl = { path = "../dreamvm-bif-ssl", optional = true }
 # `dreamvm_log_handler.beam` is preloaded into every Scheduler so the OTP logger
 # handler is available as soon as `logger_server` starts. Same layer (7);
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
@@ -195,13 +191,6 @@ dreamvm-test-toolchain = { path = "../dreamvm-test-toolchain" }
 serde = { workspace = true }
 toml = { workspace = true }
 zip = { workspace = true }
-# Dynamic sni_fun end-to-end proof (tests/sni_fun_dynamic.rs): a real TLS client
-# (rustls) drives a ClientHello with SNI against `tls_listener_accept_sni` on a
-# real Scheduler running the fun on the VM; rcgen mints the per-SNI + default
-# certs. dreamvm-bif-ssl is already a normal dependency (the accept helper).
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-rcgen = { workspace = true }
 proptest = { workspace = true }
 trybuild = { workspace = true }
 # R3 drive-pass diagnostic bench (benches/drive_pass.rs).

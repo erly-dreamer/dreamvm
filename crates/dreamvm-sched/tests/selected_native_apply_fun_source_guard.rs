@@ -108,12 +108,7 @@ fn scheduler_fifo_and_autoload_retain_one_canonical_owner_chain() {
 }
 
 #[test]
-fn selected_native_fun_live_callers_use_the_callback_handle() {
-    let verify = include_str!("../../dreamvm-bif-ssl/src/verify_fun.rs");
-    assert!(verify.contains(".request_fun(self.fun.clone(), args)"));
-    let tls = include_str!("../../dreamvm-bif-ssl/src/tls.rs");
-    assert!(tls.contains(".apply_fun(sni.fun.clone(), vec![arg])"));
-
+fn selected_native_fun_host_op_uses_the_callback_handle() {
     let host_op = include_str!("../../dreamvm-node-substrate/src/host_op.rs");
     let apply_fun = host_op
         .split_once("ApplyFunNative {")

@@ -139,9 +139,9 @@ the inverse `EtsRegistry` and ETS BIF tables. Remaining raw ETS call sites in
 the interpreter must move with their dispatch and continuation contracts
 before the selected interpreter can compile against that context.
 
-The old `SslHoBifTable` is also inverse-only. Selected dispatch does not enter
-its apply-fun continuation; `ssl:filter_cipher_suites/2` remains an ordinary
-call to the loaded OTP wrapper.
+`ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
+bytecode dispatch. The interpreter carries no SSL higher-order BIF table or
+SSL-specific apply-fun continuation.
 
 Trace-pattern installation reaches the sole `dreamvm-ets` trace compiler
 through this call-scoped service boundary before registry publication. The
@@ -565,8 +565,8 @@ live frames across processes before removing an old generation.
 
 The production bytecode and interpreter-backed higher-order routes in this
 boundary share the CodeServer admission seam: `call_fun` and `call_fun2`
-including tail forms, `erlang:apply/2`, higher-order setup and resume, and
-callbacks such as the staged SSL cipher-suite filter. Local-fun admission
+including tail forms, `erlang:apply/2`, and higher-order setup and resume.
+Local-fun admission
 matches the closure's logical ErlFunEntry identity against current first. An
 identical-byte reload therefore selects current. Old is consulted only when a
 distinct current generation does not own that identity. An external

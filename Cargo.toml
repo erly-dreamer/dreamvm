@@ -64,7 +64,6 @@ members = [
     "crates/dreamvm-bif-asn1",
     "crates/dreamvm-bif-inet",
     "crates/dreamvm-jit-cranelift",
-    "crates/dreamvm-bif-ssl",
     "crates/dreamvm-bif-pg",
     "crates/dreamvm-timer",
     # v0.5 new crates (W0 stub burst; implementations land in B1/B2/B3/C6).
@@ -433,8 +432,7 @@ ml-kem = { version = "0.3", features = ["getrandom"] }
 # OTP/OpenSSL use on the wire (verified byte-size-exact + cross-verified against
 # OTP in mldsa.rs). OTP source: lib/crypto/c_src/evp.c (EVP_PKEY ML-DSA path).
 ml-dsa = { version = "0.1", features = ["getrandom", "rand_core"] }
-# v0.4 C2 TLS crates (dreamvm-bif-ssl).
-# rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
+# rustls 0.23 + tokio-rustls 0.26 serve distribution TLS and tests.
 # rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.
 # rcgen 0.13 is used in dev-tests to generate self-signed certs without
 # depending on an external CA or committing raw DER bytes.
@@ -443,7 +441,7 @@ tokio-rustls = "0.26"
 rustls-pemfile = "2"
 rcgen = "0.13"
 # socket2: cross-platform socket options (SO_NODELAY, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF).
-# Direct dep for dreamvm-bif-ssl + dreamvm-bif-inet setopts/getopts real kernel option
+# Direct dep for dreamvm-bif-inet setopts/getopts real kernel option
 # application via SockRef::from(&OwnedFd) without unsafe code.
 socket2 = { version = "0.5", features = ["all"] }
 # rustix: safe POSIX syscall wrappers. Used by dreamvm-bif-file for

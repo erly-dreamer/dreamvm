@@ -19,8 +19,6 @@ use std::sync::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -257,13 +255,6 @@ pub struct BifDispatch {
     /// ETS higher-order BIF dispatch table (`ets:foldl/3`, `ets:foldr/3`).
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_ho_bif_table: EtsHoBifTable,
-
-    /// Higher-order `ssl:*` BIF dispatch table.
-    ///
-    /// Routes `ssl:filter_cipher_suites/2` through the interpreter's rooted
-    /// staged apply-fun continuation.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ssl_ho_bif_table: SslHoBifTable,
 }
 
 impl BifDispatch {
@@ -297,10 +288,6 @@ impl BifDispatch {
         }
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         for (module, function, arity) in self.ets_ho_bif_table.iter_native_mfas() {
-            insert(module, function, arity);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        for (module, function, arity) in self.ssl_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
         inventory
@@ -685,10 +672,6 @@ pub struct Environment {
     /// Live modern `socket` resources owned by this VM.
     pub prim_socket_registry: Arc<dreamvm_bif_inet::PrimSocketRegistry>,
 
-    /// Live TLS resources and client session state owned by this VM.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub tls_registry: Arc<dreamvm_bif_ssl::TlsRegistry>,
-
     /// The parsed command-line flags `init:get_argument/1` reads back.
     ///
     /// Defaults to empty. The CLI calls `Scheduler::set_init_args` after
@@ -988,13 +971,10 @@ impl Environment {
         term_domain_owner: dreamvm_term::TermDomainOwner,
     ) -> Self {
         // Process-aware BIFs: `ProcessBifTable` collects the entire
-        // `ProcessBifRegistration` inventory linked into this binary -- both
-        // `dreamvm-bif-erlang`'s `erlang:*` surface and `dreamvm-bif-ssl`'s
-        // `ssl:controlling_process/2` (which needs resident operations for the
-        // mailbox-flush owner-handover). No manual per-crate aggregation: the
-        // old `extend_from(dreamvm_bif_ssl::PROCESS_BIF_REGISTRY)` step is gone
-        // now that both crates submit against the shared inventory. `-inet` and
-        // `-pg` have no process-aware BIFs. Inet's default direct
+        // `ProcessBifRegistration` inventory linked into this binary.
+        // OTP's `ssl.beam` owns its TLS processes and calls the selected inet
+        // substrate; it contributes no native process BIF. `-inet` and `-pg`
+        // have no process-aware BIFs. Inet's default direct
         // `controlling_process/2` is a stateless `BifFn`, while selected inet
         // uses its lexical scheduler transaction; pg uses its own async path.
         // The stateless table retains the executable-embedded cost overlay
@@ -1010,8 +990,6 @@ impl Environment {
             ets_bif_table: EtsBifTable::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: EtsHoBifTable::new(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ssl_ho_bif_table: SslHoBifTable::new(),
         });
         vm_registries
             .services
@@ -1086,8 +1064,6 @@ impl Environment {
             prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new(
                 identity_domain.clone(),
             )),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             init_started_gate: Arc::new(dreamvm_interp::InitStartedGate::new()),
             init_args_generation: AtomicU64::new(0),

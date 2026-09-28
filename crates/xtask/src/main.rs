@@ -2592,7 +2592,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-bif-inet", 6),
         // Layer 7: BIF crates that compose layer-6 BIFs.
         ("dreamvm-rust-process", 7),
-        ("dreamvm-bif-ssl", 7),
         // v0.6 ADR 0015 C1: the push-only NodeSubstrate impl (DreamSubstrateTx)
         // + the HostOp wire enum. Cargo deps top out at dreamvm-process (6)
         // downward (PidGenerator for local_pid) plus dreamvm-etf (5) /

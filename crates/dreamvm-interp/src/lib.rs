@@ -125,8 +125,6 @@ use smallvec::SmallVec;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifKind, ProcessBifTable};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_ssl::SslHoBifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1586,14 +1584,6 @@ pub struct ProcessBifCtx<'a> {
     /// for this slot: the call falls through to user-module dispatch.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ets_ho_bif_table: Option<&'a EtsHoBifTable>,
-    /// Higher-order `ssl:*` BIF dispatch table.
-    ///
-    /// Routes `ssl:filter_cipher_suites/2` through the rooted staged apply-fun
-    /// continuation shared by the other interpreter-backed higher-order BIFs.
-    /// `None` means HO ssl BIFs are disabled for this slot: the call falls
-    /// through to user-module dispatch.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
     /// When `Some`, the dispatch loop resolves non-BIF external calls by
@@ -2333,8 +2323,6 @@ impl<'a> ProcessBifCtx<'a> {
             port_table: None,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: None,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            ssl_ho_bif_table: None,
             module_table: None,
             code_server: None,
             code_path: None,
@@ -57079,22 +57067,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     closure_result,
                 )
             }
-            ApplyFunContinuation::SslFilterCipherSuites {
-                suites,
-                suite_idx,
-                kept,
-                filters,
-                next_filter,
-            } => dreamvm_bif_ssl::resume_ssl_filter_cipher_suites(
-                self.process,
-                self.proc_ctx.as_deref_mut(),
-                suites,
-                suite_idx,
-                kept,
-                filters,
-                next_filter,
-                closure_result,
-            ),
         };
 
         let bif_result = match bif_result {
@@ -70858,7 +70830,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `net_kernel` / `erl_prim_loader` / `file` / password-NIF / os_mon /
     /// `application_controller` / `standard_error`, runtime-BIF, port, send,
     /// `inet:controlling_process`, `persistent_term`), then the static BIF
-    /// table, the process-BIF table, the lists/maps/ssl higher-order tables,
+    /// table, the process-BIF table, the lists/maps higher-order tables,
     /// and the ETS BIF + HO tables.
     ///
     /// This is the single choke-point shared by the direct `CallExt` /
@@ -71635,29 +71607,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     };
                     return Handled(step);
                 }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            if module_name == "ssl"
-                && let Some(idx) = ctx
-                    .ssl_ho_bif_table
-                    .and_then(|t| t.lookup(module_name, func_name, arity))
-            {
-                // Fallback 2c: higher-order ssl BIF (ssl:filter_cipher_suites/2).
-                // Route each user filter through the same resumable callback
-                // protocol as lists, maps, and ETS.
-                let outer_resume_ip = self.process.ip + 1;
-                let args: Vec<Term> = (0..arg_count)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
-                let table: &SslHoBifTable = ctx.ssl_ho_bif_table.expect("lookup matched");
-                let result =
-                    table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
-                return Handled(self.finish_ho_bif_step(
-                    result,
-                    is_tail,
-                    outer_resume_ip,
-                    (module_name, func_name, &args),
-                ));
             }
             if module_name == "ets" {
                 #[cfg(feature = "term-heap-kernel-migration")]
@@ -96411,140 +96360,6 @@ mod tests {
                 .references_scan_identity(&old_scan),
             "tail retry enters with the exact callable owner",
         );
-    }
-
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-    #[test]
-    fn later_ssl_callback_admission_wait_completes_without_owner_or_root_residue() {
-        use dreamvm_bif_erlang::ProcessBifTable;
-        use dreamvm_process::{PendingApplyFun, ProcessTable};
-        use std::collections::HashMap;
-
-        let atom_table = Arc::new(make_atom_table());
-        let bif_table = BifTable::new();
-        let (old, current, zero_arity_closure, activation, token) =
-            callable_generation_wait_fixture(&atom_table, &bif_table);
-        let server = Arc::clone(&activation.server);
-        let closure = match zero_arity_closure.view() {
-            ReprView::Fun(fun) => {
-                let mut fun = fun.clone();
-                fun.arity = 1;
-                Term::fun(fun)
-            }
-            _ => unreachable!("fixture returns a fun"),
-        };
-        // Re-open once so the first callback can own a lease, then prepare the
-        // second attempt while that callback is active.
-        server
-            .lock()
-            .expect("code server lock")
-            .abort_old_callable_purge(token)
-            .expect("the fixture's initial attempt aborts");
-        let first_lease =
-            match server
-                .lock()
-                .expect("code server lock")
-                .admit_local_fun(match closure.view() {
-                    ReprView::Fun(fun) => fun,
-                    _ => unreachable!("fixture returns a fun"),
-                }) {
-                dreamvm_code_server::CallableGenerationAdmission::Callable(lease) => lease,
-                other => panic!("the first callback owns its old activation: {other:?}"),
-            };
-        let token = match server
-            .lock()
-            .expect("code server lock")
-            .prepare_old_callable_purge(old.name.atom())
-        {
-            dreamvm_code_server::PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("the second callback overlaps a real purge: {other:?}"),
-        };
-
-        let caller = minimal_module(vec![Instruction::Return]);
-        let process_bif_table = ProcessBifTable::new();
-        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
-        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.code_server = Some(Arc::clone(&server));
-        ctx.module_table = Some(Arc::new(HashMap::from([(
-            current.name.clone(),
-            Arc::clone(&current),
-        )])));
-        let mut process = ProcessImpl::<LatencyPolicy>::new(test_pid());
-        process.module = Some(Arc::clone(&caller));
-        process.module_table = ctx.module_table.clone();
-        process.bif_table = Some(Arc::new(bif_table.clone()));
-        process.dispatch_module = Some(ExecutionModuleOwner::callable(first_lease));
-        let suite = Term::map_from_pairs(vec![(
-            Term::atom(erly_symbols::Atom::from_utf8(b"cipher").unwrap()),
-            Term::atom(erly_symbols::Atom::from_utf8(b"aes_128_gcm").unwrap()),
-        )]);
-        process.pending_apply_fun.push(PendingApplyFun {
-            continuation: ApplyFunContinuation::SslFilterCipherSuites {
-                suites: vec![suite],
-                suite_idx: 0,
-                kept: Vec::new(),
-                filters: vec![
-                    (
-                        dreamvm_error::SslFilterComponent::KeyExchange,
-                        closure.clone(),
-                    ),
-                    (dreamvm_error::SslFilterComponent::Cipher, closure.clone()),
-                ],
-                next_filter: 1,
-            },
-            execution: ApplyFunExecution::Bytecode { entry_ip: 0 },
-            resume_ip: 13,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            omit_raise_site_frame: false,
-        });
-        process
-            .ho_caller_modules
-            .push(ExecutionModuleOwner::activated(Arc::clone(&caller)));
-
-        let mut dispatcher =
-            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
-        let error = dispatcher
-            .handle_sentinel_with_pending_apply_fun(Term::atom(
-                erly_symbols::Atom::from_utf8(b"true").unwrap(),
-            ))
-            .expect_err("the later SSL callback waits for old admission");
-        assert!(
-            matches!(&error, InterpError::CallablePurgePending { .. }),
-            "later SSL callback wait returned {error:?}",
-        );
-        drop(dispatcher);
-        assert!(matches!(
-            process.pending_apply_fun.last().map(|pending| &pending.execution),
-            Some(ApplyFunExecution::AdmissionPending { fun_term, args })
-                if fun_term == &closure && args.len() == 1
-        ));
-        let mut future = process
-            .take_callable_admission_future()
-            .expect("the later callback exposes the ordinary trap future");
-        assert!(matches!(
-            poll_callable_wait(&mut future),
-            std::task::Poll::Pending
-        ));
-        server
-            .lock()
-            .expect("code server lock")
-            .complete_old_callable_purge(token)
-            .expect("the exact overlapping purge completes");
-        assert!(matches!(
-            poll_callable_wait(&mut future),
-            std::task::Poll::Ready(dreamvm_error::TrapCompletion::Resume(_))
-        ));
-
-        let mut dispatcher =
-            Dispatcher::<LatencyPolicy>::new(&mut process, &caller, &bif_table, Some(&mut ctx));
-        assert!(matches!(
-            dispatcher.resume_pending_callable_admission(),
-            Err(InterpError::Exception(_))
-        ));
-        drop(dispatcher);
-        assert!(process.pending_apply_fun.is_empty());
-        assert!(process.ho_caller_modules.is_empty());
-        assert!(process.dispatch_module.is_none());
     }
 
     #[test]

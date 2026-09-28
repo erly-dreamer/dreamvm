@@ -76,12 +76,6 @@ impl Scheduler {
                 reason,
             );
             #[cfg(not(feature = "term-heap-kernel-migration"))]
-            dreamvm_bif_ssl::close_owned_sockets_for_owner(
-                &self.env.tls_registry,
-                &term_pid,
-                &handle,
-            );
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_bif_inet::close_owned_udp_for_owner_with_reason(
                 &self.env.udp_registry,
                 &self.env.inet_monitor_registry,

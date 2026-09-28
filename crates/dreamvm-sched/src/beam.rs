@@ -2361,13 +2361,6 @@ impl Scheduler {
         Arc::clone(&self.env.prim_socket_registry)
     }
 
-    /// Clone this VM's TLS resource and session-state registry.
-    #[doc(hidden)]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn tls_registry(&self) -> Arc<dreamvm_bif_ssl::TlsRegistry> {
-        Arc::clone(&self.env.tls_registry)
-    }
-
     /// Clone this VM's port and native-transport I/O accounting handle.
     pub fn io_accounting(&self) -> Arc<dreamvm_resources::io_accounting::IoAccounting> {
         Arc::clone(&self.env.vm_registries.io_accounting)
@@ -5024,8 +5017,9 @@ impl Scheduler {
     }
 
     /// A [`NativeCallbackHandle`] for the native-callback-into-BEAM primitive: a
-    /// native Rust operation (a rustls TLS hook, the dist coordinator, a socket
-    /// op) applies an Erlang fun/MFA on the VM and awaits the result.
+    /// native Rust operation (for example, the distribution coordinator or a
+    /// socket operation) applies an Erlang fun/MFA on the VM and awaits the
+    /// result.
     ///
     /// The native-facing counterpart to [`Self::host_op_sender`]: it queues a
     /// `HostOp::ApplyMfaNative` on the same channel but carries a one-shot result

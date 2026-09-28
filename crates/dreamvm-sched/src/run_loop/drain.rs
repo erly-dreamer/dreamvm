@@ -18059,7 +18059,7 @@ fn build_multi_call_done(
 /// a Tokio worker without the VM's socket-delivery registry installed. It parks
 /// the requested mode on the socket instead. Trap resolution calls this helper
 /// on the scheduler thread, where the registry is installed, so the appropriate
-/// TCP or TLS reader can be armed. Other result shapes are harmless no-ops.
+/// TCP reader can be armed. Other result shapes are harmless no-ops.
 fn arm_connect_active_if_pending(result: &Term) {
     // Match `{ok, Socket}`; the Socket is the connected-socket resource term.
     let ReprView::Tuple(elems) = result.view() else {
@@ -18074,12 +18074,8 @@ fn arm_connect_active_if_pending(result: &Term) {
     if tag.atom().as_str() != "ok" {
         return;
     }
-    // Both arms are safe to call: each looks the socket up in its own resource
-    // table and no-ops on a foreign resource term (a gen_tcp socket is not in the
-    // TLS table and vice-versa), so a `{ok, Socket}` from either connect path
-    // arms exactly one reader.
+    // The inet registry ignores a foreign resource term.
     dreamvm_bif_inet::arm_pending_connect_active(&elems[1]);
-    dreamvm_bif_ssl::arm_pending_connect_active(&elems[1]);
 }
 
 /// Build the `Reply` term for a `ram_file_drv` `{Port, {data, Reply}}` message.

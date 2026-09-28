@@ -8,7 +8,7 @@
 //!
 //! The socket tests feed the registry channel directly (the channel stands in
 //! for the reader task); the real reader-task -> channel path against live
-//! localhost sockets is covered in `dreamvm-bif-inet` and `dreamvm-bif-ssl`.
+//! localhost sockets is covered in `dreamvm-bif-inet`.
 //! These tests exercise the scheduler-side drain -> convert -> deliver -> wake
 //! half, plus the active-mode once/N semantics as observed end-to-end.
 //!

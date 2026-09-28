@@ -16,7 +16,6 @@ const PROCESS_TABLE_SOURCE: &str = include_str!("../../dreamvm-process/src/table
 const PORT_TABLE_SOURCE: &str = include_str!("../../dreamvm-port/src/table.rs");
 const TCP_SOURCE: &str = include_str!("../../dreamvm-bif-inet/src/tcp.rs");
 const UDP_SOURCE: &str = include_str!("../../dreamvm-bif-inet/src/udp.rs");
-const TLS_SOURCE: &str = include_str!("../../dreamvm-bif-ssl/src/tls.rs");
 const CROSS_SCHED_SOURCE: &str = include_str!("../../dreamvm-resources/src/cross_sched.rs");
 
 fn declaration_body<'a>(source: &'a str, declaration: &str) -> &'a str {
@@ -465,7 +464,6 @@ fn selected_resource_free_exit_does_not_require_a_tokio_runtime() {
     for predicate in [
         "tcp_registry.has_resources_owned_by(pid)",
         "udp_registry.has_resources_owned_by(pid)",
-        "tls_registry.has_resources_owned_by(pid)",
     ] {
         assert!(
             close.contains(predicate),
@@ -475,7 +473,7 @@ fn selected_resource_free_exit_does_not_require_a_tokio_runtime() {
 
     let prepared = declaration_body(PORT_TABLE_SOURCE, "impl PreparedPortOwnerClose<'_>");
     assert!(prepared.contains("pub fn is_empty(&self) -> bool"));
-    for source in [TCP_SOURCE, UDP_SOURCE, TLS_SOURCE] {
+    for source in [TCP_SOURCE, UDP_SOURCE] {
         let predicate = declaration_body(source, "pub fn has_resources_owned_by(");
         assert!(predicate.contains("Some(owner)"));
         assert!(predicate.contains(".values()"));
