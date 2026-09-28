@@ -599,6 +599,136 @@ mod off_vm_owned_plan_tests {
 }
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod provided_stacktrace_normalization_tests {
+    use core::convert::Infallible;
+
+    use dreamvm_term::{
+        PreparedTermBuildPlan, TermBuildRootMap, VmIdentityDomain, VmIdentityRuntimeOwner,
+        atom_registry,
+    };
+
+    use super::*;
+
+    #[test]
+    fn normalization_preserves_source_and_caps_after_full_validation() {
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let module = atom_registry::intern("raise_trace_module").atom().clone();
+        let function = atom_registry::intern("raise_trace_function").atom().clone();
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let module = builder.atom(module.clone())?;
+            let function = builder.atom(function.clone())?;
+            let zero = builder.small(0)?;
+            let one = builder.small(1)?;
+            let nil = builder.nil()?;
+            let modern = builder.tuple(&[module, function, zero, nil])?;
+            let legacy = builder.tuple(&[module, function, one])?;
+            let tail = builder.cons(legacy, nil)?;
+            let trace = builder.cons(modern, tail)?;
+            builder.select_result(trace)
+        })
+        .unwrap();
+        let mut trace = heap.with_term_scope(|scope| scope.nil());
+        heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom: erly_symbols::Atom| {
+                        Ok::<_, Infallible>(atom_registry::intern(atom.as_str()))
+                    },
+                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            commit.into_parts().0.publish_into(&mut trace);
+        });
+
+        for (depth, expected_count) in [(2, 2), (1, 1)] {
+            let mut normalized = heap.with_term_scope(|scope| scope.nil());
+            heap.with_term_scope(|mut scope| {
+                let prepared = scope
+                    .prepare_provided_stacktrace_normalization(trace, 2, true, depth)
+                    .unwrap()
+                    .expect("a legacy frame requires an OTP trace copy");
+                let (plan, pins) = prepared.into_parts();
+                let commit = scope
+                    .prepare_term_build_with_pins(
+                        &lease,
+                        plan,
+                        pins,
+                        |atom: erly_symbols::Atom| {
+                            Ok::<_, Infallible>(atom_registry::intern(atom.as_str()))
+                        },
+                        |admission| {
+                            admission.admit(trace).unwrap();
+                            let mut roots = Rootset::with_capacity(1);
+                            roots.push(&mut trace);
+                            Ok::<_, Infallible>(roots)
+                        },
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                commit.into_parts().0.publish_into(&mut normalized);
+            });
+
+            heap.with_term_scope(|mut scope| {
+                let observed = scope
+                    .with_term_ref(normalized, |list| {
+                        let mut arities = Vec::new();
+                        let visit = list
+                            .visit_list(3, |item| {
+                                let RegionSetListItem::Element(frame) = item else {
+                                    panic!("normalized trace must be a proper list")
+                                };
+                                arities.push(frame.tuple_arity().unwrap().unwrap());
+                                assert_eq!(
+                                    frame
+                                        .with_tuple_element(3, |location| location.class())
+                                        .unwrap()
+                                        .unwrap()
+                                        .unwrap(),
+                                    LexicalTermClass::Nil
+                                );
+                                true
+                            })
+                            .unwrap();
+                        assert_eq!(
+                            visit,
+                            RegionSetListVisit::Proper {
+                                elements: expected_count
+                            }
+                        );
+                        arities
+                    })
+                    .unwrap();
+                assert_eq!(observed, vec![4; expected_count]);
+                let original_arities = scope
+                    .with_term_ref(trace, |list| {
+                        let mut arities = Vec::new();
+                        list.visit_list(3, |item| {
+                            if let RegionSetListItem::Element(frame) = item {
+                                arities.push(frame.tuple_arity().unwrap().unwrap());
+                            }
+                            true
+                        })
+                        .unwrap();
+                        arities
+                    })
+                    .unwrap();
+                assert_eq!(original_arities, [4, 3]);
+            });
+        }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod replacement_owner_exit_fanout_tests {
     use core::num::NonZeroUsize;
 
@@ -644,7 +774,7 @@ mod replacement_owner_exit_fanout_tests {
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
-    AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError,
+    AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
     ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
     OwnedBitstringBytes, OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort,
     OwnedTermCohortAtomResolver, OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
@@ -661,9 +791,9 @@ use dreamvm_term::{
     RegionSetDetachedTermDetachRejection, RegionSetFragmentDetachCapacityNeed,
     RegionSetFragmentDetachProgress, RegionSetFragmentDetachRejection,
     RegionSetFragmentDetachReport, RegionSetFragmentDetachSession, RegionSetFragmentInstallFailure,
-    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase,
-    RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit, RegionSetOwner,
-    RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
+    RegionSetFragmentInstallReport, RegionSetFragmentInstallVHeapBase, RegionSetListItem,
+    RegionSetListVisit, RegionSetModuleLiteralTermBuildCommit, RegionSetOwnedTermTermBuildCommit,
+    RegionSetOwner, RegionSetOwnerBuildRejection, RegionSetPersistentMapPairFailure,
     RegionSetPersistentMapSnapshotCheckpoint, RegionSetPersistentMapSnapshotDirection,
     RegionSetPersistentMapSnapshotRole, RegionSetPersistentMapSnapshotStep, RegionSetPinnedTerm,
     RegionSetPinnedTermBatchRejection, RegionSetResidentListCell, RegionSetTermBuildRejection,
@@ -758,6 +888,205 @@ pub enum ProcessDetachedTermBuildFailure {
     Build(RegionSetTermBuildRejection),
     /// The committed resident result could not enter detached ownership.
     Detach(RegionSetDetachedTermDetachRejection),
+}
+
+/// A source-rooted build of OTP's normalized provided stacktrace prefix.
+///
+/// Pins are transaction-local roles. The supplied trace remains in the
+/// scheduler's complete root inventory until the build commits.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "the prepared trace must build or retire"]
+pub struct PreparedProvidedStacktraceNormalization {
+    plan: PreparedTermBuildPlan,
+    pins: Vec<RegionSetPinnedTerm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedProvidedStacktraceNormalization {
+    /// Consume the prepared trace into the existing pin-aware build terminal.
+    #[must_use]
+    pub fn into_parts(self) -> (PreparedTermBuildPlan, Vec<RegionSetPinnedTerm>) {
+        (self.plan, self.pins)
+    }
+}
+
+/// Failure before any owner or root publication while normalizing a trace.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum ProcessProvidedStacktraceNormalizationFailure {
+    /// The supplied root no longer validates against this process owner.
+    Source(RegionSetTermRefRejection),
+    /// One child or list spine could not be read or pinned.
+    Projection(RegionSetTermProjectionRejection),
+    /// The source differs from the previously validated full trace shape.
+    SourceChanged,
+    /// A bounded semantic plan could not be allocated or sealed.
+    Build(RegionSetTermBuildRejection),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum ProvidedStacktraceFrame {
+    Modern(usize),
+    LegacyFun([usize; 2]),
+    LegacyMfa([usize; 3]),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn pin_provided_stacktrace_field(
+    frame: &RegionSetTermRef<'_>,
+    index: usize,
+) -> Result<RegionSetPinnedTerm, ProcessProvidedStacktraceNormalizationFailure> {
+    frame
+        .with_tuple_element(index, |field| field.pin())
+        .map_err(ProcessProvidedStacktraceNormalizationFailure::Projection)?
+        .ok_or(ProcessProvidedStacktraceNormalizationFailure::SourceChanged)?
+        .map_err(ProcessProvidedStacktraceNormalizationFailure::Projection)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_provided_stacktrace_from_ref(
+    trace: RegionSetTermRef<'_>,
+    prefix_len: usize,
+) -> Result<PreparedProvidedStacktraceNormalization, ProcessProvidedStacktraceNormalizationFailure>
+{
+    use ProcessProvidedStacktraceNormalizationFailure as Failure;
+
+    let mut frames = Vec::new();
+    let mut pins = Vec::new();
+    let mut frame_failure = None;
+    let visit = trace
+        .visit_list(prefix_len, |item| {
+            let read = (|| {
+                let RegionSetListItem::Element(frame) = item else {
+                    return Err(Failure::SourceChanged);
+                };
+                frames.try_reserve(1).map_err(|_| {
+                    Failure::Projection(RegionSetTermProjectionRejection::Allocation)
+                })?;
+                let arity = frame
+                    .tuple_arity()
+                    .map_err(Failure::Projection)?
+                    .ok_or(Failure::SourceChanged)?;
+                let first_class = frame
+                    .with_tuple_element(0, |field| field.class())
+                    .map_err(Failure::Projection)?
+                    .ok_or(Failure::SourceChanged)?
+                    .map_err(Failure::Projection)?;
+                let shape = match arity {
+                    2 if first_class == LexicalTermClass::Function => {
+                        pins.try_reserve(2).map_err(|_| {
+                            Failure::Projection(RegionSetTermProjectionRejection::Allocation)
+                        })?;
+                        let fields = [pins.len(), pins.len() + 1];
+                        for index in 0..2 {
+                            pins.push(pin_provided_stacktrace_field(&frame, index)?);
+                        }
+                        ProvidedStacktraceFrame::LegacyFun(fields)
+                    }
+                    3 if first_class == LexicalTermClass::Atom => {
+                        pins.try_reserve(3).map_err(|_| {
+                            Failure::Projection(RegionSetTermProjectionRejection::Allocation)
+                        })?;
+                        let fields = [pins.len(), pins.len() + 1, pins.len() + 2];
+                        for index in 0..3 {
+                            pins.push(pin_provided_stacktrace_field(&frame, index)?);
+                        }
+                        ProvidedStacktraceFrame::LegacyMfa(fields)
+                    }
+                    3 if first_class == LexicalTermClass::Function => {
+                        pins.try_reserve(1).map_err(|_| {
+                            Failure::Projection(RegionSetTermProjectionRejection::Allocation)
+                        })?;
+                        let index = pins.len();
+                        pins.push(frame.pin().map_err(Failure::Projection)?);
+                        ProvidedStacktraceFrame::Modern(index)
+                    }
+                    4 if first_class == LexicalTermClass::Atom => {
+                        pins.try_reserve(1).map_err(|_| {
+                            Failure::Projection(RegionSetTermProjectionRejection::Allocation)
+                        })?;
+                        let index = pins.len();
+                        pins.push(frame.pin().map_err(Failure::Projection)?);
+                        ProvidedStacktraceFrame::Modern(index)
+                    }
+                    _ => return Err(Failure::SourceChanged),
+                };
+                frames.push(shape);
+                Ok(())
+            })();
+            match read {
+                Ok(()) => true,
+                Err(failure) => {
+                    frame_failure = Some(failure);
+                    false
+                }
+            }
+        })
+        .map_err(Failure::Projection)?;
+    if let Some(failure) = frame_failure {
+        return Err(failure);
+    }
+    if frames.len() != prefix_len
+        || !matches!(
+            visit,
+            RegionSetListVisit::Proper { .. } | RegionSetListVisit::Limit { .. }
+        )
+    {
+        return Err(Failure::SourceChanged);
+    }
+
+    let plan = PreparedTermBuildPlan::build(pins.len(), |builder, roots| {
+        let mut list = builder.nil()?;
+        for frame in frames.iter().rev().copied() {
+            let head = match frame {
+                ProvidedStacktraceFrame::Modern(index) => builder.existing(
+                    roots
+                        .get(index)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?,
+                ProvidedStacktraceFrame::LegacyFun([fun, args]) => {
+                    let fun = builder.existing(
+                        roots
+                            .get(fun)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let args = builder.existing(
+                        roots
+                            .get(args)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let location = builder.nil()?;
+                    builder.tuple(&[fun, args, location])?
+                }
+                ProvidedStacktraceFrame::LegacyMfa([module, function, arity]) => {
+                    let module = builder.existing(
+                        roots
+                            .get(module)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let function = builder.existing(
+                        roots
+                            .get(function)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let arity = builder.existing(
+                        roots
+                            .get(arity)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let location = builder.nil()?;
+                    builder.tuple(&[module, function, arity, location])?
+                }
+            };
+            list = builder.cons(head, list)?;
+        }
+        builder.select_result(list)
+    })
+    .map_err(Failure::Build)?;
+    Ok(PreparedProvidedStacktraceNormalization { plan, pins })
 }
 
 /// Preparation failure before one writable-binary purpose transaction.
@@ -2372,6 +2701,44 @@ impl ProcessTermScope<'_> {
         value: &RegionSetTermRef<'_>,
     ) -> Result<RegionSetPinnedTerm, RegionSetTermProjectionRejection> {
         value.pin()
+    }
+
+    /// Prepare OTP's supplied-stacktrace prefix after the lexical BIF has
+    /// validated the complete proper list and every frame.
+    ///
+    /// A short trace containing only modern frames returns `None`, preserving
+    /// the exact supplied root. Otherwise the result pins source frames or
+    /// legacy fields and prepares one normalized list build. The caller keeps
+    /// the supplied trace in the complete root inventory until that build
+    /// commits, then publishes its opaque result into the provided-trace
+    /// holder. This method does not mutate the heap or any root.
+    ///
+    /// OTP source: `erts/emulator/beam/bif.c::raise_3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, projection, shape, or plan rejection before heap
+    /// mutation. A changed shape is an internal invariant failure because the
+    /// caller has already validated the full trace under this process owner.
+    pub fn prepare_provided_stacktrace_normalization(
+        &mut self,
+        trace: ExecutionWord,
+        frame_count: usize,
+        has_legacy_frames: bool,
+        backtrace_depth: usize,
+    ) -> Result<
+        Option<PreparedProvidedStacktraceNormalization>,
+        ProcessProvidedStacktraceNormalizationFailure,
+    > {
+        let prefix_len = frame_count.min(backtrace_depth.max(1));
+        if !has_legacy_frames && frame_count <= prefix_len {
+            return Ok(None);
+        }
+        self.with_term_ref(trace, |trace| {
+            prepare_provided_stacktrace_from_ref(trace, prefix_len)
+        })
+        .map_err(ProcessProvidedStacktraceNormalizationFailure::Source)?
+        .map(Some)
     }
 
     /// Classify one resident list cursor and atomically advance a cons into the

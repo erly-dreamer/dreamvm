@@ -78,6 +78,12 @@ published through the same owner replacement. The module-literal route admits
 the ordered Attr and CInf roles; the owned route preserves backing cohorts and
 aliases.
 
+Provided exception traces use this pin-aware boundary after full lexical
+validation. A short modern trace keeps its exact source root. A trace needing
+OTP truncation or legacy-frame normalization captures only the selected prefix
+as opaque pins, then builds the normalized list under the complete process
+inventory. Failure before owner publication leaves the supplied trace intact.
+
 `ProcessTermScope` also owns the lower publication helpers needed by resident
 holders. It mints and recognizes the interpreter-only non-value sentinel,
 detaches one value or one shared-backing cohort, and unpacks an opaque built

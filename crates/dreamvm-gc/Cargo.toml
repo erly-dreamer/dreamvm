@@ -22,6 +22,7 @@ dreamvm-term = { path = "../dreamvm-term" }
 
 [dev-dependencies]
 erly-etf = { workspace = true }
+erly-symbols = { workspace = true }
 
 [lints]
 workspace = true
