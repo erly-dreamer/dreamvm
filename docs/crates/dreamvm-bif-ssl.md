@@ -2,16 +2,16 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
-`dreamvm-bif-ssl` provides the native operations used by OTP's `ssl`
-application. It supports TLS 1.2 and TLS 1.3 through rustls and integrates
-network waits with DREAM's scheduler.
+The selected runtime executes OTP's `ssl.beam` over DREAM's selected inet
+substrate. The inverse-gated native implementation supports TLS 1.2 and TLS
+1.3 through rustls and integrates network waits with DREAM's scheduler.
 
 Applications normally call OTP's `ssl` module. This crate is runtime
 infrastructure rather than a Rust application API.
 
 ## Responsibilities
 
-The crate owns:
+The inverse-gated native implementation owns:
 
 - TLS listeners and client or server connections;
 - certificate, private-key, CA, SNI, ALPN, verification, and session options;
@@ -120,14 +120,11 @@ to a connected socket. `ssl:controlling_process/2` follows two OTP paths:
 - a TLS listener delegates to the TCP listener, so changing the owner requires
   the current owner. Requesting the already-current owner is an `ok` no-op.
 
-`TlsRegistry::has_resources_owned_by` is a narrow, value-only scheduler
-integration hook. It observes whether a live listener or socket is currently
-attributed to one pid without removing the entry, changing its owner, closing
-it, or retaining cleanup authority. The selected scheduler uses that answer
-only to classify whether its prepared owner-exit transaction belongs to the
-cohort that still requires an entered Tokio handle. No selected native producer
-currently populates this registry. The consuming close remains
-`close_owned_sockets_for_owner`.
+`TlsRegistry::has_resources_owned_by` is an inverse-only scheduler hook. It
+observes whether a native listener or socket belongs to one pid without
+changing ownership. The inverse owner-exit path closes those resources through
+`close_owned_sockets_for_owner`. The selected scheduler has no native TLS
+registry: OTP's `ssl.beam` owns its connection processes and transport sockets.
 
 The process-aware BIF registration enforces the listener rule. A shared
 inventory collects that entry into the scheduler's `ProcessBifTable`; there is
@@ -148,12 +145,10 @@ send, receive, close, socket metadata, `groups/0,1`, `tls_version/1`, and
 `gen_tcp` and `inet` transport; its PEM cache clear calls the OTP cache owner.
 The former selected `groups/0,1` rustls subset and no-op PEM cache terminal
 would bypass those bodies, so they are removed along with the selected
-metadata and version overrides. The selected TLS registry, verifier cache,
-resource lookups, and owner-exit terminal remain source-shared with the
-inverse implementation, but no selected native socket producer currently
-publishes into that registry. A real BEAM SSL differential must establish
-whether the complete OTP path works before this retained native substrate is
-either removed or given a justified producer. The old direct `sni_fun`
+metadata and version overrides. The native TLS registry, verifier cache,
+resource lookups, and owner-exit terminal are inverse-only. A real BEAM SSL
+differential must establish whether the complete OTP path works over the
+selected inet substrate. The old direct `sni_fun`
 integration helper and raw pending-connect active arm remain inverse-only.
 
 ## TLS configuration

@@ -75,6 +75,7 @@ impl Scheduler {
                 &handle,
                 reason,
             );
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             dreamvm_bif_ssl::close_owned_sockets_for_owner(
                 &self.env.tls_registry,
                 &term_pid,
@@ -107,7 +108,7 @@ impl Scheduler {
     /// # Errors
     ///
     /// Returns [`dreamvm_port::PortIdentityError::Storage`] while a nonempty
-    /// prepared port, classic inet, or TLS cohort lacks a runtime handle, or
+    /// prepared port or classic inet cohort lacks a runtime handle, or
     /// while complete port-close cohorts are unavailable. An owner with none
     /// of those Tokio-gated resources never needs to enter Tokio merely to
     /// publish its process terminal. Raw `prim_socket` cleanup is synchronous
@@ -122,8 +123,7 @@ impl Scheduler {
         let prepared_ports = self.io.port_table.prepare_close_ports_for_owner(pid)?;
         let has_external_resources = !prepared_ports.is_empty()
             || self.env.tcp_registry.has_resources_owned_by(pid)
-            || self.env.udp_registry.has_resources_owned_by(pid)
-            || self.env.tls_registry.has_resources_owned_by(pid);
+            || self.env.udp_registry.has_resources_owned_by(pid);
         let handle = if has_external_resources {
             Some(
                 tokio::runtime::Handle::try_current()
@@ -174,7 +174,6 @@ impl Scheduler {
                 handle,
                 reason,
             );
-            dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, pid, handle);
             dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
                 &self.env.udp_registry,
                 &self.env.inet_monitor_registry,

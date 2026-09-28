@@ -2744,8 +2744,8 @@ idle parking and virtual-clock compression take the minimum of process timers
 and owner-exit deadlines. External cleanup begins only after fanout succeeds;
 relationship publication and physical close remain the final consuming tail.
 The exit transaction prepares the exact port cohort and checks the exiting
-pid's TCP, UDP, and TLS registries before deciding whether to acquire a Tokio
-handle. When those prepared port, classic inet, and TLS cohorts are all empty,
+pid's TCP and UDP registries before deciding whether to acquire a Tokio
+handle. When those prepared port and classic inet cohorts are all empty,
 a process can complete a synchronous normal exit outside Tokio. Any nonempty
 cohort in that conservative gate retains the existing runtime-required retry
 path. Raw `prim_socket` cleanup is synchronous and remains outside the gate, so

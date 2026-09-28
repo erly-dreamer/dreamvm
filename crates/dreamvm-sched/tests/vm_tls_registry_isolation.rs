@@ -1,5 +1,7 @@
 //! Per-VM ownership of TLS resources and session state.
 
+#![cfg(not(feature = "term-heap-kernel-migration"))]
+
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

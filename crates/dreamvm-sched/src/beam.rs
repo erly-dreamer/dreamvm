@@ -2351,6 +2351,7 @@ impl Scheduler {
 
     /// Clone this VM's TLS resource and session-state registry.
     #[doc(hidden)]
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn tls_registry(&self) -> Arc<dreamvm_bif_ssl::TlsRegistry> {
         Arc::clone(&self.env.tls_registry)
     }

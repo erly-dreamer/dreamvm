@@ -13,11 +13,11 @@
 //!
 //! # VM integration
 //!
-//! [`TlsRegistry`] is the VM-owned registry for the native implementation.
-//! The selected scheduler retains the registry and owner-exit hook, but no
-//! selected native TLS socket producer currently publishes a resource into it.
-//! [`set_current_tls_registry`] and [`clear_current_tls_registry`] manage the
-//! scheduler thread's current registry; [`close_owned_sockets_for_owner`]
+//! `TlsRegistry` is the VM-owned registry for the inverse-gated native
+//! implementation. The selected scheduler has no native TLS registry or
+//! owner-exit hook; OTP owns its TLS processes and transport resources.
+//! `set_current_tls_registry` and `clear_current_tls_registry` manage the
+//! scheduler thread's current registry; `close_owned_sockets_for_owner`
 //! releases native resources owned by a terminating process.
 //!
 //! The inverse-gated rustls implementation has narrower cipher and group
@@ -35,9 +35,6 @@ mod pq_kx;
 mod resource;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod tls;
-#[cfg(feature = "term-heap-kernel-migration")]
-#[path = "tls_selected.rs"]
-mod tls;
 mod verify_fun;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -51,6 +48,7 @@ pub use resource::{SniFunState, TlsListenerCell, TlsListenerShared};
 pub use tls::resume_ssl_filter_cipher_suites;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::tls_listener_accept_sni;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::{TlsRegistry, clear_current_tls_registry, set_current_tls_registry};
 // Test seam for `{verify_fun, {F, InitState}}`: run the callback through the
 // same native-callback handle used by the rustls verifier.
@@ -60,6 +58,7 @@ pub use verify_fun::drive_verify_fun_over_chain;
 #[doc(hidden)]
 pub use verify_fun::drive_bare_verify_fun_over_chain;
 // Close TLS sockets and listeners when their owner exits.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::close_owned_sockets_for_owner;
 // Apply a connect-time `{active, _}` option after the async trap resumes.
 #[cfg(not(feature = "term-heap-kernel-migration"))]

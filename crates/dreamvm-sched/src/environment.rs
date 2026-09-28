@@ -686,6 +686,7 @@ pub struct Environment {
     pub prim_socket_registry: Arc<dreamvm_bif_inet::PrimSocketRegistry>,
 
     /// Live TLS resources and client session state owned by this VM.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub tls_registry: Arc<dreamvm_bif_ssl::TlsRegistry>,
 
     /// The parsed command-line flags `init:get_argument/1` reads back.
@@ -1085,6 +1086,7 @@ impl Environment {
             prim_socket_registry: Arc::new(dreamvm_bif_inet::PrimSocketRegistry::new(
                 identity_domain.clone(),
             )),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             tls_registry: Arc::new(dreamvm_bif_ssl::TlsRegistry::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             init_started_gate: Arc::new(dreamvm_interp::InitStartedGate::new()),

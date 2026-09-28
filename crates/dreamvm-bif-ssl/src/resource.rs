@@ -272,7 +272,7 @@ pub type TlsListenerCell = Arc<TlsListenerShared>;
 
 /// The error a closed listener reports to an accept, in flight or not.
 ///
-/// `NotConnected` is what [`crate::tls`]'s `io_error_term` maps to the atom
+/// `NotConnected` is what the inverse-only `tls::io_error_term` maps to the atom
 /// `closed`, which is what OTP's `ssl:transport_accept/1,2` answers on a listen
 /// socket that was closed under it.
 pub(crate) fn tls_listener_closed_error() -> std::io::Error {

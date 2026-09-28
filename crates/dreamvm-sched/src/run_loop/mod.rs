@@ -2104,7 +2104,6 @@ impl BeamSlotDriver<'_> {
             &handle,
             reason,
         );
-        dreamvm_bif_ssl::close_owned_sockets_for_owner(&self.env.tls_registry, &term_pid, &handle);
         dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
             &self.env.udp_registry,
             &self.env.inet_monitor_registry,
@@ -2155,11 +2154,6 @@ impl BeamSlotDriver<'_> {
                 &term_pid,
                 &handle,
                 &normal,
-            );
-            dreamvm_bif_ssl::close_owned_sockets_for_owner(
-                &self.env.tls_registry,
-                &term_pid,
-                &handle,
             );
             dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
                 &self.env.udp_registry,
@@ -2461,6 +2455,7 @@ impl Drop for VmGlobalGuard {
         dreamvm_bif_inet::clear_current_tcp_registry();
         dreamvm_bif_inet::clear_current_monitor_registry();
         dreamvm_bif_inet::clear_current_prim_socket_registry();
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dreamvm_bif_ssl::clear_current_tls_registry();
         dreamvm_bif_erlang::clear_current_vm();
         dreamvm_timer::clear_virtual_clock();
@@ -4049,6 +4044,7 @@ impl Scheduler {
         dreamvm_bif_inet::set_current_prim_socket_registry(Arc::clone(
             &self.env.prim_socket_registry,
         ));
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         dreamvm_bif_ssl::set_current_tls_registry(Arc::clone(&self.env.tls_registry));
         dreamvm_node_substrate::set_current_native_callback_handle(
             dreamvm_node_substrate::NativeCallbackHandle::new(
