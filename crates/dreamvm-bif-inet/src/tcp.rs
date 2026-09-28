@@ -5299,6 +5299,51 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<Term, Excepti
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_shutdown_how(value: TermRef<'_>) -> Result<std::net::Shutdown, ExceptionSpec> {
+    match selected_tcp_atom(value)?.as_ref().map(|atom| atom.as_str()) {
+        Some("read") => Ok(std::net::Shutdown::Read),
+        Some("write") => Ok(std::net::Shutdown::Write),
+        Some("read_write") => Ok(std::net::Shutdown::Both),
+        _ => Err(ExceptionSpec::FunctionClause),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "shutdown", arity = 2, cost = 5)]
+pub fn bif_shutdown_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::FunctionClause),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let how = match args.with_term_ref(1, selected_tcp_shutdown_how) {
+        Ok(Ok(how)) => how,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    if lookup_listener(&resource).is_some() {
+        return selected_tcp_error(call, args, atom_enotconn());
+    }
+    let Some(socket) = lookup_socket(&resource) else {
+        return selected_tcp_error(call, args, atom_closed());
+    };
+    let inner = match socket.with_value(|state| state.clone_inner()) {
+        Ok(inner) => inner,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+    };
+    match socket_shutdown(&inner, how) {
+        Ok(()) => call.return_atom(args, atom_ok()).unwrap_or_else(|failure| {
+            selected_tcp_raise(call, selected_tcp_install_exception(failure))
+        }),
+        Err(_) => selected_tcp_error(call, args, atom_closed()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // inet:close/1
 // ---------------------------------------------------------------------------
@@ -7690,6 +7735,213 @@ fn active_mode_term(mode: ActiveMode) -> Term {
 // ---------------------------------------------------------------------------
 // inet:peername/1
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedTcpEndpointQuery {
+    Peer,
+    Local,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedTcpEndpointShape {
+    One,
+    List,
+    Port,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_endpoint_value<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    endpoint: Endpoint,
+    shape: SelectedTcpEndpointShape,
+) -> Result<NativeBuilt<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let value = match (shape, endpoint) {
+        (SelectedTcpEndpointShape::Port, Endpoint::Inet(address)) => {
+            builder.small(i64::from(address.port()))?
+        }
+        (SelectedTcpEndpointShape::Port, Endpoint::Unix(path)) => builder.binary(path)?,
+        (shape, Endpoint::Inet(address)) => {
+            let mut fields = Vec::new();
+            fields
+                .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+                .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+            match address.ip() {
+                IpAddr::V4(ip) => {
+                    for byte in ip.octets() {
+                        fields.push(builder.small(i64::from(byte))?);
+                    }
+                }
+                IpAddr::V6(ip) => {
+                    for segment in ip.segments() {
+                        fields.push(builder.small(i64::from(segment))?);
+                    }
+                }
+            }
+            let ip = builder.tuple(&fields)?;
+            let port = builder.small(i64::from(address.port()))?;
+            let endpoint = builder.tuple(&[ip, port])?;
+            if matches!(shape, SelectedTcpEndpointShape::List) {
+                let nil = builder.nil()?;
+                builder.cons(endpoint, nil)?
+            } else {
+                endpoint
+            }
+        }
+        (shape, Endpoint::Unix(path)) => {
+            let local = builder.atom(crate::atoms::atom_local())?;
+            let path = builder.binary(path)?;
+            let endpoint = builder.tuple(&[local, path])?;
+            if matches!(shape, SelectedTcpEndpointShape::List) {
+                let nil = builder.nil()?;
+                builder.cons(endpoint, nil)?
+            } else {
+                endpoint
+            }
+        }
+    };
+    Ok(value)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_endpoint<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    query: SelectedTcpEndpointQuery,
+    shape: SelectedTcpEndpointShape,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_tcp_resource_arg) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let endpoint = match query {
+        SelectedTcpEndpointQuery::Peer => {
+            if let Some(socket) = lookup_socket(&resource) {
+                let inner = match socket.with_value(|state| state.clone_inner()) {
+                    Ok(inner) => inner,
+                    Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+                };
+                match socket_peer_addr(&inner) {
+                    Some(endpoint) => endpoint,
+                    None => return selected_tcp_error(call, args, atom_closed()),
+                }
+            } else if let Some(endpoint) = crate::udp::try_udp_peer_addr(&resource) {
+                endpoint
+            } else if lookup_listener(&resource).is_some()
+                || crate::udp::is_live_udp_socket(&resource)
+            {
+                return selected_tcp_error(call, args, atom_enotconn());
+            } else if is_closed_handle(&resource) {
+                return selected_tcp_error(call, args, atom_einval());
+            } else {
+                return selected_tcp_raise(call, ExceptionSpec::Badarg);
+            }
+        }
+        SelectedTcpEndpointQuery::Local => {
+            if let Some(socket) = lookup_socket(&resource) {
+                let inner = match socket.with_value(|state| state.clone_inner()) {
+                    Ok(inner) => inner,
+                    Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+                };
+                match socket_local_addr(&inner) {
+                    Some(endpoint) => endpoint,
+                    None => return selected_tcp_error(call, args, atom_closed()),
+                }
+            } else if let Some(listener) = lookup_listener(&resource) {
+                match listener.with_value(|state| state.local_addr()) {
+                    Ok(endpoint) => endpoint,
+                    Err(_) => return selected_tcp_raise(call, ExceptionSpec::Badarg),
+                }
+            } else if let Some(endpoint) = crate::udp::try_udp_local_addr(&resource) {
+                endpoint
+            } else if is_closed_handle(&resource) {
+                return selected_tcp_error(call, args, atom_einval());
+            } else {
+                return selected_tcp_raise(call, ExceptionSpec::Badarg);
+            }
+        }
+    };
+    call.return_built(args, &[], move |builder| {
+        let endpoint = selected_tcp_endpoint_value(builder, endpoint, shape)?;
+        let ok = builder.atom(atom_ok())?;
+        let result = builder.tuple(&[ok, endpoint])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_tcp_raise(call, selected_tcp_install_exception(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "peername", arity = 1, cost = 3)]
+pub fn bif_peername_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_endpoint(
+        call,
+        args,
+        SelectedTcpEndpointQuery::Peer,
+        SelectedTcpEndpointShape::One,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "sockname", arity = 1, cost = 3)]
+pub fn bif_sockname_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_endpoint(
+        call,
+        args,
+        SelectedTcpEndpointQuery::Local,
+        SelectedTcpEndpointShape::One,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "peernames", arity = 1, cost = 3)]
+pub fn bif_peernames_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_endpoint(
+        call,
+        args,
+        SelectedTcpEndpointQuery::Peer,
+        SelectedTcpEndpointShape::List,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "socknames", arity = 1, cost = 3)]
+pub fn bif_socknames_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_endpoint(
+        call,
+        args,
+        SelectedTcpEndpointQuery::Local,
+        SelectedTcpEndpointShape::List,
+    )
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
+pub fn bif_port_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_endpoint(
+        call,
+        args,
+        SelectedTcpEndpointQuery::Local,
+        SelectedTcpEndpointShape::Port,
+    )
+}
 
 /// `inet:peername(Socket) -> {ok, {Addr, Port}} | {error, Reason}`
 ///

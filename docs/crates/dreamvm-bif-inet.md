@@ -196,6 +196,9 @@ before asynchronous host I/O. They retain the typed socket across the trap,
 race close and timeout against the wait, and build data, HTTP, or error results
 under the destination owner. The direct immediate receive branch uses that
 same selected destination builder.
+The selected `shutdown/2` and `inet:peername/1`, `sockname/1`,
+`peernames/1`, `socknames/1`, and `port/1` entries query the live typed
+descriptor and build their classic result shapes under the destination owner.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
