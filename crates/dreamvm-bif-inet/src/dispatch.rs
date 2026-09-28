@@ -23,9 +23,9 @@ use crate::sctp::{
     bif_sctp_connect_5_shim, bif_sctp_connect_init_3_shim, bif_sctp_connect_init_4_shim,
     bif_sctp_connect_init_5_shim, bif_sctp_connectx_init_3_shim, bif_sctp_connectx_init_4_shim,
     bif_sctp_connectx_init_5_shim, bif_sctp_controlling_process_2_shim, bif_sctp_eof_2_shim,
-    bif_sctp_error_string_1_shim, bif_sctp_listen_2_shim, bif_sctp_open_0_shim,
-    bif_sctp_open_1_shim, bif_sctp_open_2_shim, bif_sctp_peeloff_2_shim, bif_sctp_recv_1_shim,
-    bif_sctp_recv_2_shim, bif_sctp_send_3_shim, bif_sctp_send_4_shim,
+    bif_sctp_listen_2_shim, bif_sctp_open_0_shim, bif_sctp_open_1_shim, bif_sctp_open_2_shim,
+    bif_sctp_peeloff_2_shim, bif_sctp_recv_1_shim, bif_sctp_recv_2_shim, bif_sctp_send_3_shim,
+    bif_sctp_send_4_shim,
 };
 use crate::socket_nif::{
     bif_ps_accept_2_shim, bif_ps_bind_2_shim, bif_ps_cancel_3_shim, bif_ps_close_1_shim,
@@ -957,13 +957,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 5,
         func: bif_sctp_controlling_process_2_shim,
-    },
-    BifEntry {
-        module: "gen_sctp",
-        function: "error_string",
-        arity: 1,
-        cost: 2,
-        func: bif_sctp_error_string_1_shim,
     },
     // `prim_net:*` -- the modern `net` API NIF surface (esock, default-on in
     // OTP 29). Native host over POSIX name/interface/service resolution; see

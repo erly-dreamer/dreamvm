@@ -457,7 +457,10 @@ defaults: binary mode, passive delivery, a 65536-byte `buffer`, and the default
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
 `eof/2`, `abort/2`, `peeloff/2`, `close/1`, and `error_string/1` complete the
 shared surface. Direct `controlling_process/2` is default-only until selected
-SCTP admission joins the provider transaction.
+SCTP admission joins the provider transaction. Selected `error_string/1`
+classifies small and large integers without retaining a raw term, then builds
+the fixed cause text as a destination-owned charlist. The pinned SCTP
+differential covers its known and unknown cause codes.
 
 Every message carries its association: sends attach an `SCTP_SNDRCV` control
 message naming the association and stream, and receives report the

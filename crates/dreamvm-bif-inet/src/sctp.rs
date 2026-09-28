@@ -66,6 +66,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    TermIntegerSignMagnitude,
+};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
@@ -74,6 +79,8 @@ use dreamvm_resources::socket_delivery::{
     SctpSndRcvInfo, SocketKind,
 };
 use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 
 use crate::atoms::{atom_error, atom_ok};
 use crate::resource::{DatagramSocket, Endpoint, SctpDescriptor};
@@ -1945,17 +1952,76 @@ const ERROR_STRINGS: &[&str] = &[
 /// OTP: `lib/kernel/src/gen_sctp.erl:error_string/1`. `0` answers the atom
 /// `ok`, `1..13` answer the RFC 4960 cause text, and every other integer
 /// answers `unknown_error`.
-#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "error_string", arity = 1, cost = 2)]
-pub fn bif_sctp_error_string_1(code: Term) -> Result<Term, Exception> {
-    let ReprView::Int(n) = code.view() else {
-        return Err(badarg());
-    };
-    if n == 0 {
-        return Ok(Term::atom(atom_ok()));
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_error_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one gen_sctp:error_string/1 terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_sctp_error_install_failure(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
     }
-    match usize::try_from(n).ok().and_then(|i| ERROR_STRINGS.get(i)) {
-        Some(text) => Ok(bytes_to_charlist(text.as_bytes())),
-        None => Ok(atom("unknown_error")),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_sctp", name = "error_string", arity = 1, cost = 2)]
+pub fn bif_sctp_error_string_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let code = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(code)) => code,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_sctp_error_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_sctp_error_raise(call, ExceptionSpec::RustPanic),
+    };
+    let result = match code {
+        TermIntegerSignMagnitude::Nonnegative(0) => Some("ok"),
+        TermIntegerSignMagnitude::Nonnegative(number) => usize::try_from(number)
+            .ok()
+            .and_then(|index| ERROR_STRINGS.get(index))
+            .copied(),
+        TermIntegerSignMagnitude::Negative(_)
+        | TermIntegerSignMagnitude::PositiveOverflow
+        | TermIntegerSignMagnitude::NegativeOverflow => None,
+        TermIntegerSignMagnitude::Float | TermIntegerSignMagnitude::NotInteger => {
+            return selected_sctp_error_raise(call, ExceptionSpec::Badarg);
+        }
+    };
+    match result {
+        Some("ok") => call
+            .return_atom(args, erly_symbols::Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_sctp_error_raise(call, selected_sctp_error_install_failure(failure))
+            }),
+        Some(text) => call
+            .return_built(args, &[], move |builder| {
+                let mut list = builder.nil()?;
+                for byte in text.as_bytes().iter().rev().copied() {
+                    let head = builder.small(i64::from(byte))?;
+                    list = builder.cons(head, list)?;
+                }
+                builder.select(list)
+            })
+            .unwrap_or_else(|failure| {
+                selected_sctp_error_raise(call, selected_sctp_error_install_failure(failure))
+            }),
+        None => call
+            .return_atom(args, erly_symbols::Atom::known("unknown_error"))
+            .unwrap_or_else(|failure| {
+                selected_sctp_error_raise(call, selected_sctp_error_install_failure(failure))
+            }),
     }
 }
 
