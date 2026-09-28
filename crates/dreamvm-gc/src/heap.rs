@@ -4332,7 +4332,10 @@ impl ProcessTermScope<'_> {
         capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
         build: impl for<'scan> FnOnce(
             &mut ProcessRegionRootAdmission<'scan>,
-        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
     ) -> Result<ProcessBuiltTerm, ProcessRegionResidentMapSnapshotFailure<InventoryError>> {
         let identity = self
             .heap
@@ -4348,9 +4351,9 @@ impl ProcessTermScope<'_> {
             build(&mut admission).map_err(ProcessRegionResidentMapSnapshotFailure::Inventory)?;
         drop(admission);
         let mut root_words = Vec::new();
-        root_words.try_reserve_exact(roots.len()).map_err(|_| {
-            ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure
-        })?;
+        root_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure)?;
         root_words.extend(roots.iter().copied());
         if root_words.capacity() != roots.len() {
             return Err(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure);
@@ -4381,6 +4384,85 @@ impl ProcessTermScope<'_> {
             word: commit.exported_root,
             _thread_bound: core::marker::PhantomData,
         })
+    }
+
+    /// Commit a bounded immediate overlay-key prefix under one complete root
+    /// admission. `None` leaves the owner and snapshot cursor unchanged so the
+    /// ordinary per-entry terminal can handle the first non-scalar key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_scalar_overlay_snapshot_batch<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        map_root_ordinal: usize,
+        accumulator_root_ordinal: usize,
+        batch: dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<
+            (Rootset<'roots>, ProcessRegionPostCollection<'roots>),
+            InventoryError,
+        >,
+    ) -> Result<
+        Option<(ProcessBuiltTerm, usize, bool)>,
+        ProcessRegionResidentMapSnapshotFailure<InventoryError>,
+    > {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, post_rewrite) =
+            build(&mut admission).map_err(ProcessRegionResidentMapSnapshotFailure::Inventory)?;
+        drop(admission);
+        let mut root_words = Vec::new();
+        root_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure)?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure);
+        }
+        let base = self.heap.region_set_binary_vheap_base();
+        let Some(committed) = self
+            .heap
+            .region_set
+            .install_scalar_overlay_snapshot_batch(
+                lease,
+                root_words.into_boxed_slice(),
+                map_root_ordinal,
+                accumulator_root_ordinal,
+                batch,
+                base,
+            )
+            .map_err(ProcessRegionResidentMapSnapshotFailure::Build)?
+        else {
+            return Ok(None);
+        };
+        let commit = committed.commit;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+            post_rewrite.run(&self.heap.region_set, lease, Some(capability), rewritten);
+        }
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(Some((
+            ProcessBuiltTerm {
+                word: commit.exported_root,
+                _thread_bound: core::marker::PhantomData,
+            },
+            committed.associations,
+            committed.has_more,
+        )))
     }
 
     /// Install the current GetMapElements value as one opaque cohort.

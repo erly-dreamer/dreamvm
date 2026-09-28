@@ -191,6 +191,12 @@ preparation failures return the intact source. The move-only installer then
 performs the RegionSet transaction, settles binary virtual-heap accounting and
 prepared output slots, and has no fallible publication step after commit.
 
+The selected scalar overlay snapshot terminal admits the map and accumulator
+with every other live process root once for a bounded key prefix. It delegates
+source projection and direct cons writes to the RegionSet owner, applies one
+root rewrite if growth moved the cohort, and settles binary virtual-heap
+accounting before returning the built accumulator to the interpreter.
+
 Direct and cold descriptor references remain qualified by their owning
 RegionSet and generation state. Full retirement and reuse require a trace of
 every selected root, reachable interior, descriptor child, and retained lease.

@@ -978,6 +978,11 @@ An emitted representation-order scalar key keeps a prepared tail-role
 retirement proof through the heap commit. The postcommit snapshot partition
 forgets that semantic role and releases its holder root together with result
 and checkpoint publication. Object keys keep their inventoried roots.
+For a representation-order scalar overlay prefix, the wrapper preflights an
+opaque batch before admitting any child role. Its one-shot postcommit partition
+publishes the final accumulator and advances only the number of committed
+associations. The existing single-entry path handles non-scalar keys and
+entries that already carry semantic roles.
 
 It also admits any unpublished or ready resident operand and module-info
 result, plus the stable source and ordered case cohort for a retried

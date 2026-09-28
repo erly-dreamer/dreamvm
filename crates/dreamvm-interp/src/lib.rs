@@ -11543,6 +11543,77 @@ pub struct PreparedYieldingMapSnapshotStep {
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Move-only proof for a bounded scalar overlay prefix. No semantic child
+/// roles are admitted, so publication advances only the snapshot cursor.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedYieldingMapSnapshotBatch {
+    snapshot: dreamvm_error::YieldingMapSnapshotId,
+    map: dreamvm_error::YieldingRootId,
+    accumulator: dreamvm_error::YieldingRootId,
+    position: usize,
+    batch: Option<dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch>,
+    planned_associations: usize,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedYieldingMapSnapshotBatch {
+    #[must_use]
+    pub const fn snapshot(&self) -> dreamvm_error::YieldingMapSnapshotId {
+        self.snapshot
+    }
+
+    #[must_use]
+    pub const fn map_root(&self) -> dreamvm_error::YieldingRootId {
+        self.map
+    }
+
+    #[must_use]
+    pub const fn accumulator_root(&self) -> dreamvm_error::YieldingRootId {
+        self.accumulator
+    }
+
+    #[must_use]
+    pub fn planned_associations(&self) -> usize {
+        self.planned_associations
+    }
+
+    pub fn take_owner_batch(&mut self) -> dreamvm_term::PreparedResidentScalarOverlaySnapshotBatch {
+        self.batch
+            .take()
+            .expect("a prepared batch is consumed once")
+    }
+}
+
+/// One-shot publication of a batch that never admitted semantic roots.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a committed snapshot batch must publish its result and cursor"]
+pub struct YieldingMapSnapshotBatchResultPartition<'slot> {
+    result: &'slot mut ProcessWord,
+    position: &'slot mut usize,
+    next_position: usize,
+    published: bool,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingMapSnapshotBatchResultPartition<'_> {
+    pub fn publish(mut self, result: dreamvm_gc::ProcessBuiltTerm) {
+        result.publish_into(self.result);
+        *self.position = self.next_position;
+        self.published = true;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for YieldingMapSnapshotBatchResultPartition<'_> {
+    fn drop(&mut self) {
+        assert!(self.published, "a committed snapshot batch must publish");
+    }
+}
+
 /// Move-only admission for one snapshot-owned semantic root placeholder.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -44246,6 +44317,125 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .origin
             .as_ref()
             .map(|origin| (origin.bif, origin.arguments.as_ref()))
+    }
+
+    /// Select a scalar representation-key prefix before per-entry semantic
+    /// root admission. A missing prefix leaves the ordinary step untouched.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_map_snapshot_batch(
+        &self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+        accumulator: dreamvm_error::YieldingRootId,
+        limit: usize,
+    ) -> Result<Option<PreparedYieldingMapSnapshotBatch>, dreamvm_error::YieldingResumeFailure>
+    {
+        let wrapper = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let index = wrapper.map_snapshots.validate(snapshot)?;
+        wrapper.roots.validate(accumulator)?;
+        let slot = &wrapper.map_snapshots.slots[index];
+        let map = slot
+            .map
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        wrapper.roots.validate(map)?;
+        if map == accumulator {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        if slot.order != dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
+            || slot.role != dreamvm_error::YieldingMapSnapshotRole::Key
+            || slot.semantic_root_admission.is_some()
+            || slot.ready_entry.is_some()
+            || slot.ready_has_more.is_some()
+        {
+            return Ok(None);
+        }
+        let direction = match slot.direction {
+            dreamvm_error::YieldingMapSnapshotDirection::Forward => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Forward
+            }
+            dreamvm_error::YieldingMapSnapshotDirection::Reverse => {
+                dreamvm_term::RegionSetPersistentMapSnapshotDirection::Reverse
+            }
+        };
+        let batch = slot
+            .semantics
+            .prepare_scalar_overlay_snapshot_batch(
+                slot.generation.get(),
+                0,
+                slot.position,
+                direction,
+                limit,
+            )
+            .map_err(|failure| match failure {
+                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation => {
+                    dreamvm_error::YieldingResumeFailure::Allocation
+                }
+                _ => dreamvm_error::YieldingResumeFailure::Projection,
+            })?;
+        Ok(batch.map(|batch| PreparedYieldingMapSnapshotBatch {
+            snapshot,
+            map,
+            accumulator,
+            position: slot.position,
+            planned_associations: batch.len(),
+            batch: Some(batch),
+            _thread_bound: core::marker::PhantomData,
+        }))
+    }
+
+    /// Mint the infallible publication partition after one committed scalar
+    /// prefix. No child roles or ready-entry state changed in this path.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_map_snapshot_batch_result_partition(
+        &mut self,
+        prepared: PreparedYieldingMapSnapshotBatch,
+        associations: usize,
+    ) -> YieldingMapSnapshotBatchResultPartition<'_> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .expect("a prepared batch retains its yielding wrapper");
+        let index = wrapper
+            .map_snapshots
+            .validate(prepared.snapshot)
+            .expect("a prepared batch retains its exact snapshot");
+        let accumulator_index = wrapper
+            .roots
+            .validate(prepared.accumulator)
+            .expect("a prepared batch retains its exact accumulator");
+        let slot = &mut wrapper.map_snapshots.slots[index];
+        assert_eq!(slot.map, Some(prepared.map));
+        assert_eq!(slot.position, prepared.position);
+        assert_eq!(slot.role, dreamvm_error::YieldingMapSnapshotRole::Key);
+        assert_eq!(
+            slot.order,
+            dreamvm_term::PreparedResidentMapSnapshotOrder::Representation
+        );
+        assert!(slot.semantic_root_admission.is_none());
+        assert!(slot.ready_entry.is_none() && slot.ready_has_more.is_none());
+        assert!(associations > 0 && associations <= prepared.planned_associations());
+        let next_position = prepared
+            .position
+            .checked_add(associations)
+            .expect("a prepared batch position is bounded by its schedule");
+        let result = wrapper.roots.slots[accumulator_index]
+            .value
+            .as_mut()
+            .expect("a prepared batch retains its accumulator");
+        YieldingMapSnapshotBatchResultPartition {
+            result,
+            position: &mut slot.position,
+            next_position,
+            published: false,
+            _thread_bound: core::marker::PhantomData,
+        }
     }
 
     /// Validate one opaque map snapshot and its exact accumulator before the
