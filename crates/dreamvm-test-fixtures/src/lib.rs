@@ -120,6 +120,9 @@ static CRYPTO_INFO_COMPLETENESS_BEAM: &[u8] =
 // defaults/XOF output, iodata validation, and large-input behavior.
 static CRYPTO_STREAMING_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/crypto_streaming_oracle.beam");
+// Public AEAD differential for reusable GCM resources and short ChaCha tags.
+static CRYPTO_AEAD_SELECTED_BEAM: &[u8] =
+    include_bytes!("../fixtures/crypto_aead_selected.beam");
 // Minimal module named `crypto` with the four streaming private-NIF markers.
 // It isolates selected scheduler error-terminal composition from the unrelated
 // imports in OTP's full crypto.beam.
@@ -2151,6 +2154,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "crypto_negative_key_integer" => CRYPTO_NEGATIVE_KEY_INTEGER_BEAM,
         "crypto" => CRYPTO_BEAM,
         "crypto_streaming_oracle" => CRYPTO_STREAMING_ORACLE_BEAM,
+        "crypto_aead_selected" => CRYPTO_AEAD_SELECTED_BEAM,
         "crypto_wrapper_taxonomy" => CRYPTO_WRAPPER_TAXONOMY_BEAM,
         "cacerts_vm_isolation_probe" => CACERTS_VM_ISOLATION_PROBE_BEAM,
         "dirty_cpu_schedulers_online" => DIRTY_CPU_SCHEDULERS_ONLINE_BEAM,
@@ -2856,6 +2860,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "crypto_info_completeness",
         "crypto_negative_key_integer",
         "crypto_streaming_oracle",
+        "crypto_aead_selected",
         "crypto_wrapper_taxonomy",
         "ct_hooks_cth",
         "ct_util_probe",
