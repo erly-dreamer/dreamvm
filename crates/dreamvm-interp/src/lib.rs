@@ -20840,14 +20840,14 @@ fn decode_selected_charlist_ref(value: RegionSetTermRef<'_>) -> Result<String, (
 fn decode_selected_code_paths(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
-) -> Result<Vec<std::path::PathBuf>, ()> {
+) -> Result<Option<Vec<std::path::PathBuf>>, ()> {
     with_selected_resident_term(context, word, |list| {
         let mut paths = Vec::new();
-        let mut rejected = false;
+        let mut bad_directory = false;
+        let mut allocation_failed = false;
         let visit = list
             .visit_list(usize::MAX, |item| {
                 let RegionSetListItem::Element(path) = item else {
-                    rejected = true;
                     return false;
                 };
                 let path = match path.as_atom() {
@@ -20855,27 +20855,27 @@ fn decode_selected_code_paths(
                     Ok(None) => match decode_selected_charlist_ref(path) {
                         Ok(path) => path,
                         Err(()) => {
-                            rejected = true;
-                            return false;
+                            bad_directory = true;
+                            return true;
                         }
                     },
                     Err(_) => {
-                        rejected = true;
+                        allocation_failed = true;
                         return false;
                     }
                 };
                 if paths.try_reserve(1).is_err() {
-                    rejected = true;
+                    allocation_failed = true;
                     return false;
                 }
                 paths.push(std::path::PathBuf::from(path));
                 true
             })
             .map_err(|_| ())?;
-        if rejected || !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        if allocation_failed || !matches!(visit, RegionSetListVisit::Proper { .. }) {
             return Err(());
         }
-        Ok(paths)
+        Ok((!bad_directory).then_some(paths))
     })
 }
 
@@ -58409,17 +58409,63 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let selected_del_path_operation = None;
         let selected_del_path = selected_del_path_operation.is_some();
         #[cfg(feature = "term-heap-kernel-migration")]
-        let selected_set_path_operation =
-            if module_name == "code" && func_name == "set_path" && arity == 1 {
-                // code.erl validates the list and returns {error, bad_directory}
-                // for an invalid element before calling code_server. Keep that
-                // path in code.beam; submit only a complete decoded path list.
+        let selected_set_path_decision =
+            if module_name == "code" && func_name == "set_path" && matches!(arity, 1 | 2) {
                 let terms = self.proc_ctx.as_deref()?.term_context?;
-                let paths = decode_selected_code_paths(terms, self.process.x_regs[0]).ok()?;
-                Some(CodeServiceOperation::SetPath(paths))
+                if arity == 2 {
+                    let cache =
+                        with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                            value.as_atom().map_err(|_| ())?.ok_or(())
+                        })
+                        .ok()?;
+                    if !matches!(cache.as_str(), "cache" | "nocache") {
+                        return None;
+                    }
+                }
+                // OTP normalize_paths/3 walks the entire proper list. Invalid
+                // directory elements return a value without contacting the
+                // code server; an improper outer list stays in code.beam.
+                Some(decode_selected_code_paths(terms, self.process.x_regs[0]).ok()?)
             } else {
                 None
             };
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if selected_set_path_decision
+            .as_ref()
+            .is_some_and(Option::is_none)
+        {
+            let resident_site = if is_tail {
+                ResidentStatelessBifSite::CallExtOnly
+            } else {
+                ResidentStatelessBifSite::CallExt
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            if self.process.selected_compatibility_build_replay_ready(
+                resident_site,
+                is_tail,
+                &owner,
+            ) {
+                return Some(
+                    self.process
+                        .replay_selected_compatibility_build(resident_site, is_tail, owner)
+                        .and_then(|()| self.finish_resident_stateless_bif_replay()),
+                );
+            }
+            let answer = ResidentCompatibilityBuildAnswer::Tuple2Atoms(
+                erly_symbols::Atom::known("error"),
+                erly_symbols::Atom::known("bad_directory"),
+            );
+            return Some(
+                self.process
+                    .prepare_selected_compatibility_build(resident_site, is_tail, owner, answer)
+                    .and_then(|()| self.finish_resident_stateless_bif_replay()),
+            );
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let selected_set_path_operation = selected_set_path_decision
+            .flatten()
+            .map(CodeServiceOperation::SetPath);
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         let selected_set_path_operation = None;
         let selected_set_path = selected_set_path_operation.is_some();
