@@ -3160,9 +3160,9 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow_mut().with_term_ref(word, read)
     }
 
-    /// Return the fixed OTP reply or DOWN classification with the exact owned
-    /// matched message. The classification is made while the inbox root is
-    /// still installed and retained through bounded detach retries.
+    /// Return the watched-ref ordinal and fixed OTP reply or DOWN
+    /// classification with the exact owned matched message. Both are fixed
+    /// while the inbox root is installed and retained through detach retries.
     #[doc(hidden)]
     pub fn take_native_mailbox_matching_owned_with_kind(
         &self,
@@ -3172,6 +3172,45 @@ impl<'scope> ProcessTermContext<'scope> {
     ) -> Result<
         Option<(
             OwnedTerm,
+            usize,
+            ResidentFiberReceiveMatchKind,
+            Option<crate::OwnedSeqTraceToken>,
+        )>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, false)
+    }
+
+    /// Select only OTP gen-call reply and DOWN shapes for watched refs.
+    /// Other tuples carrying a watched ref remain in mailbox order.
+    #[doc(hidden)]
+    pub fn take_native_gen_call_matching_owned_with_kind(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<
+        Option<(
+            OwnedTerm,
+            usize,
+            ResidentFiberReceiveMatchKind,
+            Option<crate::OwnedSeqTraceToken>,
+        )>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        self.take_native_mailbox_matching_owned_with_mode(process, lease, refs, true)
+    }
+
+    fn take_native_mailbox_matching_owned_with_mode(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+        strict_gen_call: bool,
+    ) -> Result<
+        Option<(
+            OwnedTerm,
+            usize,
             ResidentFiberReceiveMatchKind,
             Option<crate::OwnedSeqTraceToken>,
         )>,
@@ -3181,13 +3220,16 @@ impl<'scope> ProcessTermContext<'scope> {
             process,
             self,
             lease,
-            NativeMailboxTakeMode::Refs(refs),
+            NativeMailboxTakeMode::Refs { refs, strict_gen_call },
         )
         .map(|matched| {
-            matched.map(|(message, token, kind)| {
+            matched.map(|(message, token, selected)| {
+                let (watched_index, kind) = selected
+                    .expect("one ref-selected message retains its matched ordinal");
                 (
                     message,
-                    kind.expect("one ref-selected message retains its classification"),
+                    watched_index,
+                    kind,
                     token,
                 )
             })
@@ -4142,7 +4184,7 @@ pub enum ResidentNativeMailboxTakeFailure {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ResidentNativeMailboxCandidate {
     Any(ResidentReceiveCandidate),
-    Refs(ResidentMailboxAwaitCandidate, ResidentFiberReceiveMatchKind),
+    Refs(ResidentMailboxAwaitCandidate, usize, ResidentFiberReceiveMatchKind),
 }
 
 /// Exact process-owned slot generation for one bounded native mailbox take.
@@ -6111,7 +6153,7 @@ impl ResidentNativeMailboxTermScope<'_> {
 #[derive(Clone, Copy)]
 enum NativeMailboxTakeMode<'refs> {
     Any,
-    Refs(&'refs [DreamRef]),
+    Refs { refs: &'refs [DreamRef], strict_gen_call: bool },
 }
 
 /// One receive-trace hook resolved against an exact live resident.
@@ -6148,7 +6190,7 @@ fn take_native_mailbox_message_owned_from(
     Option<(
         OwnedTerm,
         Option<crate::OwnedSeqTraceToken>,
-        Option<ResidentFiberReceiveMatchKind>,
+        Option<(usize, ResidentFiberReceiveMatchKind)>,
     )>,
     ResidentNativeMailboxTakeFailure,
 > {
@@ -6162,8 +6204,8 @@ fn take_native_mailbox_message_owned_from(
                             ResidentNativeMailboxCandidate::Any(_),
                             NativeMailboxTakeMode::Any
                         ) | (
-                            ResidentNativeMailboxCandidate::Refs(_, _),
-                            NativeMailboxTakeMode::Refs(_)
+                            ResidentNativeMailboxCandidate::Refs(_, _, _),
+                            NativeMailboxTakeMode::Refs { .. }
                         )
                     )
                 })?;
@@ -6203,7 +6245,7 @@ fn take_native_mailbox_message_owned_from(
                         live_token,
                     )
                 }
-                NativeMailboxTakeMode::Refs(refs) => {
+                NativeMailboxTakeMode::Refs { refs, strict_gen_call } => {
                     let Some(candidate) = process.next_selected_native_ref_candidate()? else {
                         return Ok(None);
                     };
@@ -6220,28 +6262,33 @@ fn take_native_mailbox_message_owned_from(
                                     ));
                                 })
                                 .map_err(ResidentNativeMailboxTakeFailure::Term)?;
-                                let Some((_, kind)) = matched
+                                let Some((watched_index, kind)) = matched
                                     .expect("one successful native ref lend invokes its reader")
                                     .map_err(ResidentNativeMailboxTakeFailure::Projection)?
                                 else {
                                     return Ok(None);
                                 };
+                                if strict_gen_call
+                                    && kind == ResidentFiberReceiveMatchKind::Other
+                                {
+                                    return Ok(None);
+                                }
                                 let live_token = live_trace.is_some();
                                 let roots =
                                     [payload, live_trace.map_or(payload, |(label, _)| label)];
                                 let root_count = 1 + usize::from(live_token);
                                 heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
-                                    .map(|detach| Some((detach, live_token, kind)))
+                                    .map(|detach| Some((detach, live_token, watched_index, kind)))
                                     .map_err(ResidentNativeMailboxTakeFailure::Detach)
                             },
                         )
                         .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
-                    let Some((detach, live_token, kind)) = prepared else {
+                    let Some((detach, live_token, watched_index, kind)) = prepared else {
                         process.advance_selected_native_ref_candidate(&candidate)?;
                         return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 1 });
                     };
                     (
-                        ResidentNativeMailboxCandidate::Refs(candidate, kind),
+                        ResidentNativeMailboxCandidate::Refs(candidate, watched_index, kind),
                         detach,
                         live_token,
                     )
@@ -6340,13 +6387,13 @@ fn take_native_mailbox_message_owned_from(
                     process.inbox.commit_resident_receive_candidate(candidate),
                     None,
                 ),
-                ResidentNativeMailboxCandidate::Refs(candidate, kind) => {
+                ResidentNativeMailboxCandidate::Refs(candidate, watched_index, kind) => {
                     let token = process
                         .inbox
                         .commit_resident_native_ref_candidate(candidate)
                         .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
                     process.clear_selected_native_ref_scan();
-                    (token, Some(kind))
+                    (token, Some((watched_index, kind)))
                 }
             };
             let token = token.into_seq_trace_token();
@@ -11828,6 +11875,54 @@ mod native_mailbox_tests {
         output
     }
 
+    fn install_plan_with_process_roots(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        plan: PreparedTermBuildPlan,
+    ) -> ExecutionWord {
+        let root_count = process.execution_root_counts().total();
+        let root_map = TermBuildRootMap::from_complete_inventory_ordinals(
+            root_count, Box::new([]),
+        )
+        .expect("complete fixture root map");
+        let commit = heap
+            .with_term_scope(|mut scope| {
+                scope.prepare_term_build(
+                    lease,
+                    plan,
+                    root_map,
+                    |atom| {
+                        Ok::<AtomIndex, Infallible>(dreamvm_term::atom_registry::intern_atom(&atom))
+                    },
+                    |admission| {
+                        let mut roots = Rootset::with_capacity(root_count);
+                        let mut rejection = None;
+                        let authority = process.visit_execution_roots_mut(|_, slot| {
+                            if rejection.is_none() {
+                                if let Err(error) = admission.admit(*slot) {
+                                    rejection = Some(error);
+                                } else {
+                                    roots.push(slot);
+                                }
+                            }
+                        });
+                        authority.retain_selected();
+                        if let Some(error) = rejection {
+                            return Err(error);
+                        }
+                        Ok(roots)
+                    },
+                )
+                .expect("fixture build preparation with complete process roots")
+                .build()
+            })
+            .expect("fixture build with complete process roots");
+        let mut output = heap.with_term_scope(|scope| scope.nil());
+        commit.into_parts().0.publish_into(&mut output);
+        output
+    }
+
     fn install_compound(heap: &mut ProcessHeap, lease: &SchedulerTermLease) -> ExecutionWord {
         let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
             assert!(roots.is_empty());
@@ -11859,6 +11954,40 @@ mod native_mailbox_tests {
             builder.select_result(tuple)
         })
         .expect("fiber reply plan");
+        install_plan(heap, lease, plan)
+    }
+
+    fn install_fiber_reply_with_process_roots(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        reference: DreamRef,
+    ) -> ExecutionWord {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let reference = builder.reference(reference)?;
+            let body = builder.small(79)?;
+            let tuple = builder.tuple(&[reference, body])?;
+            builder.select_result(tuple)
+        })
+        .expect("fiber reply plan");
+        install_plan_with_process_roots(process, heap, lease, plan)
+    }
+
+    fn install_non_gen_call_ref_tuple(
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        reference: DreamRef,
+    ) -> ExecutionWord {
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let tag = builder.atom(erly_symbols::Atom::known("other"))?;
+            let reference = builder.reference(reference)?;
+            let body = builder.small(37)?;
+            let tuple = builder.tuple(&[tag, reference, body])?;
+            builder.select_result(tuple)
+        })
+        .expect("non-gen-call tuple plan");
         install_plan(heap, lease, plan)
     }
 
@@ -12032,6 +12161,7 @@ mod native_mailbox_tests {
     ) -> Result<
         Option<(
             OwnedTerm,
+            usize,
             ResidentFiberReceiveMatchKind,
             Option<crate::OwnedSeqTraceToken>,
         )>,
@@ -12040,6 +12170,26 @@ mod native_mailbox_tests {
         heap.with_term_scope(|mut scope| {
             ProcessTermContext::new(&mut scope)
                 .take_native_mailbox_matching_owned_with_kind(process, lease, refs)
+        })
+    }
+
+    fn take_gen_call_refs_step(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<
+        Option<(
+            OwnedTerm,
+            usize,
+            ResidentFiberReceiveMatchKind,
+            Option<crate::OwnedSeqTraceToken>,
+        )>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .take_native_gen_call_matching_owned_with_kind(process, lease, refs)
         })
     }
 
@@ -12859,12 +13009,53 @@ mod native_mailbox_tests {
             }
         }
         let matched = matched.expect("the bounded ref detach reaches Ready");
-        assert_eq!(matched.1, ResidentFiberReceiveMatchKind::Reply);
-        assert!(matched.2.is_none());
+        assert_eq!(matched.1, 0);
+        assert_eq!(matched.2, ResidentFiberReceiveMatchKind::Reply);
+        assert!(matched.3.is_none());
         assert_eq!(process.inbox.resident_root_counts(), (1, 0));
         let remaining = take(&mut process, &mut heap, &table)
             .expect("the unrelated message remains valid")
             .expect("the unrelated message remains first");
+        assert!(remaining.1.is_none());
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
+    }
+
+    #[test]
+    fn selected_native_gen_call_scan_keeps_other_ref_tuple_in_order() {
+        let (mut process, mut heap, table) = fixture_process();
+        let watched = table
+            .identity_domain()
+            .mint_ref([92, 0, 0])
+            .expect("fixture watched ref");
+        let other = install_non_gen_call_ref_tuple(
+            &mut heap, table.term_domain_lease(), watched.clone(),
+        );
+        publish_message(&mut process, other, None, InboxMessageTokenPurpose::Preserve, false);
+        let reply = install_fiber_reply_with_process_roots(
+            &mut process, &mut heap, table.term_domain_lease(), watched.clone(),
+        );
+        publish_message(&mut process, reply, None, InboxMessageTokenPurpose::Preserve, false);
+        let mut selected = None;
+        for _ in 0..128 {
+            match take_gen_call_refs_step(
+                &mut process, &mut heap, table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+            ) {
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                Ok(Some(value)) => {
+                    selected = Some(value);
+                    break;
+                }
+                other => panic!("the gen-call reply must commit: {other:?}"),
+            }
+        }
+        let selected = selected.expect("the bounded gen-call detach reaches Ready");
+        assert_eq!(selected.1, 0);
+        assert_eq!(selected.2, ResidentFiberReceiveMatchKind::Reply);
+        assert_eq!(process.inbox.resident_root_counts(), (1, 0));
+        let remaining = take(&mut process, &mut heap, &table)
+            .expect("the other tuple remains valid")
+            .expect("the other tuple remains first");
         assert!(remaining.1.is_none());
         assert_eq!(process.inbox.resident_root_counts(), (0, 0));
     }

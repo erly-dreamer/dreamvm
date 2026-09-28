@@ -696,6 +696,9 @@ process-owned reference scan, and resumes with an owned matched message only
 after the selected detach holder commits the exact inbox removal. An unrelated
 message remains in arrival order; a timeout retires the rootless scan cursor.
 The inverse-gated `MailboxAwait` path no longer serves this fiber wait.
+The general `RecvRefs` selector can return another tuple carrying a watched
+reference. `GenCall` and `MultiCall` use the same owner with strict reply and
+DOWN selection, leaving that other tuple in mailbox order.
 
 The native-only `GenCall` reply park uses the same process-owned ref scan. It
 retains the reply reference and absolute deadline, selects a bare reply or
@@ -711,6 +714,26 @@ before retiring the caller origin, retaining the outcome across route retries.
 The native-only graph has no
 BEAM trace provider: an unexpectedly active sequential trace token fails
 visibly before its clock or monitor changes.
+
+Native-only selected fiber `MultiCall` keeps one owned request and a stable
+result slot for each input PID. Each target reuses the selected `GenCall`
+monitor and destination-owned send transaction; a publication refusal retains
+that target's reply reference and prepared source for retry. The shared wake
+spans scatter and gather. Gather uses the process-owned reference scan to
+identify one pending slot without consuming unrelated messages, then routes
+reply, DOWN, or timeout through the same demonitor cleanup. Sibling-home
+cleanup retains its outcome across route retries, and the final result keeps
+input order. The old mailbox-await multi-call path is excluded from the
+selected graph.
+
+Finite native `GenCall` and `MultiCall` still have a timing gap if a selective
+scan repeatedly returns `Pending` for unrelated messages while the deadline
+passes: they keep scanning until a match or empty result before deciding the
+timeout. A clock check before that scan would discard a reply already queued
+before the deadline. The next cut needs a process-owned queued-message
+boundary for the scan and a timeout terminal after that boundary. Pinned OTP
+`gen.erl` (`do_call/4`) and `gen_server.erl` (`mc_recv/5`, `mc_recv_tmo/4`)
+preserve queued reply precedence at timeout.
 
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that

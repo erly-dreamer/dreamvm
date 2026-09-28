@@ -11698,7 +11698,7 @@ enum NativeFiberPark {
     GenCallCleanup {
         server: DreamPid,
         reply_ref: DreamRef,
-        resume: Resume,
+        continuation: NativeCallCleanupContinuation,
         flush: bool,
         delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
     },
@@ -11706,25 +11706,163 @@ enum NativeFiberPark {
     GenCallMatched {
         reply_ref: DreamRef,
         server: DreamPid,
-        message: OwnedTerm,
+        message: SelectedNativeMatchedMessage,
         kind: dreamvm_process::ResidentFiberReceiveMatchKind,
     },
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     MultiCall {
         servers: Vec<DreamPid>,
         pending: Vec<(usize, DreamRef, DreamPid)>,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         replies: Vec<(usize, OffHeapTerm)>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        replies: Vec<(usize, OwnedTerm)>,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         server_down: Vec<(usize, OffHeapTerm)>,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        server_down: Vec<(usize, OwnedTerm)>,
         unroutable: Vec<usize>,
         timed_out: Vec<usize>,
         deadline: Option<u64>,
     },
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    MultiCallStart {
+        servers: Vec<dreamvm_messaging::Dest>,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline: Option<u64>,
+    },
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    MultiCallPrepare(SelectedNativeMultiCall),
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    MultiCallGather(SelectedNativeMultiCall),
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    MultiCallMatched {
+        scatter: SelectedNativeMultiCall,
+        watched_index: usize,
+        message: SelectedNativeMatchedMessage,
+        kind: dreamvm_process::ResidentFiberReceiveMatchKind,
+    },
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct SelectedNativeMultiCall {
+    outcomes: Vec<(DreamPid, dreamvm_fiber::channel::MultiCallCompletion)>,
+    pending: Vec<(usize, DreamRef, DreamPid)>,
+    refs: Vec<DreamRef>,
+    next_index: usize,
+    deadline: Option<u64>,
+    request: Option<SelectedNativeMultiCallRequest>,
+}
+
+/// One detached mailbox result can outlive its fiber when outcome selection
+/// retries. Its final drop is contained even if the fiber exits first.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct SelectedNativeMatchedMessage(Option<OwnedTerm>);
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl SelectedNativeMatchedMessage {
+    fn new(message: OwnedTerm) -> Self {
+        Self(Some(message))
+    }
+
+    fn into_inner(mut self) -> OwnedTerm {
+        self.0.take().expect("one parked native match retains its message")
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for SelectedNativeMatchedMessage {
+    fn drop(&mut self) {
+        if let Some(incident) = retire_selected_send_values(self.0.take()) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum SelectedNativeMultiCallRequest {
+    Recipe(dreamvm_nif::SelectedEncodeRecipe),
+    Build { owned: Vec<OwnedTerm>, plan: PreparedTermBuildPlan },
+    Owned(OwnedTerm),
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for SelectedNativeMultiCall {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            retire_selected_native_multi_call_request(request);
+        }
+        for (_, completion) in std::mem::take(&mut self.outcomes) {
+            if let Some(incident) = retire_selected_send_values(completion) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        }
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+fn retire_selected_native_multi_call_request(request: SelectedNativeMultiCallRequest) -> bool {
+    let mut failed = false;
+    let (owned, plan) = match request {
+        SelectedNativeMultiCallRequest::Recipe(recipe) => recipe.into_parts(),
+        SelectedNativeMultiCallRequest::Build { owned, plan } => (owned, plan),
+        SelectedNativeMultiCallRequest::Owned(request) => {
+            if let Some(incident) = retire_selected_send_values(request) {
+                crate::host_attachment::retire_panic_contained(incident);
+                failed = true;
+            }
+            return failed;
+        }
+    };
+    for role in owned {
+        if let Some(incident) = retire_selected_send_values(role) {
+            crate::host_attachment::retire_panic_contained(incident);
+            failed = true;
+        }
+    }
+    if let Some(incident) = retire_selected_send_values(plan) {
+        crate::host_attachment::retire_panic_contained(incident);
+        failed = true;
+    }
+    failed
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum NativeCallAdmissionContinuation {
+    Single,
+    Multi(SelectedNativeMultiCall),
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum NativeCallCleanupContinuation {
+    Single(Resume),
+    Multi {
+        scatter: SelectedNativeMultiCall,
+        outcome_index: usize,
+        completion: SelectedNativeMultiCallCompletion,
+    },
+}
+
+/// A matched reply remains independently owned while a routed demonitor
+/// retries. Fiber cancellation and fatal route publication retire it in a
+/// contained terminal, including resource-bearing reply values.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct SelectedNativeMultiCallCompletion(
+    Option<dreamvm_fiber::channel::MultiCallCompletion>,
+);
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl SelectedNativeMultiCallCompletion {
+    fn new(completion: dreamvm_fiber::channel::MultiCallCompletion) -> Self {
+        Self(Some(completion))
+    }
+
+    fn into_inner(mut self) -> dreamvm_fiber::channel::MultiCallCompletion {
+        self.0.take().expect("one multi-call cleanup retains its completion")
+    }
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+impl Drop for SelectedNativeMultiCallCompletion {
+    fn drop(&mut self) {
+        if let Some(incident) = retire_selected_send_values(self.0.take()) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+    }
 }
 
 /// The native fiber keeps the same reply identity through every prepublication
@@ -11736,6 +11874,7 @@ struct PendingNativeGenCallAdmission {
     reply_ref: DreamRef,
     deadline: Option<u64>,
     source: PendingNativeGenCallSource,
+    continuation: NativeCallAdmissionContinuation,
 }
 
 #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
@@ -11936,13 +12075,13 @@ impl NativeFiberPark {
             Self::GenCallCleanup {
                 server,
                 reply_ref,
-                resume,
+                continuation,
                 flush,
                 delivery,
             } => {
                 let _: &DreamPid = server;
                 let _: &DreamRef = reply_ref;
-                let _: &Resume = resume;
+                let _: &NativeCallCleanupContinuation = continuation;
                 let _: &bool = flush;
                 let _: &Option<dreamvm_process::PreparedResidentSignalDelivery> = delivery;
             }
@@ -11955,10 +12094,10 @@ impl NativeFiberPark {
             } => {
                 let _: &DreamRef = reply_ref;
                 let _: &DreamPid = server;
-                let _: &OwnedTerm = message;
+                let _: &SelectedNativeMatchedMessage = message;
                 let _: &dreamvm_process::ResidentFiberReceiveMatchKind = kind;
             }
-            #[cfg(not(feature = "beam"))]
+            #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
             Self::MultiCall {
                 servers,
                 pending,
@@ -11970,11 +12109,28 @@ impl NativeFiberPark {
             } => {
                 let _: &Vec<DreamPid> = servers;
                 let _: &Vec<(usize, DreamRef, DreamPid)> = pending;
-                let _: &Vec<(usize, OwnedTerm)> = replies;
-                let _: &Vec<(usize, OwnedTerm)> = server_down;
+                let _: &Vec<(usize, OffHeapTerm)> = replies;
+                let _: &Vec<(usize, OffHeapTerm)> = server_down;
                 let _: &Vec<usize> = unroutable;
                 let _: &Vec<usize> = timed_out;
                 let _: &Option<u64> = deadline;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::MultiCallStart { servers, request, deadline } => {
+                let _: &Vec<dreamvm_messaging::Dest> = servers;
+                let _: &dreamvm_nif::SelectedEncodeRecipe = request;
+                let _: &Option<u64> = deadline;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::MultiCallPrepare(scatter) | Self::MultiCallGather(scatter) => {
+                let _: &SelectedNativeMultiCall = scatter;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::MultiCallMatched { scatter, watched_index, message, kind } => {
+                let _: &SelectedNativeMultiCall = scatter;
+                let _: &usize = watched_index;
+                let _: &SelectedNativeMatchedMessage = message;
+                let _: &dreamvm_process::ResidentFiberReceiveMatchKind = kind;
             }
         }
     }
@@ -55383,8 +55539,9 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         refs: &[DreamRef],
+        strict_gen_call: bool,
     ) -> Result<
-        Option<(OwnedTerm, dreamvm_process::ResidentFiberReceiveMatchKind)>,
+        Option<(OwnedTerm, usize, dreamvm_process::ResidentFiberReceiveMatchKind)>,
         dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
         self.residents
@@ -55401,21 +55558,25 @@ impl ProcessKernel {
         assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
         let taken = lease.with_exact_resident(|mut resident, mut heap_scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-            terms.take_native_mailbox_matching_owned_with_kind(
-                resident.process_mut(),
-                term_lease,
-                refs,
-            )
+            if strict_gen_call {
+                terms.take_native_gen_call_matching_owned_with_kind(
+                    resident.process_mut(), term_lease, refs,
+                )
+            } else {
+                terms.take_native_mailbox_matching_owned_with_kind(
+                    resident.process_mut(), term_lease, refs,
+                )
+            }
         });
         lease.finish_parked();
         taken.map(|message| {
-            message.map(|(message, kind, token)| {
+            message.map(|(message, watched_index, kind, token)| {
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     drop(token);
                 })) {
                     crate::host_attachment::retire_panic_contained(payload);
                 }
-                (message, kind)
+                (message, watched_index, kind)
             })
         })
     }
@@ -55431,17 +55592,17 @@ impl ProcessKernel {
         observer: &DreamPid,
         server: DreamPid,
         reply_ref: DreamRef,
-        resume: Resume,
+        continuation: NativeCallCleanupContinuation,
         flush: bool,
         mut delivery: Option<dreamvm_process::PreparedResidentSignalDelivery>,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self, resume, progressed: &mut bool| {
+        let retry = |this: &mut Self, continuation, progressed: &mut bool| {
             *progressed = true;
             this.restore_fiber_park(observer, NativeFiberPark::GenCallCleanup {
                 server: server.clone(),
                 reply_ref: reply_ref.clone(),
-                resume,
+                continuation,
                 flush,
                 delivery: None,
             });
@@ -55454,12 +55615,12 @@ impl ProcessKernel {
         if active && !co_resident && delivery.is_none() {
             let route = match self.state.prepare_resident_delivery_route(&server) {
                 Ok(route) => route,
-                Err(()) => return retry(self, resume, progressed),
+                Err(()) => return retry(self, continuation, progressed),
             };
             delivery = match route {
                 Some(route) => match route.prepare_process_demonitor(reply_ref.clone()) {
                     Ok(delivery) => Some(delivery),
-                    Err(()) => return retry(self, resume, progressed),
+                    Err(()) => return retry(self, continuation, progressed),
                 },
                 None => None,
             };
@@ -55487,8 +55648,18 @@ impl ProcessKernel {
             flush,
         );
         drop(context);
-        let _ = self.with_resident_mut(observer, |process| process.take_fiber_wake_timer());
-        Some(Some(resume))
+        match continuation {
+            NativeCallCleanupContinuation::Single(resume) => {
+                let _ = self.with_resident_mut(observer, |process| process.take_fiber_wake_timer());
+                Some(Some(resume))
+            }
+            NativeCallCleanupContinuation::Multi { mut scatter, outcome_index, completion } => {
+                scatter.outcomes[outcome_index].1 = completion.into_inner();
+                *progressed = true;
+                self.restore_fiber_park(observer, NativeFiberPark::MultiCallGather(scatter));
+                None
+            }
+        }
     }
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
@@ -55504,7 +55675,7 @@ impl ProcessKernel {
         match selected_native_gen_call_outcome(message, kind) {
             Ok(resume) => {
                 self.finish_selected_native_gen_call_cleanup(
-                    pid, server, reply_ref, resume,
+                    pid, server, reply_ref, NativeCallCleanupContinuation::Single(resume),
                     kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
                     None, progressed,
                 )
@@ -55516,12 +55687,131 @@ impl ProcessKernel {
                     NativeFiberPark::GenCallMatched {
                         reply_ref,
                         server,
-                        message,
+                        message: SelectedNativeMatchedMessage::new(message),
                         kind,
                     },
                 );
                 None
             }
+        }
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_selected_native_multi_call(
+        &mut self,
+        caller: &DreamPid,
+        mut scatter: SelectedNativeMultiCall,
+    ) -> Option<Option<Resume>> {
+        assert!(scatter.pending.is_empty() && scatter.refs.is_empty());
+        assert_eq!(scatter.next_index, scatter.outcomes.len());
+        assert!(scatter.outcomes.iter().all(|(_, outcome)| {
+            !matches!(outcome, dreamvm_fiber::channel::MultiCallCompletion::Pending)
+        }));
+        if let Some(request) = scatter.request.take() {
+            if retire_selected_native_multi_call_request(request) {
+                self.terminate_process(caller, ExitReason::SystemLimit);
+                return None;
+            }
+        }
+        let _ = self.with_resident_mut(caller, |process| process.take_fiber_wake_timer());
+        Some(Some(Resume::MultiCallDone {
+            outcomes: std::mem::take(&mut scatter.outcomes),
+        }))
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_selected_native_multi_call_match(
+        &mut self,
+        caller: &DreamPid,
+        mut scatter: SelectedNativeMultiCall,
+        watched_index: usize,
+        message: OwnedTerm,
+        kind: dreamvm_process::ResidentFiberReceiveMatchKind,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_fiber::channel::MultiCallCompletion;
+
+        let completion = match selected_native_gen_call_outcome(message, kind) {
+            Ok(Resume::Message(value)) => MultiCallCompletion::Reply(value),
+            Ok(Resume::CallFailed(reason)) => MultiCallCompletion::ServerDown(reason),
+            Ok(_) => unreachable!("a matched native ref has a reply or DOWN outcome"),
+            Err(message) => {
+                *progressed = true;
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallMatched {
+                    scatter, watched_index,
+                    message: SelectedNativeMatchedMessage::new(message), kind,
+                });
+                return None;
+            }
+        };
+        let (outcome_index, reply_ref, server) = scatter.pending.remove(watched_index);
+        assert_eq!(scatter.refs.remove(watched_index), reply_ref);
+        self.finish_selected_native_gen_call_cleanup(
+            caller, server, reply_ref,
+            NativeCallCleanupContinuation::Multi {
+                scatter,
+                outcome_index,
+                completion: SelectedNativeMultiCallCompletion::new(completion),
+            },
+            kind != dreamvm_process::ResidentFiberReceiveMatchKind::Down,
+            None, progressed,
+        )
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_multi_call_gather(
+        &mut self,
+        caller: &DreamPid,
+        mut scatter: SelectedNativeMultiCall,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        if scatter.pending.is_empty() {
+            return self.finish_selected_native_multi_call(caller, scatter);
+        }
+        let taken = self.take_selected_native_fiber_ref_message(caller, &scatter.refs, true);
+        match taken {
+            Ok(Some((message, watched_index, kind))) => {
+                self.finish_selected_native_multi_call_match(
+                    caller, scatter, watched_index, message, kind, progressed,
+                )
+            }
+            Ok(None) if scatter.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) => {
+                let (outcome_index, reply_ref, server) = scatter.pending.remove(0);
+                assert_eq!(scatter.refs.remove(0), reply_ref);
+                self.clear_selected_native_fiber_ref_scan(caller);
+                self.finish_selected_native_gen_call_cleanup(
+                    caller, server, reply_ref,
+                    NativeCallCleanupContinuation::Multi {
+                        scatter,
+                        outcome_index,
+                        completion: SelectedNativeMultiCallCompletion::new(
+                            dreamvm_fiber::channel::MultiCallCompletion::Timeout),
+                    },
+                    true, None, progressed,
+                )
+            }
+            Ok(None) => {
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+                None
+            }
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                *progressed = true;
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+                None
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
+            ) => {
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+                None
+            }
+            Err(
+                dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
+                | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
+            ) => panic!("a selected native multi-call candidate retains a valid resident term"),
         }
     }
 
@@ -55599,9 +55889,9 @@ impl ProcessKernel {
             },
             #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::RecvRefs { refs, deadline } => {
-                let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
+                let taken = self.take_selected_native_fiber_ref_message(pid, &refs, false);
                 match taken {
-                    Ok(Some((message, _kind))) => Some(Some(Resume::Message(message))),
+                    Ok(Some((message, _watched_index, _kind))) => Some(Some(Resume::Message(message))),
                     Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
                         self.clear_selected_native_fiber_ref_scan(pid);
                         Some(Some(Resume::TimedOut))
@@ -55673,11 +55963,11 @@ impl ProcessKernel {
             NativeFiberPark::GenCallCleanup {
                 server,
                 reply_ref,
-                resume,
+                continuation,
                 flush,
                 delivery,
             } => self.finish_selected_native_gen_call_cleanup(
-                pid, server, reply_ref, resume, flush, delivery, progressed,
+                pid, server, reply_ref, continuation, flush, delivery, progressed,
             ),
             #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::GenCall {
@@ -55688,15 +55978,18 @@ impl ProcessKernel {
                 let taken = self.take_selected_native_fiber_ref_message(
                     pid,
                     std::slice::from_ref(&reply_ref),
+                    true,
                 );
                 match taken {
-                    Ok(Some((message, kind))) => self.finish_selected_native_gen_call_reply(
+                    Ok(Some((message, _watched_index, kind))) => self.finish_selected_native_gen_call_reply(
                         pid, reply_ref, server, message, kind, progressed,
                     ),
                     Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
                         self.clear_selected_native_fiber_ref_scan(pid);
                         self.finish_selected_native_gen_call_cleanup(
-                            pid, server, reply_ref, Resume::TimedOut, true, None, progressed,
+                            pid, server, reply_ref,
+                            NativeCallCleanupContinuation::Single(Resume::TimedOut),
+                            true, None, progressed,
                         )
                     }
                     Ok(None) => {
@@ -55741,8 +56034,25 @@ impl ProcessKernel {
                 message,
                 kind,
             } => self.finish_selected_native_gen_call_reply(
-                pid, reply_ref, server, message, kind, progressed,
+                pid, reply_ref, server, message.into_inner(), kind, progressed,
             ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::MultiCallStart { servers, request, deadline } =>
+                self.start_selected_native_multi_call_scatter(
+                    pid, servers, request, deadline, progressed,
+                ),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::MultiCallPrepare(scatter) =>
+                self.advance_selected_native_multi_call_scatter(pid, scatter, progressed),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::MultiCallGather(scatter) =>
+                self.advance_selected_native_multi_call_gather(pid, scatter, progressed),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::MultiCallMatched { scatter, watched_index, message, kind } =>
+                self.finish_selected_native_multi_call_match(
+                    pid, scatter, watched_index, message.into_inner(), kind, progressed,
+                ),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeFiberPark::MultiCall {
                 servers,
                 mut pending,
@@ -55840,7 +56150,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn install_fiber_ref_await(
         &mut self,
         pid: &DreamPid,
@@ -55863,7 +56173,7 @@ impl ProcessKernel {
         });
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn resolve_fiber_ref_await(&mut self, pid: &DreamPid) -> Option<Resume> {
         let pid = self.local_pid_key(pid)?;
         match self.with_resident_mut(&pid, dreamvm_process::Process::resolve_mailbox_await)? {
@@ -55952,7 +56262,50 @@ impl ProcessKernel {
             reply_ref: self.state.mint_ref(),
             deadline: deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms)),
             source: PendingNativeGenCallSource::Request(request),
+            continuation: NativeCallAdmissionContinuation::Single,
         })
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_selected_native_call_no_process(
+        &mut self,
+        caller: &DreamPid,
+        continuation: NativeCallAdmissionContinuation,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"));
+        match continuation {
+            NativeCallAdmissionContinuation::Single => Some(Some(Resume::CallFailed(reason))),
+            NativeCallAdmissionContinuation::Multi(mut scatter) => {
+                scatter.outcomes[scatter.next_index].1 =
+                    dreamvm_fiber::channel::MultiCallCompletion::ServerDown(reason);
+                scatter.next_index += 1;
+                *progressed = true;
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
+                None
+            }
+        }
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn finish_selected_native_call_admission_timeout(
+        &mut self,
+        caller: &DreamPid,
+        continuation: NativeCallAdmissionContinuation,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        match continuation {
+            NativeCallAdmissionContinuation::Single => Some(Some(Resume::TimedOut)),
+            NativeCallAdmissionContinuation::Multi(mut scatter) => {
+                for (_, outcome) in &mut scatter.outcomes[scatter.next_index..] {
+                    *outcome = dreamvm_fiber::channel::MultiCallCompletion::Timeout;
+                }
+                scatter.next_index = scatter.outcomes.len();
+                *progressed = true;
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+                None
+            }
+        }
     }
 
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
@@ -55966,12 +56319,18 @@ impl ProcessKernel {
         use dreamvm_nif::SelectedEncodeRejection;
 
         if pending.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) {
+            let continuation = std::mem::replace(
+                &mut pending.continuation,
+                NativeCallAdmissionContinuation::Single,
+            );
             if let Some(incident) = retire_selected_send_values(pending) {
                 crate::host_attachment::retire_panic_contained(incident);
                 self.terminate_process(caller, ExitReason::SystemLimit);
                 return None;
             }
-            return Some(Some(Resume::TimedOut));
+            return self.finish_selected_native_call_admission_timeout(
+                caller, continuation, progressed,
+            );
         }
         loop {
             let source = std::mem::replace(&mut pending.source, PendingNativeGenCallSource::Empty);
@@ -56089,9 +56448,9 @@ impl ProcessKernel {
                             if let Some(incident) = retire_selected_send_values(message) {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
-                            return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
-                                erly_symbols::Atom::known("noproc"),
-                            ))));
+                            return self.finish_selected_native_call_no_process(
+                                caller, pending.continuation, progressed,
+                            );
                         }
                         Err(()) => {
                             pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
@@ -56173,7 +56532,8 @@ impl ProcessKernel {
                 }
                 PendingNativeGenCallSource::Prepared(delivery) => {
                     return self.commit_selected_native_gen_call_admission(caller, pending.server,
-                        pending.reply_ref, pending.deadline, delivery, progressed);
+                        pending.reply_ref, pending.deadline, delivery,
+                        pending.continuation, progressed);
                 }
             };
             pending.source = next;
@@ -56188,9 +56548,10 @@ impl ProcessKernel {
         reply_ref: DreamRef,
         deadline: Option<u64>,
         delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        continuation: NativeCallAdmissionContinuation,
         progressed: &mut bool,
     ) -> Option<Option<Resume>> {
-        let retry = |this: &mut Self, delivery, progressed: &mut bool| {
+        let retry = |this: &mut Self, delivery, continuation, progressed: &mut bool| {
             *progressed = true;
             this.restore_fiber_park(
                 caller,
@@ -56199,6 +56560,7 @@ impl ProcessKernel {
                     reply_ref: reply_ref.clone(),
                     deadline,
                     source: PendingNativeGenCallSource::Prepared(delivery),
+                    continuation,
                 }),
             );
             None
@@ -56207,7 +56569,7 @@ impl ProcessKernel {
             process.try_reserve_selected_process_monitor_origin()
         });
         if !matches!(origin, Some(Ok(()))) {
-            return retry(self, delivery, progressed);
+            return retry(self, delivery, continuation, progressed);
         }
 
         // A co-resident monitor uses the same two-process SignalDispatch as
@@ -56218,7 +56580,7 @@ impl ProcessKernel {
         });
         let routed_monitor = match target_reservation {
             Some(Ok(())) => None,
-            Some(Err(_)) => return retry(self, delivery, progressed),
+            Some(Err(_)) => return retry(self, delivery, continuation, progressed),
             None => {
                 let route = match self.state.prepare_resident_delivery_route(&server) {
                     Ok(Some(route)) => route,
@@ -56228,19 +56590,20 @@ impl ProcessKernel {
                             self.terminate_process(caller, ExitReason::SystemLimit);
                             return None;
                         }
-                        return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
-                            erly_symbols::Atom::known("noproc"),
-                        ))));
+                        return self.finish_selected_native_call_no_process(
+                            caller, continuation, progressed,
+                        );
                     }
-                    Err(()) => return retry(self, delivery, progressed),
+                    Err(()) => return retry(self, delivery, continuation, progressed),
                 };
                 match route.prepare_process_monitor(reply_ref.clone(), caller.clone()) {
                     Ok(monitor) => Some(monitor),
-                    Err(()) => return retry(self, delivery, progressed),
+                    Err(()) => return retry(self, delivery, continuation, progressed),
                 }
             }
         };
-        if let Some(deadline) = deadline
+        if matches!(&continuation, NativeCallAdmissionContinuation::Single)
+            && let Some(deadline) = deadline
             && self
                 .with_resident_owner(|owner| owner.arm_fiber_wake(caller, deadline))
                 .is_none()
@@ -56282,15 +56645,17 @@ impl ProcessKernel {
             let _ = self.with_resident_mut(caller, |process| {
                 process.take_selected_process_monitor_origin(&reply_ref)
             });
-            let _ = self.with_resident_mut(caller, |process| process.take_fiber_wake_timer());
+            if matches!(&continuation, NativeCallAdmissionContinuation::Single) {
+                let _ = self.with_resident_mut(caller, |process| process.take_fiber_wake_timer());
+            }
             if let Some(incident) = retire_selected_send_values(delivery) {
                 crate::host_attachment::retire_panic_contained(incident);
                 self.terminate_process(caller, ExitReason::SystemLimit);
                 return None;
             }
-            return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
-                erly_symbols::Atom::known("noproc"),
-            ))));
+            return self.finish_selected_native_call_no_process(
+                caller, continuation, progressed,
+            );
         }
         let publication = dreamvm_process::commit_prepared_resident_signal_delivery(
             &mut context, delivery,
@@ -56301,7 +56666,21 @@ impl ProcessKernel {
             Ok(false) => {
                 return self.finish_selected_native_gen_call_cleanup(
                     caller, server, reply_ref,
-                    Resume::CallFailed(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc"))),
+                    match continuation {
+                        NativeCallAdmissionContinuation::Single =>
+                            NativeCallCleanupContinuation::Single(Resume::CallFailed(
+                                OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")))),
+                        NativeCallAdmissionContinuation::Multi(scatter) => {
+                            let outcome_index = scatter.next_index;
+                            NativeCallCleanupContinuation::Multi {
+                                scatter,
+                                outcome_index,
+                                completion: SelectedNativeMultiCallCompletion::new(
+                                    dreamvm_fiber::channel::MultiCallCompletion::ServerDown(
+                                        OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")))),
+                            }
+                        }
+                    },
                     true, None, progressed,
                 );
             }
@@ -56311,15 +56690,25 @@ impl ProcessKernel {
                 return None;
             }
         }
-        self.restore_fiber_park(caller, NativeFiberPark::GenCall {
-            reply_ref,
-            server,
-            deadline,
-        });
+        match continuation {
+            NativeCallAdmissionContinuation::Single => self.restore_fiber_park(
+                caller,
+                NativeFiberPark::GenCall { reply_ref, server, deadline },
+            ),
+            NativeCallAdmissionContinuation::Multi(mut scatter) => {
+                assert!(scatter.pending.len() < scatter.pending.capacity());
+                assert!(scatter.refs.len() < scatter.refs.capacity());
+                scatter.refs.push(reply_ref.clone());
+                scatter.pending.push((scatter.next_index, reply_ref, server));
+                scatter.next_index += 1;
+                *progressed = true;
+                self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
+            }
+        }
         None
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn start_fiber_multi_call(
         &mut self,
         caller: &DreamPid,
@@ -56371,7 +56760,171 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn start_fiber_multi_call(
+        &mut self,
+        _caller: &DreamPid,
+        servers: Vec<dreamvm_messaging::Dest>,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_ms: Option<u64>,
+    ) -> NativeFiberPark {
+        NativeFiberPark::MultiCallStart {
+            servers,
+            request,
+            deadline: deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms)),
+        }
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn start_selected_native_multi_call_scatter(
+        &mut self,
+        caller: &DreamPid,
+        servers: Vec<dreamvm_messaging::Dest>,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline: Option<u64>,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_fiber::channel::MultiCallCompletion;
+
+        let mut outcomes = Vec::new();
+        let mut pending = Vec::new();
+        let mut refs = Vec::new();
+        let len = servers.len();
+        if len == 0 {
+            if retire_selected_native_multi_call_request(SelectedNativeMultiCallRequest::Recipe(request)) {
+                self.terminate_process(caller, ExitReason::SystemLimit);
+                return None;
+            }
+            return Some(Some(Resume::MultiCallDone { outcomes }));
+        }
+        if outcomes.try_reserve_exact(len).is_err()
+            || pending.try_reserve_exact(len).is_err()
+            || refs.try_reserve_exact(len).is_err()
+        {
+            *progressed = true;
+            self.restore_fiber_park(caller, NativeFiberPark::MultiCallStart {
+                servers, request, deadline,
+            });
+            return None;
+        }
+        for server in servers {
+            let dreamvm_messaging::Dest::Pid(pid) = server else {
+                panic!("the selected native multi-call public API supplies only pids");
+            };
+            outcomes.push((pid, MultiCallCompletion::Pending));
+        }
+        if let Some(deadline) = deadline
+            && self
+                .with_resident_owner(|owner| owner.arm_fiber_wake(caller, deadline))
+                .is_none()
+        {
+            if let Some(incident) = retire_selected_send_values((outcomes, request)) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            self.terminate_process(caller, ExitReason::SystemLimit);
+            return None;
+        }
+        *progressed = true;
+        self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(SelectedNativeMultiCall {
+            outcomes,
+            pending,
+            refs,
+            next_index: 0,
+            deadline,
+            request: Some(SelectedNativeMultiCallRequest::Recipe(request)),
+        }));
+        None
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_multi_call_scatter(
+        &mut self,
+        caller: &DreamPid,
+        mut scatter: SelectedNativeMultiCall,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_fiber::channel::MultiCallCompletion;
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+
+        if scatter.deadline.is_some_and(|deadline| dreamvm_timer::now_ms() >= deadline) {
+            for (_, outcome) in &mut scatter.outcomes[scatter.next_index..] {
+                *outcome = MultiCallCompletion::Timeout;
+            }
+            scatter.next_index = scatter.outcomes.len();
+            *progressed = true;
+            self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+            return None;
+        }
+        loop {
+            let source = scatter.request.take()
+                .expect("a selected multi-call retains one shared request");
+            let next = match source {
+                SelectedNativeMultiCallRequest::Recipe(recipe) => {
+                    let (owned, plan) = recipe.into_parts();
+                    SelectedNativeMultiCallRequest::Build { owned, plan }
+                }
+                SelectedNativeMultiCallRequest::Build { owned, plan } => {
+                    match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                        self.state.term_domain_lease(), owned, plan,
+                        |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                    ) {
+                        Ok((request, false)) => SelectedNativeMultiCallRequest::Owned(request),
+                        Ok((request, true)) => {
+                            if let Some(incident) = retire_selected_send_values(request) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                            scatter.request = Some(SelectedNativeMultiCallRequest::Build { owned, plan });
+                            *progressed = true;
+                            self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                    }
+                }
+                SelectedNativeMultiCallRequest::Owned(request) => {
+                    if scatter.next_index == scatter.outcomes.len() {
+                        scatter.request = Some(SelectedNativeMultiCallRequest::Owned(request));
+                        *progressed = true;
+                        self.restore_fiber_park(caller, NativeFiberPark::MultiCallGather(scatter));
+                        return None;
+                    }
+                    let target = scatter.outcomes[scatter.next_index].0.clone();
+                    if target.local_parts(self.state.identity_domain()).is_none() {
+                        scatter.outcomes[scatter.next_index].1 = MultiCallCompletion::Unroutable;
+                        scatter.next_index += 1;
+                        scatter.request = Some(SelectedNativeMultiCallRequest::Owned(request));
+                        *progressed = true;
+                        self.restore_fiber_park(caller, NativeFiberPark::MultiCallPrepare(scatter));
+                        return None;
+                    }
+                    let copied_request = request.clone();
+                    scatter.request = Some(SelectedNativeMultiCallRequest::Owned(request));
+                    *progressed = true;
+                    let reply_ref = self.state.mint_ref();
+                    self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(
+                        PendingNativeGenCallAdmission {
+                            server: target,
+                            reply_ref,
+                            deadline: scatter.deadline,
+                            source: PendingNativeGenCallSource::RequestOwned(copied_request),
+                            continuation: NativeCallAdmissionContinuation::Multi(scatter),
+                        },
+                    ));
+                    return None;
+                }
+            };
+            scatter.request = Some(next);
+        }
+    }
+
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn resolve_fiber_dest(&self, destination: &Term) -> Option<DreamPid> {
         match destination.view() {
             ReprView::Pid(pid) if pid.local_parts(self.services.identity_domain()).is_some() => {
@@ -56404,7 +56957,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn fiber_dest_is_remote(&self, destination: &Term) -> bool {
         match destination.view() {
             ReprView::Pid(pid) => pid.local_parts(self.services.identity_domain()).is_none(),
@@ -56415,7 +56968,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn wire_out_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -56522,13 +57075,13 @@ fn is_gen_call_down(message: &Term) -> bool {
     )
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 enum MultiMatch {
     Reply(Term),
     Down(Term),
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 fn split_gen_call_match(message: &Term) -> Option<(DreamRef, MultiMatch)> {
     let ReprView::Tuple(elements) = message.view() else {
         return None;
@@ -56547,7 +57100,7 @@ fn split_gen_call_match(message: &Term) -> Option<(DreamRef, MultiMatch)> {
     None
 }
 
-#[cfg(not(feature = "beam"))]
+#[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
 fn build_multi_call_done(
     servers: Vec<DreamPid>,
     replies: Vec<(usize, OffHeapTerm)>,
