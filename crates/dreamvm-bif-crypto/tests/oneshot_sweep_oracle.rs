@@ -19,8 +19,6 @@
 //! - `crypto:mod_pow/3` -- zero-result encodes as `<<>>` (not `<<0>>`), and a
 //!   zero modulus raises `error:badarg` (not the atom `error`). Both probed
 //!   live against OTP 29.0.5.
-//! - `crypto:bytes_to_integer/1` preserves the `undefined` sentinel used for
-//!   optional key material.
 //! - `crypto:rand_uniform/2` accepts mixed small-integer and bignum bounds
 //!   without narrowing either endpoint.
 //! - AEAD decrypt tag mismatch returns the atom `error` as a value (the
@@ -627,16 +625,4 @@ fn rand_uniform_mixed_full_width_bounds_match_otp() {
     };
     assert!(negative >= lo);
     assert!(negative < BigInt::from(1));
-}
-
-/// OTP 29.0.5 returns the absent-key sentinel unchanged.
-#[test]
-fn bytes_to_integer_preserves_undefined_like_otp() {
-    let table = BifTable::new();
-    let undefined = atom("undefined");
-    assert_eq!(
-        call(&table, "bytes_to_integer", std::slice::from_ref(&undefined))
-            .expect("undefined is valid optional key material"),
-        undefined
-    );
 }

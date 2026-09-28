@@ -32,6 +32,10 @@ selected XOR leaf receives flattened, bounded chunks from OTP's `exor/2`
 wrapper, checks equal lengths, and returns their bytewise XOR. Retired raw
 public callbacks do not shadow the OTP wrappers.
 
+OTP also implements `crypto:bytes_to_integer/1` entirely in BEAM through
+`bin_to_int/1`. No native callback is registered for it; this preserves OTP's
+binary conversion, `undefined` clause, and `function_clause` frame directly.
+
 Most bodies use the workspace `#[bif]` macro, but the crate retains a small
 hand-built aggregate registry because several implementation modules predate
 inventory registration. New behavior belongs in the owning module; do not add
@@ -338,8 +342,9 @@ boolean result, the atom `error`, and structured tuples.
 
 BEAM integers are one semantic type even though DREAM stores small values and
 bignums differently. Crypto range operations accept any mixture of those
-representations without narrowing. `bytes_to_integer/1` also preserves OTP's
-`undefined` sentinel for optional key material.
+representations without narrowing. OTP's `crypto.beam:bytes_to_integer/1`
+preserves the `undefined` sentinel for optional key material without a native
+callback.
 
 Tests that merely assert "some error" are not enough for this crate. The class,
 reason, and validation order can be application-visible, especially when OTP
@@ -350,8 +355,8 @@ ciphers and AEAD ciphers retain OTP's structured native reasons; unknown key
 families and EdDH/EdDSA curves retain wrapper `function_clause`; invalid ECDH
 curves retain the provider's distinct generate/compute errors. Public-key
 sign/verify and RSA crypt directions preserve `pkey.c` algorithm/digest
-reasons, while `supports/1` and invalid `bytes_to_integer/1` shapes preserve
-their wrapper `function_clause`. `strong_rand_bytes/1` rejects values above
+reasons, while `supports/1` and OTP's `bytes_to_integer/1` preserve their
+wrapper `function_clause`. `strong_rand_bytes/1` rejects values above
 `INT_MAX` before allocation, as OTP's native leaf does.
 
 ## Safety and runtime behavior

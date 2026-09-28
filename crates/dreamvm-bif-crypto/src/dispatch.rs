@@ -37,7 +37,7 @@ use crate::pki::{
     bif_pk_verify_5_shim,
 };
 use crate::pubkey::{
-    bif_bytes_to_integer_1_shim, bif_mod_pow_3_shim, bif_private_decrypt_4_shim,
+    bif_mod_pow_3_shim, bif_private_decrypt_4_shim,
     bif_private_encrypt_4_shim, bif_public_decrypt_4_shim, bif_public_encrypt_4_shim,
     bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
 };
@@ -359,16 +359,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CRYPTO_MOD_POW_COST,
         func: bif_mod_pow_3_shim,
-    },
-    // crypto:bytes_to_integer/1 -- big-endian unsigned integer from a binary.
-    // Pure Erlang helper in OTP; DREAM serves the crypto surface as BIFs.
-    // Required by ssh_transport:compute_key/4 (the ECDH kex shared secret).
-    BifEntry {
-        module: "crypto",
-        function: "bytes_to_integer",
-        arity: 1,
-        cost: CRYPTO_MOD_POW_COST,
-        func: bif_bytes_to_integer_1_shim,
     },
     BifEntry {
         module: "crypto",
