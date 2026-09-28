@@ -9,18 +9,14 @@
 //! this crate fills the native role those modules normally delegate to OpenSSL
 //! NIFs.
 //!
-//! ```no_run
-//! # #[cfg(not(feature = "term-heap-kernel-migration"))]
-//! # {
-//! use dreamvm_bif_crypto::BifTable;
+//! For example, loaded OTP code can call the ordinary BEAM wrapper:
 //!
-//! // Built once when a VM starts; the interpreter resolves every `crypto:*`
-//! // and `public_key:*` call through this table.
-//! let table = BifTable::new();
-//! let hash = table.lookup("crypto", "hash", 2).expect("hash/2 registered");
-//! assert!(table.entry(hash).is_some());
-//! # }
+//! ```erlang
+//! crypto:hash(sha256, <<"hello">>).
 //! ```
+//!
+//! DREAM dispatches the wrapper's native leaves through the VM's lexical BIF
+//! inventory and builds returned terms in the calling process.
 //!
 //! ## Background: the crypto BIFs and the backend split
 //!
@@ -38,10 +34,8 @@
 //!
 //! ## Main entry points
 //!
-//! - `BIF_REGISTRY`: the default static table of ordinary `crypto:*` and
-//!   `public_key:*` native entries.
-//! - `BifTable`: the default runtime dispatch table, built from the registry
-//!   once per VM and queried by module, function, and arity.
+//! - The lexical BIF inventory supplies OTP's private `crypto:*` native leaves
+//!   to the VM when it loads `crypto.beam`.
 //! - [`ocsp`]: OCSP staple validation mirroring OTP's
 //!   `public_key:pkix_ocsp_validate/5`, used by the TLS stack.
 //! - `decode_otp_certificate_deep_etf`: render the deep OTP certificate

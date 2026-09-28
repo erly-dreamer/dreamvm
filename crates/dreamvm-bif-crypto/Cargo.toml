@@ -7,7 +7,7 @@ license.workspace = true
 description = "DREAM's native crypto and public_key BIF implementations"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 # Temporary selected non-owning term-kernel completion boundary. Expensive
 # native work carries typed host data and constructs its BEAM result only
 # after rejoining the exact destination process.

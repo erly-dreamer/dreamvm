@@ -16,7 +16,8 @@ operations those modules normally delegate to OpenSSL NIFs.
 
 ## Dispatch
 
-The selected composition registers the private streaming leaves behind
+The ordinary default uses the selected lexical native provider. It registers
+the private streaming leaves behind
 `crypto.beam`'s `hash_init_nif/1`, `hash_update_nif/2`, `hash_final_nif/1`,
 and `hash_final_xof_nif/2` stubs through lexical macro inventory. The public
 streaming MFAs remain BEAM wrappers. The old private callback table and its
