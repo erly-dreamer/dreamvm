@@ -44,12 +44,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -114,12 +112,11 @@ fn atom(s: &str) -> Atom {
 
 /// Build a charlist (list of integers) from a byte slice -- the BEAM
 /// representation of a filename string.
-fn charlist(bytes: &[u8]) -> Term {
-    let mut acc = Term::nil();
-    for &b in bytes.iter().rev() {
-        acc = Term::cons(Term::from(b as i64), acc);
+fn charlist(bytes: &[u8]) -> EtfTerm {
+    EtfTerm::List {
+        elements: bytes.iter().copied().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
     }
-    acc
 }
 
 fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
@@ -148,11 +145,14 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> EtfTerm {
     let mut drains = 0u32;
     for _ in 0..5_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => return value,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value)
+                    .expect("normal beam_lib/epp/lint exit projects to ETF");
+            }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 panic!("entry process exited abnormally: {reason:?}")
             }
@@ -174,35 +174,34 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
     panic!("entry process did not complete within 5_000_000 slots");
 }
 
-fn atom_name(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_owned()),
+fn atom_name(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_owned()),
         _ => None,
     }
 }
 
-fn list_to_vec(t: &Term) -> Option<Vec<Term>> {
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(out),
-            ReprView::Cons(h, tail) => {
-                out.push(h.clone());
-                cur = tail.clone();
-            }
-            _ => return None,
+fn expect_int(t: &EtfTerm, label: &str) -> i64 {
+    erly_etf::term_to_i64(t).unwrap_or_else(|| panic!("{label} must be int, got: {t:?}"))
+}
+
+fn list_to_vec(t: &EtfTerm) -> Option<Vec<EtfTerm>> {
+    match t {
+        EtfTerm::Nil => Some(Vec::new()),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
+            Some(elements.clone())
         }
+        _ => None,
     }
 }
 
 /// Decode `{ok, Tag1, Val1, Tag2, Val2, ...}` into (tag, val) pairs.
-fn decode_ok_kv(t: &Term) -> Vec<(String, Term)> {
-    let ReprView::Tuple(elems) = t.view() else {
+fn decode_ok_kv(t: &EtfTerm) -> Vec<(String, EtfTerm)> {
+    let EtfTerm::Tuple(elems) = t else {
         panic!("expected tuple result, got: {t:?}");
     };
     assert!(
-        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(&elems[0], EtfTerm::Atom(a) if a.as_str() == "ok"),
         "expected ok-tagged tuple, got: {t:?}"
     );
     let mut pairs = Vec::new();
@@ -235,39 +234,35 @@ fn make_sched_with_kernel(ebins: &[PathBuf], extra_dirs: &[PathBuf]) -> Schedule
     sched
 }
 
-fn load_and_spawn_with_arg(sched: &mut Scheduler, beam_bytes: &[u8], arg: Term) -> Term {
+fn load_and_spawn_with_arg(sched: &mut Scheduler, beam_bytes: &[u8], arg: EtfTerm) -> EtfTerm {
     let repr = dreamvm_loader::parse_beam(beam_bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("portable test module activates");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![arg],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[arg])
+        .expect("prepare beam_lib/epp/lint entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
-fn load_and_spawn_with_args(sched: &mut Scheduler, beam_bytes: &[u8], args: Vec<Term>) -> Term {
+fn load_and_spawn_with_args(
+    sched: &mut Scheduler,
+    beam_bytes: &[u8],
+    args: Vec<EtfTerm>,
+) -> EtfTerm {
     let repr = dreamvm_loader::parse_beam(beam_bytes).expect("parse .beam");
     let module: DreamModule = lower(&repr, &dreamvm::build_bif_table()).expect("lower module");
     let module = sched
         .activate_portable_module(Arc::new(module))
         .expect("portable test module activates");
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args,
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &args)
+        .expect("prepare beam_lib/epp/lint entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
     drive_to_exit(sched, &entry)
 }
 
@@ -356,20 +351,17 @@ fn beam_lib_info_version_md5() {
         .expect("vsn_is_list")
         .1;
     assert!(
-        matches!(vsn_is_list.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
+        atom_name(vsn_is_list).as_deref() == Some("true"),
         "beam_lib:version/1 vsn must be a list"
     );
 
-    let md5_size = match kv
-        .iter()
-        .find(|(k, _)| k == "md5_size")
-        .expect("md5_size")
-        .1
-        .view()
-    {
-        ReprView::Int(n) => n,
-        other => panic!("md5_size must be int, got: {other:?}"),
-    };
+    let md5_size = expect_int(
+        &kv.iter()
+            .find(|(k, _)| k == "md5_size")
+            .expect("md5_size")
+            .1,
+        "md5_size",
+    );
     assert_eq!(md5_size, 16, "beam_lib:md5/1 must return a 16-byte binary");
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -430,8 +422,8 @@ fn beam_lib_all_chunks_and_build_module_round_trip() {
 
     let bool_kv = |key: &str| -> bool {
         matches!(
-            kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1.view(),
-            ReprView::Atom(a) if a.atom().as_str() == "true"
+            &kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1,
+            EtfTerm::Atom(a) if a.as_str() == "true"
         )
     };
 
@@ -511,8 +503,8 @@ fn beam_lib_chunks_multi_and_chunks3_allow_missing() {
 
     let bool_kv = |key: &str| -> bool {
         matches!(
-            kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1.view(),
-            ReprView::Atom(a) if a.atom().as_str() == "true"
+            &kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1,
+            EtfTerm::Atom(a) if a.as_str() == "true"
         )
     };
     assert!(
@@ -611,8 +603,8 @@ fn beam_lib_strip_cmp_format_error() {
 
     let bool_kv = |key: &str| -> bool {
         matches!(
-            kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1.view(),
-            ReprView::Atom(a) if a.atom().as_str() == "true"
+            &kv.iter().find(|(k, _)| k == key).unwrap_or_else(|| panic!("missing: {key}")).1,
+            EtfTerm::Atom(a) if a.as_str() == "true"
         )
     };
     let atom_kv = |key: &str| -> String {
@@ -751,26 +743,14 @@ fn epp_parse_file_macro_expansion() {
         "must end with eof form; got {form_types:?}"
     );
 
-    let count2 = match kv
-        .iter()
-        .find(|(k, _)| k == "count2")
-        .expect("count2")
-        .1
-        .view()
-    {
-        ReprView::Int(n) => n,
-        other => panic!("count2 must be int, got {other:?}"),
-    };
-    let count3 = match kv
-        .iter()
-        .find(|(k, _)| k == "count3")
-        .expect("count3")
-        .1
-        .view()
-    {
-        ReprView::Int(n) => n,
-        other => panic!("count3 must be int, got {other:?}"),
-    };
+    let count2 = expect_int(
+        &kv.iter().find(|(k, _)| k == "count2").expect("count2").1,
+        "count2",
+    );
+    let count3 = expect_int(
+        &kv.iter().find(|(k, _)| k == "count3").expect("count3").1,
+        "count3",
+    );
     assert_eq!(
         count2, count3,
         "parse_file/2 and /3 must return same form count"
@@ -899,16 +879,13 @@ fn erl_lint_clean_warn_error_shapes() {
     let kv = decode_ok_kv(&result);
 
     let int_kv = |key: &str| -> i64 {
-        match kv
-            .iter()
-            .find(|(k, _)| k == key)
-            .unwrap_or_else(|| panic!("missing: {key}"))
-            .1
-            .view()
-        {
-            ReprView::Int(n) => n,
-            other => panic!("{key} must be int, got {other:?}"),
-        }
+        expect_int(
+            &kv.iter()
+                .find(|(k, _)| k == key)
+                .unwrap_or_else(|| panic!("missing: {key}"))
+                .1,
+            key,
+        )
     };
     let atom_kv = |key: &str| -> String {
         atom_name(

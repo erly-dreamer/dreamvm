@@ -40,12 +40,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -618,12 +616,12 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..4_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -648,9 +646,9 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     Err("entry process did not reach a terminal state in 4000000 slots".into())
 }
 
-fn decode_string(term: &Term) -> Result<String, String> {
-    match term.view() {
-        ReprView::Binary(b) => Ok(String::from_utf8_lossy(b).into_owned()),
+fn decode_string(term: &EtfTerm) -> Result<String, String> {
+    match term {
+        EtfTerm::Binary(b) => Ok(String::from_utf8_lossy(b).into_owned()),
         other => Err(format!("driver must return a binary; got {other:?}")),
     }
 }
@@ -662,16 +660,16 @@ fn run_case(
     selector: &str,
 ) -> Result<String, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let dir_bin = Term::binary(dir.as_bytes().to_vec());
-    let sel_bin = Term::binary(selector.as_bytes().to_vec());
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![dir_bin, sel_bin],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(
+            run_fn,
+            &[
+                EtfTerm::Binary(dir.as_bytes().to_vec()),
+                EtfTerm::Binary(selector.as_bytes().to_vec()),
+            ],
+        )
+        .expect("prepare pubkey_crypto entry");
+    let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
     decode_string(&result)
 }

@@ -88,11 +88,11 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
@@ -142,11 +142,17 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation failed for {name}");
 }
 
-fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> EtfTerm {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return value,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value)
+                    .expect("normal lifecycle exit projects to ETF");
+            }
+            RunResult::Exited(pid, reason, _) if &pid == entry => {
+                panic!("probe process exited abnormally: {reason:?}")
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("probe process raised an exception: {exc:?}")
             }
@@ -380,18 +386,14 @@ fn run_probe(sched: &mut Scheduler, erlc: &Path, module_name: &str, src: &str) {
         .expect("portable test module activates");
 
     let run_fn = sched.atom_table().intern("run").expect("intern atom `run`");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_fn,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[])
+        .expect("prepare lifecycle entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let result = drive_entry(sched, &entry, 2_000_000);
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match result {
+        EtfTerm::Atom(ref a) if a.as_str() == "pass" => {}
         other => panic!(
             "{module_name}:run/0 expected atom `pass`; got: {other:?}\n\
              A custom-application lifecycle call diverged from OTP 29.0.5 \

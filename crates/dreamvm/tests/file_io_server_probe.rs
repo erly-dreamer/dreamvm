@@ -64,12 +64,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -149,7 +147,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// exit or the exception description on failure. Uses a slot budget large
 /// enough to cover the full gen_server round-trip (file_server_2 +
 /// file_io_server spawning + receive loops + probe process).
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     // 500_000 slots: generous for the full file_server_2 + file_io_server
     // spawn chain. The probe itself is short; the budget is sized for the
     // worst-case OTP interleaving (gen_server receive + monitor handshake).
@@ -162,8 +160,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     let mut consecutive_drains = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -336,14 +334,10 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
 
     // Spawn the probe process.
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_atom,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_atom, &[])
+        .expect("prepare file_io_server entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     // Drive until the probe exits.
     let result =
@@ -354,30 +348,19 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     // In [read] mode with default encoding, OTP returns a list.
     // The exact type depends on file_io_server's read_mode. We accept either and
     // check the content.
-    fn term_to_string(t: &Term) -> Option<String> {
-        match t.view() {
-            ReprView::Binary(b) => std::str::from_utf8(b).ok().map(str::to_owned),
-            _ => {
-                // List of integer codepoints.
-                let mut s = String::new();
-                let mut cur = t;
-                loop {
-                    match cur.view() {
-                        ReprView::Nil => return Some(s),
-                        ReprView::Cons(pair_h, pair_t) => {
-                            let (h, tail) = (pair_h, pair_t);
-                            match h.view() {
-                                ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                                    s.push(char::from_u32(n as u32)?);
-                                    cur = tail;
-                                }
-                                _ => return None,
-                            }
-                        }
-                        _ => return None,
-                    }
+    fn term_to_string(t: &EtfTerm) -> Option<String> {
+        match t {
+            EtfTerm::Binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+            EtfTerm::Nil => Some(String::new()),
+            EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
+                let mut string = String::new();
+                for element in elements {
+                    let codepoint = erly_etf::term_to_i64(element)?;
+                    string.push(char::from_u32(u32::try_from(codepoint).ok()?)?);
                 }
+                Some(string)
             }
+            _ => None,
         }
     }
 
@@ -389,8 +372,8 @@ fn file_open_returns_pid_and_io_get_line_reads_content_inner() {
     //
     // file_io_server returns data in list mode (read_mode=list) for [read] opens.
     // io:get_chars / io:get_line in OTP's file_io_server return charlists.
-    let (read_data, chars_data, get_line_data) = match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => (&elems[0], &elems[1], &elems[2]),
+    let (read_data, chars_data, get_line_data) = match &result {
+        EtfTerm::Tuple(elems) if elems.len() == 3 => (&elems[0], &elems[1], &elems[2]),
         _ => panic!("expected {{ReadData, CharsData, GetLineData}} tuple, got: {result:?}"),
     };
     let read_str =
