@@ -50,6 +50,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
@@ -102,10 +103,23 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
-    // Generous slot budget: a correct run is linear, but we want the O(n^2)
-    // regression to manifest as "did not finish in budget" rather than a hang.
+    // Bound both slots and wall time so a selected wait or slow continuation
+    // reports its scheduler state before nextest's test timeout fires.
+    let started = Instant::now();
+    let deadline = Duration::from_secs(20);
     let mut parked_ms = 0u32;
-    for _ in 0..50_000_000u64 {
+    let mut waiting = 0u64;
+    let mut resident_action_wait = 0u64;
+    let mut yielded = 0u64;
+    let mut first_drain = None;
+    for slot in 0..50_000_000u64 {
+        if slot & 1023 == 0 && started.elapsed() >= deadline {
+            return Err(format!(
+                "entry exceeded {deadline:?} at slot {slot}; waiting={waiting}, \
+                 resident_action_wait={resident_action_wait}, yielded={yielded}, \
+                 first_drain={first_drain:?}"
+            ));
+        }
         match sched.run_one() {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
                 return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
@@ -117,6 +131,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
                 return Err(format!("entry raised: {exc:?}"));
             }
             RunResult::Drained => {
+                first_drain
+                    .get_or_insert_with(|| (slot, started.elapsed(), sched.has_pending_traps()));
                 // A trap in flight (offloaded module load) leaves the run queue
                 // empty while work is still outstanding; that is not the
                 // "drained before completing" this is looking for.
@@ -124,12 +140,25 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
                     parked_ms += 1;
                     continue;
                 }
-                return Err("scheduler drained before entry completed".into());
+                return Err(format!(
+                    "scheduler drained before entry completed at slot {slot}; \
+                     waiting={waiting}, resident_action_wait={resident_action_wait}, \
+                     yielded={yielded}, first_drain={first_drain:?}, \
+                     pending_traps_now={}",
+                    sched.has_pending_traps()
+                ));
             }
+            RunResult::Waiting(_) => waiting += 1,
+            RunResult::ResidentActionWait(_) => resident_action_wait += 1,
+            RunResult::Yielded(_) => yielded += 1,
             _ => {}
         }
     }
-    Err("entry did not complete within the slot budget (possible O(n^2) blowup)".into())
+    Err(format!(
+        "entry did not complete within the slot budget; waiting={waiting}, \
+         resident_action_wait={resident_action_wait}, yielded={yielded}, \
+         first_drain={first_drain:?}"
+    ))
 }
 
 fn build_sched(
