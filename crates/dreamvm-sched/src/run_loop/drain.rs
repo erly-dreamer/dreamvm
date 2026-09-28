@@ -3270,6 +3270,54 @@ impl Scheduler {
             }
         };
         match signal {
+            CrossSchedSignal::SelectedTimerInfo {
+                target,
+                timer_ref,
+                cancel,
+                remaining,
+            } => {
+                let reference = timer_ref.clone();
+                let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
+                    if !roots.is_empty() {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let tag = builder.atom(Atom::known(if cancel {
+                        "cancel_timer"
+                    } else {
+                        "read_timer"
+                    }))?;
+                    let reference = builder.reference(reference)?;
+                    let result = match remaining {
+                        Some(ms) => builder.unsigned_integer(ms)?,
+                        None => builder.atom(Atom::known("false"))?,
+                    };
+                    let message = builder.tuple(&[tag, reference, result])?;
+                    builder.select_result(message)
+                }) {
+                    Ok(plan) => plan,
+                    Err(_) => {
+                        return Err(CrossSchedSignal::SelectedTimerInfo {
+                            target,
+                            timer_ref,
+                            cancel,
+                            remaining,
+                        });
+                    }
+                };
+                match self.kernel.publish_selected_message_build_plan(&target, plan, true) {
+                    Ok(_) => Ok(None),
+                    Err(
+                        crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedExecution(_)
+                        | crate::process_kernel::ResidentMailboxPublicationFailure::UnsupportedToken,
+                    ) => Ok(None),
+                    Err(_) => Err(CrossSchedSignal::SelectedTimerInfo {
+                        target,
+                        timer_ref,
+                        cancel,
+                        remaining,
+                    }),
+                }
+            }
             CrossSchedSignal::Send { target, message } => {
                 match self
                     .kernel
@@ -3547,12 +3595,16 @@ impl Scheduler {
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
             #[cfg(feature = "term-heap-kernel-migration")]
+            CrossSchedSignal::SelectedTimerInfo { .. } => {
+                unreachable!("selected timer info is consumed by the mailbox publication lane")
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             CrossSchedSignal::SelectedTimerAccess {
-                requester: _,
+                requester,
                 arming_home,
                 timer_ref,
                 cancel,
-                ack,
+                completion,
             } => {
                 let remaining = if self.kernel.state().cross_sched_home() == Some(arming_home) {
                     let now = dreamvm_timer::now_ms();
@@ -3564,7 +3616,20 @@ impl Scheduler {
                 } else {
                     None
                 };
-                ack.complete(remaining);
+                match completion {
+                    dreamvm_resources::SelectedTimerAccessCompletion::Sync(ack) => {
+                        ack.complete(remaining);
+                    }
+                    dreamvm_resources::SelectedTimerAccessCompletion::Async { info: true } => {
+                        self.apply_cross_sched_signal(CrossSchedSignal::SelectedTimerInfo {
+                            target: requester,
+                            timer_ref,
+                            cancel,
+                            remaining,
+                        });
+                    }
+                    dreamvm_resources::SelectedTimerAccessCompletion::Async { info: false } => {}
+                }
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::Send {

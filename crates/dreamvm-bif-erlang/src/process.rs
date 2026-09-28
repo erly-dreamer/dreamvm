@@ -7639,30 +7639,15 @@ fn selected_timer_access_sync<'call>(
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
     }
-    let reference = match args.with_term_ref(0, |value| {
-        if value.class()? != LexicalTermClass::Reference {
-            return Ok(None);
-        }
-        value.with_ordinary_ref(Clone::clone)
-    }) {
+    let reference = match args.with_term_ref(0, selected_timer_reference) {
         Ok(Ok(reference)) => reference,
-        Ok(Err(_)) | Err(_) => {
-            return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
-        }
+        Ok(Err(error)) => return selected_process_observation_raise(call, error),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
     };
     let Some(reference) = reference else {
-        // Distinguish a magic reference (valid reference, no timer) from a
-        // non-reference argument (badarg) without retaining its resident word.
-        let is_reference = args.with_term_ref(0, |value| value.class());
-        return match is_reference {
-            Ok(Ok(LexicalTermClass::Reference | LexicalTermClass::Resource)) => call
-                .return_atom(args, Atom::known("false"))
-                .unwrap_or_else(|failure| {
-                    selected_process_observation_install_failure(call, failure)
-                }),
-            Ok(Ok(_)) => selected_process_observation_raise(call, ExceptionSpec::Badarg),
-            _ => selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-        };
+        return call
+            .return_atom(args, Atom::known("false"))
+            .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure));
     };
     if dreamvm_timer::arming_home_of_ref(&reference).is_some_and(|home| {
         home >= crate::vm_registries::current_or_fallback()
@@ -7713,6 +7698,76 @@ fn selected_timer_access_sync<'call>(
             }))
         }
     }
+}
+
+/// Classify OTP references without exporting a resident term. A MagicRef is
+/// still a reference, but cannot name an ordinary timer-wheel entry.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_reference(value: TermRef<'_>) -> Result<Option<Ref>, ExceptionSpec> {
+    let class = value.class().map_err(|_| ExceptionSpec::RustPanic)?;
+    if class != LexicalTermClass::Reference {
+        return Err(ExceptionSpec::Badarg);
+    }
+    if let Some(reference) = value
+        .with_ordinary_ref(Clone::clone)
+        .map_err(|_| ExceptionSpec::RustPanic)?
+    {
+        return Ok(Some(reference));
+    }
+    if value
+        .with_magic_ref(|_| ())
+        .map_err(|_| ExceptionSpec::RustPanic)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Err(ExceptionSpec::RustPanic)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_access_async<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    cancel: bool,
+    info: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let mut reference = match args.with_term_ref(0, selected_timer_reference) {
+        Ok(Ok(reference)) => reference,
+        Ok(Err(error)) => return selected_process_observation_raise(call, error),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    if reference.as_ref().is_some_and(|reference| {
+        dreamvm_timer::arming_home_of_ref(reference).is_some_and(|home| {
+            home >= crate::vm_registries::current_or_fallback()
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
+    }) {
+        reference = None;
+    }
+    let arming_home = match reference.as_ref().map(|reference| process.timer_access_route(reference)) {
+        None | Some(dreamvm_process::process_bif::SelectedTimerAccessRoute::NoTimer) => {
+            reference = None;
+            None
+        }
+        Some(dreamvm_process::process_bif::SelectedTimerAccessRoute::Local) => None,
+        Some(dreamvm_process::process_bif::SelectedTimerAccessRoute::Remote(home)) => Some(home),
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_async_timer_access(reference, arming_home, cancel, info)
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
 }
 
 /// OTP `parse_bif_timer_options` validates the whole option list before the
@@ -7809,6 +7864,58 @@ fn bif_read_timer_1_selected<'call>(
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     selected_timer_access_sync(caller, call, args, process, false, true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_access_2<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    cancel: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // OTP parses all options before it validates the reference argument.
+    let options = match args.with_term_ref(1, |value| selected_timer_access_options(value, cancel)) {
+        Ok(Ok(options)) => options,
+        Ok(Err(SelectedSpawnParseFailure::Badarg)) => {
+            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(SelectedSpawnParseFailure::SystemLimit)) => {
+            return selected_process_observation_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedSpawnParseFailure::Invariant)) | Err(_) => {
+            return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if options.async_mode {
+        selected_timer_access_async(caller, call, args, process, cancel, options.info)
+    } else {
+        selected_timer_access_sync(caller, call, args, process, cancel, options.info)
+    }
+}
+
+/// Selected OTP `cancel_timer/2` options and info-message contract.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "cancel_timer", arity = 2, cost = 1, wants_process = true)]
+fn bif_cancel_timer_2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_timer_access_2(caller, call, args, process, true)
+}
+
+/// Selected OTP `read_timer/2`; `{info, Bool}` is invalid here.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "read_timer", arity = 2, cost = 1, wants_process = true)]
+fn bif_read_timer_2_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_timer_access_2(caller, call, args, process, false)
 }
 
 /// Parsed timer-access options. `cancel_timer/2` accepts `{async, Bool}` and

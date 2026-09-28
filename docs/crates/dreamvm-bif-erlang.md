@@ -540,13 +540,14 @@ OTP's file layout exactly:
   reference arguments, return `false` for missing or external references, and
   return remaining milliseconds for live local timers. A sibling-home timer
   access traps until its arming scheduler completes the wheel operation. This
-  covers the timer calls in pinned `inet.erl::timeout/1` and `stop_timer/1`;
-  the `/2` forms still need their async info-message producer. The selected
-  lexical `/2` parser mirrors OTP's proper-list traversal and last-wins
-  duplicate options. Its synchronous owner settlement can return `ok` for a
-  valid reference with `{info, false}` even when the wheel has no entry;
-  malformed options still precede reference validation. These pieces are not
-  registered as `/2` rows until the async terminal is complete.
+  covers the timer calls in pinned `inet.erl::timeout/1` and `stop_timer/1`.
+  Selected `/2` rows parse the entire proper option list before validating
+  the reference, with the last duplicate option winning. For a valid local
+  reference, synchronous `cancel_timer/2` with `{info, false}` returns `ok`
+  even when the wheel has no entry; a non-local or invalid reference returns
+  `false` under the same option. Async forms return `ok` immediately and
+  enqueue `{cancel_timer | read_timer, OriginalRef, Result}` when `info` is
+  true. `read_timer/2` rejects every `{info, Bool}` option.
   A source-erased external pid whose node atom equals the current wire node,
   but whose creation differs, is a stale local incarnation. `monitor/2`
   returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`

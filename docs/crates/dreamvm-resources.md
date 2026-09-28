@@ -63,6 +63,12 @@ once-only scalar result cell. The process BIF parks its caller before the
 control is published, the arming scheduler completes the cell after reading or
 cancelling its wheel, and dropping an undelivered control completes the wait
 with `false`. The requester's PID does not redirect the by-home control.
+Async timer access uses the same by-home wheel control with an immediate `ok`
+caller terminal. An ordinary reference result travels back as typed scalar
+metadata, and the requester's home builds its info message under the exact
+mailbox owner. Capacity failure restores that scalar result at the FIFO head.
+Payload-bearing no-timer references stay in their calling process instead of
+entering this cross-scheduler control.
 
 In the selected runtime, an inbound distribution message crosses this layer as
 an immutable compiled ETF recipe rather than a `Term`, `OffHeapTerm`, or

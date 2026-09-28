@@ -19,7 +19,10 @@ impl dreamvm_rust_process::DriveRustProcess for IdleHost {
         "selected-native-host-send-test"
     }
 
-    fn drive(&mut self, _: &mut dreamvm_process::ResidentOps<'_>) -> dreamvm_rust_process::DriveOutcome {
+    fn drive(
+        &mut self,
+        _: &mut dreamvm_process::ResidentOps<'_>,
+    ) -> dreamvm_rust_process::DriveOutcome {
         unreachable!("this test drives the host operation, not its callback")
     }
 
@@ -94,7 +97,9 @@ impl OwnedTermVisitor for ReplyShape {
 #[test]
 fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
     let mut kernel = ProcessKernel::new();
-    kernel.claim_resident_home().expect("the fixture owns its Store home");
+    kernel
+        .claim_resident_home()
+        .expect("the fixture owns its Store home");
     let sender = kernel.spawn_resident(SpawnOpts::default());
     let generation = kernel
         .state()
@@ -143,7 +148,11 @@ fn selected_native_host_send_retries_then_reply_delivers_to_real_resident() {
     assert_eq!(drops.load(Ordering::SeqCst), 0, "retry retains the source");
     drive_host_source(&mut kernel);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    assert_eq!(drops.load(Ordering::SeqCst), 1, "publication retires one source");
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "publication retires one source"
+    );
     let sent = kernel
         .take_selected_native_fiber_message(&target)
         .expect("the selected mailbox detaches")

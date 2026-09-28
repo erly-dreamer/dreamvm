@@ -266,6 +266,10 @@ wheel's encoded arming home. A current-home access remains synchronous; a
 sibling-home access carries only a reference and a once-only scalar reply cell
 through the process-BIF effect. External references never acquire wheel
 authority.
+Selected `/2` access retains async mode and info selection in that same
+process-BIF effect. A no-timer reference keeps its original lexical root in
+the caller until the local info message is built; an ordinary sibling-home
+reference carries only canonical identity to its arming scheduler.
 
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume

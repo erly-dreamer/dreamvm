@@ -27904,6 +27904,143 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
 
+    /// Complete one asynchronous timer access without parking the caller.
+    /// A local or no-timer info message is built under the caller's complete
+    /// roots before any wheel mutation. A sibling-home request carries only
+    /// canonical reference identity and returns before its owner reads the
+    /// wheel, as in OTP `access_bif_timer`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_async_timer_access(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        reference: Option<DreamRef>,
+        arming_home: Option<usize>,
+        cancel: bool,
+        info: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+
+        let ok = self
+            .context
+            .state
+            .atom_table()
+            .intern("ok")
+            .map_err(|_| Failure::TerminalInstall)?;
+        if let Some(arming_home) = arming_home {
+            let reference = reference.ok_or(Failure::Dispatch)?;
+            let requester = self.process().pid.clone();
+            if !self.context.state.route_control_to_home(
+                arming_home,
+                dreamvm_resources::CrossSchedSignal::SelectedTimerAccess {
+                    requester,
+                    arming_home,
+                    timer_ref: reference,
+                    cancel,
+                    completion: dreamvm_resources::SelectedTimerAccessCompletion::Async { info },
+                },
+            ) {
+                return Err(Failure::TerminalInstall);
+            }
+            task.interp
+                .finish_direct_process_bif_return_atom(heap_scope, call, &ok)
+                .expect("a leased async timer call retains its atom destination");
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
+
+        let now = dreamvm_timer::now_ms();
+        let remaining = reference
+            .as_ref()
+            .and_then(|reference| self.context.state.timers().read(reference, now));
+        if info {
+            let original = task
+                .interp
+                .pin_direct_process_bif_argument(&call, heap_scope, 0)?;
+            let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+                let original = builder.existing(
+                    roots
+                        .first()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                let tag = builder.atom(erly_symbols::Atom::known(if cancel {
+                    "cancel_timer"
+                } else {
+                    "read_timer"
+                }))?;
+                let result = match remaining {
+                    Some(ms) => builder.unsigned_integer(ms)?,
+                    None => builder.atom(erly_symbols::Atom::known("false"))?,
+                };
+                let message = builder.tuple(&[tag, original, result])?;
+                builder.select_result(message)
+            })
+            .map_err(|_| Failure::TerminalInstall)?;
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(1)
+                .map_err(|_| Failure::TerminalInstall)?;
+            output.push(heap_scope.non_value());
+            let mut output = output.into_boxed_slice();
+            let reservation = self
+                .process_mut()
+                .inbox
+                .reserve_message_insertion(
+                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    false,
+                    1,
+                )
+                .map_err(|_| Failure::TerminalInstall)?;
+            let mut pins = Vec::new();
+            if pins.try_reserve_exact(1).is_err() {
+                let _ = self.process_mut().inbox.cancel_message_insertion(reservation);
+                return Err(Failure::TerminalInstall);
+            }
+            pins.push(original);
+            let built = match self.build_running_resident_stateless_term(
+                task,
+                heap_scope,
+                plan,
+                pins,
+            ) {
+                Ok(built) => built,
+                Err(failure) => {
+                    let _ = self.process_mut().inbox.cancel_message_insertion(reservation);
+                    return Err(failure);
+                }
+            };
+            if cancel {
+                if let Some(reference) = reference.as_ref() {
+                    let cancelled = self.context.state.timers_mut().cancel(reference, now);
+                    assert_eq!(cancelled, remaining, "one scheduler owns a local async timer access");
+                }
+            }
+            built.built.publish_into(&mut output[0]);
+            self.process_mut()
+                .inbox
+                .publish_reserved_messages(reservation, output, None);
+            task.interp
+                .finish_direct_process_bif_return_atom(heap_scope, call, &ok)
+                .expect("a leased async timer call retains its atom destination");
+            report_running_resident_stateless_build_retirement(
+                built.retirement_incident,
+                "async-timer-info",
+            );
+            return Ok(RunningSelectedProcessBifSettlement::Continue);
+        }
+        if cancel {
+            if let Some(reference) = reference.as_ref() {
+                let cancelled = self.context.state.timers_mut().cancel(reference, now);
+                assert_eq!(cancelled, remaining, "one scheduler owns a local async timer access");
+            }
+        }
+        task.interp
+            .finish_direct_process_bif_return_atom(heap_scope, call, &ok)
+            .expect("a leased async timer call retains its atom destination");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Replace the lexical timer placeholder with one wheel-owned message and
     /// its exact caller-visible reference. The wheel reservation precedes
     /// detachment; the no-fallible publication tail follows the return build.
@@ -28185,6 +28322,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_local_timer_access(
                     task, heap_scope, call, reference, cancel, info,
+                );
+            }
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::AsyncTimerAccess {
+                    reference,
+                    arming_home,
+                    cancel,
+                    info,
+                }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_async_timer_access(
+                    task, heap_scope, call, reference, arming_home, cancel, info,
                 );
             }
             (
@@ -30897,6 +31050,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess { .. } => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
+            dreamvm_process::SelectedProcessBifEffect::AsyncTimerAccess { .. } => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
             dreamvm_process::SelectedProcessBifEffect::RemoteTimerAccess {
                 arming_home,
                 reference,
@@ -30980,7 +31136,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             arming_home,
                             timer_ref: reference,
                             cancel,
-                            ack,
+                            completion: dreamvm_resources::SelectedTimerAccessCompletion::Sync(ack),
                         },
                     );
                 }

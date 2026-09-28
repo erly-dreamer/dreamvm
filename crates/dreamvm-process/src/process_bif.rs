@@ -430,6 +430,18 @@ pub enum SelectedProcessBifEffect {
         /// Once-only source-free result producer.
         ack: dreamvm_resources::SelectedTimerAccessAck,
     },
+    /// Resolve an asynchronous timer access after the caller's `ok` return
+    /// is prepared. `None` is a valid reference with no wheel authority.
+    AsyncTimerAccess {
+        /// Canonical local timer reference, when one can name a wheel entry.
+        reference: Option<dreamvm_term::Ref>,
+        /// Arming scheduler for a sibling-owned timer.
+        arming_home: Option<usize>,
+        /// Remove the timer when true.
+        cancel: bool,
+        /// Enqueue `{Tag, OriginalRef, Result}` when true.
+        info: bool,
+    },
 }
 
 /// Routing decision for one canonical timer reference.
@@ -1143,6 +1155,28 @@ impl<'resident> ProcessBifContext<'resident> {
             ack,
         });
         Ok(wait)
+    }
+
+    /// Retain an asynchronous access until the caller's exact return is
+    /// prepared. A no-timer access still retains the original lexical root
+    /// through direct self-message construction when `info` is true.
+    pub fn select_async_timer_access(
+        &mut self,
+        reference: Option<dreamvm_term::Ref>,
+        arming_home: Option<usize>,
+        cancel: bool,
+        info: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::AsyncTimerAccess {
+            reference,
+            arming_home,
+            cancel,
+            info,
+        });
+        Ok(())
     }
 
     /// Return OTP's table-ceiled effective minimum heap for one spawn.

@@ -852,8 +852,21 @@ pub enum CrossSchedSignal {
         timer_ref: Ref,
         /// Cancel when true, otherwise read remaining milliseconds.
         cancel: bool,
-        /// Unique source-free result producer.
-        ack: SelectedTimerAccessAck,
+        /// Synchronous reply or asynchronous info-message authority.
+        completion: SelectedTimerAccessCompletion,
+    },
+    /// Deliver the result of an asynchronous timer access to its exact caller.
+    /// The original reference is an ordinary canonical identity: payload-
+    /// bearing no-timer references are handled in the caller's own process.
+    SelectedTimerInfo {
+        /// Process that invoked `read_timer/2` or `cancel_timer/2`.
+        target: Pid,
+        /// Original ordinary timer reference.
+        timer_ref: Ref,
+        /// Select the OTP info-message tag.
+        cancel: bool,
+        /// Remaining milliseconds, or no live wheel entry.
+        remaining: Option<u64>,
     },
     /// A message sent to `target`'s mailbox (`Pid ! Msg`, `erlang:send/2,3`,
     /// `{Name, Node}` resolved to a local pid on another scheduler).
@@ -1130,13 +1143,24 @@ impl CrossSchedSignal {
                 arming_home,
                 timer_ref,
                 cancel,
-                ack,
+                completion,
             } => {
                 let _: &Pid = requester;
                 let _: &usize = arming_home;
                 let _: &Ref = timer_ref;
                 let _: &bool = cancel;
-                let _: &SelectedTimerAccessAck = ack;
+                let _: &SelectedTimerAccessCompletion = completion;
+            }
+            Self::SelectedTimerInfo {
+                target,
+                timer_ref,
+                cancel,
+                remaining,
+            } => {
+                let _: &Pid = target;
+                let _: &Ref = timer_ref;
+                let _: &bool = cancel;
+                let _: &Option<u64> = remaining;
             }
             Self::Send { target, message } => {
                 let _: &Pid = target;
@@ -1261,6 +1285,15 @@ impl CrossSchedSignal {
             CrossSchedPortMonitorDown::assert_owned_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
     }
+}
+
+/// One of OTP's synchronous and asynchronous timer-access terminals.
+#[derive(Debug)]
+pub enum SelectedTimerAccessCompletion {
+    /// The caller is parked and awaits one scalar wheel result.
+    Sync(SelectedTimerAccessAck),
+    /// The caller has returned `ok`; optionally enqueue the info result.
+    Async { info: bool },
 }
 
 #[derive(Default)]
@@ -1772,6 +1805,7 @@ impl CrossSchedSignal {
     pub fn target(&self) -> &Pid {
         match self {
             CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
+            CrossSchedSignal::SelectedTimerInfo { target, .. } => target,
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }

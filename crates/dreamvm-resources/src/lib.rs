@@ -169,7 +169,7 @@ pub use cross_sched::{
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
     ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ResidentIntrospectReplyAck,
     ResidentIntrospectReplyFence, ResidentIntrospectReplyWait, ResidentIntrospectResult,
-    SelectedTimerAccessAck, SelectedTimerAccessWait,
+    SelectedTimerAccessAck, SelectedTimerAccessCompletion, SelectedTimerAccessWait,
     SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken, SocketRegistryAction,
     SocketSelectEvent,
 };

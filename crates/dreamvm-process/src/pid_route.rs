@@ -214,7 +214,8 @@ fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
         // Timer access is routed by the reference's arming home. Its
         // requester identity must never redirect the wheel operation.
         CrossSchedSignal::SelectedTimerAccess { .. } => None,
-        CrossSchedSignal::Send { target, .. }
+        CrossSchedSignal::SelectedTimerInfo { target, .. }
+        | CrossSchedSignal::Send { target, .. }
         | CrossSchedSignal::Link { target, .. }
         | CrossSchedSignal::Unlink { target, .. }
         | CrossSchedSignal::UnlinkAck { target, .. }
