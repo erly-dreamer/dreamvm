@@ -2162,6 +2162,46 @@ fn arm_connect_ready(
     install_select_abort(&registration, task.abort_handle());
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn arm_selected_connect_ready(
+    slot: Arc<Slot>,
+    registration: Arc<SelectRegistration>,
+    readiness_socket: io::Result<socket2::Socket>,
+) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let socket_ref = slot.registry.socket_ref.clone();
+    let readiness_socket = match readiness_socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            reset_cancelled_connect(&slot);
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
+        }
+    };
+    let readiness = match tokio::io::unix::AsyncFd::new(readiness_socket) {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            reset_cancelled_connect(&slot);
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
+        }
+    };
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let notification = match readiness.writable().await {
+            Ok(_guard) => SelectNotification::Select,
+            Err(error) => {
+                reset_cancelled_connect(&slot);
+                select_abort_reason(&error)
+            }
+        };
+        queue_select_notification(&registration_task, socket_ref, notification);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_queued_recv_ready(
     socket_ref: &Term,
@@ -7722,7 +7762,7 @@ pub fn bif_ps_nif_listen_2_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_accept_handle(args: BifArgs<'_>) -> Result<Option<dreamvm_term::Ref>, ExceptionSpec> {
+fn selected_select_handle(args: BifArgs<'_>) -> Result<Option<dreamvm_term::Ref>, ExceptionSpec> {
     match args.with_term_ref(1, |value| value.with_ordinary_ref(Clone::clone)) {
         Ok(Ok(handle)) => Ok(handle),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
@@ -7831,7 +7871,7 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
     if tokio::runtime::Handle::try_current().is_err() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
-    let handle = match selected_accept_handle(args) {
+    let handle = match selected_select_handle(args) {
         Ok(handle) => handle,
         Err(exception) => return selected_socket_raise(call, exception),
     };
@@ -8069,17 +8109,13 @@ fn selected_endpoint_map<'build>(
 /// host call. The private NIF reports `invalid,sockaddr` for a failed decode;
 /// the loaded wrapper attaches the caller's original address to that reason.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_endpoint_arg(
-    args: BifArgs<'_>,
-    index: usize,
-) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
-    let map = match args.with_term_ref(index, |value| value.bounded_map_pairs(32, 8)) {
-        Ok(Ok(map)) => map,
-        Ok(Err(RegionSetTermProjectionRejection::Allocation))
-        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+fn selected_endpoint_ref(value: TermRef<'_>) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
+    let map = match value.bounded_map_pairs(32, 8) {
+        Ok(map) => map,
+        Err(RegionSetTermProjectionRejection::Allocation) => {
             return Err(ExceptionSpec::SystemLimit);
         }
-        Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
+        Err(_) => return Err(ExceptionSpec::RustPanic),
     };
     let pairs = match map {
         RegionSetBoundedMapProjection::Pairs(pairs) => pairs,
@@ -8163,6 +8199,399 @@ fn selected_endpoint_arg(
         _ => return Ok(None),
     };
     Ok(Some(endpoint))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_endpoint_arg(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<Option<SocketEndpoint>, ExceptionSpec> {
+    match args.with_term_ref(index, selected_endpoint_ref) {
+        Ok(result) => result,
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+/// The loaded `prim_socket:connect/3` wrapper encodes one sockaddr or a
+/// proper list of sockaddrs before it calls the private NIF. OTP routes the
+/// latter through `sctp_connectx`; this host has no linked libsctp helper, as
+/// reported by its `nif_info/0` result.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedConnectAddress {
+    Single(SocketEndpoint),
+    List,
+    Invalid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_connect_address_arg(
+    args: BifArgs<'_>,
+) -> Result<SelectedConnectAddress, ExceptionSpec> {
+    let selected = args.with_term_ref(2, |value| {
+        let class = value.class().map_err(|rejection| match rejection {
+            RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+            _ => ExceptionSpec::RustPanic,
+        })?;
+        if !matches!(
+            class,
+            dreamvm_term::LexicalTermClass::Nil | dreamvm_term::LexicalTermClass::ListCell
+        ) {
+            return Ok(match selected_endpoint_ref(value)? {
+                Some(endpoint) => SelectedConnectAddress::Single(endpoint),
+                None => SelectedConnectAddress::Invalid,
+            });
+        }
+        let mut failure = None;
+        let visited = value
+            .visit_list(usize::MAX, |item| {
+                let TermRefListItem::Element(item) = item else {
+                    failure = Some(ExceptionSpec::Badarg);
+                    return false;
+                };
+                match selected_endpoint_ref(item) {
+                    Ok(Some(_)) => true,
+                    Ok(None) => {
+                        failure = Some(ExceptionSpec::Badarg);
+                        false
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        false
+                    }
+                }
+            })
+            .map_err(|rejection| match rejection {
+                RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+                _ => ExceptionSpec::RustPanic,
+            })?;
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match visited {
+            TermRefListVisit::Proper { .. } => Ok(SelectedConnectAddress::List),
+            TermRefListVisit::Improper { .. } | TermRefListVisit::Cycle { .. } => {
+                Ok(SelectedConnectAddress::Invalid)
+            }
+            TermRefListVisit::Limit { .. } | TermRefListVisit::Stopped { .. } => {
+                Err(ExceptionSpec::RustPanic)
+            }
+        }
+    });
+    match selected {
+        Ok(result) => result,
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_connect_finalize<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    slot: &Slot,
+    owner: &Pid,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let owns_connector = slot
+        .pending_connect
+        .lock()
+        .expect("pending connect poisoned")
+        .values()
+        .any(|registration| &registration.owner == owner);
+    if !owns_connector {
+        return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
+    }
+    let mut state = slot.state.lock().expect("socket slot poisoned");
+    let SockState::Connecting(stream) = &*state else {
+        return selected_socket_raise(call, ExceptionSpec::SocketInvalidState);
+    };
+    // OTP verifies the nonblocking connect with SO_ERROR after the select.
+    let status = stream.take_error();
+    let outcome = match &status {
+        Ok(None) => call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            }),
+        Ok(Some(error)) | Err(error) => selected_open_result(call, args, "error", io_reason(error)),
+    };
+    if !matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        return outcome;
+    }
+    let SockState::Connecting(stream) = std::mem::replace(&mut *state, SockState::Closed) else {
+        unreachable!("selected connect finalize held the slot lock")
+    };
+    *state = if matches!(status, Ok(None)) {
+        make_stream_state(stream)
+    } else {
+        stream
+            .into_socket()
+            .map(SockState::Raw)
+            .unwrap_or(SockState::Closed)
+    };
+    drop(state);
+    retire_owner_select(&slot.pending_connect, Some(owner));
+    outcome
+}
+
+/// Private OTP connect leaf. The descriptor and select handle stay owned by
+/// the socket registry; only a detached endpoint and canonical reference
+/// identity cross the lexical boundary.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_connect",
+    arity = 3,
+    cost = 30,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_connect_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let handle = match selected_select_handle(args) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let address = match selected_connect_address_arg(args) {
+        Ok(address) => address,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let endpoint = match address {
+        SelectedConnectAddress::Single(endpoint) => endpoint,
+        SelectedConnectAddress::List => {
+            // This pinned OTP build has no linked `sctp_connectx` helper. Its
+            // private NIF raises `notsup` after valid list decoding.
+            return selected_socket_raise(call, ExceptionSpec::ErrorName("notsup"));
+        }
+        SelectedConnectAddress::Invalid => {
+            return selected_open_result(call, args, "invalid", "sockaddr");
+        }
+    };
+    let family_matches = matches!(
+        (&endpoint, slot.domain),
+        (SocketEndpoint::Inet(SocketAddr::V4(_)), SockDomain::Inet)
+            | (SocketEndpoint::Inet(SocketAddr::V6(_)), SockDomain::Inet6)
+            | (SocketEndpoint::Local(_), SockDomain::Local)
+    );
+    if !family_matches {
+        return selected_open_result(call, args, "error", "eafnosupport");
+    }
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    if owner.local_parts(&registry.identity_domain).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let words = handle.ids();
+    if handle.local_parts(&registry.identity_domain).is_none() || words.len() < 3 {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    let handle_key = [words[0], words[1], words[2]];
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+
+    let mut state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Connecting(_)) {
+        drop(state);
+        let owns_connector = slot
+            .pending_connect
+            .lock()
+            .expect("pending connect poisoned")
+            .values()
+            .any(|registration| registration.owner == owner);
+        return if owns_connector {
+            selected_connect_finalize(call, args, &slot, &owner)
+        } else {
+            selected_open_result(call, args, "error", "already")
+        };
+    }
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    if slot.typ.is_message_oriented() {
+        let host_result = match &mut *state {
+            SockState::Raw(socket) => connect_endpoint(socket, &endpoint),
+            SockState::Udp(socket) => {
+                connect_endpoint(&socket2::SockRef::from(socket.as_ref()), &endpoint)
+            }
+            _ => return selected_open_result(call, args, "error", "einval"),
+        };
+        if let Err(error) = host_result {
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+        if matches!(&*state, SockState::Raw(_)) {
+            let SockState::Raw(socket) = std::mem::replace(&mut *state, SockState::Closed) else {
+                unreachable!("selected connect inspected a raw datagram descriptor")
+            };
+            if let Err(error) = socket.set_nonblocking(true) {
+                *state = SockState::Raw(socket);
+                return selected_open_result(call, args, "error", io_reason(&error));
+            }
+            let preserved = match socket.try_clone() {
+                Ok(preserved) => preserved,
+                Err(error) => {
+                    *state = SockState::Raw(socket);
+                    return selected_open_result(call, args, "error", io_reason(&error));
+                }
+            };
+            *state = match ModernDatagram::from_socket(slot.domain, socket) {
+                Ok(socket) => SockState::Udp(Arc::new(socket)),
+                Err(error) => {
+                    *state = SockState::Raw(preserved);
+                    return selected_open_result(call, args, "error", io_reason(&error));
+                }
+            };
+        }
+        drop(state);
+        return call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                close_slot_state(&slot);
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
+    }
+    let SockState::Raw(raw) = &mut *state else {
+        return selected_open_result(call, args, "error", "einval");
+    };
+    if slot
+        .pending_connect
+        .lock()
+        .expect("pending connect poisoned")
+        .try_reserve(1)
+        .is_err()
+    {
+        return selected_open_result(call, args, "error", "system_limit");
+    }
+    if let Err(error) = raw.set_nonblocking(true) {
+        return selected_open_result(call, args, "error", io_reason(&error));
+    }
+    let in_progress = match connect_endpoint(raw, &endpoint) {
+        Ok(()) => false,
+        Err(error) if connect_in_progress(&error) => true,
+        Err(error) => return selected_open_result(call, args, "error", io_reason(&error)),
+    };
+    let SockState::Raw(raw) = std::mem::replace(&mut *state, SockState::Closed) else {
+        unreachable!("selected connect inspected a raw stream descriptor")
+    };
+    // Tokio conversion consumes its input even if reactor registration fails.
+    // A duplicate keeps the original socket description live for a retry.
+    let preserved = match raw.try_clone() {
+        Ok(preserved) => preserved,
+        Err(error) => {
+            *state = SockState::Raw(raw);
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+    };
+    let stream = match slot.domain {
+        SockDomain::Inet | SockDomain::Inet6 => {
+            let stream: std::net::TcpStream = raw.into();
+            TcpStream::from_std(stream).map(ModernStream::Tcp)
+        }
+        SockDomain::Local => {
+            let stream: std::os::unix::net::UnixStream = raw.into();
+            UnixStream::from_std(stream).map(ModernStream::Unix)
+        }
+    };
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => {
+            *state = SockState::Raw(preserved);
+            return selected_open_result(call, args, "error", io_reason(&error));
+        }
+    };
+    if !in_progress {
+        *state = make_stream_state(stream);
+        drop(state);
+        return call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                close_slot_state(&slot);
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
+    }
+    let readiness_socket = socket2::SockRef::from(&stream).try_clone();
+    *state = SockState::Connecting(stream);
+    let registration = new_select_registration_ref(handle, owner.clone(), true);
+    if let Some(previous) = slot
+        .pending_connect
+        .lock()
+        .expect("pending connect poisoned")
+        .insert(handle_key, Arc::clone(&registration))
+    {
+        cancel_select_registration(&previous);
+    }
+    drop(state);
+    let outcome = match call.return_atom(args, Atom::known("select")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            if let Some(registration) =
+                take_owned_select(&slot.pending_connect, &handle_key, Some(&owner))
+            {
+                cancel_select_registration(&registration);
+            }
+            reset_cancelled_connect(&slot);
+            return selected_socket_raise(call, selected_socket_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        arm_selected_connect_ready(slot, registration, readiness_socket);
+    }
+    outcome
+}
+
+/// The loaded `socket:connect/3` wrapper calls this leaf after consuming a
+/// select notification. An early same-owner retry of `/3` takes the same path.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_connect",
+    arity = 1,
+    cost = 10,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_connect_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    selected_connect_finalize(call, args, &slot, &owner)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

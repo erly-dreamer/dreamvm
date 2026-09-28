@@ -707,6 +707,14 @@ until the rest of the modern socket provider is selected.
 The selected `nif_listen/2` applies the signed C backlog to the live host
 descriptor, preserves a retryable socket when the host refuses the call, and
 promotes a successful listener into reactor-owned typed state.
+The selected private `nif_connect/3` projects the encoded sockaddr and select
+reference without retaining a resident word. A nonblocking stream connect
+keeps its descriptor and notification registration in the socket owner until
+the loaded `socket.erl` wrapper retries through `nif_connect/1`; that leaf
+checks `SO_ERROR` and publishes the final result. An early same-owner `/3`
+retry uses the same finalization path, while another caller receives
+`{error,already}`. Valid sockaddr lists follow the pinned host's unsupported
+`sctp_connectx` path and raise `notsup` after lexical list validation.
 The selected private `nif_accept/2` attempts one nonblocking accept from that
 listener. A would-block result retains the caller's select reference in the
 bounded listener FIFO and arms a non-consuming readiness notification. A
