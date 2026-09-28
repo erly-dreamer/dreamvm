@@ -86,7 +86,36 @@
 //! enumeration, and the error taxonomy are complete without it.
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
+//!
+//! The selected build currently retains only `supported/0` in this module.
+//! Its breakpoint and enumeration calls are handled by interpreter intercepts;
+//! other selected debugger BIFs remain a documented compatibility gap.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use erly_symbols::Atom;
+
+/// Report the debugger capability through the selected lexical BIF boundary.
+///
+/// DREAM enables its line breakpoint interpreter path for every loaded module.
+/// OTP returns the same value when its debugger flag is enabled (`+D`).
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erl_debugger", name = "supported", arity = 0, cost = 1)]
+pub fn bif_erl_debugger_supported_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_atom(args, Atom::known("true"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected debugger capability leaves an exception terminal")
+        })
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[rustfmt::skip]
+mod legacy {
 use dreamvm_error::Exception;
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
@@ -541,4 +570,5 @@ mod tests {
         );
         crate::vm_registries::clear_current_vm();
     }
+}
 }

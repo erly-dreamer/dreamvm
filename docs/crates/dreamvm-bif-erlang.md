@@ -654,6 +654,11 @@ OTP's file layout exactly:
 - `trace`, `seq_trace`, `system_profile`, `scheduler_wall_time`, `msacc`,
   `erts_internal`, `erts_debug`, and debugger modules provide the runtime
   observability surface over `dreamvm-trace` and scheduler-owned state.
+  Selected `erl_debugger:supported/0` installs its boolean through the lexical
+  destination. Its remaining raw owning-term BIF bodies are inverse-only;
+  selected breakpoint and enumeration calls use interpreter-owned intercepts,
+  while the attach, instrumentation, and stack-inspection BIFs still need
+  selected providers. This is an explicit debugger compatibility gap.
   The scheduler wall-time counters and enable state remain source-free in the
   selected build. Their former owning-Term statistics renderer is inverse-only;
   selected statistics publication must build the BEAM result at its destination.
