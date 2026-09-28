@@ -181,16 +181,20 @@ pub use tcp::{TcpRegistry, clear_current_tcp_registry, set_current_tcp_registry}
 pub use udp::{UdpRegistry, clear_current_udp_registry, set_current_udp_registry};
 // Hidden test support for exercising scheduler pinning against the real
 // listener registry.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tcp::{test_close_listener, test_register_listener_owned};
 // Arm a `gen_tcp:connect` socket's default `{active, true}` reader on-slot.
 // Called by the scheduler right after a connect trap resumes (the connect trap
 // future runs off-slot and parks the mode for the scheduler to apply here).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tcp::arm_pending_connect_active;
 // Cross-crate socket-fd extraction for prim_file:sendfile/8.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tcp::extract_socket_fd;
 // Legacy controlling_process/2 flush leg: the pure shape-match predicate the
 // inverse-gated interpreter drives over the old owner's mailbox. The selected
 // default uses the scheduler-owned transaction instead.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tcp::is_sync_input_message;
 // UDP equivalent of the above.
 pub use udp::close_owned_udp_for_owner;
@@ -200,7 +204,10 @@ pub use udp::close_owned_udp_for_owner_with_owned_reason;
 pub use udp::close_owned_udp_for_owner_with_reason;
 // Default UDP flush predicate for gen_udp:controlling_process/2. The selected
 // composition classifies the same OTP shapes through its paused source.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use udp::is_udp_sync_input_message;
 // I/O-shaped trap adapters. The neutral scheduling machinery lives in
 // dreamvm-resources so unrelated layer-6 crates do not depend on networking.
-pub use trap::{trap_io, trap_io_build};
+pub use trap::trap_io;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use trap::trap_io_build;

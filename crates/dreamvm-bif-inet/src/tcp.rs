@@ -48,6 +48,7 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::OwnedMessagePayload;
@@ -59,6 +60,7 @@ use dreamvm_resources::{
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use tokio::net::TcpListener;
 
@@ -85,6 +87,7 @@ use crate::resource::{
     socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
     socket_shutdown, spawn_socket_reader,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
@@ -314,16 +317,19 @@ pub(crate) fn lookup_socket(rref: &dreamvm_term::ResourceRef) -> Option<Resource
 // ---------------------------------------------------------------------------
 
 /// Build `{ok, Term}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_ok()), inner])
 }
 
 /// Build `{error, Atom}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn error_tuple(reason: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_error()), reason])
 }
 
 /// Build `error:badarg` exception.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg()))
 }
@@ -346,6 +352,7 @@ fn badarg() -> Exception {
 /// OTP source: `lib/kernel/src/gen_tcp.erl` (`send/2`, `recv/2`, `accept/1`
 /// `inet_db:lookup_socket/1` miss path); `erts/preloaded/src/prim_inet.erl`
 /// (`ENOTCONN` from the driver on an unconnected socket).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Exception> {
     if lookup_listener(rref).is_some() {
         return Ok(error_tuple(Term::atom(atom_enotconn())));
@@ -376,6 +383,7 @@ fn data_path_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Excep
 ///
 /// OTP source: `erts/emulator/beam/erl_errno_str.c` (`erl_errno_id`);
 /// `lib/kernel/src/inet.erl` (`posix_error`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn io_error_term(e: &std::io::Error) -> Term {
     Term::atom(io_error_atom(e))
 }
@@ -434,12 +442,14 @@ enum TcpTrapReply {
     Resource(dreamvm_term::ResourceRef),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl crate::trap::IntoTrapResult for TcpTrapReply {
     fn into_trap_term(self) -> Term {
         tcp_trap_reply_to_term(self)
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tcp_trap_reply_to_term(reply: TcpTrapReply) -> Term {
     match reply {
         TcpTrapReply::Atom(atom) => Term::atom(atom),
@@ -465,10 +475,12 @@ fn build_tcp_trap_reply(
 /// Flatten a proper Erlang list of integers 0..=255 to a `Vec<u8>`.
 ///
 /// `pub(crate)` so `udp.rs` can share the same helper without duplication.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn collect_list_bytes_pub(list: &Term) -> Result<Vec<u8>, Exception> {
     collect_list_bytes(list)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
     let mut bytes = Vec::new();
     let mut current = list;
@@ -500,10 +512,12 @@ fn collect_list_bytes(list: &Term) -> Result<Vec<u8>, Exception> {
 /// treated as bytes.
 ///
 /// `pub(crate)` so `udp.rs` can share the same helper.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn extract_iodata_pub(t: &Term) -> Result<Vec<u8>, Exception> {
     extract_iodata(t)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
     match t.view() {
         ReprView::Binary(bytes) => Ok(bytes.to_vec()),
@@ -518,6 +532,7 @@ fn extract_iodata(t: &Term) -> Result<Vec<u8>, Exception> {
 
 /// Append the bytes of an `iolist()` (possibly improper-tailed with a binary)
 /// to `out`. Recurses into nested lists.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
     let mut current = list;
     loop {
@@ -553,6 +568,7 @@ fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// result, matching the OS lookup without a C-FFI dependency (see
 /// `services_table()`).
 /// Unknown names raise `badarg` (the lookup failure path).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn resolve_port(port_term: &Term) -> Result<u16, Exception> {
     match port_term.view() {
         ReprView::Int(n) if (0..=65535).contains(&n) => Ok(n as u16),
@@ -698,6 +714,7 @@ fn parse_services_line(line: &str, table: &mut HashMap<String, u16>) {
 /// Used by BIFs that spawn tokio tasks (`spawn_socket_reader` via
 /// `apply_active_mode`) and by `bif_listen_2_inner` to verify a runtime is
 /// present before binding.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
@@ -735,6 +752,7 @@ fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
 ///
 /// OTP: `inet:con_opt/3` / `inet:tcp_opt/4` apply the full option list to the
 /// descriptor at `connect`/`listen`/`accept` time (`lib/kernel/src/inet.erl`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
     let mut built = crate::resource::SoftOpts::default();
     let mut current = opts;
@@ -756,6 +774,7 @@ fn soft_opts_from_opts(opts: &Term) -> crate::resource::SoftOpts {
 /// The caller's `Term` cannot cross into the off-thread connect trap. This
 /// compact plan preserves source order while carrying only host-owned values.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectKernelOpt {
     NoDelay(bool),
     KeepAlive(bool),
@@ -787,6 +806,7 @@ enum ConnectKernelOpt {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectKernelOptName {
     NoDelay,
     KeepAlive,
@@ -812,6 +832,7 @@ enum ConnectKernelOptName {
     UserTimeout,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ConnectKernelOpt {
     fn name(&self) -> Option<ConnectKernelOptName> {
         Some(match self {
@@ -875,6 +896,7 @@ impl ConnectKernelOpt {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn connect_kernel_opts_from_opts(opts: &Term) -> Vec<ConnectKernelOpt> {
     fn bool_value(term: &Term) -> Option<bool> {
         match term.view() {
@@ -995,6 +1017,7 @@ fn connect_kernel_opts_from_opts(opts: &Term) -> Vec<ConnectKernelOpt> {
     effective
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_connect_kernel_opts(
     plan: &[ConnectKernelOpt],
     fd: impl std::os::fd::AsFd + Copy,
@@ -1019,11 +1042,13 @@ fn apply_connect_kernel_opts(
 /// here (OTP would have rejected it in `con_opt` before reaching the driver),
 /// and the worst case is a spuriously-armed reader the next `setopts` re-arms.
 #[derive(Clone, Copy)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct InitialActive {
     mode: ActiveMode,
     notify_passive: bool,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn initial_active_from_opts(opts: &Term) -> InitialActive {
     let mut active = InitialActive {
         mode: ActiveMode::True,
@@ -1060,6 +1085,7 @@ fn initial_active_from_opts(opts: &Term) -> InitialActive {
     active
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn active_mode_from_connect_opts(opts: &Term) -> InitialActive {
     initial_active_from_opts(opts)
 }
@@ -1075,6 +1101,7 @@ fn active_mode_from_connect_opts(opts: &Term) -> InitialActive {
 /// An explicit `{active, _}` in the listen opts overrides the default (last one
 /// wins). This mirrors [`active_mode_from_connect_opts`], whose `True` seed is
 /// the same OTP `inet:connect_options/2` default.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
     initial_active_from_opts(opts)
 }
@@ -1084,6 +1111,7 @@ fn active_mode_from_listen_opts(opts: &Term) -> InitialActive {
 /// OTP accepts the path as a `string()` or a binary and hands the bytes to
 /// `open(2)`; the option is meaningful only at socket creation, which is why it
 /// is read off the *open* options rather than the setopts store.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn opts_netns_path(opts: &Term) -> Option<Vec<u8>> {
     let mut cur = opts;
     while let ReprView::Cons(cell_h, cell_t) = cur.view() {
@@ -1105,6 +1133,7 @@ pub(crate) fn opts_netns_path(opts: &Term) -> Option<Vec<u8>> {
 
 /// The address family selected by `inet:tcp_module/1` for `listen/2`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ListenFamily {
     Inet,
     Inet6,
@@ -1114,12 +1143,14 @@ enum ListenFamily {
 /// after it has selected the socket family, so those atoms cannot be collapsed
 /// to their IPv4 forms while the option list is being scanned.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ListenIp {
     Any,
     Loopback,
     Address(IpAddr),
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn listen_badarg() -> Exception {
     // `inet_tcp:listen/2` and `inet6_tcp:listen/2` turn option-validation
     // failures into `exit(badarg)`, rather than the `error:badarg` raised by
@@ -1163,6 +1194,7 @@ fn listen_badarg() -> Exception {
 /// OTP: `lib/kernel/src/inet.erl` `tcp_module/1`, `mod/4`, `list_opt/3`,
 /// `listen_options/2`, and `translate_ip/2`; `inet_tcp.erl` /
 /// `inet6_tcp.erl` `listen/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
     let mut family = None;
     let mut ip = ListenIp::Any;
@@ -1226,6 +1258,7 @@ fn listen_bind_addr(opts: &Term, port: u16) -> Result<SocketAddr, Exception> {
 /// OTP folds `{ifaddr, _}`/`{ip, _}` with last-wins, so the final `{local, _}`
 /// entry chooses the socket path. Returns `None` when no local address appears
 /// (the IP listen path then runs).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn listen_local_path(opts: &Term) -> Option<Vec<u8>> {
     let mut found = None;
     let mut cur = opts;
@@ -1257,6 +1290,7 @@ fn listen_local_path(opts: &Term) -> Option<Vec<u8>> {
 /// and echoes back from `inet:sockname`; the address is built through
 /// [`crate::resource::bound_unix_socket`] rather than `std`'s path API, which
 /// refuses the interior NUL.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn listen_unix(
     path: Vec<u8>,
     listen_soft_opts: crate::resource::SoftOpts,
@@ -1323,6 +1357,7 @@ fn listen_unix(
 /// round-trip). The pending-arm record is only set for active modes; a passive
 /// connect leaves it `None`.
 #[cfg(test)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn register_and_arm_connected_socket(
     registry: &TcpRegistry,
     state: SocketState,
@@ -1334,6 +1369,7 @@ fn register_and_arm_connected_socket(
     )))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn register_and_arm_connected_socket_ref(
     registry: &TcpRegistry,
     state: SocketState,
@@ -1365,6 +1401,7 @@ fn register_and_arm_connected_socket_ref(
 ///
 /// Returns `true` if a reader was armed (for the scheduler's trace), `false`
 /// otherwise.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
     let ReprView::Resource(socket) = socket_term.view() else {
         return false;
@@ -1428,6 +1465,7 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
 /// applied per-socket via `setopts`.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:listen/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "listen", arity = 2, cost = 20)]
 pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
     let port: u16 = resolve_port(&port_term)?;
@@ -1567,6 +1605,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 /// The operation traps while waiting; it does not block the scheduler thread.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
 pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match listener_term.view() {
@@ -1649,6 +1688,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
 /// Accept with a timeout in milliseconds.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
 pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOutcome, Exception> {
     let timeout_ms: Option<u64> = match timeout_term.view() {
@@ -1814,6 +1854,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
 /// OTP 29.0.5 probe:
 ///   {ok,L}=gen_tcp:listen(0,[]), prim_inet:async_accept(L,0) -> {ok,0}
 ///   prim_inet:async_accept(L,0) -> {ok,1}  (increments per call)
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_inet", name = "async_accept", arity = 2, cost = 10)]
 pub fn bif_prim_inet_async_accept_2(
     listener_term: Term,
@@ -2023,6 +2064,7 @@ pub fn bif_prim_inet_async_accept_2(
 /// shape `inet:monitor/1` and the other resource-shadowed inet BIFs use.
 ///
 /// OTP source: `inet_db:register_socket/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet_db", name = "register_socket", arity = 2, cost = 2)]
 pub fn bif_inet_db_register_socket_2(
     socket_term: Term,
@@ -2066,6 +2108,7 @@ pub fn bif_inet_db_register_socket_2(
 /// OTP: `lib/kernel/src/gen_tcp.erl:connect/3` (address guard at `connect/3`);
 /// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
 /// `inet_res` / `inet_gethost_native` (DNS resolution).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
 pub fn bif_connect_3(
     host_term: Term,
@@ -2200,6 +2243,7 @@ pub fn bif_connect_3(
 /// `tokio::time::timeout` wrapper for the millisecond form.
 ///
 /// OTP source: `lib/kernel/src/gen_tcp.erl:connect/3,4`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 4, cost = 30)]
 pub fn bif_connect_4(
     host_term: Term,
@@ -2335,6 +2379,7 @@ pub fn bif_connect_4(
 /// descriptor must be created inside the named namespace before the connect --
 /// the namespace is fixed at `socket(2)` -- so the socket comes from
 /// `namespace_socket` and the connect is driven on the reactor here.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn connect_tcp(
     netns: Option<&[u8]>,
     addr: SocketAddr,
@@ -2373,6 +2418,7 @@ async fn connect_tcp(
 }
 
 /// Whether a `connect(2)` errno means "still running on the reactor".
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock
         || matches!(
@@ -2390,6 +2436,7 @@ fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
 /// than `tokio::net::UnixStream::connect`, whose `Path` argument cannot express
 /// the leading NUL of a Linux abstract address. The connecting end stays
 /// unbound, which is what OTP reports as `{local, <<>>}` from `sockname`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn connect_unix(
     path: &[u8],
     kernel_opts: &[ConnectKernelOpt],
@@ -2418,6 +2465,7 @@ async fn connect_unix(
 }
 
 /// Whether a `connect(2)` errno means "still running on the reactor".
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn connect_in_progress(e: rustix::io::Errno) -> bool {
     matches!(
         e,
@@ -2426,6 +2474,7 @@ fn connect_in_progress(e: rustix::io::Errno) -> bool {
 }
 
 /// Outcome of a `connect/3,4` attempt.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectError {
     /// OS-level I/O error.
     Io(std::io::Error),
@@ -2457,6 +2506,7 @@ pub(crate) enum ConnectHost {
 /// - IPv4 4-tuple `{A,B,C,D}` with each octet 0..=255, or IPv6 8-tuple
 ///   `{A..H}` with each segment 0..=65535 (the `?ip` / `?ip6` validation in
 ///   `inet:getaddrs_tm/3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Exception> {
     let host_str: String = match host_term.view() {
         ReprView::Binary(bytes) => match std::str::from_utf8(bytes) {
@@ -2496,6 +2546,7 @@ pub(crate) fn parse_connect_host(host_term: &Term) -> Result<ConnectHost, Except
 /// (`lib/kernel/src/inet.erl`, `prim_socket:enc_sockaddr` for `#{family=>local}`).
 /// Returns `None` for any tuple that is not `{local, _}` so the caller falls
 /// through to the IP-tuple grammar.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
     if elems.len() != 2 {
         return None;
@@ -2515,6 +2566,7 @@ pub(crate) fn local_addr_path(elems: &[Term]) -> Option<Vec<u8>> {
 ///
 /// OTP `getaddrs_tm/3` validates the octets/segments with the `?ip` / `?ip6`
 /// macros: each IPv4 octet 0..=255, each IPv6 segment 0..=65535.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
     match elems.len() {
         4 => {
@@ -2563,6 +2615,7 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// OTP: `lib/kernel/src/gen_tcp.erl:send/2`;
 /// `erts/emulator/drivers/common/inet_drv.c` `tcp_senddata` / `send_timeout`
 /// field.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
 pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
@@ -3165,6 +3218,7 @@ fn close_selected_tcp_resource(resource: &dreamvm_term::ResourceRef) {
 /// OTP source:
 /// - `lib/kernel/src/gen_tcp.erl:shutdown/2`
 /// - `erts/preloaded/src/prim_inet.erl:shutdown/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "shutdown", arity = 2, cost = 5)]
 pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -3215,6 +3269,7 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<Term, Excepti
 /// OTP's `prim_inet:close` which routes by socket type internally.
 ///
 /// OTP: `lib/kernel/src/inet.erl:close/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "close", arity = 1, cost = 5)]
 pub fn bif_inet_close_1(socket_term: Term) -> Result<Term, Exception> {
     match socket_term.view() {
@@ -3484,6 +3539,7 @@ fn close_owned_sockets_for_owner_with_retained_reason(
 /// tests can seed a real socket holder against the production resource table
 /// rather than a mock. It is not a production API.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term::Pid) -> Term {
     let listener = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3518,6 +3574,7 @@ pub fn test_register_listener_owned(registry: &TcpRegistry, owner: dreamvm_term:
 /// must tear it down so its owner scans remain local and deterministic.
 /// `#[doc(hidden)]`, not a production API.
 #[doc(hidden)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
     let ReprView::Resource(rref) = term.view() else {
         return;
@@ -3570,7 +3627,8 @@ pub fn test_close_listener(registry: &TcpRegistry, term: &Term) {
 ///
 /// OTP: `inet:tcp_controlling_process/2`, reached via
 /// `gen_tcp:controlling_process/2`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     // Head guard: `is_port(S), is_pid(NewOwner)`. A non-socket or non-pid
@@ -3681,6 +3739,7 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 /// has no clause for it, so a queued `tcp_error` stays with the old owner --
 /// matching C BEAM exactly (BEAM-compat is non-negotiable; this is not an
 /// oversight).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn is_sync_input_message(msg: &Term, socket: &Term) -> bool {
     let ReprView::Tuple(elems) = msg.view() else {
         return false;
@@ -3701,12 +3760,14 @@ pub fn is_sync_input_message(msg: &Term, socket: &Term) -> bool {
 }
 
 /// `true` if `t` is the atom `name`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn is_atom_named(t: &Term, name: &str) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
 }
 
 /// `true` if `t` is the 2-tuple `{data, _}` (the payload of the low-level
 /// `{S, {data, Data}}` active-mode message).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn is_data_tuple(t: &Term) -> bool {
     matches!(t.view(), ReprView::Tuple([tag, _]) if is_atom_named(tag, "data"))
 }
@@ -3749,6 +3810,7 @@ pub(crate) fn is_data_tuple(t: &Term) -> bool {
 /// before `setopts({active, once})`.
 ///
 /// OTP: `inet:setopts/2`; active-state machine in OTP's inet driver.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "setopts", arity = 2, cost = 5)]
 pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Exception> {
     // Validate the socket term.
@@ -4002,6 +4064,7 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
 /// `AsFd` so it serves the connected socket's `OwnedFd`, a borrowed listener
 /// fd, and a borrowed UDP fd alike (a synchronous `setsockopt`, never
 /// `block_on`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), ()> {
     if let ReprView::Tuple(elems) = opt.view()
         && elems.len() == 2
@@ -4171,6 +4234,7 @@ fn inet_apply_kernel_opt(opt: &Term, fd: impl std::os::fd::AsFd) -> Result<(), (
 
 /// The parsed active option value for `setopts`.
 #[derive(Clone, Copy)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum ParsedActiveOpt {
     /// Direct mode switch from a non-integer value: `false` | `true` | `once`.
     /// (Integer `{active, N}` is always [`Self::Delta`] -- OTP accumulates it.)
@@ -4186,6 +4250,7 @@ pub(crate) enum ParsedActiveOpt {
 /// `false`, `true`, and `once` reset the driver's count to zero. A numeric
 /// update that lands at zero requests an immediate passive notification.
 /// Aggregate overflow is `einval`, even though each encoded delta fits `i16`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn transition_active_mode(
     current: ActiveMode,
     update: ParsedActiveOpt,
@@ -4211,6 +4276,7 @@ pub(crate) fn transition_active_mode(
 }
 
 /// The outcome of parsing one `setopts` list entry.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum SetoptsEntry {
     /// `{active, _}` carried a value OTP rejects (`enc_opt_val` -> einval).
     BadActive,
@@ -4256,6 +4322,7 @@ pub(crate) enum SetoptsEntry {
 /// Each variant carries the new value for one `INET_LOPT_*` field. Applied to
 /// the `SoftOpts` store; round-tripped by `getopts`. See [`crate::resource::SoftOpts`]
 /// for the per-field OTP citations and modeled behavior.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum SoftOptSet {
     /// `{mode, binary|list}` / bare `binary` / bare `list`. `true` == binary.
     BinaryMode(bool),
@@ -4319,6 +4386,7 @@ pub(crate) enum SoftOptSet {
 /// `buffer` auto-tracking (`{recbuf, N}` bumping an unset `buffer`) and the
 /// `buffer_explicit` pin behave identically on both paths -- matching the inet
 /// driver, where the same `inet_set_opts` code runs at open and at setopts.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSet) {
     match set {
         SoftOptSet::BinaryMode(b) => so.binary_mode = *b,
@@ -4372,6 +4440,7 @@ pub(crate) fn apply_soft_opt(so: &mut crate::resource::SoftOpts, set: &SoftOptSe
 /// Parse a `true` / `false` option value. `None` for anything else, which the
 /// callers turn into `SetoptsEntry::Other` (silently ignored, as the driver's
 /// boolean decoder does).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_bool_opt(value: &Term) -> Option<bool> {
     match value.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -4383,6 +4452,7 @@ fn parse_bool_opt(value: &Term) -> Option<bool> {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception> {
     match opt.view() {
         // Bare-atom options. `binary` / `list` are the ONLY valid bare atoms:
@@ -4659,6 +4729,7 @@ pub(crate) fn parse_setopts_entry(opt: &Term) -> Result<SetoptsEntry, Exception>
 /// `buffer`, `recbuf`, `priority`, `nodelay`, `linger`, the watermarks, ...) are
 /// intentionally also listed for completeness; the catch-all only consults this
 /// for names that fell through the explicit arms.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn otp_known_set_opt(name: &str) -> bool {
     matches!(
         name,
@@ -4745,6 +4816,7 @@ pub(crate) fn otp_known_set_opt(name: &str) -> bool {
 ///
 /// OTP source: `erts/preloaded/src/prim_inet.erl` `enc_opt_val` line 2403;
 /// `erts/emulator/drivers/common/inet_drv.c` lines 6950-6975.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ActiveSetValue {
     /// `false` | `true` | `once` -- direct mode switch.
     Mode(ActiveMode),
@@ -4758,6 +4830,7 @@ enum ActiveSetValue {
 /// Out-of-range integers and unrecognised atoms return `None` (-> einval).
 ///
 /// OTP source: `erts/preloaded/src/prim_inet.erl` `enc_opt_val` lines 2401-2424.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_active_value_ext(val: &Term) -> Option<ActiveSetValue> {
     match val.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -4776,6 +4849,7 @@ fn parse_active_value_ext(val: &Term) -> Option<ActiveSetValue> {
 }
 
 /// Look up the `SocketState` resource for an `{active, _}` arming.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn lookup_active_socket(socket_term: &Term) -> Option<Resource<SocketState>> {
     match socket_term.view() {
         ReprView::Resource(r) => lookup_socket(r),
@@ -4799,6 +4873,7 @@ fn lookup_active_socket(socket_term: &Term) -> Option<Resource<SocketState>> {
 ///   the reader task, registers the socket, and stores the id on the resource;
 ///   subsequent arms re-arm by id. With no recorded owner, accept the option but
 ///   do not arm (caller-pid deferral).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_active_mode(
     socket_term: &Term,
     mode: ActiveMode,
@@ -4876,6 +4951,7 @@ fn apply_active_mode(
 /// are silently omitted from the result list.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getopts/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "getopts", arity = 2, cost = 5)]
 pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     match socket_term.view() {
@@ -5200,6 +5276,7 @@ const DEFAULT_STAT_KEYS: &[&str] = &[
 /// returned, matching OTP `inet:getstat/1` -> `getstat(S, stats())`.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getstat/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 1, cost = 3)]
 pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
     let names = DEFAULT_STAT_KEYS
@@ -5221,6 +5298,7 @@ pub fn bif_getstat_1(socket_term: Term) -> Result<Term, Exception> {
 /// guards on `prim_inet:getstat/2`.
 ///
 /// OTP: `lib/kernel/src/inet.erl:getstat/2` -> `prim_inet:getstat/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "getstat", arity = 2, cost = 3)]
 pub fn bif_getstat_2(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     getstat_impl(socket_term, names_term)
@@ -5228,6 +5306,7 @@ pub fn bif_getstat_2(socket_term: Term, names_term: Term) -> Result<Term, Except
 
 /// Shared body for `inet:getstat/1` and `/2`: resolve the socket's counters and
 /// build the `{ok, [{Stat, Value}]}` reply in the order `names_term` requests.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn getstat_impl(socket_term: Term, names_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r,
@@ -5283,6 +5362,7 @@ fn getstat_impl(socket_term: Term, names_term: Term) -> Result<Term, Exception> 
 /// `send_pend` (userspace send-queue depth) are always `0`: DREAM does not
 /// model the inet driver's deviation estimator, and `socket_send`'s `write_all`
 /// flushes synchronously so nothing pends.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn stat_value(name: &str, snap: &crate::resource::StatsSnapshot) -> Option<u64> {
     Some(match name {
         "recv_oct" => snap.recv_oct,
@@ -5300,6 +5380,7 @@ fn stat_value(name: &str, snap: &crate::resource::StatsSnapshot) -> Option<u64> 
 }
 
 /// Render a boolean as the `true` / `false` atom term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bool_term(b: bool) -> Term {
     if b {
         Term::atom(crate::atoms::atom_true())
@@ -5314,6 +5395,7 @@ fn bool_term(b: bool) -> Term {
 /// read is not applicable to this socket (e.g. the IPv6 options on an IPv4
 /// socket) is `Omit`ted from the result; a name OTP does not recognise at all
 /// is `Unknown` and fails the whole call with `{error, einval}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum GetoptOutcome {
     Value(Term),
     Omit,
@@ -5322,6 +5404,7 @@ enum GetoptOutcome {
 
 /// The descriptor-level facts one `getopts` call resolves once and every name
 /// in the list is answered from.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct GetoptState<'a> {
     active: ActiveMode,
     /// Live kernel options, or `None` when the descriptor could not be read.
@@ -5336,6 +5419,7 @@ struct GetoptState<'a> {
     datagram: bool,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn getopts_pair(name: &Term, state: &GetoptState<'_>) -> GetoptOutcome {
     let GetoptState {
         active,
@@ -5529,6 +5613,7 @@ fn getopts_pair(name: &Term, state: &GetoptState<'_>) -> GetoptOutcome {
 /// Build a `getopts` outcome for a boolean kernel option: `Value({Name, Bool})`
 /// when the snapshot read it, `Omit` when the read was not applicable to this
 /// socket family (OTP drops such a name from the result).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn opt_bool(name: &Term, val: Option<bool>) -> GetoptOutcome {
     match val {
         Some(b) => GetoptOutcome::Value(Term::tuple(vec![name.clone(), bool_term(b)])),
@@ -5537,6 +5622,7 @@ fn opt_bool(name: &Term, val: Option<bool>) -> GetoptOutcome {
 }
 
 /// Build a `getopts` outcome for an integer kernel option (see [`opt_bool`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn opt_int(name: &Term, val: Option<u32>) -> GetoptOutcome {
     match val {
         Some(n) => GetoptOutcome::Value(Term::tuple(vec![name.clone(), Term::from(n as i64)])),
@@ -5546,6 +5632,7 @@ fn opt_int(name: &Term, val: Option<u32>) -> GetoptOutcome {
 
 /// Render an [`ActiveMode`] as the term OTP's `getopts` reports for `active`:
 /// `false` / `true` / `once` / `N`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn active_mode_term(mode: ActiveMode) -> Term {
     match mode {
         ActiveMode::Passive => Term::atom(crate::atoms::atom_false()),
@@ -5568,6 +5655,7 @@ fn active_mode_term(mode: ActiveMode) -> Term {
 /// `prim_inet:peername` rather than returning a value cached at construction.
 ///
 /// OTP: `lib/kernel/src/inet.erl:peername/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "peername", arity = 1, cost = 3)]
 pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5626,6 +5714,7 @@ pub fn bif_peername_1(socket_term: Term) -> Result<Term, Exception> {
 /// (captured at bind time via `UdpSocket::local_addr`).
 ///
 /// OTP: `lib/kernel/src/inet.erl:sockname/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "sockname", arity = 1, cost = 3)]
 pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5677,6 +5766,7 @@ pub fn bif_sockname_1(socket_term: Term) -> Result<Term, Exception> {
 /// A closed handle: `{error, einval}`.
 ///
 /// OTP: `lib/kernel/src/inet.erl:peernames/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "peernames", arity = 1, cost = 3)]
 pub fn bif_peernames_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5729,6 +5819,7 @@ pub fn bif_peernames_1(socket_term: Term) -> Result<Term, Exception> {
 /// result is always a one-element list (`lib/kernel/src/inet.erl:socknames/1`).
 ///
 /// OTP: `lib/kernel/src/inet.erl:socknames/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "socknames", arity = 1, cost = 3)]
 pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5784,6 +5875,7 @@ pub fn bif_socknames_1(socket_term: Term) -> Result<Term, Exception> {
 /// itself. [`endpoint_port_term`] reproduces that.
 ///
 /// OTP: `lib/kernel/src/inet.erl:port/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "port", arity = 1, cost = 2)]
 pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -6026,6 +6118,7 @@ pub fn bif_inet_cancel_monitor_1_selected<'call>(
 /// C BEAM port allocation and command-queue figures (`memory`, `input`, and
 /// `output`) have no resource equivalent and are omitted. A closed handle
 /// matches OTP's state-only map.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "info", arity = 1, cost = 3)]
 pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -6059,6 +6152,7 @@ pub fn bif_inet_info_1(socket_term: Term) -> Result<Term, Exception> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum InetInfoState {
     Listen,
     Connected,
@@ -6066,12 +6160,14 @@ enum InetInfoState {
     Closed,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct InetInfoSnapshot {
     state: InetInfoState,
     owner: Option<dreamvm_term::Pid>,
     stats: Option<crate::resource::StatsSnapshot>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl InetInfoSnapshot {
     fn live(
         state: InetInfoState,
@@ -6094,6 +6190,7 @@ impl InetInfoSnapshot {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn inet_info_map(snapshot: InetInfoSnapshot) -> Term {
     let state_names: &[&[u8]] = match snapshot.state {
         InetInfoState::Listen => &[b"listen", b"open"],
@@ -6227,6 +6324,7 @@ fn fresh_socket_monitor_ref(registry: &crate::monitor::InetMonitorRegistry) -> T
 /// issues the underlying `sendfile(2)` via the inet driver's `TCP_REQ_SENDFILE`
 /// ctl command. DREAM exposes the fd directly so the file BIF can issue the
 /// syscall without going through the port/driver layer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::OwnedFd>> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
@@ -6248,6 +6346,7 @@ pub fn extract_socket_fd(socket_term: &Term) -> Option<Arc<std::os::unix::io::Ow
 ///
 /// OTP: `lib/kernel/src/inet.erl` returns 4-tuples for IPv4, 8-tuples for
 /// IPv6.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sockaddr_to_term(addr: SocketAddr) -> Term {
     let addr_tuple = match addr.ip() {
         IpAddr::V4(v4) => {
@@ -6271,6 +6370,7 @@ fn sockaddr_to_term(addr: SocketAddr) -> Term {
 /// shape: an inet endpoint becomes `{Addr, Port}` (via [`sockaddr_to_term`]); a
 /// Unix-domain endpoint becomes `{local, PathBinary}` (an empty path is OTP's
 /// `{local, <<>>}` for the unnamed autobind end).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn endpoint_to_term(endpoint: &Endpoint) -> Term {
     match endpoint {
         Endpoint::Inet(sa) => sockaddr_to_term(*sa),
@@ -6288,6 +6388,7 @@ pub(crate) fn endpoint_to_term(endpoint: &Endpoint) -> Term {
 /// an inet endpoint that second element is the integer port; for a Unix-domain
 /// endpoint `sockname` is `{local, PathBinary}`, so the second element -- and
 /// therefore `inet:port/1`'s answer -- is the path binary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn endpoint_port_term(endpoint: &Endpoint) -> Term {
     match endpoint {
         Endpoint::Inet(sa) => Term::from(sa.port() as i64),
@@ -6299,7 +6400,7 @@ fn endpoint_port_term(endpoint: &Endpoint) -> Term {
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     //! Integration tests for `dreamvm-bif-inet`.
     //!
