@@ -107,3 +107,171 @@ fn otp_pss_auto_salt_accepts_maximum_and_strict_salt_rejects_it() {
         !rsa_verify_pss_custom("sha256", "sha256", &hashed, &signature, &key, Some(32)).unwrap()
     );
 }
+
+// Additional selected-provider vectors retained from direct-table tests.
+// Pinned source: retired raw ecdsa_secp521r1.rs direct-table test.
+const P521_MSG_HEX: &str = "445245414d20736563703532317231204b4154206d657373616765";
+const P521_PUB_HEX: &str = "0400348671367435fbf116abaac3bfc34d1f2c8d5370ed83a48f795822ee466d600d9ae0b6bb39f3ba0b942439a5d72c8eebbe8baa6e17f4bf929fed955ffc67038a8a00970ed55db538853208afc1542bd18c18a6fa3ef37db338ba26226363454d4d3e41ffda853e577d300f53e641afd564d59d27ac7230b4fb441ffa04d6ccaa46b5c0";
+const P521_SIG_SHA512_HEX: &str = "308187024149c18fe728a380c0e5e9214e2fb3e63e678465dba541eee4b012d6395faeead07525ee0b013c3a6a5b8855dd8c38d00b38c7ad32be8961986e45e8603bd79a54d902420184a5fe30114d8213188cf1ac90d193050846651b5243679cc2d8be9ffde68b313b85c4cc2d2faeb65b4cc97ed083017152f6a25c87f87c11c5905b84d2ceb5fc47";
+const P521_SIG_SHA256_HEX: &str = "308188024200f1ed28e9fad49111f2c433358c148e36cb796a4e2ed03b0bf118ba8d316f91b3bb5fae49effb8bef633094e70fd15f9e42e4908d9928f81766aa4578be120fabd202420130dafedd1daa7b7fa38125d7b0f3e52808359c2829f027974ca1ce1bfaaf6e5cf0a7b0bd5576e3adeac57cd373cf7d7e249d220a628714526c39663000c4a45a82";
+// Pinned source: retired raw eddsa_verify.rs direct-table test.
+const ED_RFC_MSG: &str = "72";
+const ED_RFC_PUB: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+const ED_RFC_SIG: &str = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+// Pinned source: retired raw x931_oracle.rs direct-table test.
+#[cfg(feature = "c-openssl")]
+const X931_E: &str = "010001";
+#[cfg(feature = "c-openssl")]
+const X931_N: &str = "CA2A975505FC5AA5B2A0619ABA72B770A75844202051801AE29FA91C26B602BE\
+    B459A090F422476FA0E4F018733B0BC9A9BC5EE05F822D1AB18E2B776E6EB9BC\
+    1EA238C980C596FF442E9320C3497B9341A3699458EFD377E488E371F07ECF638\
+    532A364ED9F86CA3A6D6990B5E4B22E8CF2582A7F18ED968E3C8BCA08B3A0EF";
+#[cfg(feature = "c-openssl")]
+const X931_OTP_SIGNATURE: &str = "5AD5AEDAF8FCE3679C83BA4F4705CB11F3D724D605DDC846D3390B4644C2232B\
+    236463CD060B1934D1073F428D51FCD9F6B559719134F625417DB121F518019AAD\
+    7BA468AAC6C85DA8BB249C6FF1392417BDA4ADF120B0CBC67F8A39D75ADA6F370\
+    E1890E7137E96FA5333D35A182BEE316D69F51EB0A5173D51F2DEC4C78445";
+
+#[test]
+fn otp_p521_signatures_verify_with_independent_digests() {
+    let message = unhex(P521_MSG_HEX);
+    let public = unhex(P521_PUB_HEX);
+    let sha512 = sha2::Sha512::digest(&message);
+    let sha256 = sha2::Sha256::digest(&message);
+    assert!(ecdsa_verify("secp521r1", &sha512, &unhex(P521_SIG_SHA512_HEX), &public).unwrap());
+    assert!(ecdsa_verify("secp521r1", &sha256, &unhex(P521_SIG_SHA256_HEX), &public).unwrap());
+    assert!(!ecdsa_verify("secp521r1", &sha256, &unhex(P521_SIG_SHA512_HEX), &public).unwrap());
+}
+
+#[test]
+fn rfc8032_ed25519_signature_verifies_and_tamper_fails() {
+    let message = unhex(ED_RFC_MSG);
+    let public = unhex(ED_RFC_PUB);
+    let signature = unhex(ED_RFC_SIG);
+    assert!(eddsa_verify(&message, &signature, "ed25519", &public).unwrap());
+    assert!(!eddsa_verify(b"tampered", &signature, "ed25519", &public).unwrap());
+}
+
+#[test]
+fn digest_tuple_bytes_are_not_hashed_again() {
+    let message = b"selected pkey digest-form parity";
+    let digest = sha2::Sha256::digest(message).to_vec();
+    let plaintext = resolve_input(
+        "rsa",
+        "sha256",
+        SignInput {
+            bytes: message.to_vec(),
+            prehashed: false,
+        },
+    )
+    .unwrap();
+    let digest_form = resolve_input(
+        "rsa",
+        "sha256",
+        SignInput {
+            bytes: digest.clone(),
+            prehashed: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(plaintext, digest);
+    assert_eq!(digest_form, plaintext);
+}
+
+#[cfg(feature = "c-openssl")]
+#[test]
+fn otp_x931_signature_verifies_through_selected_backend() {
+    use rsa::pkcs1::EncodeRsaPublicKey;
+    let key = public_key(X931_N, X931_E);
+    let der = key.to_pkcs1_der().unwrap();
+    let hashed = sha2::Sha256::digest(b"DREAM X9.31 oracle");
+    assert!(
+        crate::backend::rsa_x931_verify(
+            "sha256",
+            &hashed,
+            &unhex(X931_OTP_SIGNATURE),
+            der.as_bytes()
+        )
+        .unwrap()
+    );
+}
+
+// Optional OpenSSL vectors produced and verified by pinned OTP 29.0.5.
+#[cfg(feature = "c-openssl")]
+const ED448_PRIV: &str = "63E3EF636BF193B0B5D58F39EFAC7BD80945E85818A150B22A72CBF59D0A95D6970C3FAAAE4087C97C8C92033A01C26A607CCE2CD2E82D7AB3";
+#[cfg(feature = "c-openssl")]
+const ED448_PUB: &str = "A58F9A2A95FFCF1D9660B407337FADA1E45D7C804146980B03112896034F9B3D565E15BE6AED53164AAD5A8D073BA7B947C29DED5EE4E33A80";
+#[cfg(feature = "c-openssl")]
+const ED448_SIG: &str = "E5E51B1269BD98110B8908C86A0FCB8F2AD8D1A88D4679CB059ED2B4540D26C56D0804A46A1291E92832F4CFFB03E58BBC43E1889D8E1F5600DF30492C0FFE0267393F22582F4F7EEA569B55D76EC02583B37E712F94EDB9B3A4CC165A238B9D790DB70E5CCE05E89A5351E17CC8D47D2000";
+#[cfg(feature = "c-openssl")]
+const DSS_P: &str = "8EB2C9DF24F97070E031E9582AFB7AFE3E2FD5C282B5A59A78A13423CA3638F27270BAA1C7089D451643FCF6D66525711A8E223EDD82D038F94FF2AB71A7E0B1D2BE59C2953209C5A7F7592965D8B5097584D47B2303E3E68B14E4652FC3F82B59625908C0BE2C0B20C78922B25963B2A83A443F8B2B7C5B6597C0475E0A96CC0BD966F1B09A1EF93F8BF71C3846824726B9D8F2B02CA7706230FDB5E1F6FFF90E3BBE033912EDFEED2A40254BF65B20497850777441C40C1442505509C2996D2546E879CF81A0015B40E1964B1D9B7B34C2F538E0FDA0416F2A5C0FB950D877EF59E8F5890A7F30CC5AA543F07E3DC61497B963C102876D3243E83DFC445029";
+#[cfg(feature = "c-openssl")]
+const DSS_Q: &str = "CEB6003113E4F295535F7073B7D51A0B72AACF2F9C8174CEACB393D3";
+#[cfg(feature = "c-openssl")]
+const DSS_G: &str = "43C32E5255648F3FB8A3B8A0DFD0F6A064B96AD53594DC9873C766403DDF42BA0AB97C8E9D6D789ED709AC656E1F55A7E1EB960CFC747C6811D8745B880561257C757124812B8FE6C5E16880E868D8FA2787B342DD8EE6389AB5F422F87AD54257E4F8060A9AC59BCF603D8074D130C34A4565AB7D37E19E9CF252F19A380DC1B8D76C37F06BE06CB6E0E806FA8BFA519E84796B67031BAB532177C7CA31ED739373C1A931A363E05C3B42F21BD91C5A820436F654FC265C164BC430E940105C26229B71916B3F10C9FE3814D9611E9E3BC3960113C52CAF1A611CF52841AC1C7DED9895814395C04C5B3A7EC9CBDD68C0C59A350BC95022A64034AC651338AD";
+#[cfg(feature = "c-openssl")]
+const DSS_Y: &str = "22328EAF0367AB7C279D30AEF21474775F892E92A6554570E8EB513C0298EE6B48217D856F878E03EB624E3B0634586B9BF157B4EB7ECE7809787406ED248893AA79BA5026C5A7AC796FEF984D5619B63345923B69E38EA127C0F6EC1C6B5305FB3FDB541C5307DC66BE2CA8244F4EAC5B099A2DEF21EC60145663C205B0B53FDBB361920BAE8B356950FD4AE04F2BCF710A0FB8BAEAD48813E404960181165AB6BCDADED9FBB201BA72FF6E4AF34C0A589B679758CA8B0A3779DD96C8D649E74191A44F1A35EEE617C756B97DBF72B012BCA207D0281841419AFF22BB46B9932063DE80DFB9B54D2FFB9D873C64FAE41CE9AD4A081013C6C0F544C919D02726";
+#[cfg(feature = "c-openssl")]
+const DSS_X: &str = "766D12D3F35B69A5B677219C26051EEF93B8BC305E4C6C4810B5BEAB";
+#[cfg(feature = "c-openssl")]
+const DSS_SIG: &str = "303D021D00ACC956B8C98D9139FFB9C28000B7C4E1DBBC6C95E582B6ADE120C3DE021C3B3F2175F8C79E5E21E620F79EC37399952E401C062641FDBC9993B5";
+#[cfg(feature = "c-openssl")]
+const BP160_PRIV: &str = "DC7E6E15CD7306115305F614B947286B5796FE23";
+#[cfg(feature = "c-openssl")]
+const BP160_PUB: &str =
+    "0405BE12119F3A97C9C22CE5225068B8AE57AC25F21800604D45C3DB978C269666FC541C079B0B59F8";
+#[cfg(feature = "c-openssl")]
+const BP160_SIG: &str =
+    "302C021469AA7D869455A315CC6B5C7BEB07E77C536075CA02147BD3271B594DED970C636C8EF58C296089C433B0";
+#[cfg(feature = "c-openssl")]
+const SECT163_PRIV: &str = "0396556D575EAA4A69E8915EF7278D7671F63EEBA9";
+#[cfg(feature = "c-openssl")]
+const SECT163_PUB: &str =
+    "0404B3212F5E75D8026F7D0DF797E4965133CC5DAA9E047E8CE6D22DA34148AE8F7972569489BAFA0F9F32";
+#[cfg(feature = "c-openssl")]
+const SECT163_SIG: &str = "302E0215036B5FDA947F2DC586565E7956CD626C820CC82B72021502ABF9E97B00CF15514E86A26B1BF0C07EEA931A28";
+
+#[cfg(feature = "c-openssl")]
+#[test]
+fn otp_optional_ecdsa_curve_signatures_verify() {
+    let hashed = sha2::Sha256::digest(b"dream c-openssl differential vector");
+    for (curve, private, public, signature) in [
+        ("brainpoolP160r1", BP160_PRIV, BP160_PUB, BP160_SIG),
+        ("sect163k1", SECT163_PRIV, SECT163_PUB, SECT163_SIG),
+    ] {
+        let public = unhex(public);
+        assert!(
+            ecdsa_verify(curve, &hashed, &unhex(signature), &public).unwrap(),
+            "{curve}"
+        );
+        let selected = ecdsa_sign(curve, &hashed, &unhex(private)).unwrap();
+        assert!(ecdsa_verify(curve, &hashed, &selected, &public).unwrap());
+    }
+}
+
+#[cfg(feature = "c-openssl")]
+#[test]
+fn otp_ed448_signature_matches_selected_adapter() {
+    let message = b"dream c-openssl differential vector";
+    let signature = unhex(ED448_SIG);
+    assert!(eddsa_verify(message, &signature, "ed448", &unhex(ED448_PUB)).unwrap());
+    assert_eq!(
+        eddsa_sign(message, "ed448", &unhex(ED448_PRIV)).unwrap(),
+        signature
+    );
+}
+
+#[cfg(feature = "c-openssl")]
+#[test]
+fn otp_dss_signature_verifies_and_selected_sign_round_trips() {
+    let message = b"dream c-openssl differential vector";
+    let signature = unhex(DSS_SIG);
+    let [p, q, g, y, x] = [DSS_P, DSS_Q, DSS_G, DSS_Y, DSS_X].map(unhex);
+    assert!(
+        crate::backend::dss_verify("sha256", message, false, &signature, &p, &q, &g, &y).unwrap()
+    );
+    let selected = crate::backend::dss_sign("sha256", message, false, &p, &q, &g, &x).unwrap();
+    assert!(
+        crate::backend::dss_verify("sha256", message, false, &selected, &p, &q, &g, &y).unwrap()
+    );
+}

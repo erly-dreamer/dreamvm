@@ -54,10 +54,15 @@ wrapper has converted key integers and curve names. The old raw public
 callbacks and their duplicate signature implementation are removed. The
 separate `pkey_sign_heavy_nif/5` belongs to OTP's SLH-DSA path and is outside
 this ordinary signer. The default backend returns `notsup` for DSS, Ed448,
-and RSA X9.31 because it has no pure-Rust provider for those algorithms.
-Their optional OpenSSL adaptation and exact native EEP-54 reason tuples remain
-an acceptance gap for this selected provider; a simple atom error is not an
-exact substitute for OTP's structured native failure.
+exotic ECDSA curves, and RSA X9.31 because it has no pure-Rust provider for
+those algorithms. With `c-openssl`, typed byte and boolean adapters execute
+their sign/verify leaves. The selected key-generation and agreement leaves do
+not yet expose DSS, Ed448, or exotic EC curves, so `supports(public_keys)` and
+`supports(curves)` withhold those incomplete families even in an OpenSSL build.
+X9.31 is listed in `supports(rsa_opts)` only with OpenSSL, where selected
+sign/verify execute it. Exact native EEP-54 reason tuples remain an acceptance
+gap; a simple atom error is not an exact substitute for OTP's structured
+failure.
 
 The selected `hash_info/1` and `cipher_info_nif/1` leaves publish the pinned
 algorithm metadata maps. OTP registers `hash_info/1` as a NIF, replacing its
@@ -451,8 +456,11 @@ requires reviewing zeroization behavior.
 
 ## Current limitations
 
-- SRP and RSA X9.31 signatures are available with `c-openssl`; X9.31 encryption
-  remains unsupported, matching the pinned OTP build.
+- RSA X9.31 signatures are available with `c-openssl`; X9.31 encryption
+  remains unsupported, matching the pinned OTP build. Optional DSS, Ed448,
+  and exotic EC signing and verification work through typed adapters, but
+  selected key generation and agreement do not yet cover those families, so
+  capability discovery withholds them.
 - SLH-DSA waits on a stable safe backend.
 - Reduction costs are mostly class baselines rather than proportional to input
   bytes or non-RSA key-generation work. PBKDF2 follows OTP's direct/dirty
@@ -490,11 +498,12 @@ The most useful focused suites are:
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `oneshot_sweep_oracle` for utility operations; PBKDF2's pinned OTP byte
   vectors and direct/worker threshold have focused owner tests;
-- selected `pkey_selected_kat` OTP PSS vectors and the real-BEAM
-  `pubkey_crypto_diff` fixture for RSA/ECDSA signatures; the old direct-table
-  `pss`, `sign_digest`, and ECDSA/EdDSA tests are tied to the retired callback
-  registry and require lexical harness ports before they can serve as selected
-  evidence;
+- selected `pkey_selected_kat` OTP PSS, P-521, Ed25519, X9.31, and optional
+  OpenSSL ECDSA, Ed448, and DSS vectors; the real-BEAM `pubkey_crypto_diff`
+  fixture exercises the RSA/ECDSA public wrappers. Dedicated direct-table
+  sign/verify suites were removed with their retired callback registry. Mixed
+  direct-table suites for key generation, agreement, and capability discovery
+  remain legacy evidence until those producers receive lexical harness ports;
 - selected `mlkem_kat_vectors` and `mldsa_kat_vectors` owner tests, and
   `c_openssl_backend` for optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
