@@ -2,7 +2,7 @@
 
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
-The selected runtime executes OTP's `ssl.beam` over DREAM's selected inet
+The default runtime executes OTP's `ssl.beam` over DREAM's selected inet
 substrate. The inverse-gated native implementation supports TLS 1.2 and TLS
 1.3 through rustls and integrates network waits with DREAM's scheduler.
 

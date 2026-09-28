@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "Rustls-backed implementation of the Erlang ssl API for DREAM"
+description = "OTP SSL integration for DREAM over the selected socket substrate"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-bif-inet/term-heap-kernel-migration",
