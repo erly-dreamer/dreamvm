@@ -535,13 +535,18 @@ OTP's file layout exactly:
   it validates a nonnegative signed 64-bit millisecond delay before checking
   that the destination is a local PID or atom. The lexical message remains
   rooted until the scheduler detaches it, builds the returned reference, and
-  commits a wrapped timer to the same wheel used by native timers. Selected
+  commits a wrapped timer to the same wheel used by native timers.
   The selected synchronous `read_timer/1` and `cancel_timer/1` rows accept
   reference arguments, return `false` for missing or external references, and
   return remaining milliseconds for live local timers. A sibling-home timer
   access traps until its arming scheduler completes the wheel operation. This
   covers the timer calls in pinned `inet.erl::timeout/1` and `stop_timer/1`;
-  the `/2` async and info option forms remain separate producer cuts.
+  the `/2` forms still need their async info-message producer. The selected
+  lexical `/2` parser mirrors OTP's proper-list traversal and last-wins
+  duplicate options. Its synchronous owner settlement can return `ok` for a
+  valid reference with `{info, false}` even when the wheel has no entry;
+  malformed options still precede reference validation. These pieces are not
+  registered as `/2` rows until the async terminal is complete.
   A source-erased external pid whose node atom equals the current wire node,
   but whose creation differs, is a stale local incarnation. `monitor/2`
   returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`

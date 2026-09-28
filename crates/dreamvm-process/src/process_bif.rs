@@ -414,6 +414,9 @@ pub enum SelectedProcessBifEffect {
         reference: dreamvm_term::Ref,
         /// Whether to remove the timer after observing its remaining time.
         cancel: bool,
+        /// Return `ok` after a valid local lookup when `{info, false}` was
+        /// requested, including a lookup that finds no active timer.
+        info: bool,
     },
     /// Route a synchronous wheel access to its arming scheduler after the
     /// caller's trap has been durably installed.
@@ -1109,11 +1112,16 @@ impl<'resident> ProcessBifContext<'resident> {
         &mut self,
         reference: dreamvm_term::Ref,
         cancel: bool,
+        info: bool,
     ) -> Result<(), ()> {
         if self.effect.is_some() || self.residents.current_pid().is_none() {
             return Err(());
         }
-        self.effect = Some(SelectedProcessBifEffect::LocalTimerAccess { reference, cancel });
+        self.effect = Some(SelectedProcessBifEffect::LocalTimerAccess {
+            reference,
+            cancel,
+            info,
+        });
         Ok(())
     }
 

@@ -27843,6 +27843,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         call: dreamvm_interp::ResidentProcessBifCall,
         reference: DreamRef,
         cancel: bool,
+        info: bool,
     ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
     {
         use dreamvm_interp::ResidentStatelessBifFailure;
@@ -27853,9 +27854,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
-            let value = match remaining {
-                Some(ms) => builder.unsigned_integer(ms)?,
-                None => builder.atom(erly_symbols::Atom::known("false"))?,
+            let value = match (info, remaining) {
+                (false, _) => builder.atom(erly_symbols::Atom::known("ok"))?,
+                (true, Some(ms)) => builder.unsigned_integer(ms)?,
+                (true, None) => builder.atom(erly_symbols::Atom::known("false"))?,
             };
             builder.select_result(value)
         })
@@ -28151,10 +28153,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Some(dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess {
                     reference,
                     cancel,
+                    info,
                 }),
             ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
                 return self.settle_running_selected_local_timer_access(
-                    task, heap_scope, call, reference, cancel,
+                    task, heap_scope, call, reference, cancel, info,
                 );
             }
             (

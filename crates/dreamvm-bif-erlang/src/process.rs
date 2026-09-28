@@ -7628,12 +7628,13 @@ fn normalize_timer_ref_for_lookup(
 /// sibling-home access parks through a typed result cell; the owner scheduler
 /// performs the wheel operation once after that trap is installed.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_timer_access_1<'call>(
+fn selected_timer_access_sync<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
     cancel: bool,
+    info: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     if process.current_pid() != Some(caller) {
         return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
@@ -7656,16 +7657,17 @@ fn selected_timer_access_1<'call>(
         return match is_reference {
             Ok(Ok(LexicalTermClass::Reference | LexicalTermClass::Resource)) => call
                 .return_atom(args, Atom::known("false"))
-                .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure)),
+                .unwrap_or_else(|failure| {
+                    selected_process_observation_install_failure(call, failure)
+                }),
             Ok(Ok(_)) => selected_process_observation_raise(call, ExceptionSpec::Badarg),
             _ => selected_process_observation_raise(call, ExceptionSpec::RustPanic),
         };
     };
     if dreamvm_timer::arming_home_of_ref(&reference).is_some_and(|home| {
-        home
-            >= crate::vm_registries::current_or_fallback()
-                .total_schedulers
-                .load(std::sync::atomic::Ordering::Acquire)
+        home >= crate::vm_registries::current_or_fallback()
+            .total_schedulers
+            .load(std::sync::atomic::Ordering::Acquire)
     }) {
         // OTP `access_bif_timer` takes its immediate no-timer arm when the
         // encoded scheduler id is outside `erts_no_schedulers`.
@@ -7684,7 +7686,7 @@ fn selected_timer_access_1<'call>(
             };
             if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
                 process
-                    .select_local_timer_access(reference, cancel)
+                    .select_local_timer_access(reference, cancel, info)
                     .expect("one selected process BIF installs at most one effect");
             }
             outcome
@@ -7692,15 +7694,18 @@ fn selected_timer_access_1<'call>(
         dreamvm_process::process_bif::SelectedTimerAccessRoute::Remote(arming_home) => {
             let wait = match process.select_remote_timer_access(arming_home, reference, cancel) {
                 Ok(wait) => wait,
-                Err(()) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+                Err(()) => {
+                    return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+                }
             };
             dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
                 let remaining = wait.await;
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
                     move |builder| {
-                        let value = match remaining {
-                            Some(ms) => builder.unsigned_integer(ms)?,
-                            None => builder.atom(Atom::known("false"))?,
+                        let value = match (info, remaining) {
+                            (false, _) => builder.atom(Atom::known("ok"))?,
+                            (true, Some(ms)) => builder.unsigned_integer(ms)?,
+                            (true, None) => builder.atom(Atom::known("false"))?,
                         };
                         builder.select_result(value)
                     },
@@ -7710,28 +7715,100 @@ fn selected_timer_access_1<'call>(
     }
 }
 
+/// OTP `parse_bif_timer_options` validates the whole option list before the
+/// timer reference. Repeated recognized options overwrite the previous value.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_access_options(
+    options: TermRef<'_>,
+    allow_info: bool,
+) -> Result<TimerInfoOpts, SelectedSpawnParseFailure> {
+    let mut parsed = TimerInfoOpts::default();
+    let mut failure = None;
+    let end = options
+        .visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(option) = item else {
+                failure = Some(SelectedSpawnParseFailure::Badarg);
+                return false;
+            };
+            let parsed_option = (|| {
+                if option
+                    .tuple_arity()
+                    .map_err(selected_spawn_projection_failure)?
+                    != Some(2)
+                {
+                    return Err(SelectedSpawnParseFailure::Badarg);
+                }
+                let key = option
+                    .with_tuple_element(0, |value| value.as_atom())
+                    .map_err(selected_spawn_projection_failure)?
+                    .ok_or(SelectedSpawnParseFailure::Invariant)?
+                    .map_err(selected_spawn_projection_failure)?
+                    .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                let value = option
+                    .with_tuple_element(1, |value| value.as_atom())
+                    .map_err(selected_spawn_projection_failure)?
+                    .ok_or(SelectedSpawnParseFailure::Invariant)?
+                    .map_err(selected_spawn_projection_failure)?
+                    .ok_or(SelectedSpawnParseFailure::Badarg)?;
+                let value = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(SelectedSpawnParseFailure::Badarg),
+                };
+                match key.as_str() {
+                    "async" => parsed.async_mode = value,
+                    "info" if allow_info => parsed.info = value,
+                    _ => return Err(SelectedSpawnParseFailure::Badarg),
+                }
+                Ok(())
+            })();
+            if let Err(error) = parsed_option {
+                failure = Some(error);
+            }
+            failure.is_none()
+        })
+        .map_err(selected_spawn_projection_failure)?;
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    selected_spawn_list_end(end)?;
+    Ok(parsed)
+}
+
 /// Selected synchronous `erlang:cancel_timer/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "cancel_timer", arity = 1, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "cancel_timer",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 fn bif_cancel_timer_1_selected<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_timer_access_1(caller, call, args, process, true)
+    selected_timer_access_sync(caller, call, args, process, true, true)
 }
 
 /// Selected synchronous `erlang:read_timer/1`.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[bif(module = "erlang", name = "read_timer", arity = 1, cost = 1, wants_process = true)]
+#[bif(
+    module = "erlang",
+    name = "read_timer",
+    arity = 1,
+    cost = 1,
+    wants_process = true
+)]
 fn bif_read_timer_1_selected<'call>(
     caller: &Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_timer_access_1(caller, call, args, process, false)
+    selected_timer_access_sync(caller, call, args, process, false, true)
 }
 
 /// Parsed timer-access options. `cancel_timer/2` accepts `{async, Bool}` and
