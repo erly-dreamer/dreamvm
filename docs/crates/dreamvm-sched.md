@@ -2208,6 +2208,14 @@ entries are harmless because delivery checks the current ref and state.
 runtime owners whose wait lives outside the scheduler, including the
 distribution coordinator's peer read.
 
+Selected `erlang:start_timer/3` uses the direct process-BIF transaction. The
+wheel reserves an insertion before the running inventory detaches the lexical
+message. The scheduler builds the exact reference in the caller destination,
+commits the detached wrapped payload to the wheel, then publishes that return
+without another fallible step. A failed build retires the detached message
+under panic containment and leaves no live wheel entry. Destination names are
+resolved at fire time by the existing timer-delivery FIFO.
+
 In the selected runtime, a native-fiber timer arm retains only scalar route
 metadata plus a destination-owned encode recipe until the running process
 builds its canonical payload. Wrapped timers build the application value and

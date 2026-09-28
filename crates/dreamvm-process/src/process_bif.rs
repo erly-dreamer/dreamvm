@@ -404,6 +404,23 @@ pub enum SelectedProcessBifEffect {
     /// The lexical return is private until this owner effect replaces it with
     /// the admitted PID and optional monitor reference.
     LocalSpawn(SelectedLocalSpawnRequest),
+    /// Arm one wrapped one-shot timer after its message is detached from the
+    /// still-rooted lexical argument and its reference terminal is built.
+    StartTimer(SelectedStartTimerRequest),
+}
+
+/// Validated lexical request for `erlang:start_timer/3`.
+///
+/// The message remains in the caller's complete root inventory until the
+/// scheduler detaches it. The timer wheel owns that detached value thereafter.
+#[derive(Clone, Debug)]
+pub struct SelectedStartTimerRequest {
+    /// Absolute wheel deadline in the shared monotonic millisecond epoch.
+    pub deadline: u64,
+    /// Local PID or atom resolved against registered names at fire time.
+    pub destination: dreamvm_timer::SelectedTimerDestination,
+    /// Still-rooted lexical message argument, zero-based.
+    pub message_argument: usize,
 }
 
 /// Lexical path to a custom tag in `spawn_opt/4`'s option argument.
@@ -1024,6 +1041,16 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Retain a validated timer request through the direct BIF settlement.
+    #[doc(hidden)]
+    pub fn select_start_timer(&mut self, request: SelectedStartTimerRequest) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::StartTimer(request));
+        Ok(())
+    }
+
     /// Return OTP's table-ceiled effective minimum heap for one spawn.
     ///
     /// `erts_parse_spawn_opts` compares a finite max heap against this rounded
@@ -1109,7 +1136,8 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }
-                    | SelectedProcessBifEffect::LocalSpawn(_),
+                    | SelectedProcessBifEffect::LocalSpawn(_)
+                    | SelectedProcessBifEffect::StartTimer(_),
                 ),
                 SelectedNativeOutcome::Return(_),
             ) => true,

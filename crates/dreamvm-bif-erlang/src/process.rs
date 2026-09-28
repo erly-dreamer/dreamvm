@@ -7970,6 +7970,82 @@ fn validate_timer_dest(
 // erlang:start_timer/3 and /4
 // ---------------------------------------------------------------------------
 
+/// Start a wrapped selected timer from the lexical caller arguments.
+///
+/// OTP `erl_hl_timer.c::start_timer_3` validates `Time` before `Dest`.
+/// The scheduler detaches `Msg` under the complete running inventory, builds
+/// the exact reference terminal, then publishes the timer to its wheel.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "start_timer",
+    arity = 3,
+    cost = 1,
+    wants_process = true
+)]
+fn bif_start_timer_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_bif_traits::TermIntegerSignMagnitude;
+    use dreamvm_timer::SelectedTimerDestination;
+
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let now = dreamvm_timer::now_ms();
+    let delay = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(delay)))
+            if delay <= i64::MAX as u64
+                && now
+                    .checked_add(delay)
+                    .is_some_and(|deadline| deadline <= TIMER_MONOTONIC_END_MS) =>
+        {
+            delay
+        }
+        Ok(Ok(_)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let destination = match args.with_term_ref(1, |value| {
+        match value.class().map_err(|_| ExceptionSpec::RustPanic)? {
+            LexicalTermClass::Pid => value
+                .with_pid(Clone::clone)
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map(SelectedTimerDestination::Pid)
+                .ok_or(ExceptionSpec::RustPanic),
+            LexicalTermClass::Atom => value
+                .as_atom()
+                .map_err(|_| ExceptionSpec::RustPanic)?
+                .map(SelectedTimerDestination::Name)
+                .ok_or(ExceptionSpec::RustPanic),
+            _ => Err(ExceptionSpec::Badarg),
+        }
+    }) {
+        Ok(Ok(SelectedTimerDestination::Pid(pid))) if !process.is_local_pid(&pid) => {
+            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+        }
+        Ok(Ok(destination)) => destination,
+        Ok(Err(exception)) => return selected_process_observation_raise(call, exception),
+        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_start_timer(dreamvm_process::process_bif::SelectedStartTimerRequest {
+                deadline: now + delay,
+                destination,
+                message_argument: 2,
+            })
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
+
 /// `erlang:start_timer/3` -- start a one-shot timer that sends
 /// `{timeout, TimerRef, Msg}` to `Dest` after `Time` milliseconds.
 ///

@@ -531,6 +531,14 @@ OTP's file layout exactly:
   Timer access keeps OTP's asymmetric option surface: `cancel_timer/2` accepts
   `{async, Bool}` and `{info, Bool}`, while `read_timer/2` accepts only
   `{async, Bool}` and rejects `{info, Bool}` with `badarg`.
+  The selected `start_timer/3` row follows `erl_hl_timer.c::start_timer_3`:
+  it validates a nonnegative signed 64-bit millisecond delay before checking
+  that the destination is a local PID or atom. The lexical message remains
+  rooted until the scheduler detaches it, builds the returned reference, and
+  commits a wrapped timer to the same wheel used by native timers. Selected
+  `read_timer/1` and `cancel_timer/1` remain separate producer cuts. Pinned
+  `inet.erl::timeout/1` and `stop_timer/1` call them, so finite-timeout inet
+  wrappers cannot claim end-to-end parity from `start_timer/3` alone.
   A source-erased external pid whose node atom equals the current wire node,
   but whose creation differs, is a stale local incarnation. `monitor/2`
   returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`

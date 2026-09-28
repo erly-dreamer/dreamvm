@@ -27825,6 +27825,94 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Replace the lexical timer placeholder with one wheel-owned message and
+    /// its exact caller-visible reference. The wheel reservation precedes
+    /// detachment; the no-fallible publication tail follows the return build.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_start_timer(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::process_bif::SelectedStartTimerRequest,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        self.context
+            .state
+            .reserve_selected_timer_insertion()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let timer_ref = self.context.state.reserve_selected_timer_ref();
+        let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+        let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+        let payload = self
+            .with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    inventory.detach_direct_process_bif_argument(
+                        heap_scope,
+                        term_lease,
+                        &call,
+                        request.message_argument,
+                    )
+                },
+            )
+            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+        let result_ref = timer_ref.clone();
+        let plan = match PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let value = builder.reference(result_ref.clone())?;
+            builder.select_result(value)
+        }) {
+            Ok(plan) => plan,
+            Err(_) => {
+                if let Some(incident) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        };
+        let build = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new());
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = match build {
+            Ok(build) => build,
+            Err(failure) => {
+                if let Some(incident) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(failure);
+            }
+        };
+        match self.context.state.commit_selected_timer(
+            timer_ref,
+            request.deadline,
+            request.destination,
+            payload,
+            dreamvm_timer::DeliveryKind::Wrapped,
+        ) {
+            Ok(()) => {}
+            Err((_reference, _destination, payload)) => {
+                if let Some(incident) = retire_selected_send_values(payload) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
+        }
+        task.interp
+            .finish_direct_process_bif_return_build(call, built)
+            .expect("a leased timer BIF retains its prepared return destination");
+        report_running_resident_stateless_build_retirement(retirement_incident, "start-timer");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Replace the lexical local-spawn placeholder with one exact private
     /// child, caller result, and parent relationship transaction.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -28005,6 +28093,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::StartTimer(request)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_start_timer(task, heap_scope, call, request);
+            }
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
@@ -30669,6 +30766,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // The local-spawn transaction replaces the validated lexical
                 // placeholder in the direct settlement path before generic
                 // effect preparation.
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::StartTimer(_) => {
+                // The direct timer transaction consumes its validated lexical
+                // placeholder before generic effect preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
         }

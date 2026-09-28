@@ -256,6 +256,12 @@ The process flag row intentionally omits OTP's `scheduler` flag: physical
 run-queue binding and the online-scheduler range belong to scheduler
 ownership, not to `ProcessFlags` or `ProcessHeap`.
 
+The selected `start_timer/3` effect retains a validated deadline, local
+destination identity, and the lexical message argument index. The message
+stays in the running caller's root inventory until the scheduler detaches it.
+The detached wheel payload then owns its term and resource lifetime
+independently of the caller, including after caller exit.
+
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume
 while the process stays runnable.
