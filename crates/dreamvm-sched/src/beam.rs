@@ -119,6 +119,8 @@ use dreamvm_code_server::{
 use dreamvm_config::BootMode;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::EtsRegistry;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_ets::{ResidentAcTabHostKey, ResidentAcTabHostQueryStep};
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
@@ -5498,6 +5500,7 @@ impl Scheduler {
     /// path panics on the same condition -- calling this with an
     /// attacker-influenced or unbounded `app` string can exhaust the atom
     /// table and crash the VM rather than returning `false`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn is_application_running(&self, app: &str) -> bool {
         let atoms = &self.env.atom_table;
         let table = Term::atom_indexed(atoms.intern("ac_tab").expect("atom table cap"));
@@ -5517,7 +5520,41 @@ impl Scheduler {
             .is_ok_and(|objects| !matches!(objects.view(), ReprView::Nil))
     }
 
+    /// Return whether OTP's application controller reports `app` as running.
+    ///
+    /// The selected path observes the live named table through its immutable
+    /// resident snapshot. A failed atom admission has the same panic behavior
+    /// as the inverse host API; a missing table or key returns `false`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `app` cannot be admitted to the VM atom table.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn is_application_running(&self, app: &str) -> bool {
+        let application = self
+            .env
+            .atom_table
+            .intern(app)
+            .expect("atom table cap")
+            .atom()
+            .clone();
+        let Ok(Some(mut query)) = self.env.resident_ets_registry.begin_ac_tab_host_query(
+            &self.runtime_helper_pid,
+            ResidentAcTabHostKey::ApplicationMaster(application),
+        ) else {
+            return false;
+        };
+        loop {
+            match query.advance() {
+                Ok(ResidentAcTabHostQueryStep::Pending) => {}
+                Ok(ResidentAcTabHostQueryStep::Found { .. }) => return true,
+                Ok(ResidentAcTabHostQueryStep::Missing) | Err(_) => return false,
+            }
+        }
+    }
+
     /// Read an application environment value from OTP's named `ac_tab`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn application_env_value(&self, app: &str, key: &str) -> Option<Term> {
         let atoms = &self.env.atom_table;
         let table = Term::atom_indexed(atoms.intern("ac_tab").ok()?);
@@ -5540,6 +5577,119 @@ impl Scheduler {
             return None;
         };
         fields.get(1).cloned()
+    }
+
+    /// Read one independently owned value from OTP's named `ac_tab`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn application_env_value(&self, app: &str, key: &str) -> Option<OwnedTerm> {
+        let application = self.env.atom_table.intern(app).ok()?.atom().clone();
+        let key = self.env.atom_table.intern(key).ok()?.atom().clone();
+        let mut query = self
+            .env
+            .resident_ets_registry
+            .begin_ac_tab_host_query(
+                &self.runtime_helper_pid,
+                ResidentAcTabHostKey::Environment { application, key },
+            )
+            .ok()??;
+        loop {
+            match query.advance() {
+                Ok(ResidentAcTabHostQueryStep::Pending) => {}
+                Ok(ResidentAcTabHostQueryStep::Found { value }) => return value,
+                Ok(ResidentAcTabHostQueryStep::Missing) | Err(_) => return None,
+            }
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_shutdown_func_atoms(value: OwnedTerm) -> Option<(String, String)> {
+        use dreamvm_term::{OwnedTermRolePath, OwnedTermRoleSelectionRejection};
+
+        let root = OwnedTermRolePath::root();
+        let third = root.tuple_field(2).ok()?;
+        // The first two fields below prove a tuple with at least two fields.
+        // Absence of the third field makes its arity exactly two.
+        if !matches!(
+            value
+                .clone()
+                .select_same_backing_roles(Box::new([third])),
+            Err(failure) if failure.rejection == OwnedTermRoleSelectionRejection::InvalidPath
+        ) {
+            return None;
+        }
+        let first = root.tuple_field(0).ok()?;
+        let second = root.tuple_field(1).ok()?;
+        let roles = value
+            .select_same_backing_roles(Box::new([first, second]))
+            .ok()?
+            .into_roles();
+        let mut roles = roles.iter();
+        Some((
+            roles.next()?.as_portable_atom()?.as_str().to_owned(),
+            roles.next()?.as_portable_atom()?.as_str().to_owned(),
+        ))
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_positive_shutdown_ms(value: OwnedTerm) -> Option<u64> {
+        use dreamvm_term::{
+            FragmentBigIntSign, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
+            OwnedTermVisitCursor, OwnedTermVisitCursorProgress,
+        };
+
+        #[derive(Default)]
+        struct Integer {
+            stage: u8,
+            value: Option<u64>,
+            invalid: bool,
+        }
+
+        impl OwnedTermBoundedVisitor for Integer {
+            type Error = core::convert::Infallible;
+
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+                match (self.stage, event) {
+                    (0, OwnedTermBoundedVisitEvent::Small(number)) if number > 0 => {
+                        self.value = Some(number as u64);
+                        self.stage = 3;
+                    }
+                    (
+                        0,
+                        OwnedTermBoundedVisitEvent::BeginBigInt {
+                            sign: FragmentBigIntSign::Positive,
+                            limb_count: 1,
+                        },
+                    ) => self.stage = 1,
+                    (1, OwnedTermBoundedVisitEvent::BigIntLimb(number))
+                        if number > 0 && number <= i64::MAX as u64 =>
+                    {
+                        self.value = Some(number);
+                        self.stage = 2;
+                    }
+                    (2, OwnedTermBoundedVisitEvent::EndBigInt) => self.stage = 3,
+                    _ => self.invalid = true,
+                }
+                Ok(())
+            }
+        }
+
+        let mut cursor = OwnedTermVisitCursor::new_for_diagnostic_observation(value);
+        let mut integer = Integer::default();
+        loop {
+            let progress = cursor.resume(&mut integer, 1).ok()?;
+            if integer.invalid {
+                return None;
+            }
+            match progress {
+                OwnedTermVisitCursorProgress::Pending { .. } => {}
+                OwnedTermVisitCursorProgress::Ready { .. } => {
+                    return (integer.stage == 3).then_some(integer.value).flatten();
+                }
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    cursor.reserve_work_capacity(required).ok()?;
+                }
+            }
+        }
     }
 
     /// Remember the process identity OTP kernel processes recorded as their
@@ -6308,12 +6458,17 @@ impl Scheduler {
     /// kernel deadline covers the whole graceful shutdown, not only the
     /// application-master teardown which follows it.
     pub fn apply_kernel_shutdown_timeout(&self, shutdown_time_ms: &mut Option<u64>) {
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let timeout_val = self
             .application_env_value("kernel", "shutdown_timeout")
             .and_then(|value| match value.view() {
                 ReprView::Int(value) if value > 0 => Some(value as u64),
                 _ => None,
             });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let timeout_val = self
+            .application_env_value("kernel", "shutdown_timeout")
+            .and_then(Self::selected_positive_shutdown_ms);
         if let Some(ms) = timeout_val
             && shutdown_time_ms.is_none()
         {
@@ -6349,6 +6504,7 @@ impl Scheduler {
         //    BEAM process that calls Mod:Fun(shutdown) and drive it to
         //    completion before the caller hands off to begin_shutdown_drain.
         //    OTP: `catch M:F(Reason)` -- errors are non-fatal.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let shutdown_func = self
             .application_env_value("kernel", "shutdown_func")
             .and_then(|value| match value.view() {
@@ -6366,6 +6522,10 @@ impl Scheduler {
                 }
                 _ => None,
             });
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let shutdown_func = self
+            .application_env_value("kernel", "shutdown_func")
+            .and_then(Self::selected_shutdown_func_atoms);
 
         let Some((mod_name, fun_name)) = shutdown_func else {
             return true;

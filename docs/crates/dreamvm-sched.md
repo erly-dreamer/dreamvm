@@ -31,9 +31,12 @@ instead of linking an owning callback into the runtime.
 
 The selected scheduler constructor does not create the retired `EtsRegistry`
 or expose its direct accessor. `ResidentEtsRegistry` is the selected table
-directory. The scheduler's application status, kernel environment, synthetic
-logger and `ac_tab`, and crashdump helpers still require a resident table
-query or publication boundary before their old term-based paths can be removed.
+directory. Application status and kernel shutdown environment point reads use
+a bounded immutable snapshot of the resident `ac_tab`, comparing exact atom
+tuple keys and returning independently owned values. Synthetic logger and
+`ac_tab` publication, application-master wildcard scans, and crashdump helpers
+still require resident table boundaries before their old term-based paths can
+be removed.
 
 Selected crypto private-NIF errors use one scheduler-owned exception
 transaction for stateless pkey calls and yielding hash calls. It retains the
