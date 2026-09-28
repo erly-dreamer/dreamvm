@@ -9882,6 +9882,7 @@ impl ResidentMapQueryBifOperation {
 pub enum ResidentMapUpdateOperation {
     Assoc,
     Exact,
+    Remove,
 }
 
 /// One logical map-update operand after entry-time root deduplication.
@@ -10660,6 +10661,14 @@ pub enum MapUpdateSettlementAction {
         hash: u64,
         route: PreparedMapUpdatePointRoute,
         promotion: Option<PreparedMapUpdateFlatPromotion>,
+    },
+    /// One selected remove/2 point is ready for the stopped delete installer.
+    NeedPointRemove {
+        selection: usize,
+        current_map_role: usize,
+        key_role: usize,
+        hash: u64,
+        route: PreparedMapUpdatePointRoute,
     },
     /// Exact source lookup settled and mutation preparation may begin.
     QueryReady,
@@ -31952,13 +31961,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     holder.stage = match selected {
                         Some(pair) if pair < pair_count => ResidentMapUpdateStage::PointReady {
                             selection,
-                            route: PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count },
+                            route: if holder.operation == ResidentMapUpdateOperation::Remove {
+                                PreparedMapUpdatePointRoute::FlatRemove { pair, pair_count }
+                            } else {
+                                PreparedMapUpdatePointRoute::FlatReplace { pair, pair_count }
+                            },
                         },
                         None if holder.operation == ResidentMapUpdateOperation::Assoc => {
                             ResidentMapUpdateStage::PointFlatInsertion {
                                 selection,
                                 candidate: 0,
                                 pair_count,
+                            }
+                        }
+                        None if holder.operation == ResidentMapUpdateOperation::Remove => {
+                            ResidentMapUpdateStage::PointReady {
+                                selection,
+                                route: PreparedMapUpdatePointRoute::RemoveMissing,
                             }
                         }
                         _ => return Err(MapUpdateSettlementFailure::InvalidInstruction),
@@ -32900,12 +32919,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .resident_map_update
                     .as_mut()
                     .ok_or(MapUpdateSettlementFailure::StaleRequest)?;
-                holder.stage = ResidentMapUpdateStage::PointInsertion {
-                    selection,
-                    candidate: 0,
-                    insertion: 0,
-                    overlay_candidates,
-                    selected_base_candidate: None,
+                holder.stage = if operation == ResidentMapUpdateOperation::Remove {
+                    ResidentMapUpdateStage::PointReady {
+                        selection,
+                        route: PreparedMapUpdatePointRoute::RemoveMissing,
+                    }
+                } else {
+                    ResidentMapUpdateStage::PointInsertion {
+                        selection,
+                        candidate: 0,
+                        insertion: 0,
+                        overlay_candidates,
+                        selected_base_candidate: None,
+                    }
                 };
                 return Ok(MapUpdateSettlementAction::Service {
                     allocation_retry: false,
@@ -33072,7 +33098,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         if candidate < overlay_candidates {
                             holder.stage = ResidentMapUpdateStage::PointReady {
                                 selection,
-                                route: PreparedMapUpdatePointRoute::Overlay { candidate },
+                                route: if holder.operation == ResidentMapUpdateOperation::Remove {
+                                    PreparedMapUpdatePointRoute::OverlayRemove { candidate }
+                                } else {
+                                    PreparedMapUpdatePointRoute::Overlay { candidate }
+                                },
+                            };
+                        } else if holder.operation == ResidentMapUpdateOperation::Remove {
+                            holder.stage = ResidentMapUpdateStage::PointReady {
+                                selection,
+                                route: PreparedMapUpdatePointRoute::BaseRemove {
+                                    candidate: candidate - overlay_candidates,
+                                },
                             };
                         } else {
                             holder.stage = ResidentMapUpdateStage::PointInsertion {
@@ -33092,7 +33129,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         {
                             return Err(MapUpdateSettlementFailure::StaleRequest);
                         }
-                        holder.stage = if candidate == candidate_count {
+                        holder.stage = if candidate == candidate_count
+                            && holder.operation == ResidentMapUpdateOperation::Remove
+                        {
+                            ResidentMapUpdateStage::PointReady {
+                                selection,
+                                route: PreparedMapUpdatePointRoute::RemoveMissing,
+                            }
+                        } else if candidate == candidate_count {
                             ResidentMapUpdateStage::PointInsertion {
                                 selection,
                                 candidate: 0,
@@ -33142,6 +33186,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(MapUpdateSettlementFailure::StaleRequest);
             }
             let (key_role, value_role, hash) = holder.selected_point_roles(selection)?;
+            if holder.operation == ResidentMapUpdateOperation::Remove {
+                if key_role != value_role
+                    || !matches!(
+                        route,
+                        PreparedMapUpdatePointRoute::FlatRemove { .. }
+                            | PreparedMapUpdatePointRoute::OverlayRemove { .. }
+                            | PreparedMapUpdatePointRoute::BaseRemove { .. }
+                            | PreparedMapUpdatePointRoute::RemoveMissing
+                    )
+                {
+                    return Err(MapUpdateSettlementFailure::StaleRequest);
+                }
+                return Ok(MapUpdateSettlementAction::NeedPointRemove {
+                    selection,
+                    current_map_role,
+                    key_role,
+                    hash,
+                    route,
+                });
+            }
             let promotion =
                 if let PreparedMapUpdatePointRoute::FlatPromote { pair_count, .. } = route {
                     if !holder.flat_promotion_roles.is_empty() {
@@ -53305,10 +53369,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let operation = match (entry.module, entry.function, entry.arity) {
             ("maps", "put", 3) => ResidentMapUpdateOperation::Assoc,
             ("maps", "update", 3) => ResidentMapUpdateOperation::Exact,
+            ("maps", "remove", 2) => ResidentMapUpdateOperation::Remove,
             _ => return Ok(None),
         };
-        let [key, value, source] = operands else {
-            return Err(ResidentStatelessBifFailure::Dispatch.into());
+        let (source, pair) = match (operation, operands) {
+            (ResidentMapUpdateOperation::Remove, [key, source]) => {
+                (source, (key.clone(), key.clone()))
+            }
+            (
+                ResidentMapUpdateOperation::Assoc | ResidentMapUpdateOperation::Exact,
+                [key, value, source],
+            ) => (source, (key.clone(), value.clone())),
+            _ => return Err(ResidentStatelessBifFailure::Dispatch.into()),
         };
         let bif_tail = match site {
             ResidentStatelessBifSite::CallExtOnly => true,
@@ -53325,7 +53397,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             live,
             source,
             destination,
-            &[(key.clone(), value.clone())],
+            &[pair],
             bif_tail,
         )
         .map(Some)
@@ -71284,6 +71356,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Operand::Register(Register::X(0)),
                 Operand::Register(Register::X(1)),
             ];
+            if let Some(step) = self.try_dispatch_selected_map_update_bif(
+                bif_ref,
+                &operands,
+                Register::X(0),
+                Label::NO_FAIL,
+                2,
+                selected_site,
+            )? {
+                return Ok(step);
+            }
             if let Some(step) = self.try_dispatch_selected_map_query_bif(
                 bif_ref,
                 &operands,
