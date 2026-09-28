@@ -24,7 +24,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::Pid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
@@ -2845,7 +2847,10 @@ fn port_data_message(
 /// the payload shape a passive `recv` returns under `{mode, list}`. Used by the
 /// active-mode reader and the passive `recv` path to honour `{mode, list}` for
 /// raw and length/line framings.
-#[cfg(not(feature = "test-observability"))]
+#[cfg(all(
+    not(feature = "term-heap-kernel-migration"),
+    not(feature = "test-observability")
+))]
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     let mut list = Term::nil();
     for &b in bytes.iter().rev() {
@@ -2855,7 +2860,10 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
 }
 
 /// Instrumented copy of [`bytes_to_charlist`] for focused measurements.
-#[cfg(feature = "test-observability")]
+#[cfg(all(
+    not(feature = "term-heap-kernel-migration"),
+    feature = "test-observability"
+))]
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     crate::list_observability::record_bytes_to_charlist(bytes.len());
     let mut list = Term::nil();
@@ -2880,7 +2888,10 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
 /// Only called on the binary-mode path; in list mode the whole payload is
 /// already a charlist (`bytes_to_charlist`) and `header` is a no-op, matching
 /// OTP's `mode == LIST` short-circuit.
-#[cfg(not(feature = "test-observability"))]
+#[cfg(all(
+    not(feature = "term-heap-kernel-migration"),
+    not(feature = "test-observability")
+))]
 pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
     let hsz = header as usize;
     // hsz == 0: plain binary (the common case -- no leading list prefix).
@@ -2902,7 +2913,10 @@ pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
 
 /// Instrumented copy of [`binary_payload_with_header`] for focused
 /// measurements.
-#[cfg(feature = "test-observability")]
+#[cfg(all(
+    not(feature = "term-heap-kernel-migration"),
+    feature = "test-observability"
+))]
 pub(crate) fn binary_payload_with_header(bytes: &[u8], header: u32) -> Term {
     let hsz = header as usize;
     // hsz == 0: plain binary (the common case -- no leading list prefix).
@@ -4400,6 +4414,7 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     use dreamvm_term::ReprView;
 
     #[test]
@@ -5246,6 +5261,7 @@ mod tests {
     /// `binary_payload_with_header` reproduces OTP's `inet_drv.c` `hsz` split
     /// exactly (lines 2774 / 3182). The boundary is `hsz > len` (proper list)
     /// vs `hsz <= len` (list prefix + binary tail, possibly `<<>>`).
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn binary_payload_with_header_matches_otp_boundary() {
         // Decompose a payload term into (list-prefix bytes, Option<tail bytes>).
@@ -5290,7 +5306,10 @@ mod tests {
         assert_eq!(tail, None);
     }
 
-    #[cfg(feature = "test-observability")]
+    #[cfg(all(
+        not(feature = "term-heap-kernel-migration"),
+        feature = "test-observability"
+    ))]
     #[test]
     fn socket_list_construction_counts_are_exact_and_do_not_leak() {
         use crate::{

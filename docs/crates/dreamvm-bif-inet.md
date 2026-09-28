@@ -213,8 +213,15 @@ retains typed `Ref` and `ResourceRef` identities and queues FIFO typed DOWN
 envelopes without constructing a `Term` or using `OffHeapTerm`. The scheduler
 is the remaining destination boundary: it drains those envelopes and imports
 each reason into the watcher's process region when it constructs the final
-BEAM tuple. The inverse-gated legacy composition delivers through the old
-native-message inbox ABI.
+BEAM tuple. Selected `inet:monitor/1` retains the socket identity and installs
+its returned reference before publishing the monitor record. A liveness
+recheck after registration resolves a concurrent close with one `noproc` DOWN.
+Selected `inet:cancel_monitor/1` holds the registry lock while it installs its
+boolean terminal and retires the record, so a close cannot change the answer
+between lookup and cancellation. Only the inverse-gated legacy composition
+delivers through the old native-message inbox ABI. Its raw list and binary
+payload builders remain gated to that composition; selected active delivery
+retains host bytes and builds the mailbox term at the destination.
 
 Selected async and blocking trap adapters retain only plain host data and a
 destination-scoped `ResumeRecipe`; their worker slots cannot retain `Term`,
@@ -1187,7 +1194,9 @@ consume its registries, delivery predicates, and trap helpers at higher layers.
 ## Focused list-construction observation
 
 The non-default `test-observability` feature exposes caller-thread counters for
-socket payload list construction. The counters report `bytes_to_charlist`
+legacy socket payload list construction. The raw builders are present only in
+the inverse-gated composition; selected destination builds do not increment
+these counters. The counters report `bytes_to_charlist`
 invocations and input bytes, total list cells requested by the observed
 builders, and the list-prefix and proper-list branches of
 `binary_payload_with_header`. Use the explicit reset and take operations around
@@ -1204,9 +1213,10 @@ neither their storage nor recording calls: the hot builders use separate,
 uninstrumented function bodies.
 
 The non-distributed daemon's stopped runtime packet takes this caller-thread
-state on every scheduler thread. It therefore covers passive TCP list receive,
-including buffered completion and `trap_io_build` resume, plus passive binary
-payloads that use `{header, N}`. It is not a whole-socket-path counter. Active
+state on every scheduler thread. In the inverse-gated composition it covers
+passive TCP list receive, including buffered completion and `trap_io_build`
+resume, plus passive binary payloads that use `{header, N}`. It is not a
+whole-socket-path counter. Active
 binary header construction runs in the Tokio socket reader, whose thread-local
 state is not joined as a scheduler snapshot. Active TCP and UDP list delivery
 build through `dreamvm-resources::socket_delivery`, outside these builders and

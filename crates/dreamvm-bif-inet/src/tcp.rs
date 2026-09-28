@@ -72,16 +72,18 @@ use crate::atoms::{
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::http_parser::HttpParsed;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::resource::bytes_to_charlist;
 use crate::resource::{
     AcceptedStream, Endpoint, FrameMode, ListenerCell, ListenerKind, ListenerState, PacketMode,
-    SocketInner, SocketState, bytes_to_charlist, listener_accept, listener_close, socket_close,
-    socket_local_addr, socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http,
-    socket_send, socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only,
-    socket_set_keepalive, socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl,
-    socket_set_linger, socket_set_nodelay, socket_set_nopush, socket_set_priority,
-    socket_set_recbuf, socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl,
-    socket_set_reuseaddr, socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl,
-    socket_set_user_timeout, socket_shutdown, spawn_socket_reader,
+    SocketInner, SocketState, listener_accept, listener_close, socket_close, socket_local_addr,
+    socket_peer_addr, socket_recv, socket_recv_framed, socket_recv_http, socket_send,
+    socket_set_broadcast, socket_set_dontroute, socket_set_ipv6_v6only, socket_set_keepalive,
+    socket_set_keepcnt, socket_set_keepidle, socket_set_keepintvl, socket_set_linger,
+    socket_set_nodelay, socket_set_nopush, socket_set_priority, socket_set_recbuf,
+    socket_set_recvtclass, socket_set_recvtos, socket_set_recvttl, socket_set_reuseaddr,
+    socket_set_sndbuf, socket_set_tclass, socket_set_tos, socket_set_ttl, socket_set_user_timeout,
+    socket_shutdown, spawn_socket_reader,
 };
 use crate::trap::{trap_io, trap_io_build};
 
@@ -2653,6 +2655,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
 // owner's `Region` installed. The passive `recv` path here builds the
 // identical payload in-slot at trap resume. Re-exported so the in-crate callers
 // keep resolving `http_parsed_to_term`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) use dreamvm_resources::http_delivery::http_parsed_to_term;
 
 // ---------------------------------------------------------------------------
@@ -2669,6 +2672,7 @@ pub(crate) use dreamvm_resources::http_delivery::http_parsed_to_term;
 /// The operation traps while waiting; it does not block the scheduler thread.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
 pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
@@ -2790,6 +2794,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
 /// become a list prefix (`[B0, .. | <<Rest>>]`), a no-op when `N == 0`. In list
 /// mode `header` is a no-op (the whole payload is already a list), matching OTP's
 /// `mode == LIST` short-circuit in `inet_drv.c`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_payload_term(data: Vec<u8>, binary_mode: bool, header: u32) -> Term {
     if binary_mode {
         crate::resource::binary_payload_with_header(&data, header)
@@ -2817,6 +2822,7 @@ enum RecvIo {
 /// Build the recv `{ok, _}` / `{error, _}` term from a [`RecvIo`], honouring the
 /// socket's `{mode, _}` and `{header, N}`. The build closure the recv traps hand
 /// to `trap_io_build`; runs in-slot at resume.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_io_to_term(io: RecvIo, binary_mode: bool, header: u32) -> Term {
     match io {
         RecvIo::Http {
@@ -2831,6 +2837,7 @@ fn recv_io_to_term(io: RecvIo, binary_mode: bool, header: u32) -> Term {
 
 /// Map a recv I/O error to its OTP reason term: `{error, timeout}` for the
 /// recv/3 deadline (`TimedOut`), else the POSIX atom via `io_error_term`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn recv_err_to_term(e: &std::io::Error) -> Term {
     if e.kind() == std::io::ErrorKind::TimedOut {
         error_tuple(Term::atom(atom_timeout()))
@@ -2882,6 +2889,7 @@ fn build_recv_io(
 /// Receive bytes with a timeout in milliseconds.
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/3`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 3, cost = 20)]
 pub fn bif_recv_3(
     socket_term: Term,
@@ -5835,6 +5843,7 @@ pub fn bif_port_1(socket_term: Term) -> Result<Term, Exception> {
 /// net_if process crashes at init with `badarg` and the whole SNMP agent fails
 /// to start.
 ///
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "monitor", arity = 1, cost = 2)]
 pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
     let rref = match socket_term.view() {
@@ -5875,6 +5884,52 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
     Ok(mref)
 }
 
+/// Selected classic socket monitor. The returned reference is installed before
+/// its registry record becomes visible, then the close race is resolved by a
+/// liveness recheck against the exact retained socket identity.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "monitor", arity = 1, cost = 2)]
+pub fn bif_inet_monitor_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |socket| socket.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_tcp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !is_known_socket_resource(&resource) {
+        return selected_tcp_close_raise(call, ExceptionSpec::Badarg);
+    }
+
+    let registry = crate::monitor::current_or_standalone_monitor_registry();
+    let mref = fresh_socket_monitor_identity(&registry);
+    let returned = mref.clone();
+    let outcome = match call.return_built(args, &[], move |builder| {
+        let reference = builder.reference(returned)?;
+        builder.select(reference)
+    }) {
+        Ok(outcome) => outcome,
+        Err(dreamvm_bif_traits::NativeCallInstallRejection::Allocation)
+        | Err(dreamvm_bif_traits::NativeCallInstallRejection::Build(
+            dreamvm_term::RegionSetTermBuildRejection::Allocation,
+        )) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
+        Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_))
+        && let Some(watcher) = async_bif::owning_pid_attribution()
+        && registry.register_owned(resource.clone(), mref, watcher, socket_delivery::waker())
+        && !is_live_socket_resource(&resource)
+    {
+        notify_socket_down_atom(resource.as_ptr() as usize, "noproc");
+    }
+    outcome
+}
+
 /// `inet:cancel_monitor(MRef) -> boolean()`
 ///
 /// Cancel a socket monitor. OTP's `inet:cancel_monitor/1`
@@ -5885,6 +5940,7 @@ pub fn bif_inet_monitor_1(socket_term: Term) -> Result<Term, Exception> {
 /// An active monitor owned by the caller returns `true` and is removed. An
 /// unknown, already-fired, or already-cancelled reference returns `false`. A
 /// non-reference raises `badarg`, matching OTP's final clause.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "cancel_monitor", arity = 1, cost = 2)]
 pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
     match mref_term.view() {
@@ -5902,6 +5958,50 @@ pub fn bif_inet_cancel_monitor_1(mref_term: Term) -> Result<Term, Exception> {
         }
         // OTP `cancel_monitor/1` final clause: `erlang:error(badarg, [MRef])`.
         _ => Err(badarg()),
+    }
+}
+
+/// Selected `inet:cancel_monitor/1` installs its boolean before changing the
+/// registry. The owner holds the monitor lock through both steps so close and
+/// cancel cannot disagree about whether the reference was live.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "cancel_monitor", arity = 1, cost = 2)]
+pub fn bif_inet_cancel_monitor_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reference = match args.with_term_ref(0, |value| {
+        if value.class()? != dreamvm_term::LexicalTermClass::Reference {
+            return Ok((false, None));
+        }
+        value
+            .with_ordinary_ref(Clone::clone)
+            .map(|reference| (true, reference))
+    }) {
+        Ok(Ok((true, Some(reference)))) => reference,
+        Ok(Ok((true, None))) => {
+            return call
+                .return_bool(args, false)
+                .unwrap_or_else(|_| selected_tcp_close_raise(call, ExceptionSpec::SystemLimit));
+        }
+        Ok(Ok((false, _))) => return selected_tcp_close_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_tcp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let watcher = async_bif::owning_pid_attribution();
+    let registry = crate::monitor::current_or_standalone_monitor_registry();
+    let terminal = |cancelled| call.return_bool(args, cancelled);
+    let result = if let Some(watcher) = watcher {
+        registry.cancel_owned_with_terminal(&reference, &watcher, terminal)
+    } else {
+        terminal(false)
+    };
+    match result {
+        Ok(outcome) => outcome,
+        Err(_) => selected_tcp_close_raise(call, ExceptionSpec::SystemLimit),
     }
 }
 
@@ -6087,7 +6187,7 @@ pub(crate) fn socket_monitor_reason(name: &str) -> Term {
     Term::atom(name.parse().expect("socket monitor reason atom is valid"))
 }
 
-/// Mint a fresh reference for [`bif_inet_monitor_1`].
+/// Mint a fresh reference for `inet:monitor/1`.
 ///
 /// Uses the same global ref counter as `erlang:make_ref/0`
 /// (`dreamvm_term::next_ref_counter`) so the monitor tag is unique across every
@@ -6095,13 +6195,19 @@ pub(crate) fn socket_monitor_reason(name: &str) -> Term {
 /// socket monitor is node-local and never crosses the distribution wire, so the
 /// sentinel node matches the existing inet-crate convention for locally-minted
 /// references.
-fn fresh_socket_monitor_ref(registry: &crate::monitor::InetMonitorRegistry) -> Term {
+fn fresh_socket_monitor_identity(
+    registry: &crate::monitor::InetMonitorRegistry,
+) -> dreamvm_term::Ref {
     let words = dreamvm_term::ref_counter_words(dreamvm_term::next_ref_counter());
-    let reference = registry
+    registry
         .identity_domain()
         .mint_ref(words)
-        .expect("socket monitor reference words satisfy OTP bounds");
-    Term::reference(reference)
+        .expect("socket monitor reference words satisfy OTP bounds")
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+fn fresh_socket_monitor_ref(registry: &crate::monitor::InetMonitorRegistry) -> Term {
+    Term::reference(fresh_socket_monitor_identity(registry))
 }
 
 // ---------------------------------------------------------------------------
@@ -9496,19 +9602,14 @@ mod tests {
         let ReprView::Resource(resource) = listener.view() else {
             panic!("listener is a resource")
         };
-        let key = resource.as_ptr() as usize;
-        let mref = Term::reference(
-            monitor_registry
-                .identity_domain()
-                .mint_ref([64_003, 0, 0])
-                .expect("local monitor reference"),
-        );
-        assert!(monitor_registry.register(
-            key,
-            &listener,
-            &mref,
+        let mref = monitor_registry
+            .identity_domain()
+            .mint_ref([64_003, 0, 0])
+            .expect("local monitor reference");
+        assert!(monitor_registry.register_owned(
+            resource.clone(),
+            mref.clone(),
             observer.clone(),
-            Arc::new(dreamvm_resources::NativeMessageInbox::new()),
             socket_delivery::waker(),
         ));
         let (reason, domain) = crate::owned_reason_test_support::compound_reason();
@@ -9529,6 +9630,7 @@ mod tests {
         assert_eq!(downs.len(), 1);
         let down = downs.pop().unwrap();
         assert_eq!(down.watcher, observer);
+        assert_eq!(down.mref, mref);
         assert_eq!(down.socket.as_ptr(), resource.as_ptr());
         crate::owned_reason_test_support::assert_compound_reason(&domain, down.reason);
     }

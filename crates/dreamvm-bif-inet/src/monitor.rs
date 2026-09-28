@@ -10,13 +10,16 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::native_message_inbox::NativeMessageInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryWaker;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{OwnedTerm, Ref, ResourceRef};
-use dreamvm_term::{Pid, ReprView, Term, VmIdentityDomain};
+use dreamvm_term::{Pid, VmIdentityDomain};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 type MonitorRef = OffHeapTerm;
@@ -65,11 +68,9 @@ pub struct InetMonitorDown {
 
 /// Active classic-socket monitors owned by one VM.
 ///
-/// References and socket terms are detached because a monitor may outlive the
-/// process heap on which `inet:monitor/1` was called. Each record also captures
-/// the VM's async inbox and scheduler waker, so teardown from an owner-exit path
-/// cannot accidentally route the `DOWN` message through another VM's ambient
-/// thread-local state.
+/// References and socket identities outlive the process heap on which
+/// `inet:monitor/1` was called. Each record captures the VM's scheduler waker;
+/// the selected path queues typed DOWN envelopes for destination import.
 pub struct InetMonitorRegistry {
     identity_domain: VmIdentityDomain,
     state: Mutex<MonitorState>,
@@ -100,6 +101,7 @@ impl InetMonitorRegistry {
     }
 
     /// Register `mref` as `watcher`'s monitor of `socket`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn register(
         &self,
         socket_key: usize,
@@ -118,32 +120,15 @@ impl InetMonitorRegistry {
         {
             return false;
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let mref = OffHeapTerm::detach(mref);
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let mref = match mref.view() {
-            ReprView::Ref(reference) => (*reference).clone(),
-            _ => return false,
-        };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let socket = match socket.view() {
-            ReprView::Resource(resource) => resource.clone(),
-            _ => return false,
-        };
         let monitor = SocketMonitor {
             socket_key,
             watcher,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             socket: OffHeapTerm::detach(socket),
-            #[cfg(feature = "term-heap-kernel-migration")]
-            socket,
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             inbox,
             waker,
             cancelable: true,
         };
-        #[cfg(feature = "term-heap-kernel-migration")]
-        drop(inbox);
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         state
             .by_socket
@@ -154,6 +139,47 @@ impl InetMonitorRegistry {
         true
     }
 
+    /// Register a selected socket monitor without retaining a process word.
+    ///
+    /// The caller publishes the socket and reference identities before this
+    /// operation, then rechecks socket liveness so a concurrent close either
+    /// drains this record or the caller queues an immediate `noproc` DOWN.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn register_owned(
+        &self,
+        socket: ResourceRef,
+        mref: Ref,
+        watcher: Pid,
+        waker: SocketDeliveryWaker,
+    ) -> bool {
+        if watcher.local_parts(&self.identity_domain).is_none()
+            || mref.local_parts(&self.identity_domain).is_none()
+        {
+            return false;
+        }
+        let socket_key = socket.as_ptr() as usize;
+        let mut state = self.state.lock().expect("inet monitor registry poisoned");
+        if state.by_ref.contains_key(&mref) {
+            return false;
+        }
+        state
+            .by_socket
+            .entry(socket_key)
+            .or_default()
+            .push(mref.clone());
+        state.by_ref.insert(
+            mref,
+            SocketMonitor {
+                socket_key,
+                watcher,
+                socket,
+                waker,
+                cancelable: true,
+            },
+        );
+        true
+    }
+
     /// Cancel a live monitor belonging to `watcher`.
     ///
     /// Returns `false` for an unknown, already-fired, or already-cancelled
@@ -161,6 +187,7 @@ impl InetMonitorRegistry {
     /// `inet_db` lookup is consumed even though that process's `demonitor`
     /// fails; the real monitor remains and later delivers `DOWN`. The
     /// `cancelable` bit preserves that unusual but observable behavior.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn cancel(&self, mref: &Term, watcher: &Pid) -> bool {
         if watcher.local_parts(&self.identity_domain).is_none()
             || !matches!(
@@ -171,11 +198,6 @@ impl InetMonitorRegistry {
         {
             return false;
         }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let mref = match mref.view() {
-            ReprView::Ref(reference) => reference,
-            _ => return false,
-        };
         let mut state = self.state.lock().expect("inet monitor registry poisoned");
         let socket_key = {
             let Some(monitor) = state.by_ref.get_mut(mref) else {
@@ -192,13 +214,55 @@ impl InetMonitorRegistry {
         };
         state.by_ref.remove(mref);
         if let Some(refs) = state.by_socket.get_mut(&socket_key) {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             refs.retain(|stored| stored.as_term() != mref);
-            #[cfg(feature = "term-heap-kernel-migration")]
-            refs.retain(|stored| stored != mref);
         }
         state.by_socket.retain(|_, refs| !refs.is_empty());
         true
+    }
+
+    /// Cancel a selected monitor by its typed identity after its terminal is
+    /// installed. The terminal closure runs while the registry is locked, so
+    /// the close walk cannot change the result between lookup and retirement.
+    ///
+    /// A foreign watcher consumes the cancel lookup but leaves the monitor
+    /// active for its original watcher's eventual DOWN, as in OTP `inet_db`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn cancel_owned_with_terminal<R, E>(
+        &self,
+        mref: &Ref,
+        watcher: &Pid,
+        terminal: impl FnOnce(bool) -> Result<R, E>,
+    ) -> Result<R, E> {
+        if watcher.local_parts(&self.identity_domain).is_none()
+            || mref.local_parts(&self.identity_domain).is_none()
+        {
+            return terminal(false);
+        }
+        let mut state = self.state.lock().expect("inet monitor registry poisoned");
+        let disposition = match state.by_ref.get(mref) {
+            Some(monitor) if monitor.cancelable && &monitor.watcher == watcher => {
+                Some((true, monitor.socket_key))
+            }
+            Some(monitor) if monitor.cancelable => Some((false, monitor.socket_key)),
+            _ => None,
+        };
+        let result = terminal(matches!(disposition, Some((true, _))))?;
+        match disposition {
+            Some((true, socket_key)) => {
+                state.by_ref.remove(mref);
+                if let Some(refs) = state.by_socket.get_mut(&socket_key) {
+                    refs.retain(|stored| stored != mref);
+                }
+                state.by_socket.retain(|_, refs| !refs.is_empty());
+            }
+            Some((false, _)) => {
+                if let Some(monitor) = state.by_ref.get_mut(mref) {
+                    monitor.cancelable = false;
+                }
+            }
+            None => {}
+        }
+        Ok(result)
     }
 
     /// Deliver `DOWN` to every active monitor of `socket_key` and retire them.
@@ -330,6 +394,10 @@ fn deliver_down(mref: &Term, monitor: SocketMonitor, reason: &Term) {
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_source_tests {
+    use super::*;
+    use dreamvm_resources::Resource;
+    use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
+
     #[test]
     fn selected_down_envelope_and_queue_have_no_legacy_carrier() {
         let source = include_str!("monitor.rs");
@@ -359,6 +427,33 @@ mod selected_source_tests {
         assert!(!queue.contains("OffHeapTerm"));
         assert!(!queue.contains("detach"));
         assert!(!queue.contains("inbox.push"));
+    }
+
+    #[test]
+    fn rejected_cancel_terminal_keeps_the_exact_monitor_for_close() {
+        let registry = InetMonitorRegistry::new();
+        let delivery = SocketDeliveryRegistry::new(registry.identity_domain().clone());
+        let watcher = registry.identity_domain().mint_pid(1, 0).unwrap();
+        let mref = registry.identity_domain().mint_ref([1, 0, 0]).unwrap();
+        let socket = Resource::new_unregistered(()).as_resource_ref();
+        assert!(registry.register_owned(
+            socket.clone(),
+            mref.clone(),
+            watcher.clone(),
+            delivery.waker(),
+        ));
+
+        let refused = registry.cancel_owned_with_terminal(&mref, &watcher, |_| Err::<(), ()>(()));
+        assert_eq!(refused, Err(()));
+        registry.socket_down_owned(
+            socket.as_ptr() as usize,
+            &OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+        );
+        let downs = registry.take_owned_downs();
+        assert_eq!(downs.len(), 1);
+        assert_eq!(downs[0].mref, mref);
+        assert_eq!(downs[0].watcher, watcher);
+        assert!(downs[0].socket.ptr_eq(&socket));
     }
 }
 
