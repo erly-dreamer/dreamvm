@@ -144,12 +144,28 @@ pub fn maps_find(key: Term, map: Term) -> Result<Term, Exception> {
 ///
 /// Persistent O(log n) upsert: the source map is unchanged and a large map is
 /// not collapsed to a sorted array, so a fold of N puts is O(N log N).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "put", arity = 3, cost = 2)]
 pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
     if !map.is_map() {
         return Err(badmap(map));
     }
     Ok(map_put_persistent(&map, key, value))
+}
+
+/// Inventory row for the selected resident `maps:put/3` transaction.
+///
+/// The interpreter preempts this row while the source map and arguments retain
+/// their resident roots. Reaching the body means that owner transaction was
+/// bypassed, so the call fails closed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "maps", name = "put", arity = 3, cost = 2)]
+pub fn maps_put_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(ExceptionSpec::RustPanic)
+        .expect("an unconsumed put/3 row retains its exception terminal")
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +179,7 @@ pub fn maps_put(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
 /// `update/3` only touches keys already present.
 ///
 /// Persistent O(log n) update; the source map is unchanged.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "update", arity = 3, cost = 2)]
 pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception> {
     if !map.is_map() {
@@ -172,6 +189,21 @@ pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception>
         Some(updated) => Ok(updated),
         None => Err(badkey(key)),
     }
+}
+
+/// Inventory row for the selected resident `maps:update/3` transaction.
+///
+/// The interpreter preempts this row and settles the exact-key decision under
+/// the resident map root. The body is an invariant failure if that route is
+/// skipped.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "maps", name = "update", arity = 3, cost = 2)]
+pub fn maps_update_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(ExceptionSpec::RustPanic)
+        .expect("an unconsumed update/3 row retains its exception terminal")
 }
 
 // ---------------------------------------------------------------------------

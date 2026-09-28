@@ -104,8 +104,11 @@ classify the live map and start the selected snapshot continuation. The
 continuation retains the exact map root and builds the result in bounded
 slices. Point mutation needs a selected BIF admission into the resident map
 transaction; an owning `Term` body is not a fallback. The selected `remove/2`
-row is an invariant-only registration that the interpreter preempts with the
-resident point-delete transaction. A missing key returns the original map.
+row and the selected `put/3` and `update/3` rows are invariant-only
+registrations that the interpreter preempts with the resident point
+transactions. These registrations also make each MFA resolvable before module
+autoload. `put/3` inserts or replaces, `update/3` replaces only an existing
+key, and `remove/2` returns the original map for a missing key.
 Selected `get/2` likewise registers the resident point-query path. Its lexical
 body handles only a non-map argument, raising `{badmap, Map}` with the exact
 second argument; a map reaching that body is an invariant failure. The point
