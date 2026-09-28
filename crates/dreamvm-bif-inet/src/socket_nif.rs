@@ -436,6 +436,7 @@ const MSG_FLAG_TABLE: &[(&str, i32)] = &[
     ("notification", 0),
 ];
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum MsgFlagsDecode {
     Flags(i32),
     Return(Term),
@@ -1098,7 +1099,10 @@ struct OtpLevel {
     select_read: bool,
     /// `descP->meta.ref`. An arbitrary term only the controlling process may
     /// write; `None` reports OTP's initial `undefined`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     meta: Option<OffHeapTerm>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    meta: Option<()>,
     /// `descP->rNum`: how many `rbufsz`-sized reads a zero-length *stream*
     /// receive may make. Zero means one read, and makes `getopt` report a bare
     /// size instead of `{N, Size}`.
@@ -1152,6 +1156,7 @@ enum SocketOrigin {
 
 impl SocketOrigin {
     /// `socket:info/1`'s `ctype` value.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn ctype(self) -> Term {
         match self {
             SocketOrigin::Created => atom("normal"),
@@ -2505,6 +2510,7 @@ pub(crate) enum SocketEndpoint {
 /// function was called and answered verbatim; the NIF's `{invalid, _}` is
 /// rendered by that function in its own shape, which for `sendmsg` is
 /// `{msg, addr, _}` rather than `{sockaddr, _}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum SockaddrParseError {
     /// `enc_sockaddr/1` threw. Every caller answers with this term unchanged.
     Encode(Term),
@@ -4887,6 +4893,7 @@ enum SendCmsg {
 
 /// Why a `sendmsg` control list could not be encoded, mapped to OTP's two
 /// distinct error shapes.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum CtrlError {
     /// Unknown atom protocol level -> `{invalid, {protocol, Level}}`
     /// (OTP `prim_socket.erl` `enc_cmsgs` throw).
@@ -5912,6 +5919,7 @@ fn encode_cmsg_level(level: i32) -> Term {
 /// value}` shape. `data` is the raw native-endian cmsg payload (always
 /// present); `value` is the decoded form OTP produces for the types it knows
 /// how to encode (`esock_encode_cmsg`), omitted otherwise.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct CtrlEntry {
     level: Term,
     typ: Term,
@@ -5919,6 +5927,7 @@ struct CtrlEntry {
     value: Option<Term>,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl CtrlEntry {
     fn into_map(self) -> Term {
         let mut pairs = vec![
@@ -5949,6 +5958,7 @@ fn read_c_int(data: &[u8]) -> Option<i32> {
 /// flowinfo) carry a signed-int `value`; `pktinfo` carries the `in6_pktinfo`
 /// map. Types without an OTP encoder keep `data` only. IP-level ancillary is
 /// out of scope for the modern host's supported receive options.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn cmsg_entry(control: nix::sys::socket::ControlMessageOwned) -> Option<CtrlEntry> {
     use nix::sys::socket::ControlMessageOwned as C;
     match control {
@@ -6318,6 +6328,7 @@ type RecvMsgParts = (Option<SocketEndpoint>, Vec<CtrlEntry>, Vec<u8>, Term);
 
 /// One non-blocking `recvmsg(2)` collecting the datagram, its source address,
 /// its control messages, and the returned message flags.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_recvmsg_once(
     domain: SockDomain,
     fd: std::os::fd::BorrowedFd<'_>,
@@ -6348,6 +6359,7 @@ fn udp_recvmsg_once(
 
 /// The family-independent body of [`udp_recvmsg_once`]: one non-blocking
 /// `recvmsg(2)` whose `msg_name` is decoded by `source`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_recvmsg_generic<S: nix::sys::socket::SockaddrLike>(
     fd: std::os::fd::BorrowedFd<'_>,
     bufsz: usize,
@@ -9458,6 +9470,7 @@ fn plain_option_term(shape: OptShape, bytes: &[u8]) -> Term {
 
 /// What a `setopt` on a table option produced, before the caller names the
 /// option and value OTP puts in the error.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum PlainSet {
     /// The write reached `setsockopt(2)`; this is its result.
     Applied(Term),
