@@ -1377,6 +1377,11 @@ for retry. Process aliases stay as alias signals until receiver validation,
 while a channel alias consumes its one-shot completion route. The native-only
 runtime has no distribution service, so remote destinations have no delivery
 route in this build shape.
+Native-only selected off-VM calls retain their semantic source through the
+same FIFO cutoff. A local destination prepares its resident signal before the
+monitored reply alias is installed; publication then consumes both admissions.
+Retry keeps the built owner, cancellation drops it, and an absent process
+completes the caller with `noproc`.
 
 A native-only selected fiber retains a send or direct-exit encode recipe in its
 park holder until it becomes one owned value. The destination route prepares
