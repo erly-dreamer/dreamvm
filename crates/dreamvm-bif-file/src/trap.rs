@@ -38,6 +38,7 @@
 //! fatal/direct case is an explicit prompt-shutdown deviation and is excluded
 //! from the differential suites.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
@@ -51,6 +52,7 @@ use dreamvm_resources::cancel::CancelToken;
 use dreamvm_term::OffHeapTerm;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ResourceRef;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{BuiltTerm, OwnedBinaryBytes, RegionSetTermBuildRejection, TermBuilder};
@@ -131,6 +133,7 @@ impl FileReply {
         Self::List(codepoints)
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn into_term(self) -> Term {
         match self {
             Self::Atom(atom) => Term::atom(atom),
@@ -304,20 +307,6 @@ where
     )
 }
 
-/// Selected cancellable file trap for a complete semantic reply graph.
-#[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
-where
-    F: FnOnce(CancelToken) -> FileReply + Send + 'static,
-{
-    dreamvm_resources::native_trap::trap_blocking_resume_with(
-        op,
-        |reply| Ok(reply.into_term()),
-        |reply| file_resume_recipe(FileTrapTerminal::Return(reply)),
-        || file_resume_recipe(FileTrapTerminal::Return(closed_reply())),
-    )
-}
-
 /// A cancellable dirty-I/O trap that separates the blocking operation from
 /// result-term construction.
 ///
@@ -359,201 +348,6 @@ where
     dreamvm_resources::native_trap::trap_blocking_with(op, build, file_closed_dead)
 }
 
-/// Selected cancellable trap with a host result and semantic reply builder.
-#[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn trap_io_cancellable_build<F, T, B>(
-    op: F,
-    build: B,
-) -> Result<NativeOutcome, Exception>
-where
-    T: Send + 'static,
-    F: FnOnce(CancelToken) -> T + Send + 'static,
-    B: Fn(T) -> FileReply + Clone + Send + 'static,
-{
-    let off_slot = build.clone();
-    dreamvm_resources::native_trap::trap_blocking_resume_with(
-        op,
-        move |data| Ok(off_slot(data).into_term()),
-        move |data| file_resume_recipe(FileTrapTerminal::Return(build(data))),
-        || file_resume_recipe(FileTrapTerminal::Return(closed_reply())),
-    )
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
-mod selected_tests {
-    use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::{Duration, Instant};
-
-    fn test_pid() -> dreamvm_term::Pid {
-        dreamvm_term::Pid::external(erly_symbols::Pid::new(
-            Atom::from_utf8(b"nonode@nohost").expect("node atom"),
-            1,
-            0,
-            0,
-        ))
-    }
-
-    async fn await_completion(outcome: NativeOutcome) -> dreamvm_error::TrapCompletion {
-        let NativeOutcome::Trap(trap) = outcome else {
-            panic!("attributed file work must trap")
-        };
-        tokio::time::timeout(Duration::from_secs(2), trap)
-            .await
-            .expect("file trap completion deadline")
-    }
-
-    #[test]
-    fn selected_off_slot_reply_preserves_nested_shape() {
-        let outcome = trap_io_cancellable(|_token| {
-            FileReply::ok_value(FileReply::tuple([
-                FileReply::binary(b"data".to_vec()),
-                FileReply::integer(u64::MAX),
-            ]))
-        })
-        .expect("off-slot selected file reply");
-        let NativeOutcome::Return(term) = outcome else {
-            panic!("off-slot selected file work must return synchronously")
-        };
-        let dreamvm_term::ReprView::Tuple(outer) = term.view() else {
-            panic!("expected ok tuple")
-        };
-        assert_eq!(outer.len(), 2);
-        assert_eq!(
-            outer[0].as_atom().map(|atom| atom.atom().as_str()),
-            Some("ok")
-        );
-        let dreamvm_term::ReprView::Tuple(value) = outer[1].view() else {
-            panic!("expected nested reply tuple")
-        };
-        assert_eq!(value[0].as_binary(), Some(&b"data"[..]));
-        assert_eq!(
-            value[1]
-                .as_bigint()
-                .and_then(num_traits::ToPrimitive::to_u64),
-            Some(u64::MAX)
-        );
-    }
-
-    #[test]
-    fn selected_dead_reply_preserves_closed_shape() {
-        let term = closed_reply().into_term();
-        let dreamvm_term::ReprView::Tuple(fields) = term.view() else {
-            panic!("expected error tuple")
-        };
-        assert_eq!(fields.len(), 2);
-        assert_eq!(
-            fields[0].as_atom().map(|atom| atom.atom().as_str()),
-            Some("error")
-        );
-        assert_eq!(
-            fields[1].as_atom().map(|atom| atom.atom().as_str()),
-            Some("closed")
-        );
-    }
-
-    #[test]
-    fn selected_list_dir_return_source_reseals_a_rootless_plan_per_attempt() {
-        let source = FileListDirReturnPlan {
-            reply: FileReply::ok_value(FileReply::list([
-                FileReply::charlist(b"first"),
-                FileReply::charlist(b"second"),
-            ])),
-        };
-
-        let first = source
-            .prepare_plan()
-            .expect("first destination attempt seals a plan");
-        drop(first);
-        let retry = source
-            .prepare_plan()
-            .expect("retry seals a fresh plan from the same host reply");
-        drop(retry);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn selected_worker_result_carries_only_a_resume_recipe() {
-        dreamvm_resources::async_bif::set_current_pid(test_pid());
-        let outcome =
-            trap_io_cancellable(|_token| FileReply::ok()).expect("attributed selected file work");
-        dreamvm_resources::async_bif::clear_current_pid();
-        assert!(matches!(
-            await_completion(outcome).await,
-            dreamvm_error::TrapCompletion::Resume(_)
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn selected_worker_death_uses_the_closed_resume_recipe() {
-        dreamvm_resources::async_bif::set_current_pid(test_pid());
-        let outcome = trap_io_cancellable(|_token| -> FileReply {
-            panic!("injected selected file worker panic")
-        })
-        .expect("attributed selected file work");
-        dreamvm_resources::async_bif::clear_current_pid();
-        assert!(matches!(
-            await_completion(outcome).await,
-            dreamvm_error::TrapCompletion::Resume(_)
-        ));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_selected_trap_cancels_checkpointing_worker() {
-        let entered = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_entered = Arc::clone(&entered);
-        let worker_cancelled = Arc::clone(&cancelled);
-        dreamvm_resources::async_bif::set_current_pid(test_pid());
-        let outcome = trap_io_cancellable(move |token| {
-            worker_entered.store(true, Ordering::SeqCst);
-            while !token.is_cancelled() {
-                std::thread::yield_now();
-            }
-            worker_cancelled.store(true, Ordering::SeqCst);
-            FileReply::ok()
-        })
-        .expect("attributed selected file work");
-        dreamvm_resources::async_bif::clear_current_pid();
-        let NativeOutcome::Trap(trap) = outcome else {
-            panic!("attributed file work must trap")
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::SeqCst) && Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        assert!(entered.load(Ordering::SeqCst));
-        drop(trap);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !cancelled.load(Ordering::SeqCst) && Instant::now() < deadline {
-            tokio::task::yield_now().await;
-        }
-        assert!(cancelled.load(Ordering::SeqCst));
-    }
-}
-
-/// Selected destination-scoped dirty-I/O trap boundary.
-///
-/// The synchronous builder remains off-slot only. Attributed future state
-/// carries plain worker data and a recipe constructor, never `Term` or an
-/// exception rooted in a process arena.
-#[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn trap_io_cancellable_resume_with<F, T, OffSlot, Build, Dead>(
-    op: F,
-    off_slot: OffSlot,
-    build: Build,
-    dead: Dead,
-) -> Result<NativeOutcome, Exception>
-where
-    T: Send + 'static,
-    F: FnOnce(CancelToken) -> T + Send + 'static,
-    OffSlot: FnOnce(T) -> Result<Term, Exception>,
-    Build: FnOnce(T) -> Box<dyn ResumeRecipe + Send> + Send + 'static,
-    Dead: FnOnce() -> Box<dyn ResumeRecipe + Send> + Send + 'static,
-{
-    dreamvm_resources::native_trap::trap_blocking_resume_with(op, off_slot, build, dead)
-}
-
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn file_closed_dead() -> Result<Term, Exception> {
     let atom = |name: &[u8]| {
@@ -566,6 +360,7 @@ fn file_closed_dead() -> Result<Term, Exception> {
 ///
 /// Used only by [`run_io_inline`] to choose `block_in_place` (valid only on a
 /// multi-thread runtime) versus a direct synchronous call.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn on_multi_thread_runtime() -> bool {
     tokio::runtime::Handle::try_current()
         .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -588,6 +383,7 @@ fn on_multi_thread_runtime() -> bool {
 /// current-thread drive, or no runtime, where `block_in_place` would panic)
 /// it runs directly. Either way the result returns via [`NativeOutcome::Return`]
 /// with no trap and no yield.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn run_io_inline<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce() -> Term,

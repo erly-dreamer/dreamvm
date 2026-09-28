@@ -104,6 +104,7 @@ mod errno;
 mod handles;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod io_progress;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod iolist;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ops;

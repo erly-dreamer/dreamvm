@@ -21,6 +21,7 @@ use std::sync::OnceLock;
 use crate::trap::FileReply;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::FilenameWarning;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 use erly_file::{Access, FileInfo, FileTime, FileType, PosixError};
 use erly_symbols::Atom;
@@ -60,16 +61,19 @@ atom_const!(atom_no_translation, "no_translation");
 atom_const!(atom_undefined, "undefined");
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_atom(a: Atom) -> Term {
     Term::atom(a)
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_named_atom(text: &str) -> Term {
     Term::atom(Atom::from_utf8(text.as_bytes()).expect("valid atom"))
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_posix(p: PosixError) -> Term {
     term_named_atom(p.to_atom_str())
 }
@@ -79,6 +83,7 @@ fn term_posix(p: PosixError) -> Term {
 // ---------------------------------------------------------------------------
 
 /// `{ok, Binary}` for a successful read.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_binary(bytes: Vec<u8>) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), Term::binary(bytes)])
 }
@@ -88,11 +93,13 @@ pub(crate) fn ok_binary(bytes: Vec<u8>) -> Term {
 /// OTP constructs file positions with `enif_make_uint64`, while Erlang-side
 /// copy accumulation uses arbitrary-precision integers. Preserve that positive
 /// domain instead of sign-flipping values above `i64::MAX`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_u64(value: u64) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), u64_term(value)])
 }
 
 /// `ok`: success for verbs returning the bare atom (`set_cwd`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_atom() -> Term {
     term_atom(atom_ok())
 }
@@ -181,6 +188,7 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 /// `+fnuw` policy before skipping it. Keeping the callback here lets the
 /// term-and-filesystem adapter remain independent of process ownership while
 /// the process-aware BIF body sends OTP's warning event.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_dir_names_with_warning(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
@@ -190,6 +198,7 @@ pub(crate) fn ok_dir_names_with_warning(
     ok_dir_names_with_warning_in_encoding(names, invalid, encoding, warn)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_dir_names_with_warning_in_encoding(
     names: Vec<Vec<u8>>,
     invalid: InvalidName,
@@ -313,6 +322,7 @@ pub(crate) fn selected_read_link_reply(
 /// filesystem bytes as a `binary()`, matching the `{error, _}` catch-all arm of
 /// `prim_file:list_dir_convert/3`, where `RawName` is the binary the
 /// `list_dir_nif` returned.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn error_no_translation(raw_name: Vec<u8>) -> Term {
     let inner = Term::tuple(vec![
         term_atom(atom_no_translation()),
@@ -329,6 +339,7 @@ fn error_no_translation(raw_name: Vec<u8>) -> Term {
 /// - `Utf8`: `Some(code-point charlist)` for valid UTF-8, else `None` (the
 ///   ERTS `{error, _}` arm `list_dir_convert/3` turns into a skip or a raw
 ///   binary).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_native_name(bytes: &[u8], encoding: crate::encoding::NativeNameEncoding) -> Option<Term> {
     use crate::encoding::NativeNameEncoding;
     match encoding {
@@ -340,11 +351,13 @@ fn decode_native_name(bytes: &[u8], encoding: crate::encoding::NativeNameEncodin
 }
 
 /// Per-byte latin-1 charlist: each byte becomes one integer code point.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn latin1_charlist(bytes: &[u8]) -> Term {
     int_charlist(bytes.iter().map(|b| *b as i64))
 }
 
 /// Build a proper list of integer `Term`s from an iterator of code points.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn int_charlist(codepoints: impl DoubleEndedIterator<Item = i64>) -> Term {
     let mut acc = Term::nil();
     for cp in codepoints.rev() {
@@ -358,6 +371,7 @@ fn int_charlist(codepoints: impl DoubleEndedIterator<Item = i64>) -> Term {
 /// The time fields in `info` are already rendered by `erly_file_host_core::fs_ops`
 /// in the format requested (`FileTime::Posix` or `FileTime::Calendar`); this
 /// function only wraps the record into the `{ok, Tuple}` envelope.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_file_info(info: FileInfo) -> Term {
     Term::tuple(vec![term_atom(atom_ok()), file_info_to_record(info)])
 }
@@ -394,6 +408,7 @@ pub struct VirtualFileInfo {
 }
 
 /// `{ok, #file_info{}}` for an immutable virtual archive entry.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ok_virtual_file_info(info: VirtualFileInfo) -> Term {
     let undefined = || term_named_atom("undefined");
     let file_type = match info.file_type {
@@ -420,6 +435,7 @@ pub(crate) fn ok_virtual_file_info(info: VirtualFileInfo) -> Term {
 }
 
 /// `{error, Posix}` for a failed verb.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn error_posix(err: PosixError) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_posix(err)])
 }
@@ -434,6 +450,7 @@ pub(crate) fn selected_error_posix(err: PosixError) -> FileReply {
 /// Used when C BEAM returns a typed error tuple rather than throwing. For
 /// example `prim_file:read_file_info/1` with a non-path argument returns
 /// `{error, badarg}` on C BEAM but DREAM's `extract_path` would throw.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn error_named_reason(reason: &str) -> Term {
     Term::tuple(vec![term_atom(atom_error()), term_named_atom(reason)])
 }
@@ -460,6 +477,7 @@ pub(crate) fn selected_error_atom() -> FileReply {
 /// path (`get_cwd`, `read_link`); the directory-listing verbs go through
 /// the encoding-aware directory conversion, which applies the OTP skip and
 /// raw-binary treatment to undecodable entries.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     match std::str::from_utf8(bytes) {
         Ok(s) => int_charlist(s.chars().map(|c| c as i64)),
@@ -467,6 +485,7 @@ pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn proper_list(items: Vec<Term>) -> Term {
     let mut acc = Term::nil();
     for it in items.into_iter().rev() {
@@ -492,6 +511,7 @@ fn proper_list(items: Vec<Term>) -> Term {
 /// no upper bound. A naive `as i64` would silently sign-flip on values past
 /// `i64::MAX` (ZFS / large-XFS inodes can reach there); [`u64_term`]
 /// promotes to a `Repr::BigInt` on overflow to preserve the BEAM contract.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn file_info_to_record(info: FileInfo) -> Term {
     Term::tuple(vec![
         term_atom(atom_file_info()),
@@ -578,6 +598,7 @@ fn selected_file_time(time: FileTime) -> FileReply {
 
 /// Preserve OTP's `undefined` marker when erly reports an absent metadata
 /// field, otherwise encode the field's exact typed value.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn optional_term<T>(value: Option<T>, encode: impl FnOnce(T) -> Term) -> Term {
     value.map_or_else(|| term_atom(atom_undefined()), encode)
 }
@@ -589,6 +610,7 @@ fn optional_term<T>(value: Option<T>, encode: impl FnOnce(T) -> Term) -> Term {
 /// overflow arm in practice (size, inode, dev for those files are all
 /// small), but the BEAM contract demands `integer()`, not "u63", so the
 /// promotion is correctness, not paranoia.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn u64_term(v: u64) -> Term {
     match i64::try_from(v) {
         Ok(n) => Term::from(n),
@@ -596,6 +618,7 @@ fn u64_term(v: u64) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn file_type_atom(t: FileType) -> Term {
     match t {
         FileType::Device => term_atom(atom_device()),
@@ -607,6 +630,7 @@ fn file_type_atom(t: FileType) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn access_atom(a: Access) -> Term {
     match a {
         Access::Read => term_atom(atom_read()),
@@ -625,6 +649,7 @@ fn access_atom(a: Access) -> Term {
 /// The time rendering is done by `erly_file_host_core::fs_ops::read_file_info`,
 /// which uses `localtime_r` / `gmtime_r` (the same syscall path as C BEAM).
 /// This function only encodes the already-rendered value into a DREAM `Term`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn file_time_term(t: FileTime) -> Term {
     match t {
         FileTime::Posix { seconds } => Term::from(seconds),

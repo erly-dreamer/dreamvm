@@ -35,7 +35,9 @@
 use std::fs::File;
 use std::sync::Arc;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -526,6 +528,7 @@ fn parse_pwrite_plan(
 /// so we must handle the `infinity` atom ourselves.
 ///
 /// Used by `dets_utils:ipread/3` on every slot lookup / member / foldl / traverse.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn ipread_s32bu_p32bu3(
     fd_term: &Term,
     offset_term: &Term,
@@ -546,22 +549,13 @@ pub(crate) fn ipread_s32bu_p32bu3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size),
-            build_ipread_term,
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size),
-            build_selected_ipread,
-        )
-    }
+    crate::trap::trap_io_cancellable_build(
+        move |_token| blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size),
+        build_ipread_term,
+    )
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum IpReadResult {
     Eof,
     Data {
@@ -579,6 +573,7 @@ enum IpReadResult {
 ///   bytes[4..8] -> payload_offset (big-endian u32)
 ///
 /// Returns `{ok, {Size, Pointer, Data}}` | `eof` | `{error, Reason}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn blocking_ipread_s32bu_p32bu(
     file: &File,
     pointer_offset: u64,
@@ -659,6 +654,7 @@ fn blocking_ipread_s32bu_p32bu(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_ipread_term(result: IpReadResult) -> Term {
     match result {
         IpReadResult::Eof => atom_eof(),
@@ -676,31 +672,8 @@ fn build_ipread_term(result: IpReadResult) -> Term {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-fn build_selected_ipread(result: IpReadResult) -> crate::trap::FileReply {
-    match result {
-        IpReadResult::Eof => crate::trap::FileReply::atom("eof"),
-        IpReadResult::Data {
-            size,
-            pointer,
-            data,
-        } => {
-            let data = data.map_or_else(
-                || crate::trap::FileReply::atom("eof"),
-                crate::trap::FileReply::binary,
-            );
-            let detail = crate::trap::FileReply::tuple([
-                crate::trap::FileReply::integer(size),
-                crate::trap::FileReply::integer(pointer),
-                data,
-            ]);
-            crate::trap::FileReply::ok_value(detail)
-        }
-        IpReadResult::Error(reason) => crate::trap::FileReply::error(reason),
-    }
-}
-
 /// Build `{ok, {Size, Pointer, Data}}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_ipread_tuple(size: u64, pointer: u64, data: Vec<u8>) -> Term {
     Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
@@ -713,6 +686,7 @@ fn ok_ipread_tuple(size: u64, pointer: u64, data: Vec<u8>) -> Term {
 }
 
 /// Build `{ok, {Size, Pointer, eof}}` (zero-byte payload read at valid offset).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
     Term::tuple(vec![
         Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
@@ -736,6 +710,7 @@ fn ok_ipread_tuple_eof(size: u64, pointer: u64) -> Term {
 /// emits the right shape (`{error, einval}` for pread, `{error, {0, einval}}`
 /// for the pwrite/2 list form). `Err(badarg)` is reserved for a malformed fd
 /// term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, Exception> {
     let guard = handle
         .file_ref()
@@ -754,16 +729,19 @@ fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, E
 // Term constructors
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
 }
 
 /// `{error, einval}`: the closed-descriptor shape for the single-result
 /// pread/pwrite forms (see `clone_file`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn closed_einval_term() -> Term {
     error_term(Atom::from_utf8(b"einval").expect("static atom"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn error_term(reason: Atom) -> Term {
     let atom_error = Atom::from_utf8(b"error").expect("static atom");
     Term::tuple(vec![Term::atom(atom_error), Term::atom(reason)])
@@ -776,6 +754,7 @@ fn error_term(reason: Atom) -> Term {
 /// `try ... catch error:badarg -> {error, badarg}`: the badarg is a RETURNED
 /// value, never a raise. Raising would crash the calling `file_io_server`
 /// gen_server and the handle would go `terminated`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg_value() -> Term {
     error_term(Atom::from_utf8(b"badarg").expect("static atom"))
 }
