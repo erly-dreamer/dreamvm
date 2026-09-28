@@ -261,6 +261,11 @@ destination identity, and the lexical message argument index. The message
 stays in the running caller's root inventory until the scheduler detaches it.
 The detached wheel payload then owns its term and resource lifetime
 independently of the caller, including after caller exit.
+Selected `/1` timer access classifies canonical local references by the
+wheel's encoded arming home. A current-home access remains synchronous; a
+sibling-home access carries only a reference and a once-only scalar reply cell
+through the process-BIF effect. External references never acquire wheel
+authority.
 
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume

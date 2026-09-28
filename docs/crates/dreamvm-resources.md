@@ -58,6 +58,12 @@ visible.
 Receiver close drains under the lock and destroys the owned drain after
 releasing it, so payload destructors cannot reenter a held channel mutex.
 
+Synchronous selected timer access uses a rootless by-home control and a
+once-only scalar result cell. The process BIF parks its caller before the
+control is published, the arming scheduler completes the cell after reading or
+cancelling its wheel, and dropping an undelivered control completes the wait
+with `false`. The requester's PID does not redirect the by-home control.
+
 In the selected runtime, an inbound distribution message crosses this layer as
 an immutable compiled ETF recipe rather than a `Term`, `OffHeapTerm`, or
 execution word. Its sequence-trace token keeps the compiled label and typed

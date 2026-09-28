@@ -661,17 +661,23 @@ impl TimerWheel {
         if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
             return;
         }
-        self.heap = self
-            .entries
-            .iter()
-            .map(|(timer_ref, live)| {
-                Reverse(HeapSlot {
-                    deadline: live.deadline,
-                    seq: live.seq,
-                    timer_ref: timer_ref.clone(),
-                })
-            })
-            .collect();
+        // Compaction is optional storage maintenance. A cancellation has
+        // already removed its live entry and must still return its exact
+        // remaining time if a scratch allocation is refused. Canonical refs
+        // clone without allocation; after this reserve, each heap push is
+        // allocation-free.
+        let mut compacted = BinaryHeap::new();
+        if compacted.try_reserve(self.entries.len()).is_err() {
+            return;
+        }
+        for (timer_ref, live) in &self.entries {
+            compacted.push(Reverse(HeapSlot {
+                deadline: live.deadline,
+                seq: live.seq,
+                timer_ref: timer_ref.clone(),
+            }));
+        }
+        self.heap = compacted;
     }
 
     /// Remove the next due selected timer without overtaking its successor.

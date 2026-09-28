@@ -2068,6 +2068,13 @@ enum PreparedSelectedProcessBifRelationship {
         target: Option<DreamPid>,
         flush: bool,
     },
+    RemoteTimerAccess {
+        requester: DreamPid,
+        arming_home: usize,
+        reference: DreamRef,
+        cancel: bool,
+        ack: dreamvm_resources::SelectedTimerAccessAck,
+    },
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -27825,6 +27832,49 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Replace a local timer-access placeholder with its exact synchronous
+    /// wheel result. The same scheduler owns the wheel throughout the build,
+    /// so cancellation can follow a prepared return without racing expiry.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_local_timer_access(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        reference: DreamRef,
+        cancel: bool,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let now = dreamvm_timer::now_ms();
+        let remaining = self.context.state.timers().read(&reference, now);
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let value = match remaining {
+                Some(ms) => builder.unsigned_integer(ms)?,
+                None => builder.atom(erly_symbols::Atom::known("false"))?,
+            };
+            builder.select_result(value)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        if cancel {
+            let cancelled = self.context.state.timers_mut().cancel(&reference, now);
+            assert_eq!(cancelled, remaining, "one scheduler owns a local timer through its BIF return build");
+        }
+        task.interp
+            .finish_direct_process_bif_return_build(call, built)
+            .expect("a leased timer-access BIF retains its prepared return destination");
+        report_running_resident_stateless_build_retirement(retirement_incident, "timer-access");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     /// Replace the lexical timer placeholder with one wheel-owned message and
     /// its exact caller-visible reference. The wheel reservation precedes
     /// detachment; the no-fallible publication tail follows the return build.
@@ -28093,6 +28143,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess {
+                    reference,
+                    cancel,
+                }),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_local_timer_access(
+                    task, heap_scope, call, reference, cancel,
+                );
+            }
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
@@ -30773,6 +30837,27 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // placeholder before generic effect preparation.
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
+            dreamvm_process::SelectedProcessBifEffect::LocalTimerAccess { .. } => {
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::RemoteTimerAccess {
+                arming_home,
+                reference,
+                cancel,
+                ack,
+            } => Ok(PreparedSelectedProcessBifEffect {
+                request: None,
+                failure_reply: None,
+                pg_request: None,
+                trace_delivered: None,
+                relationship: Some(PreparedSelectedProcessBifRelationship::RemoteTimerAccess {
+                    requester: self.process().pid.clone(),
+                    arming_home,
+                    reference,
+                    cancel,
+                    ack,
+                }),
+            }),
         }
     }
 
@@ -30820,6 +30905,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         target.as_ref(),
                         &reference,
                         flush,
+                    );
+                }
+                PreparedSelectedProcessBifRelationship::RemoteTimerAccess {
+                    requester,
+                    arming_home,
+                    reference,
+                    cancel,
+                    ack,
+                } => {
+                    // A failed home route drops the unique producer and wakes
+                    // the trapped caller with OTP's `false` miss result.
+                    let _ = self.context.state.route_control_to_home(
+                        arming_home,
+                        dreamvm_resources::CrossSchedSignal::SelectedTimerAccess {
+                            requester,
+                            arming_home,
+                            timer_ref: reference,
+                            cancel,
+                            ack,
+                        },
                     );
                 }
             }

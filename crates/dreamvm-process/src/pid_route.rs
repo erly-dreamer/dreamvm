@@ -211,6 +211,9 @@ fn valid_later_epoch_transition(
 
 fn pid_target(signal: &CrossSchedSignal) -> Option<&Pid> {
     match signal {
+        // Timer access is routed by the reference's arming home. Its
+        // requester identity must never redirect the wheel operation.
+        CrossSchedSignal::SelectedTimerAccess { .. } => None,
         CrossSchedSignal::Send { target, .. }
         | CrossSchedSignal::Link { target, .. }
         | CrossSchedSignal::Unlink { target, .. }

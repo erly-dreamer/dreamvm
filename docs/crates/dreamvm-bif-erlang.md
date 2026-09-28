@@ -536,9 +536,12 @@ OTP's file layout exactly:
   that the destination is a local PID or atom. The lexical message remains
   rooted until the scheduler detaches it, builds the returned reference, and
   commits a wrapped timer to the same wheel used by native timers. Selected
-  `read_timer/1` and `cancel_timer/1` remain separate producer cuts. Pinned
-  `inet.erl::timeout/1` and `stop_timer/1` call them, so finite-timeout inet
-  wrappers cannot claim end-to-end parity from `start_timer/3` alone.
+  The selected synchronous `read_timer/1` and `cancel_timer/1` rows accept
+  reference arguments, return `false` for missing or external references, and
+  return remaining milliseconds for live local timers. A sibling-home timer
+  access traps until its arming scheduler completes the wheel operation. This
+  covers the timer calls in pinned `inet.erl::timeout/1` and `stop_timer/1`;
+  the `/2` async and info option forms remain separate producer cuts.
   A source-erased external pid whose node atom equals the current wire node,
   but whose creation differs, is a stale local incarnation. `monitor/2`
   returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`

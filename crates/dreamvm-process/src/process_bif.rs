@@ -407,6 +407,37 @@ pub enum SelectedProcessBifEffect {
     /// Arm one wrapped one-shot timer after its message is detached from the
     /// still-rooted lexical argument and its reference terminal is built.
     StartTimer(SelectedStartTimerRequest),
+    /// Resolve a wheel read or cancellation on this scheduler before building
+    /// the synchronous return in the caller's exact destination.
+    LocalTimerAccess {
+        /// Canonical local reference to probe.
+        reference: dreamvm_term::Ref,
+        /// Whether to remove the timer after observing its remaining time.
+        cancel: bool,
+    },
+    /// Route a synchronous wheel access to its arming scheduler after the
+    /// caller's trap has been durably installed.
+    RemoteTimerAccess {
+        /// Encoded owner home, independent of the requester's current home.
+        arming_home: usize,
+        /// Canonical local timer reference.
+        reference: dreamvm_term::Ref,
+        /// Whether to remove the timer.
+        cancel: bool,
+        /// Once-only source-free result producer.
+        ack: dreamvm_resources::SelectedTimerAccessAck,
+    },
+}
+
+/// Routing decision for one canonical timer reference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SelectedTimerAccessRoute {
+    /// The reference is external to this VM and cannot name a local timer.
+    NoTimer,
+    /// The current scheduler owns the wheel lookup.
+    Local,
+    /// One sibling scheduler owns the wheel lookup.
+    Remote(usize),
 }
 
 /// Validated lexical request for `erlang:start_timer/3`.
@@ -575,6 +606,7 @@ trait SelectedProcessBifResidents {
     ) -> Result<erly_symbols::Atom, SelectedAtomInternRejection>;
     fn current_pid(&self) -> Option<&Pid>;
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain;
+    fn timer_is_sibling_owned(&self, arming_home: usize) -> bool;
     fn mint_ref(&self) -> dreamvm_term::Ref;
     fn default_min_heap_size(&self) -> usize;
     fn is_local_node(&self, node: &erly_symbols::Atom) -> bool;
@@ -607,6 +639,10 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
 
     fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
         ResidentOps::identity_domain(self)
+    }
+
+    fn timer_is_sibling_owned(&self, arming_home: usize) -> bool {
+        ResidentOps::timer_is_sibling_owned(self, arming_home)
     }
 
     fn mint_ref(&self) -> dreamvm_term::Ref {
@@ -1051,6 +1087,56 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Classify one timer reference without reading or mutating any wheel.
+    #[must_use]
+    pub fn timer_access_route(&self, reference: &dreamvm_term::Ref) -> SelectedTimerAccessRoute {
+        if reference
+            .local_parts(self.residents.identity_domain())
+            .is_none()
+        {
+            return SelectedTimerAccessRoute::NoTimer;
+        }
+        match dreamvm_timer::arming_home_of_ref(reference) {
+            Some(home) if self.residents.timer_is_sibling_owned(home) => {
+                SelectedTimerAccessRoute::Remote(home)
+            }
+            _ => SelectedTimerAccessRoute::Local,
+        }
+    }
+
+    /// Retain one local wheel access until its direct return can be built.
+    pub fn select_local_timer_access(
+        &mut self,
+        reference: dreamvm_term::Ref,
+        cancel: bool,
+    ) -> Result<(), ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::LocalTimerAccess { reference, cancel });
+        Ok(())
+    }
+
+    /// Retain one sibling wheel access and its parked caller result cell.
+    pub fn select_remote_timer_access(
+        &mut self,
+        arming_home: usize,
+        reference: dreamvm_term::Ref,
+        cancel: bool,
+    ) -> Result<dreamvm_resources::SelectedTimerAccessWait, ()> {
+        if self.effect.is_some() || self.residents.current_pid().is_none() {
+            return Err(());
+        }
+        let (ack, wait) = dreamvm_resources::SelectedTimerAccessAck::channel();
+        self.effect = Some(SelectedProcessBifEffect::RemoteTimerAccess {
+            arming_home,
+            reference,
+            cancel,
+            ack,
+        });
+        Ok(wait)
+    }
+
     /// Return OTP's table-ceiled effective minimum heap for one spawn.
     ///
     /// `erts_parse_spawn_opts` compares a finite max heap against this rounded
@@ -1137,7 +1223,8 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }
                     | SelectedProcessBifEffect::LocalSpawn(_)
-                    | SelectedProcessBifEffect::StartTimer(_),
+                    | SelectedProcessBifEffect::StartTimer(_)
+                    | SelectedProcessBifEffect::LocalTimerAccess { .. },
                 ),
                 SelectedNativeOutcome::Return(_),
             ) => true,
@@ -1145,7 +1232,8 @@ impl<'resident> ProcessBifContext<'resident> {
                 Some(
                     SelectedProcessBifEffect::PgHost { .. }
                     | SelectedProcessBifEffect::ProcessLiveness { .. }
-                    | SelectedProcessBifEffect::Introspection { .. },
+                    | SelectedProcessBifEffect::Introspection { .. }
+                    | SelectedProcessBifEffect::RemoteTimerAccess { .. },
                 ),
                 SelectedNativeOutcome::TrapFuture(_),
             ) => true,
@@ -1226,6 +1314,10 @@ mod selected_atom_intern_tests {
 
         fn identity_domain(&self) -> &dreamvm_term::VmIdentityDomain {
             &self.domain
+        }
+
+        fn timer_is_sibling_owned(&self, _arming_home: usize) -> bool {
+            false
         }
 
         fn mint_ref(&self) -> dreamvm_term::Ref {

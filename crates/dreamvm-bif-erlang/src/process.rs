@@ -7622,6 +7622,118 @@ fn normalize_timer_ref_for_lookup(
 // erlang:cancel_timer/2
 // ---------------------------------------------------------------------------
 
+/// Access one selected timer using OTP's synchronous `/1` contract.
+///
+/// A wheel-local access remains in the caller's current scheduler slot. A
+/// sibling-home access parks through a typed result cell; the owner scheduler
+/// performs the wheel operation once after that trap is installed.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_access_1<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    cancel: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    let reference = match args.with_term_ref(0, |value| {
+        if value.class()? != LexicalTermClass::Reference {
+            return Ok(None);
+        }
+        value.with_ordinary_ref(Clone::clone)
+    }) {
+        Ok(Ok(reference)) => reference,
+        Ok(Err(_)) | Err(_) => {
+            return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let Some(reference) = reference else {
+        // Distinguish a magic reference (valid reference, no timer) from a
+        // non-reference argument (badarg) without retaining its resident word.
+        let is_reference = args.with_term_ref(0, |value| value.class());
+        return match is_reference {
+            Ok(Ok(LexicalTermClass::Reference | LexicalTermClass::Resource)) => call
+                .return_atom(args, Atom::known("false"))
+                .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure)),
+            Ok(Ok(_)) => selected_process_observation_raise(call, ExceptionSpec::Badarg),
+            _ => selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+        };
+    };
+    if dreamvm_timer::arming_home_of_ref(&reference).is_some_and(|home| {
+        home
+            >= crate::vm_registries::current_or_fallback()
+                .total_schedulers
+                .load(std::sync::atomic::Ordering::Acquire)
+    }) {
+        // OTP `access_bif_timer` takes its immediate no-timer arm when the
+        // encoded scheduler id is outside `erts_no_schedulers`.
+        return call
+            .return_atom(args, Atom::known("false"))
+            .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure));
+    }
+    match process.timer_access_route(&reference) {
+        dreamvm_process::process_bif::SelectedTimerAccessRoute::NoTimer => call
+            .return_atom(args, Atom::known("false"))
+            .unwrap_or_else(|failure| selected_process_observation_install_failure(call, failure)),
+        dreamvm_process::process_bif::SelectedTimerAccessRoute::Local => {
+            let outcome = match call.return_atom(args, Atom::known("ok")) {
+                Ok(outcome) => outcome,
+                Err(failure) => return selected_process_observation_install_failure(call, failure),
+            };
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                process
+                    .select_local_timer_access(reference, cancel)
+                    .expect("one selected process BIF installs at most one effect");
+            }
+            outcome
+        }
+        dreamvm_process::process_bif::SelectedTimerAccessRoute::Remote(arming_home) => {
+            let wait = match process.select_remote_timer_access(arming_home, reference, cancel) {
+                Ok(wait) => wait,
+                Err(()) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
+            };
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+                let remaining = wait.await;
+                dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_build(
+                    move |builder| {
+                        let value = match remaining {
+                            Some(ms) => builder.unsigned_integer(ms)?,
+                            None => builder.atom(Atom::known("false"))?,
+                        };
+                        builder.select_result(value)
+                    },
+                ))
+            }))
+        }
+    }
+}
+
+/// Selected synchronous `erlang:cancel_timer/1`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "cancel_timer", arity = 1, cost = 1, wants_process = true)]
+fn bif_cancel_timer_1_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_timer_access_1(caller, call, args, process, true)
+}
+
+/// Selected synchronous `erlang:read_timer/1`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "read_timer", arity = 1, cost = 1, wants_process = true)]
+fn bif_read_timer_1_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_timer_access_1(caller, call, args, process, false)
+}
+
 /// Parsed timer-access options. `cancel_timer/2` accepts `{async, Bool}` and
 /// `{info, Bool}`; `read_timer/2` accepts only `{async, Bool}`. OTP defaults:
 /// `async=false`, `info=true`

@@ -2216,6 +2216,15 @@ without another fallible step. A failed build retires the detached message
 under panic containment and leaves no live wheel entry. Destination names are
 resolved at fire time by the existing timer-delivery FIFO.
 
+Selected `read_timer/1` and `cancel_timer/1` keep current-home wheel access in
+the invoking slot. For a sibling-home reference, the scheduler installs the
+caller's trap before routing one scalar control to the arming home. That home
+reads or cancels exactly once and completes a source-free reply cell; a lost
+route completes `false`. Cancellation removes the wheel payload before it can
+fire, and its detached owner retires under the wheel's panic-containing drop.
+If expiry already removed the entry, access returns `false` and the pending
+fired message retains its FIFO delivery authority.
+
 In the selected runtime, a native-fiber timer arm retains only scalar route
 metadata plus a destination-owned encode recipe until the running process
 builds its canonical payload. Wrapped timers build the application value and

@@ -3505,8 +3505,7 @@ impl Scheduler {
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         {
-            let _ = signal;
-            true
+            !matches!(signal, CrossSchedSignal::SelectedTimerAccess { .. })
         }
     }
 
@@ -3547,6 +3546,26 @@ impl Scheduler {
     /// on a genuinely dead pid.
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            CrossSchedSignal::SelectedTimerAccess {
+                requester: _,
+                arming_home,
+                timer_ref,
+                cancel,
+                ack,
+            } => {
+                let remaining = if self.kernel.state().cross_sched_home() == Some(arming_home) {
+                    let now = dreamvm_timer::now_ms();
+                    if cancel {
+                        self.kernel.state_mut().timers_mut().cancel(&timer_ref, now)
+                    } else {
+                        self.kernel.state().timers().read(&timer_ref, now)
+                    }
+                } else {
+                    None
+                };
+                ack.complete(remaining);
+            }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             CrossSchedSignal::Send {
                 target,

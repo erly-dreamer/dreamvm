@@ -840,6 +840,21 @@ impl CrossSchedMonitorObject {
 /// its destination owner before publication.
 #[derive(Debug)]
 pub enum CrossSchedSignal {
+    /// Access one timer on its arming scheduler after the caller's synchronous
+    /// BIF trap has been installed. The requester is an identity only: this
+    /// control is routed by `arming_home`, never by the requester's PID.
+    SelectedTimerAccess {
+        /// Process awaiting the result on its own scheduler.
+        requester: Pid,
+        /// Exact wheel home encoded in the timer reference.
+        arming_home: usize,
+        /// Canonical VM-owned timer reference.
+        timer_ref: Ref,
+        /// Cancel when true, otherwise read remaining milliseconds.
+        cancel: bool,
+        /// Unique source-free result producer.
+        ack: SelectedTimerAccessAck,
+    },
     /// A message sent to `target`'s mailbox (`Pid ! Msg`, `erlang:send/2,3`,
     /// `{Name, Node}` resolved to a local pid on another scheduler).
     Send {
@@ -1110,6 +1125,19 @@ impl CrossSchedSignal {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
+            Self::SelectedTimerAccess {
+                requester,
+                arming_home,
+                timer_ref,
+                cancel,
+                ack,
+            } => {
+                let _: &Pid = requester;
+                let _: &usize = arming_home;
+                let _: &Ref = timer_ref;
+                let _: &bool = cancel;
+                let _: &SelectedTimerAccessAck = ack;
+            }
             Self::Send { target, message } => {
                 let _: &Pid = target;
                 let _: &OwnedMessageEnvelope = message;
@@ -1232,6 +1260,121 @@ impl CrossSchedSignal {
         let _: fn(&CrossSchedPortMonitorDown) =
             CrossSchedPortMonitorDown::assert_owned_root_contract;
         let _: fn(&IntrospectItems) = IntrospectItems::assert_detached_root_contract;
+    }
+}
+
+#[derive(Default)]
+struct SelectedTimerAccessState {
+    result: Option<Option<u64>>,
+    waker: Option<std::task::Waker>,
+}
+
+/// Unique producer for a synchronous selected timer read or cancellation.
+///
+/// The owner home completes it after touching its wheel. Dropping an
+/// unpublished request completes `false`, so route loss cannot strand the
+/// caller's already installed trap.
+#[doc(hidden)]
+pub struct SelectedTimerAccessAck {
+    state: Arc<Mutex<SelectedTimerAccessState>>,
+    armed: bool,
+}
+
+impl SelectedTimerAccessAck {
+    /// Create one result producer and caller-side async wait.
+    #[must_use]
+    pub fn channel() -> (Self, SelectedTimerAccessWait) {
+        let state = Arc::new(Mutex::new(SelectedTimerAccessState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+                armed: true,
+            },
+            SelectedTimerAccessWait { state },
+        )
+    }
+
+    /// Publish the exact wheel result once and wake the parked caller.
+    pub fn complete(mut self, result: Option<u64>) {
+        self.armed = false;
+        let wake = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.result.is_some() {
+                None
+            } else {
+                state.result = Some(result);
+                state.waker.take()
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for SelectedTimerAccessAck {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.result.is_some() {
+                None
+            } else {
+                state.result = Some(None);
+                state.waker.take()
+            }
+        };
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl std::fmt::Debug for SelectedTimerAccessAck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTimerAccessAck")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caller-side wait retained by the selected process BIF trap.
+#[doc(hidden)]
+pub struct SelectedTimerAccessWait {
+    state: Arc<Mutex<SelectedTimerAccessState>>,
+}
+
+impl std::future::Future for SelectedTimerAccessWait {
+    type Output = Option<u64>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = state.result.take() {
+            return std::task::Poll::Ready(result);
+        }
+        if state
+            .waker
+            .as_ref()
+            .is_none_or(|registered| !registered.will_wake(context.waker()))
+        {
+            state.waker = Some(context.waker().clone());
+        }
+        std::task::Poll::Pending
     }
 }
 
@@ -1628,6 +1771,7 @@ impl CrossSchedSignal {
     /// routing function.
     pub fn target(&self) -> &Pid {
         match self {
+            CrossSchedSignal::SelectedTimerAccess { requester, .. } => requester,
             CrossSchedSignal::Send { target, .. }
             | CrossSchedSignal::Link { target, .. }
             | CrossSchedSignal::Unlink { target, .. }

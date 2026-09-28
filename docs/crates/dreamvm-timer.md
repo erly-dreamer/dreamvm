@@ -58,6 +58,10 @@ cancel are expected `O(1)`; expiry is amortized `O(log n)` per removed slot.
 Cancellation and replacement use lazy heap deletion. When stale slots reach
 at least sixty-four and outnumber live entries, the wheel rebuilds from the
 live map to bound retained tombstones while preserving order.
+That rebuild first reserves its scratch heap fallibly. Ref identities clone
+without allocation, so a scratch refusal leaves the stale slots for a later
+pass and cannot turn an already committed cancellation into a failed or
+panicking BIF terminal.
 
 The insertion sequence is a nonwrapping `u64` correctness guard. Exhaustion
 is an invariant failure because reusing a sequence could make an old slot
