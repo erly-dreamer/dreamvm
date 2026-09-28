@@ -14,6 +14,7 @@ mod declaration;
 mod introspection;
 mod kernel;
 mod nif_load_term;
+mod nif_resource_callback;
 #[doc(hidden)]
 pub mod scheduler_thread;
 mod selected;
@@ -26,6 +27,7 @@ pub use cost::{
 pub use declaration::BifDeclaration;
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
+pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 #[doc(hidden)]
 pub use nif_load_term::{
     NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument,
