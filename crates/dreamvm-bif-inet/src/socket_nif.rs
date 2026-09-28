@@ -4437,7 +4437,14 @@ fn try_write_now(wr: &Arc<Mutex<Option<ModernWriteHalf>>>, data: &[u8], flags: i
     {
         Ok(written) if written == data.len() => WriteNow::Complete(written),
         Ok(written) => WriteNow::Partial(written),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => WriteNow::WouldBlock,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            WriteNow::WouldBlock
+        }
         Err(error) => WriteNow::Error(error),
     }
 }
@@ -4641,6 +4648,11 @@ pub fn bif_ps_recv_4(
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => 0,
     };
+    let zero_plan = slot.zero_length_read_plan();
+    let buffers = match prepare_stream_read(want, zero_plan) {
+        Ok(buffers) => buffers,
+        Err(()) => return Ok(NativeOutcome::Return(err_atom("system_limit"))),
+    };
     let owner = async_bif::owning_pid_attribution();
     let admission = match (owner.clone(), select_handle(&recvref)) {
         (Some(owner), Some(handle)) => {
@@ -4661,7 +4673,7 @@ pub fn bif_ps_recv_4(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    match try_read_now(&rd, want, slot.zero_length_read_plan(), flags) {
+    match try_read_now(&rd, want, zero_plan, flags, buffers) {
         ReadNow::Data(bytes) => {
             complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             slot.counters
@@ -4724,6 +4736,35 @@ enum ReadNow {
     WouldBlock(Vec<u8>),
 }
 
+/// Reserve all memory the stream receive can fill before admitting a reader
+/// or consuming socket bytes. The syscall scratch is bounded independently of
+/// the requested result size; the latter is retained as a fallible capacity
+/// reservation so the read loop performs no further allocation.
+struct PreparedStreamRead {
+    output: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+const STREAM_RECV_SYSCALL_BYTES: usize = 64 * 1024;
+
+fn prepare_stream_read(want: usize, zero_plan: (u32, usize)) -> Result<PreparedStreamRead, ()> {
+    let output_limit = if want == 0 {
+        (zero_plan.0 as usize).checked_mul(zero_plan.1).ok_or(())?
+    } else {
+        want
+    };
+    if output_limit > isize::MAX as usize {
+        return Err(());
+    }
+    let mut output = Vec::new();
+    output.try_reserve_exact(output_limit).map_err(|_| ())?;
+    let scratch_len = if want == 0 { zero_plan.1 } else { want }.min(STREAM_RECV_SYSCALL_BYTES);
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(scratch_len).map_err(|_| ())?;
+    scratch.resize(scratch_len, 0);
+    Ok(PreparedStreamRead { output, scratch })
+}
+
 /// Build a terminal receive error the way `socket.erl` does: the bare
 /// `{error, Reason}` when nothing arrived, and the partial-data shape
 /// `{error, {Reason, Data}}` when some bytes were received before the terminal
@@ -4774,6 +4815,7 @@ fn try_read_now(
     want: usize,
     zero_plan: (u32, usize),
     flags: i32,
+    mut buffers: PreparedStreamRead,
 ) -> ReadNow {
     use std::os::fd::AsRawFd;
 
@@ -4783,50 +4825,63 @@ fn try_read_now(
     let msg_flags = nix::sys::socket::MsgFlags::from_bits_retain(flags);
     if want == 0 {
         let (reads, size) = zero_plan;
-        let mut out: Vec<u8> = Vec::new();
-        for _ in 0..reads {
-            let mut buf = vec![0u8; size];
-            match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut buf, msg_flags)
+        'reads: for _ in 0..reads {
+            let mut remaining = size;
+            loop {
+                let take = remaining.min(buffers.scratch.len());
+                match nix::sys::socket::recv(
+                    g.as_fd().as_raw_fd(),
+                    &mut buffers.scratch[..take],
+                    msg_flags,
+                )
                 .map_err(nix_io_error)
-            {
-                Ok(0) => return ReadNow::Eof(out),
-                Ok(n) => {
-                    out.extend_from_slice(&buf[..n]);
-                    // A short read means the kernel had nothing more for this
-                    // buffer, which is where OTP stops counting reads too.
-                    if n < size {
-                        break;
+                {
+                    Ok(0) => return ReadNow::Eof(buffers.output),
+                    Ok(n) => {
+                        buffers.output.extend_from_slice(&buffers.scratch[..n]);
+                        remaining -= n;
+                        // A short read ends this zero-length receive just as
+                        // a short OTP `rbufsz` read does.
+                        if n < take {
+                            break 'reads;
+                        }
+                        if remaining == 0 {
+                            break;
+                        }
                     }
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if out.is_empty() {
-                        return ReadNow::WouldBlock(Vec::new());
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if buffers.output.is_empty() {
+                            return ReadNow::WouldBlock(buffers.output);
+                        }
+                        break 'reads;
                     }
-                    break;
+                    Err(ref e) => return ReadNow::Error(io_reason(e), buffers.output),
                 }
-                Err(ref e) => return ReadNow::Error(io_reason(e), out),
             }
         }
-        return ReadNow::Data(out);
+        return ReadNow::Data(buffers.output);
     }
-    let mut out: Vec<u8> = Vec::with_capacity(want);
-    let mut tmp = vec![0u8; want];
     loop {
-        let remaining = want - out.len();
-        match nix::sys::socket::recv(g.as_fd().as_raw_fd(), &mut tmp[..remaining], msg_flags)
-            .map_err(nix_io_error)
+        let remaining = want - buffers.output.len();
+        let take = remaining.min(buffers.scratch.len());
+        match nix::sys::socket::recv(
+            g.as_fd().as_raw_fd(),
+            &mut buffers.scratch[..take],
+            msg_flags,
+        )
+        .map_err(nix_io_error)
         {
-            Ok(0) => return ReadNow::Eof(out),
+            Ok(0) => return ReadNow::Eof(buffers.output),
             Ok(n) => {
-                out.extend_from_slice(&tmp[..n]);
-                if out.len() >= want {
-                    return ReadNow::Data(out);
+                buffers.output.extend_from_slice(&buffers.scratch[..n]);
+                if buffers.output.len() >= want {
+                    return ReadNow::Data(buffers.output);
                 }
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                return ReadNow::WouldBlock(out);
+                return ReadNow::WouldBlock(buffers.output);
             }
-            Err(ref e) => return ReadNow::Error(io_reason(e), out),
+            Err(ref e) => return ReadNow::Error(io_reason(e), buffers.output),
         }
     }
 }
@@ -9273,7 +9328,14 @@ fn try_writev_now(
         match nix::sys::uio::writev(write.as_fd(), &slices).map_err(nix_io_error) {
             Ok(written) if written == vector.byte_len => WriteNow::Complete(written),
             Ok(written) => WriteNow::Partial(written),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => WriteNow::WouldBlock,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                WriteNow::WouldBlock
+            }
             Err(error) => WriteNow::Error(error),
         },
     )
@@ -9767,9 +9829,10 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         }
     };
     let zero_plan = slot.zero_length_read_plan();
-    if length > isize::MAX as usize || zero_plan.1 > isize::MAX as usize {
-        return selected_open_result(call, args, "error", "system_limit");
-    }
+    let buffers = match prepare_stream_read(length, zero_plan) {
+        Ok(buffers) => buffers,
+        Err(()) => return selected_open_result(call, args, "error", "system_limit"),
+    };
     let owner = async_bif::owning_pid_attribution();
     let admission = match handle {
         SelectedRecvHandle::Poll => None,
@@ -9822,7 +9885,7 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    let attempt = try_read_now(&rd, length, zero_plan, flags);
+    let attempt = try_read_now(&rd, length, zero_plan, flags, buffers);
     match attempt {
         ReadNow::Data(bytes) => {
             slot.counters
@@ -13769,7 +13832,9 @@ mod tests {
         // WouldBlock window.
         let mut last = None;
         for _ in 0..100 {
-            match try_read_now(&rd, 0, (1, OTP_RECV_BUFFER_SIZE_DEFAULT), 0) {
+            let plan = (1, OTP_RECV_BUFFER_SIZE_DEFAULT);
+            let buffers = prepare_stream_read(0, plan).expect("receive buffer");
+            match try_read_now(&rd, 0, plan, 0, buffers) {
                 ReadNow::WouldBlock(_) => {
                     std::thread::sleep(Duration::from_millis(10));
                     continue;
