@@ -13,7 +13,7 @@ use dreamvm_bif_os_mon::{
     memsup_system_memory_data, read_loadavg, statvfs_usage, sunify,
 };
 use dreamvm_resources::os_monitor::{OsMonitorConfig, OsMonitorState};
-use dreamvm_term::{Ref as DreamRef, Term as DreamTerm};
+use dreamvm_term::Ref as DreamRef;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid, Ref as ErlRef};
 
@@ -122,10 +122,6 @@ fn disk_interval_ms(term: &EtfTerm) -> Option<u64> {
     time.checked_mul(1_000)?
         .checked_div(units_per_second)
         .filter(|value| *value > 0)
-}
-
-fn dream_to_etf(term: DreamTerm) -> EtfTerm {
-    dreamvm_etf::dream_to_etf(&term).expect("os_mon reader results contain ETF-compatible terms")
 }
 
 fn normal() -> EtfTerm {
@@ -249,16 +245,15 @@ impl GenServer for CpuSup {
         }
         let detailed = matches!(detailed, EtfTerm::Atom(value) if value.as_str() == "true");
         let per_cpu = matches!(per_cpu, EtfTerm::Atom(value) if value.as_str() == "true");
-        let options = [
-            detailed.then(|| DreamTerm::atom(atom("detailed"))),
-            per_cpu.then(|| DreamTerm::atom(atom("per_cpu"))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .fold(DreamTerm::nil(), |tail, head| DreamTerm::cons(head, tail));
+        let options = list(
+            [
+                detailed.then(|| atom_term("detailed")),
+                per_cpu.then(|| atom_term("per_cpu")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        );
         if !state.clients.contains_key(&call.caller) {
             let Ok(monitor_ref) = context.monitor(call.caller.clone()) else {
                 return call.stop(atom_term("ok"), atom_term("vm_stopped"), state);
@@ -276,16 +271,14 @@ impl GenServer for CpuSup {
             .get_mut(&call.caller)
             .expect("caller was inserted above")
             .previous;
-        let reply = cpu_sup_util_for_process(Some(&options), previous)
-            .map(dream_to_etf)
-            .unwrap_or_else(|_| {
-                tuple(vec![
-                    atom_term("all"),
-                    signed_integer(0),
-                    signed_integer(0),
-                    EtfTerm::Nil,
-                ])
-            });
+        let reply = cpu_sup_util_for_process(Some(&options), previous).unwrap_or_else(|_| {
+            tuple(vec![
+                atom_term("all"),
+                signed_integer(0),
+                signed_integer(0),
+                EtfTerm::Nil,
+            ])
+        });
         call.reply(reply, state)
     }
 
@@ -378,11 +371,7 @@ impl DiskState {
             self.collecting = true;
             self
         } else {
-            self.finish_collection(
-                dream_to_etf(disksup_disk_data_from(&[])),
-                Vec::new(),
-                context,
-            )
+            self.finish_collection(disksup_disk_data_from(&[]), Vec::new(), context)
         }
     }
 
@@ -428,7 +417,7 @@ impl DiskState {
 }
 
 fn disk_collection_message(disks: Vec<DiskUsage>) -> EtfTerm {
-    let cached = dream_to_etf(disksup_disk_data_from(&disks));
+    let cached = disksup_disk_data_from(&disks);
     let usages = list(
         disks
             .into_iter()
@@ -486,7 +475,7 @@ impl GenServer for DiskSup {
                 .parse::<u64>()
                 .expect("default disksup interval fits u64"),
             threshold_percent: config.disksup_almost_full_percent,
-            cached: dream_to_etf(disksup_disk_data_from(&[])),
+            cached: disksup_disk_data_from(&[]),
             timer: None,
             active_alarms: HashSet::new(),
             collecting: false,
@@ -529,9 +518,7 @@ impl GenServer for DiskSup {
                     "disksup get_disk_info",
                     reply_to,
                     |cancel| enumerate_local_disks_cancellable(&cancel),
-                    |disks| {
-                        dream_to_etf(disksup_disk_info_from(disks.as_deref().unwrap_or_default()))
-                    },
+                    |disks| disksup_disk_info_from(disks.as_deref().unwrap_or_default()),
                 );
                 return CallReply::Defer { state };
             }
@@ -562,10 +549,10 @@ impl GenServer for DiskSup {
                         }
                     },
                     move |usage| {
-                        dream_to_etf(disksup_disk_info_path_from(
+                        disksup_disk_info_path_from(
                             &reply_path,
                             usage.as_ref().and_then(Option::as_ref),
-                        ))
+                        )
                     },
                 );
                 return CallReply::Defer { state };
@@ -821,7 +808,7 @@ impl GenServer for MemSup {
                 }
             }
             EtfTerm::Atom(value) if value.as_str() == "get_system_memory_data" => {
-                dream_to_etf(memsup_system_memory_data())
+                memsup_system_memory_data()
             }
             EtfTerm::Atom(value) if value.as_str() == "get_os_wordsize" => {
                 integer(u64::from(usize::BITS))
