@@ -19,7 +19,9 @@ scheduler imports a result into the caller's process heap before committing
 that version. A refusal preserves the source and route for retry. Owner exit
 removes unheired tables and returns typed heir transfers for scheduler
 publication. The isolated boot `ac_tab` seed is prepared and published through
-this same resident registry.
+this same resident registry. The isolated logger seed likewise publishes its
+complete `$primary_config$` row before the table name becomes visible and
+removes only the helper-owned synthetic table when OTP's logger starts.
 
 ## Selected operations
 
@@ -35,7 +37,9 @@ input paths and typed semantic requests.
 `ResidentEtsTable::begin_binary_info` freezes one immutable table version and
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes
 public handles for `ets:all/0`; its creation-order result is a deterministic
-refinement of OTP's unspecified order. `begin_raw_keys` exposes one owned key
+refinement of OTP's unspecified order. `snapshot_host_table_infos` copies plain
+owner, name, type, and object-count records for break and crashdump output.
+`begin_raw_keys` exposes one owned key
 per immutable snapshot step. Bag keys can repeat. The caller still needs
 resident exact comparison to implement `erts_internal:ets_raw_next/2`, and
 ordered sets need arithmetic ordering for absent keys. The selected hash

@@ -55,11 +55,11 @@ pub use selected_registry::{
     ResidentEtsCreateCommitFailure, ResidentEtsCreateFailure, ResidentEtsCreateOptions,
     ResidentEtsCreatePreparationFailure, ResidentEtsCreateRequest, ResidentEtsDeleteFailure,
     ResidentEtsDeleteReceipt, ResidentEtsDirectorySnapshot, ResidentEtsDirectorySnapshotFailure,
-    ResidentEtsInfoItem, ResidentEtsInfoSnapshot, ResidentEtsInfoStatistics, ResidentEtsInfoValue,
-    ResidentEtsOwnerExitBatch, ResidentEtsOwnerTransfer, ResidentEtsPreparedCreate,
-    ResidentEtsPublicHandle, ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection,
-    ResidentEtsRegistry, ResidentEtsTable, ResidentEtsTableLookup, ResidentEtsTid,
-    ResidentEtsTidClass,
+    ResidentEtsHostTableInfo, ResidentEtsInfoItem, ResidentEtsInfoSnapshot,
+    ResidentEtsInfoStatistics, ResidentEtsInfoValue, ResidentEtsOwnerExitBatch,
+    ResidentEtsOwnerTransfer, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
+    ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
+    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_store::{

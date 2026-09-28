@@ -155,6 +155,18 @@ pub enum ResidentEtsDirectorySnapshotFailure {
     Allocation,
 }
 
+/// Plain host-facing observation of one live table.
+pub struct ResidentEtsHostTableInfo {
+    /// Current owner at the time this row was copied.
+    pub owner: Pid,
+    /// Creation or current table name.
+    pub name: Atom,
+    /// Logical table kind.
+    pub table_type: TableType,
+    /// Number of objects in the observed immutable version.
+    pub object_count: usize,
+}
+
 /// One item accepted by OTP 29.0.5 `ets:info/2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidentEtsInfoItem {
@@ -1532,6 +1544,39 @@ impl ResidentEtsRegistry {
         })
     }
 
+    /// Copy plain metadata for break-handler and crashdump observation.
+    ///
+    /// The directory read keeps table identities stable while each row is
+    /// copied. The objects remain in their independent immutable versions;
+    /// no process or table-owned term enters this host snapshot.
+    pub fn snapshot_host_table_infos(
+        &self,
+    ) -> Result<Vec<ResidentEtsHostTableInfo>, ResidentEtsDirectorySnapshotFailure> {
+        let tables = self.tables();
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(tables.len())
+            .map_err(|_| ResidentEtsDirectorySnapshotFailure::Allocation)?;
+        ordered.extend(tables.iter().map(|(id, table)| (*id, Arc::clone(table))));
+        ordered.sort_unstable_by_key(|(id, _)| id.0);
+        let mut infos = Vec::new();
+        infos
+            .try_reserve_exact(ordered.len())
+            .map_err(|_| ResidentEtsDirectorySnapshotFailure::Allocation)?;
+        for (_, table) in ordered {
+            infos.push(ResidentEtsHostTableInfo {
+                owner: table.owner(),
+                name: table.name().clone(),
+                table_type: table.table_type(),
+                object_count: match &table.storage {
+                    ResidentEtsTableStorage::Hash(store) => store.snapshot().object_count(),
+                    ResidentEtsTableStorage::Ordered(store) => store.snapshot().object_count(),
+                },
+            });
+        }
+        Ok(infos)
+    }
+
     /// Install the VM's configured `+e` limit.
     pub fn set_max_tables(&self, limit: u32) {
         *self
@@ -1830,6 +1875,116 @@ impl ResidentEtsRegistry {
                 reason => Err(reason),
             },
         }
+    }
+
+    /// Publish the isolated-boot `logger` table with its complete primary row.
+    ///
+    /// The scheduler builds the exact `{$primary_config$, Config}` row in a
+    /// private term-owned plan and supplies the lexical hash of its key. The
+    /// row enters an unpublished table before the directory exposes its name.
+    /// A pre-existing OTP logger table always wins.
+    #[doc(hidden)]
+    pub fn publish_synthetic_logger(
+        &self,
+        owner: Pid,
+        key: OwnedTerm,
+        row: OwnedTerm,
+        key_exact_hash: u64,
+    ) -> Result<bool, ResidentEtsCreateFailure> {
+        match self.resolve_name(&Atom::known("logger")) {
+            ResidentEtsTableLookup::Live(_) => return Ok(false),
+            ResidentEtsTableLookup::Missing => {}
+            _ => return Err(ResidentEtsCreateFailure::Invariant),
+        }
+        let options = ResidentEtsCreateOptions {
+            table_type: TableType::Set,
+            named_table: true,
+            read_concurrency: true,
+            write_concurrency: WriteConcurrency::On,
+            ..ResidentEtsCreateOptions::default()
+        };
+        let prepared = match self.prepare_create(ResidentEtsCreateRequest::new(
+            Atom::known("logger"),
+            owner,
+            options,
+        )) {
+            Ok(prepared) => prepared,
+            Err(failure) => {
+                return match failure.into_parts().1 {
+                    ResidentEtsCreateFailure::NameExists => Ok(false),
+                    reason => Err(reason),
+                };
+            }
+        };
+        let table = prepared
+            .table()
+            .hash()
+            .ok_or(ResidentEtsCreateFailure::Invariant)?;
+        let route = table
+            .snapshot()
+            .query(key_exact_hash)
+            .map_err(|reason| match reason {
+                dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                    ResidentEtsCreateFailure::Allocation
+                }
+                dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+                    ResidentEtsCreateFailure::SystemLimit
+                }
+                _ => ResidentEtsCreateFailure::Invariant,
+            })?;
+        let mut objects = Vec::new();
+        objects
+            .try_reserve_exact(1)
+            .map_err(|_| ResidentEtsCreateFailure::Allocation)?;
+        objects.push(row);
+        let collision_insertion = route.candidate_count();
+        let mutation = route
+            .prepare_missing_insert(key, objects, collision_insertion)
+            .map_err(|failure| match failure.rejection() {
+                dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                    ResidentEtsCreateFailure::Allocation
+                }
+                dreamvm_term::ResidentEtsSetStoreRejection::SystemLimit => {
+                    ResidentEtsCreateFailure::SystemLimit
+                }
+                _ => ResidentEtsCreateFailure::Invariant,
+            })?;
+        table.commit(mutation).map_err(|failure| {
+            let (_, reason) = failure.into_parts();
+            match reason {
+                crate::ResidentEtsSetCommitRejection::SystemLimit => {
+                    ResidentEtsCreateFailure::SystemLimit
+                }
+                _ => ResidentEtsCreateFailure::Invariant,
+            }
+        })?;
+        match self.commit_create(prepared) {
+            Ok(_) => Ok(true),
+            Err(failure) => match failure.into_parts().1 {
+                ResidentEtsCreateFailure::NameExists => Ok(false),
+                reason => Err(reason),
+            },
+        }
+    }
+
+    /// Remove only the taskless helper's synthetic logger table before OTP
+    /// `logger_server` publishes its own named table.
+    #[doc(hidden)]
+    pub fn remove_synthetic_logger(&self, owner: &Pid) -> Result<bool, ResidentEtsCreateFailure> {
+        let table = match self.resolve_name(&Atom::known("logger")) {
+            ResidentEtsTableLookup::Missing => return Ok(false),
+            ResidentEtsTableLookup::Live(table) => table,
+            _ => return Err(ResidentEtsCreateFailure::Invariant),
+        };
+        if &table.owner() != owner {
+            return Ok(false);
+        }
+        let receipt = self
+            .prepare_delete(table)
+            .map_err(|_| ResidentEtsCreateFailure::Invariant)?;
+        self.commit_delete(receipt)
+            .map_err(|_| ResidentEtsCreateFailure::Invariant)?;
+        Ok(true)
     }
 
     /// Resolve one canonical named-table atom.
