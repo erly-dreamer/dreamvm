@@ -6,7 +6,11 @@
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use dreamvm_test::{OracleParseError, Term, TestVmError, Vm, otp_app_ebin, otp_root, replay};
+use dreamvm_test::{OracleParseError, OwnedTerm, TestVmError, Vm, otp_app_ebin, otp_root, replay};
+
+fn small(value: i64) -> OwnedTerm {
+    OwnedTerm::portable_small(value).expect("test value is a portable small integer")
+}
 
 /// The committed factorial oracle (base `OracleFile` shape) lives next to this
 /// test. `CARGO_MANIFEST_DIR` keeps the path stable regardless of the run cwd.
@@ -30,10 +34,14 @@ fn minimal_vm_calls_a_real_beam_fixture(vm: &mut Vm) {
         .expect("factorial.beam must load");
 
     let got = vm
-        .call("factorial", "fact", &[Term::from(10i64)])
+        .call("factorial", "fact", &[small(10)])
         .expect("factorial:fact(10) must succeed");
 
-    assert_eq!(got, Term::from(3_628_800i64), "fact(10) = 3628800");
+    assert_eq!(
+        vm.decode::<i64>(&got).unwrap(),
+        3_628_800,
+        "fact(10) = 3628800"
+    );
 }
 
 /// Decode a call result into a Rust type through the shipped `FromTerm` codec --
@@ -44,7 +52,7 @@ fn decode_reads_a_call_result_as_a_rust_type(vm: &mut Vm) {
         .expect("factorial.beam must load");
 
     let result = vm
-        .call("factorial", "fact", &[Term::from(5i64)])
+        .call("factorial", "fact", &[small(5)])
         .expect("factorial:fact(5) must succeed");
     let n: i64 = vm.decode(&result).expect("fact/1 returns an integer");
 
@@ -119,11 +127,11 @@ fn bounded_call_stops_a_non_returning_entry_and_leaves_the_vm_reusable() {
         .call_with_timeout(
             "node_eval_probe",
             "add",
-            &[Term::int(20), Term::int(22)],
+            &[small(20), small(22)],
             Duration::from_secs(1),
         )
         .expect("the same facade must start a clean scheduler after timeout");
-    assert_eq!(result, Term::int(42));
+    assert_eq!(vm.decode::<i64>(&result).unwrap(), 42);
 }
 
 /// The realistic `_with_otp` shape: load your own module, and its OTP callee
@@ -150,15 +158,19 @@ fn with_otp_lazy_loads_an_otp_callee_or_skips() {
         .expect("sieve.beam must load");
 
     let got = vm
-        .call("sieve", "run", &[Term::from(10i64)])
+        .call("sieve", "run", &[small(10)])
         .expect("sieve:run(10) must succeed once lists:seq lazy-loads from OTP");
 
     // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7]. Compare against the parsed
     // literal (the same harness parser replay uses) rather than building
     // cons cells by hand.
-    let expected =
-        dreamvm_test_harness::parse_term_notation("[2, 3, 5, 7]").expect("literal list must parse");
-    assert_eq!(got, expected, "sieve:run(10) = [2, 3, 5, 7]");
+    let expected = dreamvm_test_harness::parse_etf_term_notation("[2, 3, 5, 7]")
+        .expect("literal list must parse");
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(got).unwrap(),
+        expected,
+        "sieve:run(10) = [2, 3, 5, 7]"
+    );
 }
 
 #[test]

@@ -6,8 +6,16 @@
 //! poison, drop-catch, counting) are constructed-input tested in
 //! `dreamvm-resources/tests/nif_resource_lifecycle.rs`.
 
-use dreamvm_nif::{Decode, EncodeExt, Resource, TermRef, resource, resource_info_all};
-use dreamvm_test::{Term, Vm};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_nif::{Decode, EncodeExt, TermRef};
+use dreamvm_nif::{Resource, resource, resource_info_all};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_test::LiveVm;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_test::Term;
+use dreamvm_test::{OwnedTerm, Vm};
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::time::Duration;
 
 /// A first-party NIF resource, declared with the `#[resource]` attribute (which
 /// generates the `NifResource` counting impl + the `dreamvm:resource_info`
@@ -32,10 +40,16 @@ fn loaded_vm() -> Vm {
     vm
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn loaded_live_vm() -> LiveVm {
+    LiveVm::start(loaded_vm()).expect("resource fixture activates in the selected runtime")
+}
+
 /// Build a `Resource<Ticket>`, encode it to a term, pass it through the VM's
 /// `echo/1`, and decode the returned term back to a typed `Resource<Ticket>` --
 /// the handle survives real bytecode and the typed downcast recovers `T`.
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
     let vm = loaded_vm();
 
@@ -62,6 +76,7 @@ fn resource_term_round_trips_through_bytecode_and_decodes_typed() {
 /// Decoding a resource term to the wrong `T` is a clean `badarg`-class decode
 /// failure (`ConvError`), never a wrong-typed handle.
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn wrong_typed_decode_of_resource_term_fails() {
     #[resource(name = "other_ticket")]
     struct Other;
@@ -78,6 +93,44 @@ fn wrong_typed_decode_of_resource_term_fails() {
     );
 }
 
+/// Selected typed sources and results preserve the same exact resource
+/// allocation through the committed bytecode fixture.
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_resource_round_trips_through_bytecode_and_decodes_typed() {
+    let vm = loaded_live_vm();
+    let ticket = Resource::new(Ticket { seat: 42 });
+    let echoed: Resource<Ticket> = vm
+        .node()
+        .eval_blocking(
+            "nif_resource_fixture",
+            "echo",
+            &[ticket.clone()],
+            Duration::from_secs(2),
+        )
+        .expect("echo/1 preserves the selected resource owner");
+    assert_eq!(echoed.with_value(|value| value.seat).unwrap(), 42);
+    assert!(echoed.as_resource_ref().ptr_eq(&ticket.as_resource_ref()));
+}
+
+/// A different resource type cannot decode the exact returned allocation.
+#[test]
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_wrong_typed_decode_of_resource_term_fails() {
+    #[resource(name = "other_ticket")]
+    struct Other;
+
+    let vm = loaded_live_vm();
+    let ticket = Resource::new(Ticket { seat: 1 });
+    let result = vm.node().eval_blocking::<Resource<Other>, _>(
+        "nif_resource_fixture",
+        "echo",
+        &[ticket],
+        Duration::from_secs(2),
+    );
+    assert!(result.is_err(), "a Ticket must not decode as Other");
+}
+
 /// `dreamvm:resource_info/0`, called from inside loaded bytecode, returns a map
 /// keyed by resource-type name -- proving the native `dreamvm:*` BIF dispatch
 /// route resolves and the live count reflects a resource created in this
@@ -92,7 +145,13 @@ fn dream_resource_info_dispatches_and_reflects_live_count() {
     let info = vm
         .call("nif_resource_fixture", "resource_info", &[])
         .expect("dreamvm:resource_info/0 dispatches");
-    assert!(info.is_map(), "resource_info/0 returns a map, got {info:?}");
+    assert!(
+        matches!(
+            dreamvm_etf::owned_to_etf(info).unwrap(),
+            erly_etf::Term::Map(_)
+        ),
+        "resource_info/0 returns a map"
+    );
 
     // The Rust-side reader agrees the type is registered with a live instance;
     // the map from Erlang carries the same registry.
@@ -115,27 +174,30 @@ fn dream_resource_info_by_name() {
     let vm = loaded_vm();
     let _held = Resource::new(Ticket { seat: 9 });
 
-    let name = Term::atom(erly_symbols::Atom::known("test_ticket"));
+    let name = OwnedTerm::portable_atom(erly_symbols::Atom::known("test_ticket"));
     let count = vm
         .call("nif_resource_fixture", "resource_info", &[name])
         .expect("resource_info/1 for a known type");
-    let n = i64::decode(TermRef::new(&count)).expect("count is an integer");
+    let n: i64 = vm.decode(&count).expect("count is an integer");
     assert!(n >= 1, "known type has a live count, got {n}");
 
-    let unknown = Term::atom(erly_symbols::Atom::known("definitely_not_a_resource"));
+    let unknown = OwnedTerm::portable_atom(erly_symbols::Atom::known("definitely_not_a_resource"));
     let undef = vm
         .call("nif_resource_fixture", "resource_info", &[unknown])
         .expect("resource_info/1 for an unknown type");
     assert_eq!(
-        undef,
-        Term::atom(erly_symbols::Atom::known("undefined")),
-        "an unknown type name answers `undefined`"
+        undef.as_portable_atom().map(|atom| atom.as_str()),
+        Some("undefined")
     );
 
     // A non-atom argument is a caller type error.
     assert!(
-        vm.call("nif_resource_fixture", "resource_info", &[123i64.to_term()])
-            .is_err(),
+        vm.call(
+            "nif_resource_fixture",
+            "resource_info",
+            &[OwnedTerm::portable_small(123).unwrap()]
+        )
+        .is_err(),
         "a non-atom argument to resource_info/1 is badarg"
     );
 }
@@ -148,7 +210,7 @@ fn dream_resource_info_by_name() {
 fn resource_info_is_host_process_wide_across_vms() {
     let first = loaded_vm();
     let second = loaded_vm();
-    let name = Term::atom(erly_symbols::Atom::known("multi_vm_resource_probe"));
+    let name = OwnedTerm::portable_atom(erly_symbols::Atom::known("multi_vm_resource_probe"));
     let read = |vm: &Vm| {
         let count = vm
             .call(
@@ -157,7 +219,7 @@ fn resource_info_is_host_process_wide_across_vms() {
                 std::slice::from_ref(&name),
             )
             .expect("resource_info/1");
-        i64::decode(TermRef::new(&count)).expect("count is an integer")
+        vm.decode::<i64>(&count).expect("count is an integer")
     };
 
     assert_eq!(read(&first), 0);

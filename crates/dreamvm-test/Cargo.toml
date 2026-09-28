@@ -7,12 +7,25 @@ license.workspace = true
 description = "Test BEAM modules and native services inside an embedded DREAM VM"
 
 [features]
-# Preserve the standalone facade's historical production-arena default while
-# letting feature-matrix consumers disable it explicitly.
-default = ["unsafe-arena"]
-unsafe-arena = [
-    "dreamvm/unsafe-arena",
-    "dreamvm-test-harness/unsafe-arena",
+# The test facade drives the same selected production authority as DREAM.
+default = ["term-heap-kernel-migration"]
+term-heap-kernel-migration = [
+    "dreamvm/term-heap-kernel-migration",
+    "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-nif/term-heap-kernel-migration",
+    "dreamvm-messaging/term-heap-kernel-migration",
+    "dreamvm-test-harness/term-heap-kernel-migration",
+    "dreamvm-host-runtime/term-heap-kernel-migration",
+    "dreamvm-node/term-heap-kernel-migration",
+    "dreamvm-sched/term-heap-kernel-migration",
+    "dreamvm-rust-process/term-heap-kernel-migration",
+    "dreamvm-node-substrate/term-heap-kernel-migration",
+    "dreamvm-process/term-heap-kernel-migration",
+    "dreamvm-term/term-heap-kernel-migration",
+    "dreamvm-error/term-heap-kernel-migration",
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
+    "dreamvm-resources/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
 ]
 [dependencies]
 dreamvm = { path = "../dreamvm", default-features = false }
@@ -46,6 +59,9 @@ dreamvm-term = { path = "../dreamvm-term" }
 # register_rust_double! macro) for testing-experience pillar 9, re-exported so a
 # test crate registers doubles without naming dreamvm-error directly.
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-etf = { path = "../dreamvm-etf" }
+erly-etf = { workspace = true }
+num-bigint = { workspace = true }
 erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 

@@ -11,7 +11,7 @@
 
 use std::time::{Duration, Instant};
 
-use dreamvm_test::{LiveVm, Term, TestVmError, Vm};
+use dreamvm_test::{LiveVm, OwnedTerm, TestVmError, Vm};
 
 /// A 30-second heartbeat timeout, fired deterministically by advancing virtual
 /// time rather than by sleeping.
@@ -77,7 +77,7 @@ fn frozen_time_holds_a_receive_after_timeout_until_virtual_time_advances() {
     // Start the monitor: it announces `armed` and parks on the 30-second timer.
     vm.eval_erl_with(
         "heartbeat_monitor:start(Sink).",
-        &[("Sink", Term::atom(sink.clone()))],
+        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
         Duration::from_secs(5),
     )
     .expect("start the heartbeat monitor");
@@ -134,8 +134,11 @@ fn timeout_compression_collapses_a_retry_loop_of_backoffs_to_milliseconds() {
     vm.eval_erl_with(
         "retry_worker:start(Sink, Attempts).",
         &[
-            ("Sink", Term::atom(sink.clone())),
-            ("Attempts", Term::int(RETRY_ATTEMPTS)),
+            ("Sink", OwnedTerm::portable_atom(sink.clone())),
+            (
+                "Attempts",
+                OwnedTerm::portable_small(RETRY_ATTEMPTS).unwrap(),
+            ),
         ],
         Duration::from_secs(5),
     )

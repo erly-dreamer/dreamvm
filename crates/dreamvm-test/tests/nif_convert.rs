@@ -6,10 +6,13 @@
 //!
 //! A native-crate author can read this as the worked conversion example.
 
-use dreamvm_nif::{Decode, DecodeRef, Encode, EncodeExt, TermRef};
-use dreamvm_test::{Term, Vm};
+use std::time::Duration;
 
-#[derive(Debug, PartialEq, Decode, Encode)]
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_test::{LiveVm, OwnedTerm, Vm};
+use erly_etf::Term as EtfTerm;
+
+#[derive(Clone, Debug, PartialEq, Decode, Encode)]
 struct Point {
     x: i64,
     y: i64,
@@ -20,7 +23,7 @@ struct Point {
 /// decodes an absent key as `None`) means this reads the OLD `make_point/2`
 /// map -- which has no `label` -- unchanged. That is the customer-facing
 /// non-breaking-evolution story, proven against a genuine VM-built map.
-#[derive(Debug, PartialEq, Decode, Encode)]
+#[derive(Clone, Debug, PartialEq, Decode, Encode)]
 struct PointV2 {
     x: i64,
     y: i64,
@@ -40,28 +43,26 @@ fn loaded_vm() -> Vm {
 fn scalar_and_binary_round_trip_through_echo() {
     let vm = loaded_vm();
 
-    let n = i64::decode(TermRef::new(
-        &vm.call("nif_convert_fixture", "echo", &[1_234_567_890i64.to_term()])
-            .expect("echo/1"),
-    ))
-    .expect("decode i64");
-    assert_eq!(n, 1_234_567_890);
-
-    let got = vm
+    let result = vm
         .call(
             "nif_convert_fixture",
             "echo",
-            &["hello nif".to_owned().to_term()],
+            &[OwnedTerm::portable_small(1_234_567_890).unwrap()],
         )
         .expect("echo/1");
-    // The VM handed back its own binary; decode it zero-copy as &str.
+    let n: i64 = vm.decode(&result).expect("decode i64");
+    assert_eq!(n, 1_234_567_890);
+
+    let got = vm
+        .call_etf(
+            "nif_convert_fixture",
+            "echo",
+            &[EtfTerm::Binary(b"hello nif".to_vec())],
+        )
+        .expect("echo/1");
     assert_eq!(
-        <&str>::decode_ref(TermRef::new(&got)).expect("decode &str"),
+        vm.decode::<String>(&got).expect("decode string"),
         "hello nif"
-    );
-    assert_eq!(
-        <&[u8]>::decode_ref(TermRef::new(&got)).expect("decode &[u8]"),
-        b"hello nif"
     );
 }
 
@@ -76,12 +77,21 @@ fn derived_decode_reads_a_vm_constructed_map() {
         .call(
             "nif_convert_fixture",
             "make_point",
-            &[3i64.to_term(), 4i64.to_term()],
+            &[
+                OwnedTerm::portable_small(3).unwrap(),
+                OwnedTerm::portable_small(4).unwrap(),
+            ],
         )
         .expect("make_point/2");
-    assert!(map.is_map(), "Erlang built a map");
+    assert!(
+        matches!(
+            dreamvm_etf::owned_to_etf(map.clone()).unwrap(),
+            EtfTerm::Map(_)
+        ),
+        "Erlang built a map"
+    );
 
-    let point = Point::decode(TermRef::new(&map)).expect("derive decodes the VM map");
+    let point: Point = vm.decode(&map).expect("derive decodes the VM map");
     assert_eq!(point, Point { x: 3, y: 4 });
 }
 
@@ -96,11 +106,14 @@ fn added_option_field_tolerates_the_older_vm_map() {
         .call(
             "nif_convert_fixture",
             "make_point",
-            &[3i64.to_term(), 4i64.to_term()],
+            &[
+                OwnedTerm::portable_small(3).unwrap(),
+                OwnedTerm::portable_small(4).unwrap(),
+            ],
         )
         .expect("make_point/2");
 
-    let point = PointV2::decode(TermRef::new(&map)).expect("derive tolerates the absent field");
+    let point: PointV2 = vm.decode(&map).expect("derive tolerates the absent field");
     assert_eq!(
         point,
         PointV2 {
@@ -116,13 +129,17 @@ fn added_option_field_tolerates_the_older_vm_map() {
 /// shape from the Erlang side of the boundary.
 #[test]
 fn derived_encode_is_consumed_by_erlang() {
-    let vm = loaded_vm();
-
-    let arg = Point { x: 20, y: 22 }.to_term();
-    let sum = vm
-        .call("nif_convert_fixture", "sum_point", &[arg])
+    let vm = LiveVm::start(loaded_vm()).expect("start selected runtime");
+    let sum: i64 = vm
+        .node()
+        .eval_blocking(
+            "nif_convert_fixture",
+            "sum_point",
+            &[Point { x: 20, y: 22 }],
+            Duration::from_secs(2),
+        )
         .expect("sum_point/1 must accept the derived map");
-    assert_eq!(sum, Term::from(42i64));
+    assert_eq!(sum, 42);
 }
 
 /// Decode a VM-built Erlang list of `{Integer, Binary}` tuples directly into
@@ -137,8 +154,7 @@ fn container_codec_decodes_a_vm_built_list_of_tuples() {
         .call("nif_convert_fixture", "pairs", &[])
         .expect("pairs/0");
 
-    let pairs: Vec<(i64, String)> =
-        Vec::<(i64, String)>::decode(TermRef::new(&list)).expect("decode Vec<(i64, String)>");
+    let pairs: Vec<(i64, String)> = vm.decode(&list).expect("decode Vec<(i64, String)>");
     assert_eq!(
         pairs,
         vec![

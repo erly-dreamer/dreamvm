@@ -10,23 +10,25 @@ replay committed compatibility oracles inside DREAM.
 The crate uses the production VM, scheduler, mailbox, registration, messaging,
 and codec paths. It does not provide a mock VM or a second protocol format.
 
-Its explicit default `unsafe-arena` feature preserves the historical
-standalone and workspace test composition by forwarding through `dreamvm` and
-`dreamvm-test-harness`. Both dependency edges disable implicit defaults, so a
-feature-matrix consumer can use `default-features = false` without silently
-restoring the legacy heap authority. This changes only test composition and
-does not create a runtime collector switch.
+Its default feature selects the production process heap, execution words, and
+root inventory through the same runtime composition as `dreamvm`. It forwards
+that feature to its runtime and test dependencies so the facade does not
+silently select a different term authority.
 
 For a self-contained module, the smallest test loads committed bytecode and
 calls one exported function:
 
 ```rust
-use dreamvm_test::{Term, Vm};
+use dreamvm_test::{OwnedTerm, Vm};
 
 let mut vm = Vm::new();
 let beam = std::fs::read("tests/fixtures/math.beam")?;
 vm.load_beam(&beam)?;
-let result = vm.call("math", "double", &[Term::int(21)])?;
+let result = vm.call(
+    "math",
+    "double",
+    &[OwnedTerm::portable_small(21).unwrap()],
+)?;
 assert_eq!(vm.decode::<i64>(&result)?, 42);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -52,12 +54,14 @@ time.
 - `Vm::with_elixir_roots` selects both installations explicitly.
 - `load` and `load_beam` add an existing module.
 - `load_erl` compiles and loads a short Erlang module in memory.
-- `call` starts a fresh scheduler, applies one loaded entry MFA, and drives it
-  until the entry process returns or fails.
+- `call` starts a fresh scheduler, applies one loaded entry MFA, and accepts
+  and returns process-independent `OwnedTerm` values.
+- `call_etf` accepts portable ETF trees for compound test inputs such as
+  binaries and tuples, then returns an `OwnedTerm`.
 - `call_with_timeout` applies an MFA on an owned scheduler runtime, then stops
-  and joins the scheduler before returning. Its deadline is observed at
-  scheduler boundaries; startup, teardown, or blocking native work may delay
-  the return.
+  and joins the scheduler before returning an `OwnedTerm`. It accepts owned
+  arguments. Its deadline is observed at scheduler boundaries; startup,
+  teardown, or blocking native work may delay the return.
 - `eval_erl` and `eval_ex` evaluate short expressions through the installed
   language modules.
 
@@ -197,11 +201,11 @@ expose.
 
 ## Typed protocols
 
-The crate re-exports `Encode`, `Decode`, `Request`, the codec term views, and
-the public types returned by its helpers. `Node`, `ProcessHandle`, `Atom`, and
-`Pid` remain nameable without adding an implementation crate. Tests therefore
-use the same term conversion, identities, and request-to-reply association as
-application code.
+The crate re-exports `Encode`, `Decode`, `Request`, `OwnedTerm`, the selected
+encode recipe, and the public types returned by its helpers. `Node`,
+`ProcessHandle`, `Atom`, and `Pid` remain nameable without adding an
+implementation crate. Tests therefore use the same term conversion,
+identities, and request-to-reply association as application code.
 
 `stub_server::<R>` accepts a `FnMut(R) -> R::Reply`, starts it under a registered
 atom, and returns a VM-scoped `ProcessHandle`. Mailbox delivery, registration,
@@ -212,8 +216,8 @@ small state between calls and must be `Send + 'static`.
 only for the no-OTP stateless case. Tests that need another constructor use a
 normal `#[test]`.
 
-The crate has no Cargo feature flags. OTP and Elixir installations are runtime
-inputs selected by the constructor.
+The crate's default feature selects the runtime term authority. OTP and Elixir
+installations are runtime inputs selected by the constructor.
 
 ## Differential replay
 

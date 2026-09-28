@@ -15,8 +15,21 @@
 use std::time::Duration;
 
 use dreamvm_test::{
-    Decode, Encode, EvalError, LiveVm, Request, Term, TestVmError, Vm, stub_server,
+    Decode, Encode, EvalError, LiveVm, OwnedTerm, Request, TestVmError, Vm, stub_server,
 };
+use erly_etf::Term as EtfTerm;
+
+fn small(value: i64) -> OwnedTerm {
+    OwnedTerm::portable_small(value).expect("test integer is portable")
+}
+
+fn assert_small(value: &OwnedTerm, expected: i64) {
+    assert_eq!(value.as_portable_small(), Some(expected));
+}
+
+fn as_etf(value: &OwnedTerm) -> EtfTerm {
+    dreamvm_etf::owned_to_etf(value.clone()).expect("test result is portable")
+}
 
 /// Every test self-skips without a toolchain (the `NoOtpRoot` contract), so the
 /// suite still runs on a box with no OTP.
@@ -47,15 +60,13 @@ fn dream_compiles_and_runs_inline_erlang() {
     assert!(!compiled.bytes.is_empty());
 
     let sum = vm
-        .call("adder", "add", &[Term::int(3), Term::int(4)])
+        .call("adder", "add", &[small(3), small(4)])
         .expect("adder:add/2");
-    assert_eq!(sum, Term::int(7));
+    assert_small(&sum, 7);
 
     // An intra-module call inside the freshly compiled module, too.
-    let twice = vm
-        .call("adder", "twice", &[Term::int(21)])
-        .expect("twice/1");
-    assert_eq!(twice, Term::int(42));
+    let twice = vm.call("adder", "twice", &[small(21)]).expect("twice/1");
+    assert_small(&twice, 42);
 }
 
 /// Compare one source input through DREAM and the pinned C BEAM compiler.
@@ -202,20 +213,20 @@ fn dream_evaluates_inline_erlang_expressions() {
 
     // Against OTP modules lazily loaded from the code path.
     let sum = vm.eval_erl("lists:sum([1, 2, 3, 4]).").expect("eval");
-    assert_eq!(sum, Term::int(10));
+    assert_small(&sum, 10);
 
     // A multi-expression sequence: the LAST expression's value is the result.
     let v = vm
         .eval_erl("X = 20, Y = 22, X + Y.")
         .expect("multi-expression eval");
-    assert_eq!(v, Term::int(42));
+    assert_small(&v, 42);
 
     // With a Rust-built term bound in.
-    let xs = Term::cons(Term::int(41), Term::cons(Term::int(1), Term::nil()));
+    let xs = vm.eval_erl("[41, 1].").expect("owned list binding");
     let bound = vm
         .eval_erl_with("lists:sum(Xs).", &[("Xs", xs)])
         .expect("eval with bindings");
-    assert_eq!(bound, Term::int(42));
+    assert_small(&bound, 42);
 }
 
 /// A module compiled in-memory, then CALLED from an inline eval -- rungs 3 and 4
@@ -225,7 +236,7 @@ fn inline_eval_calls_an_inline_compiled_module() {
     let mut vm = vm_or_skip!();
     vm.load_erl(ADDER).expect("compile + load");
     let v = vm.eval_erl("adder:twice(4).").expect("eval");
-    assert_eq!(v, Term::int(8));
+    assert_small(&v, 8);
 }
 
 /// The payoff: inline Erlang, evaluated against a LIVE VM, `gen_server:call`s a
@@ -251,7 +262,7 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
     let sink = vm.sink();
     vm.eval_erl_with(
         "Name ! {hello, 42}.",
-        &[("Name", Term::atom(sink.clone()))],
+        &[("Name", OwnedTerm::portable_atom(sink.clone()))],
         Duration::from_secs(2),
     )
     .expect("inline send to the native process");
@@ -264,12 +275,12 @@ fn inline_erlang_calls_a_native_rust_gen_server_on_a_live_vm() {
     let pid_term = vm
         .eval_erl_with(
             "erlang:whereis(Name).",
-            &[("Name", Term::atom(sink.clone()))],
+            &[("Name", OwnedTerm::portable_atom(sink.clone()))],
             Duration::from_secs(2),
         )
         .expect("whereis");
     assert!(
-        pid_term.is_pid(),
+        matches!(as_etf(&pid_term), EtfTerm::Pid(_)),
         "whereis(sink) should resolve the native process's pid, got {pid_term:?}"
     );
 }
@@ -303,7 +314,10 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
     let registered = vm
         .eval_erl("erlang:whereis(adder).", Duration::from_secs(2))
         .expect("the native server is registered in the live VM");
-    assert!(registered.is_pid(), "registered adder pid: {registered:?}");
+    assert!(
+        matches!(as_etf(&registered), EtfTerm::Pid(_)),
+        "registered adder pid: {registered:?}"
+    );
 
     let sum = vm
         .eval_erl(
@@ -311,7 +325,7 @@ fn inline_erlang_gen_server_calls_a_native_rust_server() {
             Duration::from_secs(2),
         )
         .expect("inline gen_server:call into the Rust server");
-    assert_eq!(sum, Term::int(42));
+    assert_small(&sum, 42);
 }
 
 /// A module compiled in memory and loaded into the running VM via
@@ -335,7 +349,7 @@ fn live_vm_loads_an_inline_compiled_module() {
     let v = vm
         .eval_erl("adder:twice(21).", Duration::from_secs(2))
         .expect("call it from the VM");
-    assert_eq!(v, Term::int(42));
+    assert_small(&v, 42);
 }
 
 /// `erlang:load_module/2` is not a BIF: it is OTP bytecode in `erlang.erl`, and
@@ -366,30 +380,34 @@ fn erlang_load_module_returns_the_module_tuple() {
     let mut plain = vm_or_skip!();
     let compiled = plain.compile_erl(ADDER).expect("compile");
 
+    let binary = compiled
+        .bytes
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let loaded = vm
         .eval_erl_with(
-            "erlang:load_module(M, B).",
-            &[
-                ("M", Term::atom("adder".parse().unwrap())),
-                ("B", Term::binary(compiled.bytes.clone())),
-            ],
+            &format!("erlang:load_module(M, <<{binary}>>)."),
+            &[("M", OwnedTerm::portable_atom("adder".parse().unwrap()))],
             Duration::from_secs(2),
         )
         .expect("erlang:load_module/2 must not raise");
 
     // C BEAM: `{module, adder}`.
-    let elems = loaded
-        .as_tuple()
-        .unwrap_or_else(|| panic!("expected {{module, adder}}, got {loaded:?}"));
+    let portable = as_etf(&loaded);
+    let EtfTerm::Tuple(elems) = &portable else {
+        panic!("expected {{module, adder}}, got {loaded:?}");
+    };
     assert_eq!(elems.len(), 2);
-    assert_eq!(elems[0], Term::atom("module".parse().unwrap()));
-    assert_eq!(elems[1], Term::atom("adder".parse().unwrap()));
+    assert_eq!(elems[0], EtfTerm::Atom("module".parse().unwrap()));
+    assert_eq!(elems[1], EtfTerm::Atom("adder".parse().unwrap()));
 
     // And the module is genuinely callable afterwards.
-    assert_eq!(
-        vm.eval_erl("adder:add(1, 2).", Duration::from_secs(2))
+    assert_small(
+        &vm.eval_erl("adder:add(1, 2).", Duration::from_secs(2))
             .expect("call"),
-        Term::int(3)
+        3,
     );
 }
 
@@ -427,10 +445,7 @@ fn explicit_elixir_roots_evaluate_without_facade_discovery() {
     };
 
     let mut vm = Vm::with_elixir_roots(otp, elixir).expect("explicit toolchain roots");
-    assert_eq!(
-        vm.eval_ex("Enum.sum([20, 22])").expect("Elixir eval"),
-        Term::int(42)
-    );
+    assert_small(&vm.eval_ex("Enum.sum([20, 22])").expect("Elixir eval"), 42);
 }
 
 /// DREAM evaluates inline **Elixir** through the hosted `Code.eval_string/2`.
@@ -448,20 +463,17 @@ fn dream_evaluates_inline_elixir_expressions() {
         Err(e) => panic!("{e}"),
     };
 
-    assert_eq!(vm.eval_ex("1 + 1").expect("eval"), Term::int(2));
-    assert_eq!(
-        vm.eval_ex("Enum.sum([1, 2, 3])").expect("Enum"),
-        Term::int(6)
-    );
-    assert_eq!(
-        vm.eval_ex_with("x + 2", &[("x", Term::int(40))])
+    assert_small(&vm.eval_ex("1 + 1").expect("eval"), 2);
+    assert_small(&vm.eval_ex("Enum.sum([1, 2, 3])").expect("Enum"), 6);
+    assert_small(
+        &vm.eval_ex_with("x + 2", &[("x", small(40))])
             .expect("bindings"),
-        Term::int(42)
+        42,
     );
     // String interpolation -- the Elixir compiler's own quoted-expr machinery.
     assert_eq!(
-        vm.eval_ex(r#""a#{1 + 1}b""#).expect("interpolation"),
-        Term::binary(b"a2b".to_vec())
+        as_etf(&vm.eval_ex(r#""a#{1 + 1}b""#).expect("interpolation")),
+        EtfTerm::Binary(b"a2b".to_vec())
     );
 }
 
@@ -486,7 +498,7 @@ fn inline_elixir_gen_server_calls_a_native_rust_server() {
             Duration::from_secs(2),
         )
         .expect("inline Elixir GenServer.call into the Rust server");
-    assert_eq!(sum, Term::int(42));
+    assert_small(&sum, 42);
 }
 
 /// The Elixir boundary, asserted rather than assumed: `defmodule` reaches the
@@ -514,7 +526,7 @@ fn elixir_module_definition_needs_an_application_controller() {
     let TestVmError::Eval(EvalError::Raised(exception)) = &err else {
         panic!("expected a raised BEAM exception, got: {err:?}");
     };
-    let reason: erly_symbols::Atom = exception.reason.decode().expect("atom reason");
+    let reason = exception.reason.as_portable_atom().expect("atom reason");
     assert_eq!(reason.as_str(), "badarg");
     assert!(
         format!("{:?}", exception.stacktrace).contains("elixir_config"),

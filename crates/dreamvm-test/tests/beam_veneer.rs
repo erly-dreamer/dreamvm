@@ -13,15 +13,18 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::ReprView;
 use dreamvm_test::{
-    Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, Exception, LiveVm, Term, TestVmError, Vm,
-    register_rust_double,
+    Atom, CLOCK_COMPANION_BEAM, CLOCK_COMPANION_MODULE, LiveVm, OwnedTerm, TestVmError, Vm,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_test::{Exception, Term, register_rust_double};
 
 /// A Rust double: sum its integer argument terms. Registered under `adder`, it
 /// stands in for a BEAM adder and is reachable from BEAM as
 /// `DreamVM.Test.rust(:adder, [..])` on a `doubles`-capable VM.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn adder(args: &[Term]) -> Result<Term, Exception> {
     let mut sum: i64 = 0;
     for arg in args {
@@ -32,6 +35,7 @@ fn adder(args: &[Term]) -> Result<Term, Exception> {
     }
     Ok(Term::int(sum))
 }
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 register_rust_double!("adder", adder);
 
 /// A compiled monitor: announce `armed` (so the test can fence on it), then park
@@ -63,7 +67,7 @@ fn dreamvm_test_module_is_absent_on_a_production_vm() {
     // table, so introspection agrees it is absent.
     vm.eval_erl_with(
         "Sink ! erlang:function_exported(dreamvm_test, freeze, 0).",
-        &[("Sink", Term::atom(sink.clone()))],
+        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
         Duration::from_secs(5),
     )
     .expect("function_exported eval");
@@ -76,7 +80,7 @@ fn dreamvm_test_module_is_absent_on_a_production_vm() {
     // no .beam, and no L2 native-module advertisement without the capability.
     vm.eval_erl_with(
         "Sink ! code:ensure_loaded(dreamvm_test).",
-        &[("Sink", Term::atom(sink.clone()))],
+        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
         Duration::from_secs(5),
     )
     .expect("ensure_loaded eval");
@@ -121,7 +125,7 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
 
     vm.eval_erl_with(
         "heartbeat_monitor:start(Sink).",
-        &[("Sink", Term::atom(sink.clone()))],
+        &[("Sink", OwnedTerm::portable_atom(sink.clone()))],
         Duration::from_secs(5),
     )
     .expect("start the heartbeat monitor");
@@ -151,9 +155,8 @@ fn clock_companion_drives_a_beam_timeout_deterministically_on_a_capable_vm() {
 #[test]
 fn rust_double_verb_is_absent_without_the_doubles_capability() {
     // `dreamvm_test:rust/2` is capability-gated on `doubles`. On a VM without it
-    // (a plain OTP VM), the verb is absent even though the `adder` double is
-    // registered in this binary's inventory -- absence is by capability, not by
-    // whether a double exists.
+    // (a plain OTP VM), the verb is absent. The capability controls whether
+    // BEAM advertises this native entry.
     let vm = match LiveVm::with_otp() {
         Ok(vm) => vm,
         Err(TestVmError::NoOtpRoot) => {
@@ -163,10 +166,14 @@ fn rust_double_verb_is_absent_without_the_doubles_capability() {
         Err(e) => panic!("{e}"),
     };
     let sink = vm.sink();
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let sink_term = Term::atom(sink.clone());
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let sink_term = OwnedTerm::portable_atom(sink.clone());
 
     vm.eval_erl_with(
         "Sink ! erlang:function_exported(dreamvm_test, rust, 2).",
-        &[("Sink", Term::atom(sink.clone()))],
+        &[("Sink", sink_term)],
         Duration::from_secs(5),
     )
     .expect("function_exported eval");
@@ -184,6 +191,7 @@ fn rust_double_verb_is_absent_without_the_doubles_capability() {
 }
 
 #[test]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rust_double_is_callable_from_elixir_on_a_doubles_capable_vm() {
     let mut vm = match Vm::with_otp() {
         Ok(vm) => vm,

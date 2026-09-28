@@ -21,7 +21,20 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use dreamvm_test::{Term, Vm};
+use dreamvm_test::{OwnedTerm, Vm};
+use erly_etf::Term as EtfTerm;
+
+fn small(value: i64) -> OwnedTerm {
+    OwnedTerm::portable_small(value).expect("test integer is portable")
+}
+
+fn binary(value: dreamvm_test::OwnedTerm) -> Vec<u8> {
+    let portable = dreamvm_etf::owned_to_etf(value).expect("portable binary result");
+    let EtfTerm::Binary(bytes) = &portable else {
+        panic!("zstd probe did not return a binary");
+    };
+    bytes.clone()
+}
 
 /// Representative payloads: empty, tiny, highly-compressible, and binary-ish.
 fn payloads() -> Vec<Vec<u8>> {
@@ -45,11 +58,10 @@ fn vm_with_probe() -> Option<Vm> {
 }
 
 fn call_binary(vm: &Vm, function: &str, arg: &[u8]) -> Vec<u8> {
-    vm.call("zstd_probe", function, &[Term::binary(arg.to_vec())])
-        .unwrap_or_else(|e| panic!("zstd_probe:{function}/1 failed: {e:?}"))
-        .as_binary()
-        .expect("zstd_probe returns a binary")
-        .to_vec()
+    binary(
+        vm.call_etf("zstd_probe", function, &[EtfTerm::Binary(arg.to_vec())])
+            .unwrap_or_else(|e| panic!("zstd_probe:{function}/1 failed: {e:?}")),
+    )
 }
 
 /// DREAM round-trip: `decompress(compress(X)) == X` through real bytecode
@@ -77,16 +89,17 @@ fn dream_round_trip_across_levels() {
     };
     let data = b"the quick brown fox jumps over the lazy dog".repeat(48);
     for level in [1i64, 3, 9, 19, -5] {
-        let back = vm
-            .call(
+        let back = binary(
+            vm.call_etf(
                 "zstd_probe",
                 "roundtrip2",
-                &[Term::binary(data.clone()), Term::int(level)],
+                &[
+                    EtfTerm::Binary(data.clone()),
+                    EtfTerm::Integer(level as i32),
+                ],
             )
-            .unwrap_or_else(|e| panic!("roundtrip2 level {level} failed: {e:?}"))
-            .as_binary()
-            .expect("binary")
-            .to_vec();
+            .unwrap_or_else(|e| panic!("roundtrip2 level {level} failed: {e:?}")),
+        );
         assert_eq!(back, data, "compress/2 round-trip at level {level}");
     }
 }
@@ -143,16 +156,14 @@ fn dream_dictionary_round_trip() {
     let dict = b"common-prefix-shared-across-records-".repeat(32);
     let data = b"common-prefix-shared-across-records-payload-42".to_vec();
     for func in ["dict_roundtrip", "dict_bin_roundtrip"] {
-        let back = vm
-            .call(
+        let back = binary(
+            vm.call_etf(
                 "zstd_probe",
                 func,
-                &[Term::binary(dict.clone()), Term::binary(data.clone())],
+                &[EtfTerm::Binary(dict.clone()), EtfTerm::Binary(data.clone())],
             )
-            .unwrap_or_else(|e| panic!("{func} failed: {e:?}"))
-            .as_binary()
-            .expect("binary")
-            .to_vec();
+            .unwrap_or_else(|e| panic!("{func} failed: {e:?}")),
+        );
         assert_eq!(back, data, "{func} must reproduce the payload");
     }
 }
@@ -169,24 +180,32 @@ fn dream_get_parameter_matches_otp_29() {
     let level_default = vm
         .call("zstd_probe", "default_level", &[])
         .expect("default");
-    assert_eq!(level_default, Term::int(3), "default compressionLevel is 3");
+    assert_eq!(
+        level_default.as_portable_small(),
+        Some(3),
+        "default compressionLevel is 3"
+    );
 
     let level_set = vm
-        .call("zstd_probe", "set_get_level", &[Term::int(15)])
+        .call("zstd_probe", "set_get_level", &[small(15)])
         .expect("set_get_level");
-    assert_eq!(level_set, Term::int(15), "a set level reads back");
+    assert_eq!(
+        level_set.as_portable_small(),
+        Some(15),
+        "a set level reads back"
+    );
 
     // OTP 29 parity: get_parameter on a flag is always `false`, even after set.
     let checksum = vm
         .call(
             "zstd_probe",
             "set_get_checksum",
-            &[Term::atom(erly_symbols::Atom::known("true"))],
+            &[OwnedTerm::portable_atom(erly_symbols::Atom::known("true"))],
         )
         .expect("set_get_checksum");
     assert_eq!(
-        checksum,
-        Term::atom(erly_symbols::Atom::known("false")),
+        checksum.as_portable_atom().map(|atom| atom.as_str()),
+        Some("false"),
         "OTP 29 get_parameter(flag) is always false"
     );
 
@@ -213,32 +232,40 @@ fn dream_frame_header_and_dict_id() {
     // A one-shot frame pledges the source size, so the header carries it.
     let frame = call_binary(&vm, "comp", &data);
     let content_size = vm
-        .call(
+        .call_etf(
             "zstd_probe",
             "frame_content_size",
-            &[Term::binary(frame.clone())],
+            &[EtfTerm::Binary(frame.clone())],
         )
         .expect("frame_content_size");
     assert_eq!(
-        content_size,
-        Term::int(data.len() as i64),
+        content_size.as_portable_small(),
+        Some(data.len() as i64),
         "frame content size matches the payload length"
     );
     // No dictionary -> dictID 0 on the frame (matches OTP).
     let fid = vm
-        .call("zstd_probe", "frame_dict_id", &[Term::binary(frame)])
+        .call_etf("zstd_probe", "frame_dict_id", &[EtfTerm::Binary(frame)])
         .expect("frame_dict_id");
-    assert_eq!(fid, Term::int(0), "no-dict frame has dictID 0");
+    assert_eq!(
+        fid.as_portable_small(),
+        Some(0),
+        "no-dict frame has dictID 0"
+    );
 
     // cdict / raw-dict dictID agree for the same dictionary bytes.
     let dict = b"common-prefix-shared-across-records-".repeat(32);
     let cid = vm
-        .call("zstd_probe", "cdict_id", &[Term::binary(dict.clone())])
+        .call_etf("zstd_probe", "cdict_id", &[EtfTerm::Binary(dict.clone())])
         .expect("cdict_id");
     let did = vm
-        .call("zstd_probe", "dict_dict_id", &[Term::binary(dict)])
+        .call_etf("zstd_probe", "dict_dict_id", &[EtfTerm::Binary(dict)])
         .expect("dict_dict_id");
-    assert_eq!(cid, did, "cdict and raw-dict dictID agree");
+    assert_eq!(
+        cid.as_portable_small(),
+        did.as_portable_small(),
+        "cdict and raw-dict dictID agree"
+    );
 }
 
 // ---------------------------------------------------------------------------
