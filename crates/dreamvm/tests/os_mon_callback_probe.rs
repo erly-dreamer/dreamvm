@@ -227,6 +227,7 @@ fn os_mon_app_starts_and_livedashboard_callback_returns_real_data() {
                         }),
                     ],
                 };
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
                 dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
                 BootExecutor::new(&mut sched).run(&script)
             })

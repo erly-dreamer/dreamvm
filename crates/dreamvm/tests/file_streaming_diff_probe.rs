@@ -31,12 +31,11 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, ProcessStatus};
+use dreamvm_process::ProcessStatus;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -121,7 +120,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// take many milliseconds to be scheduled, so the budget is generous.
 const TRAP_PARK_BUDGET_MS: u64 = 30_000;
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     // A `Drained` slot means no process is currently runnable. That is a
     // deadlock ONLY when nothing is pending. A process parked in
     // `TrapWaiting` on a `NativeOutcome::Trap` file-I/O future drains too: its
@@ -137,8 +136,8 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
     let mut trap_park_ms_total: u64 = 0;
     for _ in 0..500_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -189,36 +188,22 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 // ---------------------------------------------------------------------------
 
 /// Walk a proper list, calling `f` on each element. Returns Err on improper.
-fn for_each_list_elem<F: FnMut(&Term)>(list: &Term, mut f: F) -> Result<(), String> {
-    let mut cur = list.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(h, t) => {
-                f(h);
-                cur = t.clone();
-            }
-            other => return Err(format!("improper list element: {other:?}")),
-        }
-    }
-}
-
 /// Render a Term as a compact, comparable string for OTP-shape assertions.
 /// Covers exactly the shapes the probe returns: `ok`, `eof`, `{ok, Bin}`,
 /// `{ok, Int}`, `{ok, [Bin, ...]}`, and bare binaries / integers.
-fn render(t: &Term) -> String {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        ReprView::Int(n) => n.to_string(),
-        ReprView::Binary(b) => format!("<<{:?}>>", String::from_utf8_lossy(b)),
-        ReprView::Nil => "[]".to_string(),
-        ReprView::Tuple(elems) => {
+fn render(t: &EtfTerm) -> String {
+    match t {
+        EtfTerm::Atom(a) => a.as_str().to_string(),
+        EtfTerm::SmallInteger(n) => n.to_string(),
+        EtfTerm::Integer(n) => n.to_string(),
+        EtfTerm::Binary(b) => format!("<<{:?}>>", String::from_utf8_lossy(b)),
+        EtfTerm::Nil => "[]".to_string(),
+        EtfTerm::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(render).collect();
             format!("{{{}}}", parts.join(", "))
         }
-        ReprView::Cons(_, _) => {
-            let mut parts = Vec::new();
-            let _ = for_each_list_elem(t, |e| parts.push(render(e)));
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => {
+            let parts: Vec<String> = elements.iter().map(render).collect();
             format!("[{}]", parts.join(", "))
         }
         other => format!("{other:?}"),
@@ -227,21 +212,27 @@ fn render(t: &Term) -> String {
 
 /// Decode the probe's `[{Key, Value}]` proplist into `(key, rendered_value)`
 /// pairs in list order.
-fn decode_proplist(result: &Term) -> Result<Vec<(String, String)>, String> {
+fn decode_proplist(result: &EtfTerm) -> Result<Vec<(String, String)>, String> {
+    let EtfTerm::List { elements, tail } = result else {
+        return Err(format!("expected proplist, got {result:?}"));
+    };
+    if !matches!(tail.as_ref(), EtfTerm::Nil) {
+        return Err(format!("improper proplist tail: {tail:?}"));
+    }
     let mut out = Vec::new();
-    for_each_list_elem(result, |pair| {
-        if let ReprView::Tuple(elems) = pair.view()
+    for pair in elements {
+        if let EtfTerm::Tuple(elems) = pair
             && elems.len() == 2
         {
-            let key = match elems[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
+            let key = match &elems[0] {
+                EtfTerm::Atom(a) => a.as_str().to_string(),
                 other => format!("{other:?}"),
             };
             out.push((key, render(&elems[1])));
-            return;
+            continue;
         }
         out.push(("<malformed>".to_string(), render(pair)));
-    })?;
+    }
     Ok(out)
 }
 
