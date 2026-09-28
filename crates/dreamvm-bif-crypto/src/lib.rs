@@ -87,6 +87,8 @@
 mod backend;
 mod certificate_result;
 mod cipher;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod cipher_selected;
 mod der;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
@@ -147,6 +149,10 @@ pub use pki_selected::decode_otp_certificate_deep_etf;
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
+        cipher_selected::bif_ng_crypto_init_nif_4_selected_shim as *const (),
+        cipher_selected::bif_ng_crypto_update_nif_2_selected_shim as *const (),
+        cipher_selected::bif_ng_crypto_final_nif_1_selected_shim as *const (),
+        cipher_selected::bif_ng_crypto_get_data_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_nif_2_selected_shim as *const (),
         streaming_selected::bif_hash_init_nif_1_selected_shim as *const (),
         streaming_selected::bif_hash_update_nif_2_selected_shim as *const (),

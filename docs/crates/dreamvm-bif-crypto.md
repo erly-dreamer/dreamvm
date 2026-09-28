@@ -265,6 +265,13 @@ The cipher module implements OTP's streaming `crypto_init` / `crypto_update` /
 a partial block between streaming updates. Stream modes retain their keystream
 offset. AEAD is one-shot, as in OTP.
 
+The selected private streaming leaves keep the cipher engine in a typed
+resource and inspect iodata and options through resident term references.
+Update and finalization calculate on a private state copy, then commit the
+new state only after the selected result installs. The inverse cipher module
+still owns one-shot and AEAD leaves while their selected providers and exact
+native error metadata are completed.
+
 Aliases such as `aes_cbc`, `aes_ctr`, and `aes_gcm` resolve from key length.
 Authenticated decryption returns the same failure value or exception shape as
 the corresponding OTP call; it must never release unauthenticated plaintext.

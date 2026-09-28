@@ -3,16 +3,32 @@
 //! State here owns only bytes and cipher schedules. The lexical BIF adapter
 //! projects arguments, installs results, and holds resources.
 
+use std::any::Any;
+use std::sync::{Arc, Mutex};
+
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
 use ctr::Ctr128BE;
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
+    TermRefWalkEvent, TermRefWalkVisit,
+};
+use dreamvm_term::{ErasedResource, ResourceRef};
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
+use erly_symbols::Atom;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CipherFailure {
     Badarg,
     Notsup,
+    Allocation,
+    Invariant,
     Api {
         kind: &'static str,
         line: i64,
+        argument: i64,
         message: &'static str,
     },
 }
@@ -21,6 +37,16 @@ fn crypto_api_error(kind: &'static str, line: i64, message: &'static str) -> Cip
     CipherFailure::Api {
         kind,
         line,
+        argument: -1,
+        message,
+    }
+}
+
+fn api_badarg(line: i64, argument: i64, message: &'static str) -> CipherFailure {
+    CipherFailure::Api {
+        kind: "badarg",
+        line,
+        argument,
         message,
     }
 }
@@ -1360,4 +1386,806 @@ fn ecb_dec_with<C: BlockDecrypt + KeyInit>(
         block_out.copy_from_slice(ga.as_slice());
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CipherPadding {
+    Undefined,
+    None,
+    Pkcs,
+    Zero,
+    Random,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CipherOptions {
+    encrypt: bool,
+    padding: CipherPadding,
+}
+
+#[derive(Clone)]
+struct StreamState {
+    inner: CipherStateInner,
+    residual: Vec<u8>,
+    rejected_pkcs_plaintext: Vec<u8>,
+    options: CipherOptions,
+    size: u32,
+    padded_size: i64,
+    otp_padding_applied: bool,
+}
+
+impl StreamState {
+    fn new(inner: CipherStateInner, options: CipherOptions) -> Self {
+        Self {
+            inner,
+            residual: Vec::new(),
+            rejected_pkcs_plaintext: Vec::new(),
+            options,
+            size: 0,
+            padded_size: -1,
+            otp_padding_applied: false,
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, CipherFailure> {
+        self.size = self.size.wrapping_add(data.len() as u32);
+        match self.inner.residual_block_size() {
+            None => self.inner.update(data),
+            Some(block_size) => {
+                let hold_last_block =
+                    !self.options.encrypt && self.options.padding == CipherPadding::Pkcs;
+                if !hold_last_block
+                    && self.residual.is_empty()
+                    && data.len().is_multiple_of(block_size)
+                {
+                    return self.inner.update(data);
+                }
+                let mut combined = std::mem::take(&mut self.residual);
+                combined.extend_from_slice(data);
+                let whole = combined.len() / block_size * block_size;
+                let process_len = if hold_last_block {
+                    whole.saturating_sub(block_size)
+                } else {
+                    whole
+                };
+                let mut out = std::mem::take(&mut self.rejected_pkcs_plaintext);
+                out.extend(self.inner.update(&combined[..process_len])?);
+                self.residual = combined[process_len..].to_vec();
+                Ok(out)
+            }
+        }
+    }
+
+    fn finalize(&mut self) -> Result<Vec<u8>, CipherFailure> {
+        let Some(block_size) = self.inner.residual_block_size() else {
+            self.padded_size = 0;
+            return Ok(Vec::new());
+        };
+        if self.options.encrypt {
+            let remainder = self.size as usize % block_size;
+            let padding_size = if remainder == 0 {
+                0
+            } else {
+                block_size - remainder
+            };
+            self.padded_size = match self.options.padding {
+                CipherPadding::Pkcs if padding_size == 0 => block_size as i64,
+                _ => padding_size as i64,
+            };
+        }
+        if self.otp_padding_applied {
+            return Err(crypto_api_error("error", 612, "Padding failed"));
+        }
+        match (self.options.encrypt, self.options.padding) {
+            (_, CipherPadding::Undefined) => Ok(Vec::new()),
+            (true, CipherPadding::None) if !self.residual.is_empty() => Err(crypto_api_error(
+                "error",
+                608,
+                "Padding 'none' but unfilled last block",
+            )),
+            (false, CipherPadding::None | CipherPadding::Zero | CipherPadding::Random)
+                if !self.residual.is_empty() =>
+            {
+                Err(crypto_api_error("error", 636, "Can't finalize"))
+            }
+            (_, CipherPadding::None) | (false, CipherPadding::Zero | CipherPadding::Random) => {
+                Ok(Vec::new())
+            }
+            (true, CipherPadding::Zero | CipherPadding::Random) => {
+                if self.residual.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut block = std::mem::take(&mut self.residual);
+                let padding_len = block_size - block.len();
+                let start = block.len();
+                block.resize(block_size, 0);
+                if self.options.padding == CipherPadding::Random {
+                    use rand::RngCore;
+                    rand::rngs::OsRng.fill_bytes(&mut block[start..start + padding_len]);
+                }
+                let output = self.inner.update(&block)?;
+                self.otp_padding_applied = true;
+                Ok(output)
+            }
+            (true, CipherPadding::Pkcs) => {
+                let mut block = std::mem::take(&mut self.residual);
+                let padding_len = block_size - block.len();
+                block.resize(block_size, padding_len as u8);
+                self.inner.update(&block)
+            }
+            (false, CipherPadding::Pkcs) => {
+                if self.residual.len() != block_size {
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                }
+                let final_block = std::mem::take(&mut self.residual);
+                let mut plaintext = self.inner.update(&final_block)?;
+                let Some(&padding_len) = plaintext.last() else {
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                };
+                let padding_len = padding_len as usize;
+                let mut mismatch = 0u8;
+                for (index, byte) in plaintext.iter().rev().take(block_size).enumerate() {
+                    let mask = ((index < padding_len) as u8).wrapping_neg();
+                    mismatch |= mask & (*byte ^ padding_len as u8);
+                }
+                if padding_len == 0 || padding_len > block_size || mismatch != 0 {
+                    self.rejected_pkcs_plaintext = self.inner.update(&plaintext)?;
+                    return Err(crypto_api_error("error", 636, "Can't finalize"));
+                }
+                plaintext.truncate(plaintext.len() - padding_len);
+                Ok(plaintext)
+            }
+        }
+    }
+
+    fn data(&self) -> CipherData {
+        CipherData {
+            size: (self.size as i32) as i64,
+            padding_size: self.padded_size,
+            padding: self.options.padding,
+            encrypt: self.options.encrypt,
+        }
+    }
+
+    fn reset_direction(&mut self, encrypt: bool) {
+        self.options.encrypt = encrypt;
+        match &mut self.inner {
+            CipherStateInner::Cbc(state) => state.encrypt = encrypt,
+            CipherStateInner::Des3Cbc(state) => state.encrypt = encrypt,
+            CipherStateInner::Ecb(state) => state.encrypt = encrypt,
+            CipherStateInner::Cfb8(state) => state.encrypt = encrypt,
+            CipherStateInner::Cfb128(state) => state.encrypt = encrypt,
+            CipherStateInner::Legacy(state) => match &mut state.mode {
+                LegacyMode::Cbc { encrypt: mode, .. }
+                | LegacyMode::Ecb { encrypt: mode }
+                | LegacyMode::Cfb { encrypt: mode, .. } => *mode = encrypt,
+                LegacyMode::Ofb { .. } | LegacyMode::Ctr { .. } => {}
+            },
+            CipherStateInner::Ctr(_)
+            | CipherStateInner::ChaCha20(_)
+            | CipherStateInner::Ofb(_)
+            | CipherStateInner::Rc4(_) => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CipherData {
+    size: i64,
+    padding_size: i64,
+    padding: CipherPadding,
+    encrypt: bool,
+}
+
+/// Opaque streaming state. The private NIFs mutate it in place only after
+/// their selected result has installed successfully.
+pub(crate) struct CipherStateResource {
+    state: Mutex<Option<StreamState>>,
+}
+
+impl CipherStateResource {
+    fn new(inner: CipherStateInner, options: CipherOptions) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(Some(StreamState::new(inner, options))),
+        })
+    }
+
+    fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
+        let erased: Arc<dyn ErasedResource> = self;
+        ResourceRef::from_erased(erased, std::any::type_name::<Self>())
+    }
+}
+
+impl ErasedResource for CipherStateResource {
+    fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.is_none())
+            .unwrap_or(true)
+    }
+
+    fn force_close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            let _ = state.take();
+        }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+fn projection_failure(rejection: RegionSetTermProjectionRejection) -> CipherFailure {
+    match rejection {
+        RegionSetTermProjectionRejection::Allocation => CipherFailure::Allocation,
+        _ => CipherFailure::Invariant,
+    }
+}
+
+fn access_failure(rejection: BifArgAccessRejection) -> CipherFailure {
+    match rejection {
+        BifArgAccessRejection::Projection(rejection) => projection_failure(rejection),
+        BifArgAccessRejection::OutOfRange { .. }
+        | BifArgAccessRejection::Resident(_)
+        | BifArgAccessRejection::BackendInvariant => CipherFailure::Invariant,
+    }
+}
+
+fn install_failure(rejection: NativeCallInstallRejection) -> ExceptionSpec {
+    match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    }
+}
+
+fn exception(failure: CipherFailure) -> ExceptionSpec {
+    match failure {
+        CipherFailure::Badarg => ExceptionSpec::Badarg,
+        CipherFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
+        CipherFailure::Allocation => ExceptionSpec::SystemLimit,
+        CipherFailure::Invariant => ExceptionSpec::RustPanic,
+        CipherFailure::Api {
+            kind,
+            line,
+            argument,
+            message,
+        } => ExceptionSpec::CryptoNifError {
+            file: "api_ng.c",
+            kind,
+            line,
+            argument,
+            message,
+        },
+    }
+}
+
+fn raise<'call>(call: &mut NativeCall<'call>, failure: CipherFailure) -> NativeOutcome<'call> {
+    call.raise(exception(failure))
+        .expect("a rejected cipher projection leaves the exception terminal available")
+}
+
+fn raise_install<'call>(
+    call: &mut NativeCall<'call>,
+    rejection: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    call.raise(install_failure(rejection))
+        .expect("a rejected cipher build leaves the exception terminal available")
+}
+
+fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, CipherFailure> {
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let visit = root.walk_selected(|event| {
+        let TermRefWalkEvent::Enter { edge, value } = event else {
+            return TermRefWalkControl::Skip;
+        };
+        let class = match value.class() {
+            Ok(class) => class,
+            Err(error) => {
+                failure = Some(projection_failure(error));
+                return TermRefWalkControl::Stop;
+            }
+        };
+        match class {
+            LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
+            LexicalTermClass::Nil => TermRefWalkControl::Skip,
+            LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+                match value.as_small() {
+                    Some(byte @ 0..=255) => {
+                        if bytes.try_reserve(1).is_err() {
+                            failure = Some(CipherFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        bytes.push(byte as u8);
+                    }
+                    _ => {
+                        failure = Some(CipherFailure::Badarg);
+                        return TermRefWalkControl::Stop;
+                    }
+                }
+                TermRefWalkControl::Skip
+            }
+            LexicalTermClass::Binary { .. } => {
+                match value.as_binary_bytes() {
+                    Ok(Some(chunk)) => {
+                        if bytes.try_reserve(chunk.len()).is_err() {
+                            failure = Some(CipherFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => failure = Some(CipherFailure::Badarg),
+                    Err(error) => failure = Some(projection_failure(error)),
+                }
+                if failure.is_some() {
+                    TermRefWalkControl::Stop
+                } else {
+                    TermRefWalkControl::Skip
+                }
+            }
+            _ => {
+                failure = Some(CipherFailure::Badarg);
+                TermRefWalkControl::Stop
+            }
+        }
+    });
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match visit {
+        Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
+        Ok(_) => Err(CipherFailure::Badarg),
+        Err(error) => Err(projection_failure(error)),
+    }
+}
+
+fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, CipherFailure> {
+    args.with_term_ref(index, copy_iodata)
+        .map_err(access_failure)?
+}
+
+fn read_atom(args: BifArgs<'_>, index: usize) -> Result<Option<Atom>, CipherFailure> {
+    args.with_term_ref(index, |value| value.as_atom())
+        .map_err(access_failure)?
+        .map_err(projection_failure)
+}
+
+fn read_resource(args: BifArgs<'_>, index: usize) -> Result<Option<ResourceRef>, CipherFailure> {
+    args.with_term_ref(index, |value| value.retain_resource())
+        .map_err(access_failure)?
+        .map_err(projection_failure)
+}
+
+fn state_resource(resource: &ResourceRef) -> Result<&CipherStateResource, CipherFailure> {
+    if resource.type_name() != std::any::type_name::<CipherStateResource>() {
+        return Err(CipherFailure::Badarg);
+    }
+    resource
+        .as_erased_any()
+        .downcast_ref::<CipherStateResource>()
+        .ok_or(CipherFailure::Invariant)
+}
+
+fn option_atom(value: TermRef<'_>, index: usize) -> Result<Option<Atom>, CipherFailure> {
+    value
+        .with_tuple_element(index, |field| field.as_atom())
+        .map_err(projection_failure)?
+        .ok_or(CipherFailure::Invariant)?
+        .map_err(projection_failure)
+}
+
+fn read_options(root: TermRef<'_>) -> Result<CipherOptions, CipherFailure> {
+    let mut options = CipherOptions {
+        encrypt: true,
+        padding: CipherPadding::Undefined,
+    };
+    if let Some(value) = root.as_atom().map_err(projection_failure)? {
+        return match value.as_str() {
+            "true" => Ok(options),
+            "false" | "undefined" => {
+                options.encrypt = false;
+                Ok(options)
+            }
+            _ => Err(api_badarg(
+                122,
+                3,
+                "Options are not a boolean or a proper list",
+            )),
+        };
+    }
+    if root.class().map_err(projection_failure)? == LexicalTermClass::Nil {
+        return Ok(options);
+    }
+    // OTP checks the whole spine with enif_get_list_length before examining
+    // any option. Preserve that validation order for improper or cyclic lists.
+    if !matches!(
+        root.visit_list(usize::MAX, |_| true)
+            .map_err(projection_failure)?,
+        TermRefListVisit::Proper { .. }
+    ) {
+        return Err(api_badarg(
+            122,
+            3,
+            "Options are not a boolean or a proper list",
+        ));
+    }
+    let mut saw_encrypt = false;
+    let mut saw_padding = false;
+    let mut failure = None;
+    let visit = root.visit_list(usize::MAX, |item| {
+        let TermRefListItem::Element(value) = item else {
+            failure = Some(CipherFailure::Invariant);
+            return false;
+        };
+        let parsed = (|| {
+            if value.tuple_arity().map_err(projection_failure)? != Some(2) {
+                return Err(api_badarg(141, 3, "Options must be a property list!"));
+            }
+            let key = option_atom(value, 0)?;
+            let Some(key) = key else {
+                return Err(api_badarg(176, 3, "Bad tag in option!"));
+            };
+            match key.as_str() {
+                "encrypt" => {
+                    if saw_encrypt {
+                        return Err(api_badarg(
+                            146,
+                            3,
+                            "'encrypt' option is present more than once!",
+                        ));
+                    }
+                    saw_encrypt = true;
+                    options.encrypt = match option_atom(value, 1)?.as_ref().map(Atom::as_str) {
+                        Some("true") => true,
+                        Some("false" | "undefined") => false,
+                        _ => {
+                            return Err(api_badarg(
+                                154,
+                                3,
+                                "The 'encrypt' option must be a boolean!",
+                            ));
+                        }
+                    };
+                }
+                "padding" => {
+                    if saw_padding {
+                        return Err(api_badarg(
+                            159,
+                            3,
+                            "The 'padding' option is present more than once!",
+                        ));
+                    }
+                    saw_padding = true;
+                    options.padding = match option_atom(value, 1)?.as_ref().map(Atom::as_str) {
+                        Some("undefined") => CipherPadding::Undefined,
+                        Some("none") => CipherPadding::None,
+                        Some("pkcs_padding") => CipherPadding::Pkcs,
+                        Some("zero") => CipherPadding::Zero,
+                        Some("random") => CipherPadding::Random,
+                        _ => return Err(api_badarg(170, 3, "Bad 'padding' option value")),
+                    };
+                }
+                _ => return Err(api_badarg(176, 3, "Bad tag in option!")),
+            }
+            Ok(())
+        })();
+        if let Err(error) = parsed {
+            failure = Some(error);
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match visit {
+        Ok(TermRefListVisit::Proper { .. }) => Ok(options),
+        Ok(_) => Err(CipherFailure::Invariant),
+        Err(error) => Err(projection_failure(error)),
+    }
+}
+
+fn options_at(args: BifArgs<'_>, index: usize) -> Result<CipherOptions, CipherFailure> {
+    args.with_term_ref(index, read_options)
+        .map_err(access_failure)?
+}
+
+fn return_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    bytes: Vec<u8>,
+) -> NativeOutcome<'call> {
+    match call.return_binary(args, bytes) {
+        Ok(outcome) => outcome,
+        Err(rejection) => raise_install(call, rejection),
+    }
+}
+
+fn installed_resource<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    state: Arc<CipherStateResource>,
+) -> NativeOutcome<'call> {
+    let resource = state.into_resource_ref();
+    match call.return_built(args, &[], move |builder| {
+        let result = builder.resource(resource)?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => raise_install(call, rejection),
+    }
+}
+
+/// OTP's private `crypto:ng_crypto_init_nif/4` constructor and direction reset.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ng_crypto_init_nif",
+    arity = 4,
+    cost = 20,
+    visibility = "private_nif"
+)]
+pub fn bif_ng_crypto_init_nif_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let cipher = match read_atom(args, 0) {
+        Ok(cipher) => cipher,
+        Err(failure) => return raise(call, failure),
+    };
+    if cipher.is_none() {
+        let resource = match read_resource(args, 0) {
+            Ok(Some(resource)) => resource,
+            Ok(None) => return raise(call, api_badarg(707, 0, "Expected cipher name atom")),
+            Err(failure) => return raise(call, failure),
+        };
+        let state = match state_resource(&resource) {
+            Ok(state) => state,
+            Err(_) => return raise(call, api_badarg(707, 0, "Expected cipher name atom")),
+        };
+        let flag = match read_atom(args, 3) {
+            Ok(Some(flag)) => flag,
+            Ok(None) => return raise(call, api_badarg(695, 3, "Expected true or false")),
+            Err(failure) => return raise(call, failure),
+        };
+        let encrypt = match flag.as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return raise(call, api_badarg(695, 3, "Expected true or false")),
+        };
+        let mut guard = state
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(current) = guard.as_ref() else {
+            return raise(call, api_badarg(707, 0, "Expected cipher name atom"));
+        };
+        let mut next = current.clone();
+        next.reset_direction(encrypt);
+        return match call.return_argument(args, 0) {
+            Ok(outcome) => {
+                *guard = Some(next);
+                outcome
+            }
+            Err(rejection) => raise_install(call, rejection),
+        };
+    }
+    let cipher = cipher.expect("the resource branch handled a missing cipher atom");
+    // get_init_args validates options, key, provider, then IV in that order.
+    let options = match options_at(args, 3) {
+        Ok(options) => options,
+        Err(failure) => return raise(call, failure),
+    };
+    let key = match read_iodata(args, 1) {
+        Ok(key) => key,
+        Err(CipherFailure::Badarg) => return raise(call, api_badarg(230, 1, "Bad key")),
+        Err(failure) => return raise(call, failure),
+    };
+    let name = cipher.as_str();
+    match cipher_key_len_is_valid(name, key.len()) {
+        None => return raise(call, api_badarg(244, 0, "Unknown cipher")),
+        Some(false) => return raise(call, api_badarg(246, 1, "Bad key size")),
+        Some(true) => {}
+    }
+    let kind = match resolve_cipher(name, key.len()) {
+        Ok(kind) => kind,
+        Err(_) => return raise(call, api_badarg(244, 0, "Unknown cipher")),
+    };
+    if matches!(kind, CipherKind::Aead) {
+        return raise(
+            call,
+            api_badarg(252, 0, "Missing arguments for this cipher"),
+        );
+    }
+    let iv_atom = match read_atom(args, 2) {
+        Ok(atom) => atom,
+        Err(failure) => return raise(call, failure),
+    };
+    if matches!(iv_atom, Some(value) if value.as_str() == "undefined") {
+        return raise(
+            call,
+            CipherFailure::Api {
+                kind: "notsup",
+                line: 295,
+                argument: -1,
+                message: "Dynamic IV is not supported since OTP 27.0",
+            },
+        );
+    }
+    let expected_iv_len = cipher_iv_len(name);
+    let iv = if expected_iv_len == 0 {
+        Vec::new()
+    } else {
+        match read_iodata(args, 2) {
+            Ok(iv) if iv.len() == expected_iv_len => iv,
+            Ok(_) => return raise(call, api_badarg(309, 2, "Bad iv size")),
+            Err(CipherFailure::Badarg) => return raise(call, api_badarg(303, 2, "Bad iv type")),
+            Err(failure) => return raise(call, failure),
+        }
+    };
+    let inner = match build_cipher_state(kind, &key, &iv, options.encrypt) {
+        Ok(inner) => inner,
+        Err(_) => {
+            return raise(
+                call,
+                crypto_api_error("error", 356, "Can't initialize context, step 1"),
+            );
+        }
+    };
+    installed_resource(call, args, CipherStateResource::new(inner, options))
+}
+
+/// OTP's private stateful cipher update. The iodata checks precede the state
+/// lookup, as in `api_ng.c::ng_crypto_update_nif`.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ng_crypto_update_nif",
+    arity = 2,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ng_crypto_update_nif_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let data = match read_iodata(args, 1) {
+        Ok(data) if data.len() <= i32::MAX as usize => data,
+        Ok(_) => return raise(call, api_badarg(745, 1, "too long data")),
+        Err(CipherFailure::Badarg) => return raise(call, api_badarg(745, 1, "expected binary")),
+        Err(failure) => return raise(call, failure),
+    };
+    let resource = match read_resource(args, 0) {
+        Ok(Some(resource)) => resource,
+        Ok(None) => return raise(call, api_badarg(729, 0, "Bad State")),
+        Err(failure) => return raise(call, failure),
+    };
+    let state = match state_resource(&resource) {
+        Ok(state) => state,
+        Err(_) => return raise(call, api_badarg(729, 0, "Bad State")),
+    };
+    let mut guard = state
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(current) = guard.as_ref() else {
+        return raise(call, api_badarg(729, 0, "Bad State"));
+    };
+    let mut next = current.clone();
+    let output = match next.update(&data) {
+        Ok(output) => output,
+        Err(failure) => return raise(call, failure),
+    };
+    match call.return_binary(args, output) {
+        Ok(outcome) => {
+            *guard = Some(next);
+            outcome
+        }
+        Err(rejection) => raise_install(call, rejection),
+    }
+}
+
+/// OTP's private stateful finalization. Finalization does not close the state;
+/// repeated calls retain the same observable padding and error behavior.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ng_crypto_final_nif",
+    arity = 1,
+    cost = 8,
+    visibility = "private_nif"
+)]
+pub fn bif_ng_crypto_final_nif_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match read_resource(args, 0) {
+        Ok(Some(resource)) => resource,
+        Ok(None) => return raise(call, api_badarg(771, 0, "Bad State")),
+        Err(failure) => return raise(call, failure),
+    };
+    let state = match state_resource(&resource) {
+        Ok(state) => state,
+        Err(_) => return raise(call, api_badarg(771, 0, "Bad State")),
+    };
+    let mut guard = state
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(current) = guard.as_ref() else {
+        return raise(call, api_badarg(771, 0, "Bad State"));
+    };
+    let mut next = current.clone();
+    let output = match next.finalize() {
+        Ok(output) => output,
+        Err(failure) => return raise(call, failure),
+    };
+    match call.return_binary(args, output) {
+        Ok(outcome) => {
+            *guard = Some(next);
+            outcome
+        }
+        Err(rejection) => raise_install(call, rejection),
+    }
+}
+
+/// OTP's private cipher-state metadata query.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ng_crypto_get_data_nif",
+    arity = 1,
+    cost = 3,
+    visibility = "private_nif"
+)]
+pub fn bif_ng_crypto_get_data_nif_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match read_resource(args, 0) {
+        Ok(Some(resource)) => resource,
+        Ok(None) => return raise(call, api_badarg(882, 0, "Bad State")),
+        Err(failure) => return raise(call, failure),
+    };
+    let state = match state_resource(&resource) {
+        Ok(state) => state,
+        Err(_) => return raise(call, api_badarg(882, 0, "Bad State")),
+    };
+    let data = {
+        let guard = state
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_ref() {
+            Some(state) => state.data(),
+            None => return raise(call, api_badarg(882, 0, "Bad State")),
+        }
+    };
+    let result = call.return_built(args, &[], move |builder| {
+        let size = builder.signed_integer(data.size)?;
+        let padding_size = builder.signed_integer(data.padding_size)?;
+        let padding_type = builder.atom(Atom::known(match data.padding {
+            CipherPadding::Undefined => "undefined",
+            CipherPadding::None => "none",
+            CipherPadding::Pkcs => "pkcs_padding",
+            CipherPadding::Zero => "zero",
+            CipherPadding::Random => "random",
+        }))?;
+        let encrypt = builder.atom(Atom::known(if data.encrypt { "true" } else { "false" }))?;
+        let map = builder.ordered_atom_map(&[
+            (Atom::known("encrypt"), encrypt),
+            (Atom::known("padding_size"), padding_size),
+            (Atom::known("padding_type"), padding_type),
+            (Atom::known("size"), size),
+        ])?;
+        builder.select(map)
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(rejection) => raise_install(call, rejection),
+    }
 }
