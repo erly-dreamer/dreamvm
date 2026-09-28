@@ -394,19 +394,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:set_cwd/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:set_cwd(Dirname) -> ok | {error, Posix}`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "set_cwd", arity = 1, cost = 1)]
-pub fn bif_prim_file_set_cwd_1(dirname: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&dirname) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || env::set_current_dir(&path).map_err(|e| io_error_to_posix(&e)))
-}
-
-// ---------------------------------------------------------------------------
 // erl_prim_loader:read_file/1
 // ---------------------------------------------------------------------------
 

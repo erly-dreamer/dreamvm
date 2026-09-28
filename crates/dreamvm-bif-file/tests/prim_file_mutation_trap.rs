@@ -169,16 +169,6 @@ fn registered_path_mutations_and_file_info_writes_trap() {
             posix_opts,
         ],
     ));
-
-    let missing_dir = dir.path().join("missing-cwd");
-    let set_cwd_reply = expect_trap(call_attributed(
-        lookup("set_cwd", 1),
-        &[path_term(&missing_dir)],
-    ));
-    assert_eq!(
-        set_cwd_reply,
-        Term::tuple(vec![atom("error"), atom("enoent")])
-    );
 }
 
 #[test]
@@ -200,7 +190,6 @@ fn mutation_terms_are_fully_validated_before_worker_admission() {
             "make_symlink",
             vec![invalid_path.clone(), invalid_path.clone()],
         ),
-        ("set_cwd", vec![invalid_path.clone()]),
     ] {
         let outcome = call_attributed(
             lookup(function, u32::try_from(args.len()).expect("test arity")),

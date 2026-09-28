@@ -59,6 +59,16 @@ The selected `prim_file:get_cwd/0` and `erl_prim_loader:get_cwd/0`
 providers run the host query on the blocking pool and build their replies
 in the resumed process. The loader retains its bare `error` result for a
 host failure; `prim_file` returns the POSIX reason.
+The selected `prim_file:set_cwd/1` continuation retains the path as a resident
+root while it applies the bytecode wrapper's filename checks in bounded byte
+slices. For a binary under native UTF-8,
+it checks translatability before the NUL check, matching the order in OTP's
+`is_path_translatable/1` and `encode_path/1`; an untranslatable binary returns
+`{error, no_translation}`. Invalid paths return `{error, badarg}`. A Latin-1
+charlist encodes one byte per code point and rejects code points above 255.
+Only the validated host path enters the blocking worker. The caller receives
+bare `ok` or the exact POSIX error through the destination-owned file reply.
+The former owning-term `set_cwd/1` callback and static registry row are gone.
 
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a

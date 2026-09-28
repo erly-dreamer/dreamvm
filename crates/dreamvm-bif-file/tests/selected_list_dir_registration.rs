@@ -2,7 +2,7 @@
 
 #![cfg(feature = "term-heap-kernel-migration")]
 
-use dreamvm_bif_traits::BifCostModel;
+use dreamvm_bif_traits::{BifCostModel, BifVisibility};
 use dreamvm_process::SelectedProcessBifRegistration;
 
 #[test]
@@ -26,5 +26,27 @@ fn prim_file_list_dir_has_one_lexical_process_registration() {
     };
     assert_eq!(registration.native_impl, "dreamvm-bif-file");
     assert!(matches!(registration.cost_model, BifCostModel::Constant(5)));
+    assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
+}
+
+#[test]
+fn prim_file_set_cwd_has_one_public_lexical_registration() {
+    let _ = dreamvm_bif_file::selected_stateless_bif_link_anchor();
+    let registrations: Vec<_> = inventory::iter::<dreamvm_bif_traits::BifRegistration>()
+        .filter(|registration| {
+            registration.module == "prim_file"
+                && registration.function == "set_cwd"
+                && registration.arity == 1
+        })
+        .collect();
+    let [registration] = registrations.as_slice() else {
+        panic!(
+            "expected one selected prim_file:set_cwd/1 registration, got {}",
+            registrations.len()
+        );
+    };
+    assert_eq!(registration.native_impl, "dreamvm-bif-file");
+    assert_eq!(registration.visibility, BifVisibility::Public);
+    assert!(matches!(registration.cost_model, BifCostModel::Constant(1)));
     assert!(registration.origin.ends_with("dreamvm_bif_file::selected"));
 }

@@ -68,6 +68,13 @@ enum PathCollection {
     Pending,
     Complete(PathBuf),
     Invalid,
+    Untranslatable,
+}
+
+#[derive(Clone, Copy)]
+enum PathPolicy {
+    Existing,
+    SetCwd(crate::NativeNameEncoding),
 }
 
 enum PathPhase {
@@ -81,6 +88,8 @@ struct PathCollector {
     root: YieldingRootId,
     bytes: Vec<u8>,
     phase: PathPhase,
+    policy: PathPolicy,
+    binary: bool,
 }
 
 impl PathCollector {
@@ -89,10 +98,32 @@ impl PathCollector {
             root,
             bytes: Vec::new(),
             phase: PathPhase::Classify,
+            policy: PathPolicy::Existing,
+            binary: false,
+        }
+    }
+
+    fn for_set_cwd(root: YieldingRootId, encoding: crate::NativeNameEncoding) -> Self {
+        Self {
+            root,
+            bytes: Vec::new(),
+            phase: PathPhase::Classify,
+            policy: PathPolicy::SetCwd(encoding),
+            binary: false,
         }
     }
 
     fn finish(&mut self) -> PathCollection {
+        if self.binary
+            && matches!(
+                self.policy,
+                PathPolicy::SetCwd(crate::NativeNameEncoding::Utf8)
+            )
+            && std::str::from_utf8(&self.bytes).is_err()
+        {
+            self.phase = PathPhase::Done;
+            return PathCollection::Untranslatable;
+        }
         if self.bytes.contains(&0) {
             self.phase = PathPhase::Done;
             return PathCollection::Invalid;
@@ -125,10 +156,16 @@ impl PathCollector {
             match self.phase {
                 PathPhase::Classify => {
                     if let Some(len) = context.binary_len(self.root)? {
+                        self.binary = true;
                         self.phase = PathPhase::Binary { offset: 0, len };
                         continue;
                     }
                     if let Some(atom) = context.atom_identity(self.root)? {
+                        if matches!(self.policy, PathPolicy::SetCwd(_)) {
+                            context.release_root(self.root)?;
+                            self.phase = PathPhase::Done;
+                            return Ok(PathCollection::Invalid);
+                        }
                         let name = atom.as_str().as_bytes();
                         self.bytes
                             .try_reserve_exact(name.len())
@@ -185,13 +222,28 @@ impl PathCollector {
                                     self.phase = PathPhase::Done;
                                     return Ok(PathCollection::Invalid);
                                 };
-                                self.bytes
-                                    .try_reserve(4)
-                                    .map_err(|_| YieldingResumeFailure::Allocation)?;
-                                let mut encoded = [0_u8; 4];
-                                self.bytes.extend_from_slice(
-                                    character.encode_utf8(&mut encoded).as_bytes(),
-                                );
+                                if matches!(
+                                    self.policy,
+                                    PathPolicy::SetCwd(crate::NativeNameEncoding::Latin1)
+                                ) {
+                                    let Ok(byte) = u8::try_from(character as u32) else {
+                                        context.release_root(self.root)?;
+                                        self.phase = PathPhase::Done;
+                                        return Ok(PathCollection::Invalid);
+                                    };
+                                    self.bytes
+                                        .try_reserve(1)
+                                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                                    self.bytes.push(byte);
+                                } else {
+                                    self.bytes
+                                        .try_reserve(4)
+                                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                                    let mut encoded = [0_u8; 4];
+                                    self.bytes.extend_from_slice(
+                                        character.encode_utf8(&mut encoded).as_bytes(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -241,6 +293,80 @@ impl YieldingBifSeed for CwdSeed {
 }
 
 struct CwdContinuation(CwdReplyKind);
+
+struct SetCwdSeed {
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for SetCwdSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SetCwdContinuation {
+            path: PathCollector::for_set_cwd(*path, self.encoding),
+        }))
+    }
+}
+
+struct SetCwdContinuation {
+    path: PathCollector,
+}
+
+impl YieldingBifContinuation for SetCwdContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error_named("badarg"));
+            }
+            PathCollection::Untranslatable => {
+                return finish_reply(context, FileReply::error_named("no_translation"));
+            }
+            PathCollection::Complete(path) => path,
+        };
+        match trap_blocking_resume_future_with(
+            move |_token| {
+                let reply = match std::env::set_current_dir(&path) {
+                    Ok(()) => FileReply::ok(),
+                    Err(error) => crate::reply::selected_error_posix(
+                        erly_file_host_core::posix::io_error_to_posix(&error),
+                    ),
+                };
+                FileTrapTerminal::Return(reply)
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
 
 impl YieldingBifContinuation for CwdContinuation {
     fn resume(
@@ -293,6 +419,9 @@ impl YieldingBifContinuation for ListDirContinuation {
             PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             PathCollection::Invalid => {
                 return finish_reply(context, FileReply::error(Atom::known("badarg")));
+            }
+            PathCollection::Untranslatable => {
+                return Err(YieldingResumeFailure::BackendInvariant);
             }
             PathCollection::Complete(path) => path,
         };
@@ -976,6 +1105,24 @@ pub fn prim_file_get_cwd_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(CwdSeed(CwdReplyKind::PrimFile)))
+}
+
+/// Set the Unix working directory after the bytecode wrapper's filename
+/// translatability and encoding checks, then build its reply at the caller.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "set_cwd",
+    arity = 1,
+    cost = 1,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_set_cwd_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SetCwdSeed {
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
 }
 
 /// Unix rejects every C-int drive index after OTP's `enif_get_int` check.

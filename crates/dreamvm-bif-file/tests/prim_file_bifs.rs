@@ -640,7 +640,7 @@ fn prim_file_list_dir_all_non_path_arg_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:get_cwd/0 + set_cwd/1
+// prim_file:get_cwd/0
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -678,43 +678,6 @@ fn prim_file_get_cwd_matches_process_cwd() {
         expected.to_str().unwrap(),
         "get_cwd/0 must match std::env::current_dir()"
     );
-}
-
-// `set_cwd` mutates global process state, so the successful-call path
-// is verified indirectly by `prim_file_get_cwd_returns_ok_charlist`
-// (the cwd always exists for the daemon). The failure paths below
-// exercise the body without mutating state.
-
-#[test]
-fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
-    // Pointing at a path the OS will refuse exercises the io-error
-    // -> posix mapping without mutating the real cwd.
-    let bif = lookup("prim_file", "set_cwd", 1);
-    let arg = binary_term(b"/this/path/should/not/exist/at/all/ever");
-    let reply = expect_term((bif.func)(&[arg]));
-
-    let ReprView::Tuple(outer) = reply.view() else {
-        panic!("expected error tuple, got {reply:?}");
-    };
-    assert_eq!(outer.len(), 2);
-    assert_eq!(outer[0], atom_term("error"));
-    // The exact errno (enoent / enotdir) depends on which segment of the
-    // missing path the OS rejected; both are documented in
-    // `io_error_to_posix`'s mapping. Assert it's a posix atom rather
-    // than pinning to one specific value.
-    assert!(matches!(outer[1].view(), ReprView::Atom(_)));
-}
-
-#[test]
-fn prim_file_set_cwd_returns_badarg_tuple_for_non_path_input() {
-    // A tuple is not a valid path shape. OTP `prim_file:set_cwd/1` wraps
-    // `encode_path/1` in `try ... catch error:badarg -> {error, badarg}`
-    // (`erts/preloaded/src/prim_file.erl:794-802`), returning the tuple
-    // `{error, badarg}` -- it does NOT raise.
-    let bif = lookup("prim_file", "set_cwd", 1);
-    let arg = tuple([atom_term("not"), atom_term("a"), atom_term("path")]);
-    let reply = expect_term((bif.func)(&[arg]));
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
 #[test]
@@ -2633,7 +2596,6 @@ fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
             ("prim_file", "del_dir", 1),
             ("prim_file", "delete", 1),
             ("prim_file", "make_dir", 1),
-            ("prim_file", "set_cwd", 1),
         ] {
             let bif = lookup(module, function, arity);
             let reply = expect_term((bif.func)(std::slice::from_ref(&name)));
