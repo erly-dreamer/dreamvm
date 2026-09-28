@@ -8802,6 +8802,238 @@ fn selected_socket_option_arg(
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_option_number(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<Option<i32>, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| value.integer_sign_magnitude()) {
+        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(value))) => Ok(i32::try_from(value).ok()),
+        Ok(Ok(TermIntegerSignMagnitude::Negative(value))) => Ok(i64::try_from(value)
+            .ok()
+            .and_then(|value| i32::try_from(-value).ok())),
+        Ok(Ok(
+            TermIntegerSignMagnitude::PositiveOverflow | TermIntegerSignMagnitude::NegativeOverflow,
+        )) => Ok(None),
+        Ok(Ok(_)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_option_projection_failure(
+    rejection: RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match rejection {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_rcvbuf_size(value: TermRef<'_>) -> Result<Option<usize>, ExceptionSpec> {
+    if value
+        .as_atom()
+        .map_err(selected_option_projection_failure)?
+        .is_some_and(|atom| atom.as_str() == "default")
+    {
+        return Ok(Some(OTP_RECV_BUFFER_SIZE_DEFAULT));
+    }
+    match value
+        .integer_sign_magnitude()
+        .map_err(selected_option_projection_failure)?
+    {
+        TermIntegerSignMagnitude::Nonnegative(size) if size > 0 => Ok(usize::try_from(size).ok()),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_rcvbuf_value(value: TermRef<'_>) -> Result<Option<(u32, usize)>, ExceptionSpec> {
+    if let Some(size) = selected_rcvbuf_size(value)? {
+        return Ok(Some((0, size)));
+    }
+    if value
+        .tuple_arity()
+        .map_err(selected_option_projection_failure)?
+        != Some(2)
+    {
+        return Ok(None);
+    }
+    let Some(reads) = value
+        .with_tuple_element(0, |part| part.integer_sign_magnitude())
+        .map_err(selected_option_projection_failure)?
+    else {
+        return Ok(None);
+    };
+    let reads = match reads.map_err(selected_option_projection_failure)? {
+        TermIntegerSignMagnitude::Nonnegative(reads) if reads > 0 => match u32::try_from(reads) {
+            Ok(reads) => reads,
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let Some(size) = value
+        .with_tuple_element(1, selected_rcvbuf_size)
+        .map_err(selected_option_projection_failure)?
+    else {
+        return Ok(None);
+    };
+    Ok(size?.map(|size| (reads, size)))
+}
+
+/// The OTP wrapper passes the descriptor-local `rcvbuf` option as level
+/// `otp`, number 1004, native flag zero. Installing `ok` before mutation
+/// keeps a failed result terminal from changing the listener's option state.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_setopt",
+    arity = 5,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_setopt_5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let native = match selected_socket_option_number(args, 4) {
+        Ok(Some(native)) => native,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let option = match selected_socket_option_number(args, 2) {
+        Ok(Some(option)) => option,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let level = match selected_socket_atom_arg(args, 1) {
+        Ok(level) => level,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    if native != 0 || level.as_ref().is_none_or(|level| level.as_str() != "otp") {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    if option != 1004 {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
+    let state = slot.state.lock().expect("socket slot poisoned");
+    if matches!(&*state, SockState::Closed) {
+        return selected_open_result(call, args, "error", "closed");
+    }
+    let value = match args.with_term_ref(3, selected_rcvbuf_value) {
+        Ok(Ok(value)) => value,
+        Ok(Err(exception)) => return selected_socket_raise(call, exception),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_socket_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some((reads, size)) = value else {
+        return selected_open_result(call, args, "invalid", "value");
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            return selected_socket_raise(call, selected_socket_install_failure(failure));
+        }
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        let mut otp = slot.otp.lock().expect("socket otp options poisoned");
+        otp.rnum = reads;
+        otp.rbufsz = size;
+    }
+    drop(state);
+    outcome
+}
+
+/// Read the same descriptor-local pair under the owner, then construct
+/// `{ok, Size | {Reads, Size}}` in the caller's selected destination.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_getopt",
+    arity = 3,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_getopt_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let option = match selected_socket_option_number(args, 2) {
+        Ok(Some(option)) => option,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let level = match selected_socket_atom_arg(args, 1) {
+        Ok(level) => level,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    if level.as_ref().is_none_or(|level| level.as_str() != "otp") {
+        return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    if option != 1004 {
+        return selected_open_result(call, args, "invalid", "socket_option");
+    }
+    let (reads, size) = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        if matches!(&*state, SockState::Closed) {
+            return selected_open_result(call, args, "error", "closed");
+        }
+        let otp = slot.otp.lock().expect("socket otp options poisoned");
+        (otp.rnum, otp.rbufsz)
+    };
+    call.return_built(args, &[], move |builder| {
+        let size = match i64::try_from(size) {
+            Ok(size) => builder.signed_integer(size)?,
+            Err(_) => builder.bigint(num_bigint::BigInt::from(size))?,
+        };
+        let value = if reads == 0 {
+            size
+        } else {
+            let reads = builder.signed_integer(i64::from(reads))?;
+            builder.tuple(&[reads, size])?
+        };
+        let ok = builder.atom(Atom::known("ok"))?;
+        let result = builder.tuple(&[ok, value])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "supports", arity = 0, cost = 3)]

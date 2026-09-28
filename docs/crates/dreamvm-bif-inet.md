@@ -715,6 +715,12 @@ checks `SO_ERROR` and publishes the final result. An early same-owner `/3`
 retry uses the same finalization path, while another caller receives
 `{error,already}`. Valid sockaddr lists follow the pinned host's unsupported
 `sctp_connectx` path and raise `notsup` after lexical list validation.
+The private `nif_setopt/5` and `nif_getopt/3` leaves used by the TCP
+differential serve `{otp,rcvbuf}` through descriptor-local state. The setter
+accepts OTP's bare size, `default`, or `{Reads, Size}` form and commits only
+after its return terminal installs; the getter builds the bare or paired
+value under the caller's destination owner. An accepted socket reads the
+listener's copied setting through the same getter.
 The selected private `nif_accept/2` attempts one nonblocking accept from that
 listener. A would-block result retains the caller's select reference in the
 bounded listener FIFO and arms a non-consuming readiness notification. A
