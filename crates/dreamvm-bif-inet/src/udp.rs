@@ -65,6 +65,7 @@ use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeBuild, NativeBuilt, NativeCall, NativeCallInstallRejection,
     TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -72,9 +73,11 @@ use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 use dreamvm_resources::socket_delivery::{DatagramAncillary, DatagramFrom};
+use dreamvm_term::Pid;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermBuildRejection;
-use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ReprView, Term};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
@@ -85,9 +88,11 @@ use crate::atoms::{
     atom_no_runtime, atom_nxdomain, atom_ok, atom_tclass, atom_timeout, atom_tos, atom_ttl,
 };
 use crate::resource::{DatagramSocket, Endpoint};
+use crate::trap::trap_io;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::trap::trap_io_build;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::trap::{InetTrapAdmission, InetTrapAdmissionError};
-use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Resource type
@@ -825,6 +830,15 @@ pub(crate) fn register_udp(res: Resource<UdpSocketState>) -> (usize, dreamvm_ter
     (key, rref)
 }
 
+/// Publish a prepared SCTP socket after its selected `{ok, Socket}` terminal
+/// has been installed. The SCTP owner retains the private delivery until this
+/// insertion succeeds, then arms its reader and transfers that delivery to the
+/// socket. Before this call, dropping the preparation releases the descriptor.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn publish_selected_sctp_resource(resource: Resource<UdpSocketState>) {
+    let _ = register_udp(resource);
+}
+
 pub(crate) fn lookup_udp(rref: &dreamvm_term::ResourceRef) -> Option<Resource<UdpSocketState>> {
     let key = rref.as_ptr() as usize;
     current_or_standalone_udp_registry().get(key)
@@ -939,14 +953,17 @@ pub(crate) fn try_raw_getsockopt(
 // Helpers (shared with tcp.rs via private module visibility)
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ok_tuple(inner: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_ok()), inner])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn error_tuple(reason: Term) -> Term {
     Term::tuple(vec![Term::atom(atom_error()), reason])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn badarg() -> Exception {
     Exception::error(Term::atom(atom_badarg()))
 }
@@ -961,6 +978,7 @@ fn badarg() -> Exception {
 ///
 /// OTP source: `lib/kernel/src/gen_udp.erl` (`send/4`, `recv/2` over a closed
 /// port -> `{error, closed}`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Exception> {
     if crate::tcp::is_closed_handle_pub(rref) {
         return Ok(error_tuple(Term::atom(atom_closed())));
@@ -968,11 +986,13 @@ fn udp_dead_handle(rref: &dreamvm_term::ResourceRef) -> Result<Term, Exception> 
     Err(badarg())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tokio_handle() -> Result<tokio::runtime::Handle, Exception> {
     tokio::runtime::Handle::try_current()
         .map_err(|_| Exception::error(Term::atom(atom_no_runtime())))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn io_error_term(e: &std::io::Error) -> Term {
     Term::atom(io_error_atom(e))
 }
@@ -1104,6 +1124,7 @@ fn selected_udp_recv_resume(
     Box::new(SelectedUdpRecvResume { io, binary_mode })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
     match reply {
         UdpTrapReply::Atom(atom) => Term::atom(atom),
@@ -1112,6 +1133,7 @@ fn udp_trap_reply_to_term(reply: UdpTrapReply) -> Term {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl crate::trap::IntoTrapResult for UdpTrapReply {
     fn into_trap_term(self) -> Term {
         udp_trap_reply_to_term(self)
@@ -1135,6 +1157,7 @@ fn build_udp_trap_reply(
 }
 
 /// Parse an IPv4 `{A, B, C, D}` tuple or an IPv6 `{S0,..,S7}` tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
     match elems.len() {
         4 => {
@@ -1173,6 +1196,7 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// interface options, where OTP also takes a literal address and never a
 /// hostname. (Destination hostnames in `gen_udp:send/3,4` are resolved
 /// separately via `crate::tcp::parse_connect_host` + `lookup_host`.)
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -1200,6 +1224,7 @@ fn parse_ip_addr(t: &Term) -> Result<IpAddr, Exception> {
 /// A `{local, Path}` tuple selects a Unix-domain socket (OTP's
 /// `inet:local_address()` shape, accepted as a binary or a charlist); anything
 /// else is an IP literal handled by [`parse_ip_addr`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_udp_bind_addr(t: &Term) -> Result<UdpBindAddr, Exception> {
     if let ReprView::Tuple(elems) = t.view()
         && let Some(path) = crate::tcp::local_addr_path(elems)
@@ -1210,6 +1235,7 @@ fn parse_udp_bind_addr(t: &Term) -> Result<UdpBindAddr, Exception> {
 }
 
 /// Parse a port number term (integer 0..=65535).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_port(t: &Term) -> Result<u16, Exception> {
     match t.view() {
         ReprView::Int(n) if (0..=65535).contains(&n) => Ok(n as u16),
@@ -1227,6 +1253,7 @@ fn parse_port(t: &Term) -> Result<u16, Exception> {
 /// `gen_udp:open(-1, _)` raised `badarg`, which crashed every `inet_res:resolve`
 /// / `lookup` query (the resolver could never open its query socket).
 /// OTP source: `inet_res:resolve/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_bind_port(t: &Term) -> Result<u16, Exception> {
     match t.view() {
         ReprView::Int(-1) => Ok(0),
@@ -1316,6 +1343,7 @@ impl Default for OpenOpts {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_open_opts(opts: &Term) -> Result<OpenOpts, Exception> {
     let mut o = OpenOpts::default();
     let mut current = opts;
@@ -1332,6 +1360,7 @@ fn parse_open_opts(opts: &Term) -> Result<OpenOpts, Exception> {
     Ok(o)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
     match opt.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -1465,6 +1494,7 @@ fn apply_open_opt(opt: &Term, o: &mut OpenOpts) -> Result<(), Exception> {
     Ok(())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_bool(term: &Term) -> Result<bool, Exception> {
     match term.view() {
         ReprView::Atom(atom) if atom.atom().as_str() == "true" => Ok(true),
@@ -1482,6 +1512,7 @@ fn parse_bool(term: &Term) -> Result<bool, Exception> {
 /// zero, so non-positive `N` produces a passive socket and positive `N`
 /// produces `Multi(N)`. Live `setopts` calls use the shared delta transition in
 /// [`crate::tcp::transition_active_mode`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     match val.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -1708,6 +1739,7 @@ fn encode_udp_port_peer(peer: &Endpoint) -> Vec<u8> {
 /// *unnamed* one is `{unspec, <<>>}`: Linux hands `recvfrom(2)` a zero-length
 /// address for a sender that never bound a path, which `inet_get_address`
 /// resolves through its `AF_UNSPEC` arm.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn datagram_peer_terms(from: &Endpoint) -> (Term, Term) {
     match from {
         Endpoint::Inet(from) => {
@@ -2458,6 +2490,7 @@ pub fn bif_udp_open_2_selected<'call>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
     let _handle = tokio_handle()?;
     let o = parse_open_opts(&opts)?;
@@ -2568,6 +2601,7 @@ fn bif_udp_open_impl(port: u16, opts: Term) -> Result<Term, Exception> {
 /// are still handed to the kernel here; it answers `ENOPROTOOPT` on an
 /// `AF_UNIX` descriptor, which surfaces as `{error, einval}` exactly as OTP's
 /// `inet_set_opts` does.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn open_unix_datagram(path: Vec<u8>, o: OpenOpts) -> Result<Term, Exception> {
     // Built through the shared address helper rather than
     // `UnixDatagram::bind`, whose `Path` argument cannot express the leading
@@ -2605,6 +2639,7 @@ fn open_unix_datagram(path: Vec<u8>, o: OpenOpts) -> Result<Term, Exception> {
 /// options the kernel accepts on an `AF_UNIX` descriptor as readily as on an IP
 /// one, so both open paths run this. Buffer sizes are best-effort (the kernel
 /// clamps silently), matching `inet_drv.c:inet_set_opts` at open.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_common_open_opts(socket: &impl std::os::fd::AsFd, o: &OpenOpts) -> Result<(), Term> {
     let socket_ref = socket2::SockRef::from(socket);
     if o.broadcast
@@ -2630,6 +2665,7 @@ fn apply_common_open_opts(socket: &impl std::os::fd::AsFd, o: &OpenOpts) -> Resu
 /// per-VM UDP table, and arm the requested active mode. Shared by the inet and
 /// Unix-domain open paths: everything past the family-specific bind is
 /// identical.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn register_udp_socket(socket: DatagramSocket, o: OpenOpts) -> Result<Term, Exception> {
     let mut receive_control = 0;
     if o.recvtos == Some(true) {
@@ -2777,6 +2813,7 @@ fn apply_udp_receive_options(
 /// through to the OTP `{ok, []}` fallback exactly as before this intercept. When
 /// a runtime IS present (the daemon / `dreamvm escript`) the probe succeeds and
 /// the resolver domain default is OTP-correct.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn boot_probe_udp_open(port: u16, opts: Term) -> Term {
     match bif_udp_open_impl(port, opts) {
         Ok(t) => t,
@@ -3010,6 +3047,7 @@ fn udp_socket_close(inner: &UdpInner) {
 ///
 /// OTP: `lib/kernel/src/inet.erl:close/1` delegates to `prim_inet:close`,
 /// which routes by socket type internally.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn try_udp_close(socket_term: &Term) -> Option<Term> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
@@ -3824,6 +3862,7 @@ fn selected_udp_recv_admit<'call>(
 /// Build the udp recv `{ok, {IP, Port, Data}}` / `{error, _}` term from the raw
 /// I/O result, honouring `{mode, _}`. Run in-slot at resume (the `trap_io_build`
 /// build closure) so a list-mode `Data` charlist is GC-reclaimable.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_recv_io_to_term(io: Result<ReceivedDatagram, std::io::Error>, binary_mode: bool) -> Term {
     match io {
         Ok((from, ancillary, data)) => ok_tuple(udp_recv_tuple(from, ancillary, data, binary_mode)),
@@ -4235,6 +4274,7 @@ async fn udp_recv(
 /// `Data` is a binary in `{mode, binary}` and a charlist in `{mode, list}`,
 /// matching OTP's `gen_udp:recv` payload shape (the driver renders the datagram
 /// per the socket's mode option).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_recv_tuple(
     from: Endpoint,
     ancillary: Vec<DatagramAncillary>,
@@ -4278,7 +4318,7 @@ fn udp_recv_tuple(
 /// `{error, not_owner}`, mirroring the TCP path.
 ///
 /// OTP: `gen_udp:controlling_process/2` -> `inet:udp_controlling_process/2`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "controlling_process", arity = 2, cost = 5)]
 pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Term, Exception> {
     udp_controlling_process(socket_term, pid_term)
@@ -4287,7 +4327,8 @@ pub fn bif_udp_controlling_process_2(socket_term: Term, pid_term: Term) -> Resul
 /// The default-composition `controlling_process/2` transfer for every
 /// datagram-registry socket. `gen_sctp:controlling_process/2` reaches the same
 /// body there because OTP routes both through `inet:udp_controlling_process/2`.
-#[cfg(any(test, not(feature = "term-heap-kernel-migration")))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn udp_controlling_process(
     socket_term: Term,
     pid_term: Term,
@@ -4344,6 +4385,7 @@ pub(crate) fn udp_controlling_process(
 /// - `{sctp, S, _Address, _Port, _Payload}`
 ///
 /// OTP: `inet:udp_sync_input/2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn is_udp_sync_input_message(msg: &Term, socket: &Term) -> bool {
     let ReprView::Tuple(elems) = msg.view() else {
         return false;
@@ -5078,6 +5120,7 @@ pub fn bif_udp_send_5_selected<'call>(
 
 /// Decode the public ancillary-data list. `None` is an inet-driver `einval`;
 /// an improper or non-list outer term is the public function-clause `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_send_ancillary(term: &Term) -> Result<Option<SendAncillary>, Exception> {
     let mut result = SendAncillary::default();
     let mut too_many = false;
@@ -5144,6 +5187,7 @@ fn parse_send_ancillary(term: &Term) -> Result<Option<SendAncillary>, Exception>
 /// was UDP and all options were applied. Returns `Err(None)` if the socket is
 /// not UDP (caller should continue with TCP path). Returns `Err(Some(term))` if
 /// an option application failed.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<Term>, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
@@ -5318,6 +5362,7 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
 /// a setopts entry, returning `Some(true)` for binary, `Some(false)` for list,
 /// `None` for any other option. Used by `try_udp_setopts` to switch the live
 /// payload mode.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
     match opt.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -5344,6 +5389,7 @@ fn parse_mode_entry_opt(opt: &Term) -> Option<bool> {
 /// Run a synchronous `setsockopt` against the UDP socket's fd through the
 /// lock-free [`UdpInner::sock_handle`], so a concurrent receive never causes a
 /// live option write to be skipped.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&DatagramSocket)) {
     f(&inner.sock_handle);
 }
@@ -5351,6 +5397,7 @@ fn udp_apply_kernel(inner: &UdpInner, f: impl FnOnce(&DatagramSocket)) {
 /// Apply a single setopts option to the UDP socket inner state.
 /// Returns `Some(error_term)` if the option application failed.
 /// Returns `None` if the option was handled or ignored.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_udp_setopts_opt(opt: &Term, inner: &UdpInner) -> Result<Option<Term>, Exception> {
     // These are all synchronous `setsockopt`-backed writes (multicast
     // membership/ttl/loop, priority, recvtos/recvttl/recvtclass). Tokio's
@@ -5668,6 +5715,7 @@ enum UdpMembership {
 
 /// Parse `prim_inet`'s public membership value. IPv4 identifies the interface
 /// by address; IPv6 identifies it by the host interface index.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_membership(t: &Term) -> Result<UdpMembership, Exception> {
     match t.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -5717,6 +5765,7 @@ fn parse_membership(t: &Term) -> Result<UdpMembership, Exception> {
 ///
 /// Separated out so it can be called both from `bif_udp_open_impl` (when the
 /// opts list includes `{active, _}`) and from `try_udp_setopts`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_udp_active_mode_inner(
     socket_term: &Term,
     mode: ActiveMode,
@@ -5764,6 +5813,7 @@ fn apply_udp_active_mode_inner(
 /// Resolve `Hostname` to IPv4 addresses. Returns an OTP `hostent` record.
 ///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/1`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 1, cost = 30)]
 pub fn bif_gethostbyname_1(hostname: Term) -> Result<NativeOutcome, Exception> {
     bif_gethostbyname_impl(hostname, false)
@@ -5782,6 +5832,7 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<NativeOutcome, Exception> {
 /// `_tm` variant exactly.
 ///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
 pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<NativeOutcome, Exception> {
     let want_v6 = match family.view() {
@@ -6067,6 +6118,7 @@ pub fn bif_gethostbyname_tm_3_selected<'call>(
 /// `{could_not_start_server,inet_gethost_native}` under the default `[native]`
 /// lookup. The `Timeout` is dropped (literal/loopback are synchronous, the name
 /// path traps, the same stance the `_tm` variants take).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 3, cost = 30)]
 pub fn bif_gethostbyname_3(
     hostname: Term,
@@ -6263,6 +6315,7 @@ pub fn bif_ip_1_selected<'call>(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome, Exception> {
     let name: String = match hostname.view() {
         ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
@@ -6363,10 +6416,12 @@ fn build_hostent_result(
 /// - `AddrType`: `inet` or `inet6`.
 /// - `AddrLen`: 4 for IPv4, 16 for IPv6.
 /// - `AddrList`: list of IP-address tuples.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_hostent(name: &str, ip: IpAddr) -> Term {
     build_hostent_multi(name, &[ip], ip.is_ipv6())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
     let hostent_atom: erly_symbols::Atom = "hostent".parse().expect("static atom");
     let inet_atom: erly_symbols::Atom = if is_v6 {
@@ -6404,6 +6459,7 @@ fn build_hostent_multi(name: &str, addrs: &[IpAddr], is_v6: bool) -> Term {
     ])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ip_addr_to_tuple(ip: IpAddr) -> Term {
     match ip {
         IpAddr::V4(v4) => {
@@ -6440,21 +6496,25 @@ pub(crate) fn lookup_udp_pub(rref: &dreamvm_term::ResourceRef) -> Option<Resourc
 }
 
 /// Parse an IP-literal option value (`{ip, _}`, a connect destination).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_ip_addr_pub(term: &Term) -> Result<IpAddr, Exception> {
     parse_ip_addr(term)
 }
 
 /// Parse a `0..=65535` port term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_port_pub(term: &Term) -> Result<u16, Exception> {
     parse_port(term)
 }
 
 /// Parse an open-time `{active, _}` value.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn parse_active_value_pub(term: &Term) -> Option<ActiveMode> {
     parse_active_value(term)
 }
 
 /// The current scheduler's tokio handle, or the `no_runtime` exception.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn tokio_handle_pub() -> Result<tokio::runtime::Handle, Exception> {
     tokio_handle()
 }
@@ -6464,7 +6524,7 @@ pub(crate) fn encode_port_peer_pub(peer: &Endpoint) -> Vec<u8> {
     encode_udp_port_peer(peer)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use std::sync::OnceLock;
 
