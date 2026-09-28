@@ -247,6 +247,17 @@ remains a value, timeout returns `'$busy'`, and a dead target returns
 settlement, so retry and moving collection preserve it without an owning
 callback or result event. Caller exit drops the recipe and late replies.
 
+Selected `dreamvm:resource_info/0,1` use ordinary lexical stateless rows.
+`/0` reads the host-process resource registry's name-sorted snapshot and
+builds one atom-keyed map under the destination scope. `/1` borrows its atom
+argument, returning the exact combined live count or `undefined` for an
+unregistered name; a non-atom raises `badarg`. Both use the registry's
+host-process-wide counts, including zero-count registered types and duplicate
+label aggregation. No owning `Term` value, resource handle, or second heap
+authority crosses the selected BIF boundary. The existing real-BEAM resource
+fixture covers dispatch, map shape, known and unknown names, bad arguments,
+and counts shared across VMs; this additive DREAM surface has no OTP BIF peer.
+
 Selected `erlang:process_flag/2` is also a lexical process-table row. It
 supports `async_dist`, `error_handler`, `priority`, `trap_exit`,
 `fullsweep_after`, `min_heap_size`, `min_bin_vheap_size`, `max_heap_size`,

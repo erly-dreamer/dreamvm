@@ -14,7 +14,10 @@ use dreamvm_bif_traits::EnvOps;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::NativeSpawnError;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeExitBuild, NativeOutcome};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeExitBuild, NativeOutcome,
+};
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::NativeOutcome;
@@ -29,6 +32,8 @@ use dreamvm_resources::{
     ApplicationBuildInfo, NativeCrate, build_info, resource_info_all, resource_info_one,
 };
 use dreamvm_term::{OffHeapTerm, Pid, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection};
 use erly_symbols::Atom;
 
 /// An untabled, content-addressed atom term from a first-party name. No interner
@@ -285,6 +290,7 @@ pub fn bif_dreamvm_native_get_state_2_selected<'call>(
 /// linked Rust types declare the same resource name, their counts are added.
 ///
 /// stability: candidate
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
 pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
     let pairs = resource_info_all()
@@ -292,6 +298,65 @@ pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
         .map(|(name, count)| (atom(name), Term::int(count as i64)))
         .collect();
     Ok(Term::map_from_pairs(pairs))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_resource_info_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected resource_info call leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_resource_info_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    rejection: NativeCallInstallRejection,
+) -> NativeOutcome<'call> {
+    let exception = match rejection {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_resource_info_exception(call, exception)
+}
+
+/// Return one host-process-wide snapshot as a canonical atom-keyed map.
+///
+/// The resource registry supplies unique labels in name order. Atom ordering
+/// uses the same name order, so the lexical map builder receives exact sorted
+/// keys and counts without constructing resident or owning `Term` values.
+///
+/// stability: candidate
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
+pub fn bif_dreamvm_resource_info_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let counts = resource_info_all();
+    match call.return_built(args, &[], move |builder| {
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(counts.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for (name, count) in counts {
+            let value = builder.bigint(num_bigint::BigInt::from(count))?;
+            pairs.push((Atom::known(name), value));
+        }
+        let map = builder.ordered_atom_map(&pairs)?;
+        builder.select(map)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_resource_info_install_failure(call, rejection),
+    }
 }
 
 /// `dreamvm:resource_info/1` -- the host-process-wide live-instance count for a
@@ -303,6 +368,7 @@ pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
 /// `undefined` rather than raising.
 ///
 /// stability: candidate
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 1, cost = 1)]
 pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
     let name = type_name
@@ -311,6 +377,44 @@ pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
     match resource_info_one(name.atom().as_str()) {
         Some(count) => Ok(Term::int(count as i64)),
         None => Ok(atom("undefined")),
+    }
+}
+
+/// Return one registered resource label's exact count, or `undefined`.
+///
+/// The lexical argument is borrowed only long enough to copy its atom
+/// identity. A non-atom is `badarg` and never enters the resource registry.
+///
+/// stability: candidate
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 1, cost = 1)]
+pub fn bif_dreamvm_resource_info_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let name = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(name))) => name,
+        Ok(Ok(None)) => return selected_resource_info_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_resource_info_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_resource_info_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let Some(count) = resource_info_one(name.as_str()) else {
+        return match call.return_atom(args, Atom::known("undefined")) {
+            Ok(outcome) => outcome,
+            Err(rejection) => selected_resource_info_install_failure(call, rejection),
+        };
+    };
+    match call.return_built(args, &[], move |builder| {
+        let count = builder.bigint(num_bigint::BigInt::from(count))?;
+        builder.select(count)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_resource_info_install_failure(call, rejection),
     }
 }
 
