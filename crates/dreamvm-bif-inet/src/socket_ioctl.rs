@@ -56,6 +56,18 @@ fn selected_charlist<'build>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    value: i64,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    if (-(1_i64 << 60)..(1_i64 << 60)).contains(&value) {
+        builder.small(value)
+    } else {
+        builder.bigint(num_bigint::BigInt::from(value))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_sockaddr<'build>(
     builder: &mut NativeBuild<'_, 'build>,
     raw: [u8; 16],
@@ -179,8 +191,8 @@ pub(crate) fn selected_build_ioctl_read<'build>(
             let base_addr = builder.small(i64::from(u16::from_ne_bytes([data[16], data[17]])))?;
             let dma = builder.small(i64::from(data[19]))?;
             let irq = builder.small(i64::from(data[18]))?;
-            let mem_end = builder.small(word(8))?;
-            let mem_start = builder.small(word(0))?;
+            let mem_end = selected_integer(builder, word(8))?;
+            let mem_start = selected_integer(builder, word(0))?;
             let port = builder.small(i64::from(data[20]))?;
             builder.ordered_atom_map(&[
                 (Atom::known("base_addr"), base_addr),
@@ -448,6 +460,45 @@ pub(crate) fn selected_ioctl_by_name(
         "gifmap" => SelectedIoctlRead::DeviceMap(req.data),
         _ => SelectedIoctlRead::Sockaddr(req.sockaddr()),
     })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedIoctlWrite {
+    Integer(i32),
+    Sockaddr([u8; 16]),
+    Flags(Vec<(i32, bool)>),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_ioctl_set(
+    fd: impl AsFd,
+    request: libc::c_ulong,
+    interface: &[u8],
+    value: SelectedIoctlWrite,
+) -> io::Result<()> {
+    let mut req = IfReq::named(interface);
+    match value {
+        SelectedIoctlWrite::Integer(value) => req.set_int(value),
+        SelectedIoctlWrite::Sockaddr(value) => req.set_sockaddr(value),
+        SelectedIoctlWrite::Flags(changes) => {
+            let mut current = IfReq::named(interface);
+            ioctl_ifreq(
+                fd.as_fd(),
+                libc::SIOCGIFFLAGS as libc::c_ulong,
+                &mut current,
+            )?;
+            let mut flags = i32::from(current.short()) & 0xffff;
+            for (bit, set) in changes {
+                if set {
+                    flags |= bit;
+                } else {
+                    flags &= !bit;
+                }
+            }
+            req.set_short(flags as i16);
+        }
+    }
+    ioctl_ifreq(fd, request, &mut req)
 }
 
 // ---------------------------------------------------------------------------

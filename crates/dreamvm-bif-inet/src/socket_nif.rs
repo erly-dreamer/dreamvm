@@ -7441,27 +7441,27 @@ fn selected_ioctl_interface_name(value: TermRef<'_>) -> Result<Vec<u8>, Exceptio
     bytes
         .try_reserve_exact(16)
         .map_err(|_| ExceptionSpec::SystemLimit)?;
-    let mut invalid = false;
+    let mut rejection = None;
     let visit = value.visit_list(65_536, |item| match item {
         TermRefListItem::Element(element) => {
             let Some(byte) = element.as_small().and_then(|n| u8::try_from(n).ok()) else {
-                invalid = true;
+                rejection = Some(ExceptionSpec::Badarg);
                 return false;
             };
             if bytes.len() == bytes.capacity() && bytes.try_reserve(1).is_err() {
-                invalid = true;
+                rejection = Some(ExceptionSpec::SystemLimit);
                 return false;
             }
             bytes.push(byte);
             true
         }
         TermRefListItem::ImproperTail(_) => {
-            invalid = true;
+            rejection = Some(ExceptionSpec::Badarg);
             false
         }
     });
-    if invalid {
-        return Err(ExceptionSpec::Badarg);
+    if let Some(rejection) = rejection {
+        return Err(rejection);
     }
     match visit {
         Ok(TermRefListVisit::Proper { .. }) => Ok(bytes),
