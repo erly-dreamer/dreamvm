@@ -15,12 +15,8 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort};
 use erly_symbols::Atom;
@@ -31,7 +27,6 @@ use erly_symbols::Atom;
 /// compiler or evaluator that produced it. Implementations expose only a
 /// consuming conversion to `Any`; the selected interpreter must downcast to
 /// its exact compiler type before evaluation and rejects a foreign program.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub trait SelectedTraceMatchProgram: Any + Send + Sync {
     /// Preserve the exact `Arc` while erasing only its concrete Rust type.
@@ -39,12 +34,10 @@ pub trait SelectedTraceMatchProgram: Any + Send + Sync {
 }
 
 /// Purpose-specific retained owner for one selected trace match program.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct SelectedTraceMatchProgramRef(Arc<dyn SelectedTraceMatchProgram>);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedTraceMatchProgramRef {
     /// Publish one exact compiled program without exposing its source backing.
     pub fn new(program: Arc<dyn SelectedTraceMatchProgram>) -> Self {
@@ -63,7 +56,6 @@ impl SelectedTraceMatchProgramRef {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::fmt::Debug for SelectedTraceMatchProgramRef {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -74,7 +66,6 @@ impl std::fmt::Debug for SelectedTraceMatchProgramRef {
 
 /// One selected call-pattern value frozen for evaluation outside the registry
 /// lock.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub enum SelectedCallTracePattern {
@@ -85,7 +76,6 @@ pub enum SelectedCallTracePattern {
 }
 
 /// One process-mailbox call route frozen for a selected call site.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct SelectedCallTraceRoute {
@@ -106,7 +96,6 @@ pub struct SelectedCallTraceRoute {
 }
 
 /// Selected message-event class.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
 pub enum SelectedMessageTraceClass {
@@ -117,7 +106,6 @@ pub enum SelectedMessageTraceClass {
 }
 
 /// One process-mailbox message-event route frozen outside the registry lock.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct SelectedMessageTraceRoute {
@@ -131,24 +119,17 @@ pub struct SelectedMessageTraceRoute {
     pub program: Option<SelectedTraceMatchProgramRef>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type RetainedTraceMatchSpec = SelectedTraceMatchProgramRef;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RetainedTraceMatchSpec = OffHeapTerm;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 type RetainedMetaTracerState = OwnedTerm;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-type RetainedMetaTracerState = OffHeapTerm;
 
 /// The `MatchSpec` value stored per MFA.
 ///
 /// DREAM stores a simplified version:
 /// - `Enable` = `trace_pattern(MFA, true, ...)`: trace all calls.
 /// - `Disable` = `trace_pattern(MFA, false, ...)`: disable tracing.
-/// - `MatchSpec(Term)` = full match-spec list, stored for read-back and
-///   evaluated at the call site by the interpreter via the shared
-///   `dreamvm-ets` TRACE-dialect evaluator.
+/// - `MatchSpec(Program)` = compiled program retained for exact call-site
+///   evaluation and source read-back by the selected interpreter.
 #[derive(Debug, Clone)]
 pub enum MatchSpecValue {
     /// All calls to this MFA are traced.
@@ -821,7 +802,6 @@ impl SessionMap {
     }
 
     /// Publish one selected call breakpoint into its exact session surface.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn publish_selected_call_pattern(
         &mut self,
@@ -840,7 +820,6 @@ impl SessionMap {
     }
 
     /// Publish one selected send or receive pattern into its exact session.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn publish_selected_message_pattern(
         &mut self,
@@ -863,7 +842,6 @@ impl SessionMap {
     /// The returned owners are independent of the registry lock. A foreign
     /// program implementation remains opaque and is rejected later by the
     /// interpreter's exact downcast.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_call_routes(
         &self,
@@ -922,7 +900,6 @@ impl SessionMap {
     }
 
     /// Snapshot every selected session route for one message event.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_message_routes(
         &self,
@@ -965,7 +942,6 @@ impl SessionMap {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_covering_call_pattern<'registry>(
     registry: &'registry TraceRegistry,
     key: &MfaKey,

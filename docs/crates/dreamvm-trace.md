@@ -6,7 +6,7 @@ Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 The container-independent core of DREAM's BEAM tracing substrate: the
 `F_TRACE_*` flag types, the per-MFA match-spec storage + per-session trace
-registries, and the trace-message timestamp builders. One home that the BIF
+registries, and heap-independent timestamp snapshots. One home that the BIF
 surface (`dreamvm-bif-erlang`, L6), the interpreter (`dreamvm-interp`, L7), and
 the scheduler (`dreamvm-sched`, L7) all depend on, instead of each reaching up
 into the BIF crate for the types and constants.
@@ -29,11 +29,9 @@ Three modules, all pure (no per-VM container, no I/O):
 - `registry`: the per-MFA match-spec storage and the per-session trace
   registries:
   - `MatchSpecValue` (`Enable` / `Disable` / `MatchSpec`): the stored per-MFA
-    pattern. Default builds retain the validated term program used by the
-    existing evaluator. Selected builds retain an immutable erased program
-    owner whose exact implementation is downcast by the interpreter. The
-    selected registry itself stores no `Term`, `OffHeapTerm`, execution word,
-    or heap coordinate.
+    pattern. The registry retains an immutable erased program owner whose
+    exact implementation is downcast by the interpreter. It stores no owning
+    `Term`, `OffHeapTerm`, execution word, or heap coordinate.
   - `MetaPattern` and `MetaTracer`: the validated per-MFA meta source and its
     process, port, or module tracer selection. Meta records live in a table
     distinct from ordinary call patterns, matching OTP's separate
@@ -79,22 +77,11 @@ Three modules, all pure (no per-VM container, no I/O):
   - `TraceSessionHandle`: the opaque `ErasedResource` in a strong session
     handle's first tuple slot (the `id` keys into the `SessionMap`).
 
-- `message`: the pure trace-message builders + the shared verdict/snapshot
-  value types:
-  - `timestamp_term(ts_type)`: builds the NOW `{MS,S,US}` 3-tuple, the
-    monotonic bare integer, or the strict-monotonic `{Time, Unique}` 2-tuple
-    (OTP `write_timestamp`).
-  - `snapshot_timestamp(ts_type)`: samples the same forms into a
-    heap-independent scalar value. Selected owner exit freezes this snapshot
-    while the tracee is resident and lets the tracer's heap build the final
-    event.
-  - `finish_trace_message(elems, ts_type)`: the single chokepoint every emit
-    helper routes through: appends the timestamp and flips the head atom
-    `trace` -> `trace_ts` when a timestamp flag is set (matching the default
-    tracer NIF).
-  - `CallTraceDecision`: the per-call match-spec verdict (emit / message /
-    return_trace / exception_trace / silent). The L7 interpreter computes it via
-    the `dreamvm-ets` evaluator and the L6 emit helpers act on it.
+- `message`: the shared scalar snapshot values:
+  - `snapshot_timestamp(ts_type)` samples OTP's NOW `{MS,S,US}`,
+    monotonic integer, or strict-monotonic `{Time, Unique}` form without
+    constructing a process term. The tracee freezes it while resident and
+    the tracer destination builds the final event under its root inventory.
   - `SystemMonitorSnapshot`: the parsed `erlang:system_monitor/2` thresholds
     (`long_gc` / `large_heap` / `long_schedule` / `long_message_queue` /
     `busy_port` / `busy_dist_port`). The scheduler reads this at GC + slot
@@ -143,15 +130,15 @@ check. `cargo xtask check-layers` is green.
 
 ## Why this is a separate crate
 
-The flag types, match-spec storage, and timestamp builders are used by four
+The flag types, match-spec storage, and timestamp snapshots are used by four
 crates across two layers. A layer-5 home keeps those dependencies pointed
 downward and keeps VM registries and BIF dispatch out of the shared model.
 
 ## Trust + resilience posture
 
-Pure data + pure builders; no untrusted input crosses this crate's boundary
+Pure data plus timestamp sampling; no untrusted input crosses this crate's boundary
 (the BIF surface validates the `erlang:trace/3` flag list and match spec before
-storing them). The timestamp builders use process-wide monotonic sources
+storing them). The timestamp sampler uses process-wide monotonic sources
 (`Instant` epoch + an `AtomicU64` strict-monotonic unique counter); they cannot
 fail and have no caps to enforce.
 

@@ -1,6 +1,5 @@
 //! DREAM's shared BEAM tracing model: trace flag bits, the per-MFA
-//! match-spec table, per-session trace state, and the `{trace, ...}`
-//! message builders.
+//! match-spec table, per-session trace state, and timestamp snapshots.
 //!
 //! It holds the pure data the trace BIFs, the interpreter, and the
 //! scheduler all read and write, so the flag bits, the pattern table, and
@@ -10,7 +9,7 @@
 //!
 //! # Example
 //!
-//! The flag bits, pattern table, and timestamp builders are plain data and
+//! The flag bits, pattern table, and timestamp snapshot are plain data and
 //! need no live VM:
 //!
 //! ```
@@ -34,8 +33,8 @@
 //! reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
 //! assert!(reg.is_call_traced(&key.module, &key.function, key.arity));
 //!
-//! // With no timestamp flag set, a trace message carries no timestamp term.
-//! assert!(message::timestamp_term(0).is_none());
+//! // The timestamp is sampled before destination-owned message construction.
+//! assert_eq!(message::snapshot_timestamp(0), message::TraceTimestampSnapshot::None);
 //! ```
 //!
 //! # Background: BEAM tracing
@@ -58,9 +57,7 @@
 //! - [`registry`] for per-session trace state: [`registry::TraceRegistry`],
 //!   [`registry::SessionMap`], [`registry::MfaKey`], and
 //!   [`registry::MatchSpecValue`].
-//! - [`message`] for the timestamp builders,
-//!   [`message::finish_trace_message`], the per-call verdict
-//!   [`message::CallTraceDecision`], and the
+//! - [`message`] for [`message::snapshot_timestamp`] and the
 //!   [`message::SystemMonitorSnapshot`] thresholds.
 //!
 //! # Related crates
@@ -69,11 +66,11 @@
 //! - `dreamvm-bif-erlang`: the `erlang:trace*`, `erlang:trace_pattern*`,
 //!   and `erlang:system_monitor*` BIF surface, plus the `emit_*_event`
 //!   family that drives these builders.
-//! - `dreamvm-term`: the `Term` value type these builders produce.
+//! - `dreamvm-term`: detached meta tracer state and canonical identities.
 //!
 //! # Runtime stance
 //!
-//! Pure data and pure builders: no I/O, no scheduler, no per-VM container.
+//! Pure data and timestamp sampling: no I/O, no scheduler, no per-VM container.
 //! The crate depends only on `dreamvm-term` and `erly-symbols`. It does not
 //! own the per-VM session container, the emit helpers, or the BIF surface;
 //! those live in `dreamvm-bif-erlang`. Timestamps read a process-wide
