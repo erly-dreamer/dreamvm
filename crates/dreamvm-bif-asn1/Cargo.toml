@@ -9,7 +9,6 @@ description = "DER encoding and decoding for Erlang public_key and ASN.1 support
 [features]
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
-    "dreamvm-error/term-heap-kernel-migration",
 ]
 
 [dependencies]

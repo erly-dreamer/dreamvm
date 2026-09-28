@@ -10,7 +10,6 @@ description = "Native system metrics for Erlang's os_mon applications on DREAM"
 default = []
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
-    "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
 ]
 

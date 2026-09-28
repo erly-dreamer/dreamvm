@@ -23,7 +23,6 @@ test-observability = []
 # completion. This forwards the selected owned completion protocol without
 # exposing a compatibility result arm.
 term-heap-kernel-migration = [
-    "dreamvm-error/term-heap-kernel-migration",
     "dep:dreamvm-etf",
 ]
 # Per-reference alias-reply timeline capture. Off by default; `enabled()` is a

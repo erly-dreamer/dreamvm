@@ -25,7 +25,6 @@ term-heap-kernel-migration = [
     "runtime",
     "dep:erly-etf",
     "dreamvm/term-heap-kernel-migration",
-    "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
 ]
 

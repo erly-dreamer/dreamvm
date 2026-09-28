@@ -71,7 +71,6 @@ test-observability = [
 unsafe-arena = [
     "beam",
     "dreamvm-process/unsafe-arena",
-    "dreamvm-error/unsafe-arena",
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-interp/unsafe-arena",
 ]

@@ -6,26 +6,9 @@ publish.workspace = true
 license.workspace = true
 description = "BEAM exceptions and native dispatch control values for DREAM"
 
-[features]
-default = []
-# Temporary direct-cutover composition for the selected non-owning execution
-# word and Fragment-backed durable term owners.
-term-heap-kernel-migration = []
-# Enables the ownership helpers that detach an escaping exception before its
-# process arena is reclaimed. Forwards to `dreamvm-term/unsafe-arena` and is
-# off by default.
-unsafe-arena = []
-
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
-inventory = { workspace = true }
-smallvec = { version = "1", features = ["union"] }
-
-[dev-dependencies]
-serde = { workspace = true }
-stats_alloc = "0.1"
-toml = { workspace = true }
 
 [lints]
 workspace = true

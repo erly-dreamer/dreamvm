@@ -11,7 +11,6 @@ default = []
 # Selected execution-word native-call boundary. This forwards only lower
 # vocabulary; the process heap implements the sealed call seam from above.
 term-heap-kernel-migration = [
-    "dreamvm-error/term-heap-kernel-migration",
 ]
 
 [dependencies]

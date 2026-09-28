@@ -27,7 +27,6 @@ term-heap-kernel-migration = [
     "dreamvm-bif-password/term-heap-kernel-migration",
     "dreamvm-bif-ssl/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
     "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
