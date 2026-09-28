@@ -465,11 +465,11 @@ same per-VM datagram registry as `gen_udp`, so registry lookup, `inet:close/1`,
 `inet:port/1`, `inet:sockname/1`, `inet:getstat/1,2`, `inet:info/1`, and
 owner-exit cleanup are the machinery the datagram host already provides. The
 inverse-gated legacy composition also provides the direct
-`controlling_process/2` route. The default selected composition has no direct
-`gen_sctp` ownership-transfer producer; its UDP mailbox grammar still
-recognizes and forwards queued
-`{sctp, Socket, Address, Port, Payload}` values during a transfer invoked
-through the UDP wrapper. `open/0,1,2` binds a `seqpacket` (one-to-many,
+`controlling_process/2` route. The selected interpreter admits
+`gen_sctp:controlling_process/2` through the shared UDP resource transaction;
+its mailbox grammar forwards queued
+`{sctp, Socket, Address, Port, Payload}` values under the original owner.
+`open/0,1,2` binds a `seqpacket` (one-to-many,
 the default) or `stream` (one-to-one) socket, applying OTP's `#sctp_opts{}`
 defaults: binary mode, passive delivery, a 65536-byte `buffer`, and the default
 `sctp_events` subscription. `listen/2` takes OTP's boolean or backlog argument.
@@ -493,8 +493,7 @@ original record only as a selected destination root.
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,
 `eof/2`, `abort/2`, `peeloff/2`, `close/1`, and `error_string/1` complete the
-shared surface. Direct `controlling_process/2` is default-only until selected
-SCTP admission joins the provider transaction. Selected `error_string/1`
+shared surface. Selected `error_string/1`
 classifies small and large integers without retaining a raw term, then builds
 the fixed cause text as a destination-owned charlist. The pinned SCTP
 differential covers its known and unknown cause codes.

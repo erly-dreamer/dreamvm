@@ -65828,6 +65828,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let protocol = match module_name {
             "gen_tcp" => dreamvm_resources::inet_control::SelectedInetControlProtocol::Tcp,
             "gen_udp" => dreamvm_resources::inet_control::SelectedInetControlProtocol::Udp,
+            "gen_sctp" => dreamvm_resources::inet_control::SelectedInetControlProtocol::Udp,
             _ => return None,
         };
         if func_name != "controlling_process" || arity != 2 {
