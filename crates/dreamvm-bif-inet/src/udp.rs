@@ -5911,74 +5911,149 @@ pub fn bif_gethostbyname_3(
 /// is intercepted directly above. The family is `inet` (OTP's `gethostbyname/1`
 /// defaults to `inet` unless `res_option(inet6)` is set, which DREAM leaves
 /// false).
-#[dreamvm_bif_macro::bif(module = "inet", name = "ip", arity = 1, cost = 30)]
-pub fn bif_ip_1(arg: Term) -> Result<NativeOutcome, Exception> {
-    // `{A,B,C,D}` with every octet a byte -> short-circuit, no resolution.
-    if let ReprView::Tuple(elems) = arg.view()
-        && elems.len() == 4
-    {
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedInetIpArg {
+    Direct(IpAddr),
+    Name(String),
+    Einval,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_ip_arg(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<SelectedInetIpArg, SelectedUdpOpenParseFailure> {
+    if selected_udp_projection(value.tuple_arity())? == Some(4) {
         let mut octets = [0u8; 4];
-        let mut all_bytes = true;
-        for (i, e) in elems.iter().enumerate() {
-            match e.view() {
-                ReprView::Int(n) if (0..=255).contains(&n) => octets[i] = n as u8,
-                _ => {
-                    all_bytes = false;
-                    break;
-                }
+        let mut valid = true;
+        for (index, octet) in octets.iter_mut().enumerate() {
+            match selected_udp_projection(
+                value.with_tuple_element(index, |field| field.as_small()),
+            )? {
+                Some(Some(byte @ 0..=255)) => *octet = byte as u8,
+                _ => valid = false,
             }
         }
-        if all_bytes {
-            let tuple = ip_addr_to_tuple(IpAddr::V4(Ipv4Addr::from(octets)));
-            return Ok(NativeOutcome::Return(ok_tuple(tuple)));
+        if valid {
+            return Ok(SelectedInetIpArg::Direct(IpAddr::V4(Ipv4Addr::from(
+                octets,
+            ))));
         }
     }
-
-    // Otherwise resolve via gethostbyname/1 (family inet) and take the first
-    // address. Mirror gethostbyname's argument classification: a non-resolvable
-    // shape (a bad tuple, an integer) is `{error,einval}`, matching OTP where
-    // `gethostbyname(BadName)` falls through to `{error,einval}` and `ip/1`
-    // propagates it.
-    let name: String = match arg.view() {
-        ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        ReprView::Cons(_, _) | ReprView::Nil => {
-            let bytes = crate::tcp::collect_list_bytes_pub(&arg)?;
-            String::from_utf8(bytes).map_err(|_| badarg())?
-        }
-        // A non-4-tuple / integer / float / pid: OTP's gethostbyname rejects it
-        // with {error,einval}, and ip/1 returns that error unchanged.
-        _ => {
-            return Ok(NativeOutcome::Return(error_tuple(
-                Term::atom(atom_einval()),
-            )));
-        }
-    };
-
-    // A literal IP string short-circuits with no network round-trip.
-    if let Ok(ip) = name.parse::<IpAddr>() {
-        let tuple = ip_addr_to_tuple(ip);
-        return Ok(NativeOutcome::Return(ok_tuple(tuple)));
+    if let Some(atom) = selected_udp_projection(value.as_atom())? {
+        return Ok(SelectedInetIpArg::Name(atom.as_str().to_owned()));
     }
+    if let Some(bytes) = selected_udp_projection(value.as_binary_bytes())? {
+        return String::from_utf8(bytes)
+            .map(SelectedInetIpArg::Name)
+            .map_err(|_| SelectedUdpOpenParseFailure::Badarg);
+    }
+    match selected_udp_projection(value.class())? {
+        dreamvm_term::LexicalTermClass::ListCell | dreamvm_term::LexicalTermClass::Nil => {
+            String::from_utf8(selected_udp_bytes(value)?)
+                .map(SelectedInetIpArg::Name)
+                .map_err(|_| SelectedUdpOpenParseFailure::Badarg)
+        }
+        _ => Ok(SelectedInetIpArg::Einval),
+    }
+}
 
-    trap_io(
-        async move {
-            match tokio::net::lookup_host((name.as_str(), 0)).await {
-                Ok(it) => {
-                    let first = it.map(|sa| sa.ip()).find(|ip| ip.is_ipv4());
-                    match first {
-                        Some(ip) => UdpTrapReply::Ip(ip),
-                        None => UdpTrapReply::Error(atom_nxdomain()),
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_ip_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: UdpTrapReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        UdpTrapReply::Error(reason) => selected_udp_error_terminal(call, args, reason),
+        UdpTrapReply::Ip(address) => call
+            .return_built(args, &[], move |builder| {
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                match address {
+                    IpAddr::V4(address) => {
+                        for octet in address.octets() {
+                            fields.push(builder.small(i64::from(octet))?);
+                        }
+                    }
+                    IpAddr::V6(address) => {
+                        for segment in address.segments() {
+                            fields.push(builder.small(i64::from(segment))?);
+                        }
                     }
                 }
+                let address = builder.tuple(&fields)?;
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let result = builder.tuple(&[ok, address])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_udp_close_raise(call, selected_udp_install_exception(failure))
+            }),
+        UdpTrapReply::Atom(_) => selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "ip", arity = 1, cost = 30)]
+pub fn bif_ip_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let arg = match args.with_term_ref(0, selected_inet_ip_arg) {
+        Ok(Ok(arg)) => arg,
+        Ok(Err(SelectedUdpOpenParseFailure::Badarg)) => {
+            return selected_udp_close_raise(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(SelectedUdpOpenParseFailure::SystemLimit)) => {
+            return selected_udp_close_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(SelectedUdpOpenParseFailure::Corrupt)) | Err(_) => {
+            return selected_udp_close_raise(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let name = match arg {
+        SelectedInetIpArg::Direct(address) => {
+            return selected_inet_ip_terminal(call, args, UdpTrapReply::Ip(address));
+        }
+        SelectedInetIpArg::Einval => {
+            return selected_inet_ip_terminal(call, args, UdpTrapReply::Error(atom_einval()));
+        }
+        SelectedInetIpArg::Name(name) => name,
+    };
+    if let Ok(address) = name.parse::<IpAddr>() {
+        return selected_inet_ip_terminal(call, args, UdpTrapReply::Ip(address));
+    }
+    match trap_io(
+        async move {
+            match tokio::net::lookup_host((name.as_str(), 0)).await {
+                Ok(addresses) => addresses
+                    .map(|address| address.ip())
+                    .find(IpAddr::is_ipv4)
+                    .map(UdpTrapReply::Ip)
+                    .unwrap_or_else(|| UdpTrapReply::Error(atom_nxdomain())),
                 Err(_) => UdpTrapReply::Error(atom_nxdomain()),
             }
         },
-        #[cfg(feature = "term-heap-kernel-migration")]
-        udp_trap_reply_to_term,
-        #[cfg(feature = "term-heap-kernel-migration")]
-        build_udp_trap_reply,
-    )
+        || UdpTrapReply::Error(atom_nxdomain()),
+        selected_udp_reply_resume,
+        || selected_udp_reply_resume(UdpTrapReply::Error(atom_nxdomain())),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_inet_ip_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
 }
 
 fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome, Exception> {
@@ -9036,96 +9111,6 @@ mod tests {
         );
 
         let _ = bif_udp_close_1_inner(sock);
-    }
-
-    /// `inet:ip/1`: a valid IPv4 4-tuple short-circuits; a literal-IP string or
-    /// loopback name resolves to the first address; a bad shape / out-of-range
-    /// tuple / non-resolvable arg is `{error,einval}`. OTP 29.0.5:
-    /// `inet:ip({1,2,3,4}) => {ok,{1,2,3,4}}`, `inet:ip("127.0.0.1") =>
-    /// {ok,{127,0,0,1}}`, `inet:ip({256,1,1,1}) => {error,einval}`,
-    /// `inet:ip(12345) => {error,einval}`. Before the intercept, every
-    /// string/atom arg crashed `{could_not_start_server,inet_gethost_native}`.
-    #[test]
-    fn ip_1_matches_otp() {
-        let rt = rt();
-        let _g = rt.enter();
-
-        // Valid IPv4 4-tuple short-circuits with no resolution.
-        let r = term_of(bif_ip_1_inner(tuple(vec![int(1), int(2), int(3), int(4)])).unwrap());
-        assert_eq!(ip_tuple_ints(&r), vec![1, 2, 3, 4], "ip({{1,2,3,4}}) ok");
-
-        // Literal IP string -> the same tuple, no network.
-        let r = term_of(bif_ip_1_inner(string_charlist("1.2.3.4")).unwrap());
-        assert_eq!(ip_tuple_ints(&r), vec![1, 2, 3, 4], "ip(\"1.2.3.4\") ok");
-
-        // Loopback string -> 127.0.0.1 (deterministic on any box).
-        let r = term_of(bif_ip_1_inner(string_charlist("127.0.0.1")).unwrap());
-        assert_eq!(
-            ip_tuple_ints(&r),
-            vec![127, 0, 0, 1],
-            "ip(\"127.0.0.1\") ok"
-        );
-
-        // Out-of-range octet -> not a valid 4-tuple, falls to resolution of a
-        // non-string -> einval (matches OTP, which propagates gethostbyname's
-        // einval).
-        let r = term_of(bif_ip_1_inner(tuple(vec![int(256), int(1), int(1), int(1)])).unwrap());
-        assert!(is_einval_term(&r), "ip({{256,1,1,1}}) einval: {r:?}");
-
-        // A bare integer -> einval.
-        let r = term_of(bif_ip_1_inner(int(12345)).unwrap());
-        assert!(is_einval_term(&r), "ip(12345) einval: {r:?}");
-
-        // An IPv6 8-tuple is NOT the v4 short-circuit shape; OTP routes it to
-        // gethostbyname (a tuple Name) -> einval.
-        let v6 = tuple(vec![
-            int(0),
-            int(0),
-            int(0),
-            int(0),
-            int(0),
-            int(0),
-            int(0),
-            int(1),
-        ]);
-        let r = term_of(bif_ip_1_inner(v6).unwrap());
-        assert!(is_einval_term(&r), "ip(v6 tuple) einval: {r:?}");
-    }
-
-    /// Render the `{ok, {A,B,C,D}}` inner tuple as a Vec of ints.
-    fn ip_tuple_ints(t: &Term) -> Vec<i64> {
-        let ReprView::Tuple(top) = t.view() else {
-            panic!("expected {{ok, Tuple}}, got {t:?}");
-        };
-        assert_eq!(top.len(), 2, "expected {{ok, Inner}}: {t:?}");
-        let ReprView::Tuple(inner) = top[1].view() else {
-            panic!("expected an address tuple: {t:?}");
-        };
-        inner
-            .iter()
-            .map(|e| match e.view() {
-                ReprView::Int(i) => i,
-                other => panic!("non-int address element: {other:?}"),
-            })
-            .collect()
-    }
-
-    /// `{error, einval}` predicate.
-    fn is_einval_term(t: &Term) -> bool {
-        match t.view() {
-            ReprView::Tuple(top) if top.len() == 2 => {
-                matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error")
-                    && matches!(top[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval")
-            }
-            _ => false,
-        }
-    }
-
-    /// A charlist term from a `&str` (the shape `inet:ip/1` accepts as a Name).
-    fn string_charlist(s: &str) -> Term {
-        s.chars()
-            .rev()
-            .fold(Term::nil(), |tail, ch| Term::cons(int(ch as i64), tail))
     }
 
     // -----------------------------------------------------------------------

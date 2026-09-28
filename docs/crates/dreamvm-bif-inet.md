@@ -605,6 +605,12 @@ They inspect lexical atoms and option pairs through resident term references
 and construct capability lists and booleans under one selected destination
 owner, without retaining an old `Term` result.
 
+The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
+resolves name inputs through the asynchronous host lookup. Lexical inspection
+copies only the name, and the immediate or resumed result is built under the
+destination process owner. The existing inet address differential covers its
+tuple, literal, and error cases.
+
 Unix-domain pathname addresses accept
 raw binary paths or proper chardata lists and endpoint queries return binary
 paths. Lists are capped at 255 top-level elements before native-name encoding,
