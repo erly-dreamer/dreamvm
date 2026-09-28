@@ -1,652 +1,193 @@
-//! `crypto:generate_key/{2,3}`: public/private key pair generation.
+//! Selected private key-generation and agreement NIFs called by `crypto.beam`.
 //!
-//! ## OTP semantics
-//!
-//! ```erlang
-//! crypto:generate_key(Type, Params) -> {Public, Private}
-//! crypto:generate_key(Type, Params, PrivateKey) -> {Public, NewPrivate}
-//! ```
-//!
-//! The 2-arity form is equivalent to the 3-arity form with
-//! `PrivateKey = undefined` (a freshly-generated private key is created each
-//! time).  The 3-arity form re-derives the public key from an existing private
-//! key scalar; only the EC and DH types support this.
-//!
-//! ## Types and output formats
-//!
-//! | Type   | Params              | Public                     | Private              |
-//! |--------|---------------------|----------------------------|----------------------|
-//! | `ecdh` | `secp256r1`         | 65-byte uncompressed SEC1  | 32-byte scalar BE    |
-//! | `ecdh` | `secp384r1`         | 97-byte uncompressed SEC1  | 48-byte scalar BE    |
-//! | `ecdh` | `secp521r1`         | 133-byte uncompressed SEC1 | 66-byte scalar BE    |
-//! | `rsa`  | `{ModBits, PubExp}` | `[E, N]` key_integer list  | `[E,N,D,P1,P2,E1,E2,C]` |
-//! | `dh`   | `[P, G]`            | `key_integer()` binary     | `key_integer()` binary |
-//!
-//! `crypto:compute_key/4` mirrors this: `ecdh` over secp256r1/secp384r1/
-//! secp521r1/x25519 (raw X-coordinate / 32-byte secret) and `dh` over `[P, G]`
-//! (`OthersPublic^MyPrivate mod P`).
-//!
-//! ## ECDH
-//!
-//! OTP `ec_generate_key_nif` returns `{PubBin, PrivBin}` where:
-//! - `PubBin`  = uncompressed SEC1 encoding (`04 || X || Y`)
-//! - `PrivBin` = big-endian private scalar, zero-padded to the field order size
-//!
-//! OTP source: `lib/crypto/c_src/ec.c:ec_generate_key_nif`.
-//! Backend: `p256::SecretKey` / `p384::SecretKey` from the RustCrypto suite.
-//!
-//! The 3-arity PrivKey-in form reconstructs the public point from the given
-//! scalar and returns the same `{Pub, Priv}` tuple.
-//!
-//! ## RSA
-//!
-//! OTP generates fresh keys only (no re-derive from PrivKey for RSA).
-//! `rsa_generate_key_nif` returns the 8-element private-key list:
-//! `[E, N, D, P1, P2, E1, E2, C]` (all big-endian binaries). The Erlang
-//! wrapper then splits to `{[E,N], [E,N,D,P1,P2,E1,E2,C]}`.
-//!
-//! OTP always schedules RSA generation as dirty CPU work because prime search
-//! can take seconds for large moduli. DREAM likewise parks an attributed BEAM
-//! process and runs RSA generation on the VM's bounded blocking-worker pool.
-//! The worker returns detached component bytes; the resumed process constructs
-//! the public and private key terms.
-//!
-//! DREAM follows the same split: Public = `[E, N]`, Private = the full 8-elem
-//! list. Failure to produce any CRT component is a low-level generation error,
-//! never a shorter or silently invalid private key.
-//!
-//! OTP source: `lib/crypto/src/crypto.erl:generate_key/3` (rsa arm),
-//!             `lib/crypto/c_src/rsa.c:put_rsa_private_key`.
-//! Backend: `rsa::RsaPrivateKey::new_with_exp(rng, bits, exp)`.
-//!
-//! The pinned OpenSSL 3 NIF raises a structured
-//! `error:{error,{"rsa.c",Line},Message}` when parameter setup or generation
-//! fails. It does not return the legacy bare `error` value that the Erlang
-//! wrapper translates to `computation_failed`. DREAM follows the crate-wide
-//! native-error convention and raises the same `error` class with bare reason
-//! atom `error`.
-//!
-//! ## DH
-//!
-//! Classic Diffie-Hellman. Params = `[P, G]` as `key_integer()` binaries.
-//! A random private exponent `x` in `[2, P-2]` is chosen when `PrivateKey`
-//! is `undefined`; the public value `y = G^x mod P` is computed with
-//! `num-bigint::BigUint::modpow`.
-//!
-//! Returns `{y_bin, x_bin}` where both are big-endian binaries.
-//!
-//! **Documented divergence: DH `generate_key/3` with an explicit private key.**
-//! OTP 29 links OpenSSL 3.0, and OpenSSL 3.0's `EVP_PKEY_keygen` *ignores* a
-//! caller-supplied DH private key: `crypto:generate_key(dh, [P,G], PrivKey)`
-//! generates a fresh random scalar every call (verified live; two calls return
-//! distinct keypairs and the returned private key is not the supplied value).
-//! DREAM instead *honours* the supplied private key and re-derives
-//! deterministically (`y = G^PrivKey mod P`). The divergence only affects the
-//! random-vs-honoured choice on an explicit-private-key `generate_key/3` call; it
-//! never reaches the wire, since the agreement primitive
-//! (`compute_key/4`, below) is the byte-faithful, deterministic part both VMs
-//! share. DREAM's deterministic re-derive is the more useful contract for a VM
-//! (a supplied private key is supplied for a reason), so it is kept rather than
-//! copying OpenSSL 3.0's surprising no-op semantics. The 2-arity / `undefined`
-//! path (fresh random key) matches OTP behaviourally.
-//!
-//! ## DH compute_key
-//!
-//! `crypto:compute_key(dh, OthersPublic, MyPrivate, [P, G])` ->
-//! `OthersPublic^MyPrivate mod P` as a big-endian binary. This *is* deterministic
-//! in OTP and honours `MyPrivate` (it matches `crypto:mod_pow/3` exactly,
-//! verified live), so DREAM pins it byte-for-byte against OTP 29.0.5. This is the
-//! primitive the SSH (`ssh_transport`) and TLS-1.2 finite-field key exchanges
-//! drive.
-//!
-//! OTP source: `lib/crypto/c_src/dh.c:dh_generate_key_nif`,
-//!             `dh_compute_key_nif`,
-//!             `lib/crypto/src/crypto.erl:generate_key/3` (dh arm).
-//! Backend: `num-bigint::BigUint::modpow` + `rand::rngs::OsRng`.
-//!
-//! ## EdDSA (Ed25519)
-//!
-//! OTP `evp_generate_key_nif` for `eddsa` returns `{PubBin, PrivBin}` where:
-//! - `PubBin`  = 32-byte raw Ed25519 public key
-//! - `PrivBin` = 32-byte Ed25519 private key seed (RFC 8032 terminology)
-//!
-//! The 3-arity form accepts an existing 32-byte seed and re-derives the
-//! public key from it.
-//!
-//! `ed448` raises `error:notsup` in the default build; ring 0.17 does not expose
-//! Ed448 (OpenSSL EVP_PKEY_ED448 path). The decline matches OTP behaviour on an
-//! OpenSSL build without Ed448 support. With the `c-openssl` feature Ed448 is
-//! backed by OpenSSL and generates a fresh 57-byte keypair.
-//!
-//! OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
-//!             `lib/crypto/src/crypto.erl:generate_key/2,3` (eddsa arm).
-//! Backend: `ring::signature::Ed25519KeyPair` + `ring::rand::SystemRandom`.
-//!
-//! ## ECDH (X25519)
-//!
-//! `crypto:generate_key(ecdh, x25519)` -> `{PubBin, PrivBin}` where both are
-//! raw 32-byte little-endian encodings (RFC 7748). `crypto:compute_key(ecdh,
-//! OthersPub, MyPriv, x25519)` -> the raw 32-byte shared secret.
-//! Backend: `x25519-dalek` (its raw byte encoding matches OTP byte-for-byte).
-//! OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path).
-//!
-//! ## X448 (safe-Rust default)
-//!
-//! X448 key generation and agreement use the pure-Rust `x448` crate on every
-//! build (`x448_generate` / `x448_compute` below), alongside `x25519-dalek`.
-//! Byte-for-byte OTP-verified (`tests/x448_oracle.rs`).
-//!
-//! ## Optional and deferred types
-//!
-//! SRP-3, SRP-6, and SRP-6a use the optional OpenSSL backend because OTP's
-//! private-exponent operations require constant-time runtime-sized arithmetic.
-//! Ed448 uses the optional OpenSSL backend (no stable pure-Rust RFC 8032 signer
-//! yet); without `c-openssl` it raises `error:notsup`.
+//! OTP keeps the public `generate_key/{2,3}` and `compute_key/4` wrappers in
+//! BEAM. Their private calls supply normalized binaries and curve definitions.
 
-use std::sync::OnceLock;
-
-use dreamvm_error::{Exception, NativeOutcome};
-#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermNumber, TermRefListItem, TermRefListVisit,
+};
 use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 use dreamvm_resources::CancelToken;
-#[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::OwnedBinaryBytes;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
+use dreamvm_term::{
+    OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 
-use crate::cipher::{crypto_atom, crypto_nif_error, proper_list};
-use crate::hash::{atom_badarg, atom_notsup};
-use crate::pubkey::{
-    is_known_otp_ec_curve, key_integer_to_biguint, to_rsa_biguint,
-    wrapped_key_integer_list_to_biguints,
-};
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn atom_undefined() -> &'static erly_symbols::Atom {
-    static ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    ATOM.get_or_init(|| erly_symbols::Atom::from_utf8(b"undefined").expect("ascii"))
+#[derive(Clone, Copy, Debug)]
+enum KeyFailure {
+    Badarg,
+    Notsup,
+    Error,
+    Allocation,
+    Cancelled,
 }
 
-/// Build a cons-cell list from a `Vec<Term>`.  The list is in order:
-/// `head[0] :: head[1] :: ... :: []`.
-fn build_list(items: Vec<Term>) -> Term {
-    let mut acc = Term::nil();
-    for item in items.into_iter().rev() {
-        acc = Term::cons(item, acc);
-    }
-    acc
-}
-
-/// Build a 2-tuple Term.
-fn make_tuple2(a: Term, b: Term) -> Term {
-    Term::tuple(vec![a, b])
-}
-
-/// Encode a `BigUint` as a big-endian binary `Term`.
-fn biguint_to_term(n: &BigUint) -> Term {
-    Term::binary(n.to_bytes_be())
-}
-
-/// Encode a `BigUint` as a fixed-width big-endian binary `Term`.
-/// Pads with leading zeroes to exactly `width` bytes (OTP zero-pads
-/// private scalars to the field order size, e.g. 32 for P-256).
-fn biguint_to_fixed_term(n: &BigUint, width: usize) -> Term {
-    let raw = n.to_bytes_be();
-    if raw.len() >= width {
-        Term::binary(raw)
-    } else {
-        let mut padded = vec![0u8; width - raw.len()];
-        padded.extend_from_slice(&raw);
-        Term::binary(padded)
+fn reason(failure: KeyFailure) -> ExceptionSpec {
+    match failure {
+        KeyFailure::Badarg => ExceptionSpec::Badarg,
+        KeyFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
+        KeyFailure::Error => ExceptionSpec::ErrorName("error"),
+        KeyFailure::Allocation => ExceptionSpec::SystemLimit,
+        KeyFailure::Cancelled => ExceptionSpec::RustPanic,
     }
 }
 
-/// Check whether `t` is the atom `undefined`.
-fn is_undefined(t: &Term) -> bool {
-    match t.view() {
-        ReprView::Atom(a) => a.atom().as_str() == "undefined",
-        _ => false,
+fn raise<'call>(call: &mut NativeCall<'call>, failure: KeyFailure) -> NativeOutcome<'call> {
+    call.raise(reason(failure))
+        .expect("a rejected key operation leaves its exception terminal available")
+}
+
+fn projection_failure(error: RegionSetTermProjectionRejection) -> KeyFailure {
+    match error {
+        RegionSetTermProjectionRejection::Allocation => KeyFailure::Allocation,
+        _ => KeyFailure::Cancelled,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Collect flat list helper (shared with pubkey.rs but kept local to avoid
-// coupling -- the impl is three lines).
-// ---------------------------------------------------------------------------
+fn access_failure(error: BifArgAccessRejection) -> KeyFailure {
+    match error {
+        BifArgAccessRejection::Projection(error) => projection_failure(error),
+        _ => KeyFailure::Cancelled,
+    }
+}
 
-fn collect_list(t: &Term) -> Result<Vec<Term>, Exception> {
-    let mut out = Vec::new();
-    let mut cursor = t;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                out.push(head.clone());
-                cursor = tail;
-            }
-            _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+fn build_failure(error: NativeCallInstallRejection) -> KeyFailure {
+    match error {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => KeyFailure::Allocation,
+        _ => KeyFailure::Cancelled,
+    }
+}
+
+fn read_binary(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, KeyFailure> {
+    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
+        Ok(Ok(Some(bytes))) => Ok(bytes),
+        Ok(Ok(None)) => Err(KeyFailure::Badarg),
+        Ok(Err(error)) => Err(projection_failure(error)),
+        Err(error) => Err(access_failure(error)),
+    }
+}
+
+fn read_atom(args: BifArgs<'_>, index: usize) -> Result<erly_symbols::Atom, KeyFailure> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => Ok(atom),
+        Ok(Ok(None)) => Err(KeyFailure::Badarg),
+        Ok(Err(error)) => Err(projection_failure(error)),
+        Err(error) => Err(access_failure(error)),
+    }
+}
+
+fn read_optional_binary(args: BifArgs<'_>, index: usize) -> Result<Option<Vec<u8>>, KeyFailure> {
+    match args.with_term_ref(index, |value| {
+        if let Some(bytes) = value.as_binary_bytes().map_err(projection_failure)? {
+            return Ok(Some(bytes));
         }
+        if value
+            .as_atom()
+            .map_err(projection_failure)?
+            .is_some_and(|atom| atom.as_str() == "undefined")
+        {
+            Ok(None)
+        } else {
+            Err(KeyFailure::Badarg)
+        }
+    }) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(access_failure(error)),
     }
-    Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// ECDH: secp256r1 (P-256)
-// ---------------------------------------------------------------------------
-
-fn ecdh_p256_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use p256::SecretKey;
-
-    let sk: SecretKey = if is_undefined(priv_term) {
-        use rand::rngs::OsRng;
-        SecretKey::random(&mut OsRng)
-    } else {
-        // OTP accepts a key_integer() of any width and left-pads/reduces to the
-        // 32-byte field order (e.g. OpenSSH zero-pads the stored scalar).
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => pad_scalar_be(b, 32)?,
-            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 32)?,
-        };
-        SecretKey::from_slice(&bytes)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-    };
-
-    // Public key: uncompressed SEC1 (04 || X || Y), 65 bytes.
-    let pub_key = sk.public_key();
-    let encoded = p256::EncodedPoint::from(&pub_key);
-    let pub_bytes = encoded.as_bytes().to_vec();
-
-    // Private key: scalar big-endian, zero-padded to 32 bytes (P-256 field order).
-    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
-    let priv_term = biguint_to_fixed_term(&priv_scalar, 32);
-
-    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
-}
-
-// ---------------------------------------------------------------------------
-// ECDH: secp384r1 (P-384)
-// ---------------------------------------------------------------------------
-
-fn ecdh_p384_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use p384::SecretKey;
-
-    let sk: SecretKey = if is_undefined(priv_term) {
-        use rand::rngs::OsRng;
-        SecretKey::random(&mut OsRng)
-    } else {
-        // OTP accepts a key_integer() of any width and left-pads/reduces to the
-        // 48-byte field order. OpenSSH stores the P-384 scalar zero-padded, so
-        // the ssh-keygen ecdsa-nistp384 host-key scalar arrives as 49 bytes
-        // (a leading 00); reduce it to the field width rather than reject.
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => pad_scalar_be(b, 48)?,
-            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 48)?,
-        };
-        SecretKey::from_slice(&bytes)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-    };
-
-    // Public key: uncompressed SEC1 (04 || X || Y), 97 bytes.
-    let pub_key = sk.public_key();
-    let encoded = p384::EncodedPoint::from(&pub_key);
-    let pub_bytes = encoded.as_bytes().to_vec();
-
-    // Private key: scalar big-endian, zero-padded to 48 bytes (P-384 field order).
-    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
-    let priv_term = biguint_to_fixed_term(&priv_scalar, 48);
-
-    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
-}
-
-// ---------------------------------------------------------------------------
-// ECDH: secp521r1 (P-521)
-// ---------------------------------------------------------------------------
-
-fn ecdh_p521_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use p521::SecretKey;
-
-    let sk: SecretKey = if is_undefined(priv_term) {
-        use rand::rngs::OsRng;
-        SecretKey::random(&mut OsRng)
-    } else {
-        // P-521 scalars are 66 bytes (521 bits, rounded up). OTP accepts a
-        // key_integer() of any width and left-pads to the field-order size;
-        // mirror that so a short scalar (e.g. 1) re-derives correctly.
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => pad_scalar_be(b, 66)?,
-            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 66)?,
-        };
-        SecretKey::from_slice(&bytes)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-    };
-
-    // Public key: uncompressed SEC1 (04 || X || Y), 133 bytes.
-    let pub_key = sk.public_key();
-    let encoded = p521::EncodedPoint::from(&pub_key);
-    let pub_bytes = encoded.as_bytes().to_vec();
-
-    // Private key: scalar big-endian, zero-padded to 66 bytes (P-521 field order).
-    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
-    let priv_term = biguint_to_fixed_term(&priv_scalar, 66);
-
-    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
-}
-
-fn ecdh_p521_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    use p521::ecdh::diffie_hellman;
-    use p521::{PublicKey, SecretKey};
-
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 66)?)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
-}
-
-// ---------------------------------------------------------------------------
-// ECDH / EC keygen: secp256k1 (Koblitz)
-// ---------------------------------------------------------------------------
-
-/// Generate or re-derive a secp256k1 EC key pair. secp256k1 has a 32-byte field
-/// order (same width as P-256); the public key is the 65-byte uncompressed SEC1
-/// point. OTP uses `crypto:generate_key(ecdh, secp256k1)` for EC keygen
-/// regardless of whether the key is later used for ECDSA or ECDH.
-/// Backend: `k256` 0.13 (production-grade RustCrypto secp256k1).
-fn ecdh_k256_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use k256::SecretKey;
-
-    let sk: SecretKey = if is_undefined(priv_term) {
-        use rand::rngs::OsRng;
-        SecretKey::random(&mut OsRng)
-    } else {
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => pad_scalar_be(b, 32)?,
-            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 32)?,
-        };
-        SecretKey::from_slice(&bytes)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-    };
-
-    // Public key: uncompressed SEC1 (04 || X || Y), 65 bytes. k256 defaults its
-    // `EncodedPoint::from` to the *compressed* form (0x02/0x03 || X, 33 bytes);
-    // OTP emits the uncompressed point, so force `false` (uncompressed) to match.
-    use k256::elliptic_curve::sec1::ToEncodedPoint;
-    let pub_key = sk.public_key();
-    let encoded = pub_key.to_encoded_point(false);
-    let pub_bytes = encoded.as_bytes().to_vec();
-
-    // Private key: scalar big-endian, zero-padded to 32 bytes.
-    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
-    let priv_term = biguint_to_fixed_term(&priv_scalar, 32);
-
-    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
-}
-
-/// Compute the secp256k1 ECDH shared secret: the raw 32-byte X-coordinate of the
-/// shared point, matching OTP `crypto:compute_key(ecdh, OthersPub, MyPriv,
-/// secp256k1)`.
-fn ecdh_k256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    use k256::ecdh::diffie_hellman;
-    use k256::{PublicKey, SecretKey};
-
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 32)?)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
-}
-
-// ---------------------------------------------------------------------------
-// ECDH: X25519 (Curve25519)
-// ---------------------------------------------------------------------------
-
-/// Generate or re-derive an X25519 key pair.
-///
-/// OTP `crypto:generate_key(ecdh, x25519)` returns `{PubBin, PrivBin}` where
-/// both are raw 32-byte little-endian encodings (RFC 7748). The 3-arity form
-/// accepts an existing 32-byte private key and re-derives the public key.
-///
-/// x25519-dalek's `StaticSecret::to_bytes()` and `PublicKey::to_bytes()` emit
-/// exactly that raw 32-byte encoding, matching OTP byte-for-byte. Verified live
-/// against OTP 29.0.5 with the RFC 7748 6.1 test vector (Alice's private key
-/// `77076d0a...` -> public `8520f009...`).
-///
-/// OTP source: `lib/crypto/c_src/ec.c` (X25519 `EVP_PKEY_X25519` path),
-///             `lib/crypto/src/crypto.erl:generate_key/2,3` (ecdh arm).
-fn x25519_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use x25519_dalek::{PublicKey, StaticSecret};
-
-    let secret: StaticSecret = if is_undefined(priv_term) {
-        StaticSecret::random_from_rng(rand::rngs::OsRng)
-    } else {
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
-        };
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-        StaticSecret::from(arr)
-    };
-
-    // OTP returns the private key as the caller supplied / as generated. The
-    // dalek `StaticSecret` does not clamp on storage, so to_bytes() round-trips
-    // the supplied seed exactly (matching OTP's priv_roundtrip == true).
-    let pub_key = PublicKey::from(&secret);
-    let pub_bytes = pub_key.to_bytes().to_vec();
-    let priv_bytes = secret.to_bytes().to_vec();
-
-    Ok(make_tuple2(
-        Term::binary(pub_bytes),
-        Term::binary(priv_bytes),
-    ))
-}
-
-/// Compute the X25519 ECDH shared secret: `compute_key(ecdh, OthersPub, MyPriv,
-/// x25519)`. Returns the raw 32-byte shared secret (RFC 7748). Verified against
-/// OTP 29.0.5 with the RFC 7748 6.1 vector (shared secret `4a5d9d5b...`).
-///
-/// OTP source: `lib/crypto/c_src/ec.c` (X25519 ECDH path).
-fn x25519_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    use x25519_dalek::{PublicKey, StaticSecret};
-
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
-    };
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-
-    let pub_arr: [u8; 32] = pub_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let priv_arr: [u8; 32] = priv_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    let secret = StaticSecret::from(priv_arr);
-    let their_pub = PublicKey::from(pub_arr);
-    let shared = secret.diffie_hellman(&their_pub);
-
-    Ok(Term::binary(shared.as_bytes().to_vec()))
-}
-
-/// X448 keypair (`crypto:generate_key(ecdh | eddh, x448, PrivIn)`) as raw 56-byte
-/// RFC 7748 encodings. Safe-Rust default backend via the `x448` crate.
-///
-/// The private key is returned exactly as supplied (or freshly generated),
-/// UNCLAMPED -- matching OTP/OpenSSL's `raw_private_key`, which stores the scalar
-/// unclamped and clamps only at use so `priv_roundtrip == true`. The public key
-/// is `X448(priv, basepoint)`; the `x448` crate applies RFC 7748 scalar clamping
-/// internally. Verified byte-for-byte against OTP 29.0.5 (`tests/x448_oracle.rs`).
-///
-/// OTP source: `lib/crypto/c_src/ec.c` (X448 `EVP_PKEY_X448` path).
-fn x448_generate(priv_term: &Term) -> Result<Term, Exception> {
-    let private: [u8; 56] = if is_undefined(priv_term) {
-        use rand::RngCore;
-        let mut bytes = [0u8; 56];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        bytes
-    } else {
-        let bytes = match priv_term.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
-        };
-        bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
-    };
-
-    let public = x448::x448(private, x448::X448_BASEPOINT_BYTES)
-        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    Ok(make_tuple2(
-        Term::binary(public.to_vec()),
-        Term::binary(private.to_vec()),
-    ))
-}
-
-/// Compute the X448 ECDH shared secret (`crypto:compute_key(ecdh | eddh,
-/// OthersPub, MyPriv, x448)`) as the raw 56-byte RFC 7748 output. Safe-Rust
-/// default via the `x448` crate: the scalar is clamped internally and a
-/// low-order peer point is rejected (`badarg`). Verified against OTP 29.0.5
-/// (`tests/x448_oracle.rs`).
-///
-/// OTP source: `lib/crypto/c_src/ec.c` (X448 ECDH path).
-fn x448_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(others_pub)?.to_bytes_be(),
-    };
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-
-    let pub_arr: [u8; 56] = pub_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let priv_arr: [u8; 56] = priv_bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    let shared = x448::x448(priv_arr, pub_arr)
-        .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
-    Ok(Term::binary(shared.to_vec()))
-}
-
-/// Compute the P-256 / P-384 ECDH shared secret: the raw X-coordinate of the
-/// shared point, big-endian, field-width bytes (32 for P-256, 48 for P-384).
-/// Matches OTP `crypto:compute_key(ecdh, OthersPub, MyPriv, secp256r1|secp384r1)`
-/// which returns the 32/48-byte X-coordinate.
-///
-/// OTP source: `lib/crypto/c_src/ec.c` (`ECDH_compute_key` -> X-coordinate).
-fn ecdh_p256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    use p256::ecdh::diffie_hellman;
-    use p256::{PublicKey, SecretKey};
-
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 32)?)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
-}
-
-fn ecdh_p384_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
-    use p384::ecdh::diffie_hellman;
-    use p384::{PublicKey, SecretKey};
-
-    let priv_bytes = match my_priv.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
-    };
-    let pub_bytes = match others_pub.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 48)?)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
-    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
-}
-
-/// Normalise a big-endian scalar to exactly `width` bytes.
-///
-/// OTP/OpenSSL parse the `key_integer()` private scalar as a bignum (`BN_bin2bn`
-/// in `ec.c`), so the *value* matters, not the encoding width: a scalar that is
-/// short (e.g. `<<1>>`) is left-padded, and an over-width scalar whose extra
-/// leading bytes are zero (e.g. OpenSSH stores the P-384 scalar zero-padded to
-/// 49 bytes) reduces to the field width. Only a scalar whose *significant* bytes
-/// exceed the field width is a bad key (OTP raises
-/// `{badarg, "Couldn't get peer priv key bytes"}` -> DREAM `badarg`).
-fn pad_scalar_be(scalar: &[u8], width: usize) -> Result<Vec<u8>, Exception> {
-    // Strip leading zero bytes; the value is what OTP keys on.
-    let significant = {
-        let first_nonzero = scalar.iter().position(|&b| b != 0).unwrap_or(scalar.len());
-        &scalar[first_nonzero..]
-    };
-    if significant.len() > width {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+fn read_u32(args: BifArgs<'_>, index: usize) -> Result<u32, KeyFailure> {
+    match args.with_term_ref(index, |value| value.as_number()) {
+        Ok(Ok(Some(TermNumber::Integer(value)))) => value.to_u32().ok_or(KeyFailure::Badarg),
+        Ok(Ok(_)) => Err(KeyFailure::Badarg),
+        Ok(Err(error)) => Err(projection_failure(error)),
+        Err(error) => Err(access_failure(error)),
     }
-    let mut padded = vec![0u8; width - significant.len()];
-    padded.extend_from_slice(significant);
-    Ok(padded)
 }
 
-// ---------------------------------------------------------------------------
-// RSA key generation
-// ---------------------------------------------------------------------------
+fn read_curve_name(args: BifArgs<'_>, index: usize) -> Result<String, KeyFailure> {
+    let result = args.with_term_ref(index, |curve| {
+        let name = curve
+            .with_tuple_element(1, |name| name.as_atom())
+            .map_err(projection_failure)?
+            .ok_or(KeyFailure::Badarg)?;
+        name.map_err(projection_failure)?
+            .map(|atom| atom.as_str().to_owned())
+            .ok_or(KeyFailure::Badarg)
+    });
+    result.map_err(access_failure)?
+}
+
+fn read_dh_params(args: BifArgs<'_>, index: usize) -> Result<(BigUint, BigUint), KeyFailure> {
+    let result = args.with_term_ref(index, |params| {
+        let mut values = Vec::new();
+        let mut error = None;
+        let visit = params.visit_list(3, |item| {
+            match item {
+                TermRefListItem::Element(value) => match value.as_binary_bytes() {
+                    Ok(Some(bytes)) => values.push(BigUint::from_bytes_be(&bytes)),
+                    Ok(None) => error = Some(KeyFailure::Badarg),
+                    Err(rejection) => error = Some(projection_failure(rejection)),
+                },
+                TermRefListItem::ImproperTail(_) => error = Some(KeyFailure::Badarg),
+            }
+            error.is_none()
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+        match visit {
+            Ok(TermRefListVisit::Proper { elements: 2 }) => {
+                let generator = values.pop().expect("two validated DH values");
+                let prime = values.pop().expect("two validated DH values");
+                Ok((prime, generator))
+            }
+            Ok(_) => Err(KeyFailure::Badarg),
+            Err(rejection) => Err(projection_failure(rejection)),
+        }
+    });
+    result.map_err(access_failure)?
+}
+
+fn return_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    bytes: Vec<u8>,
+) -> NativeOutcome<'call> {
+    match call.return_binary(args, bytes) {
+        Ok(outcome) => outcome,
+        Err(error) => raise(call, build_failure(error)),
+    }
+}
+
+fn return_binary_pair<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    public: Vec<u8>,
+    private: Vec<u8>,
+) -> NativeOutcome<'call> {
+    match call.return_built(args, &[], |builder| {
+        let public = builder.binary(public)?;
+        let private = builder.binary(private)?;
+        let pair = builder.tuple(&[public, private])?;
+        builder.select(pair)
+    }) {
+        Ok(outcome) => outcome,
+        Err(error) => raise(call, build_failure(error)),
+    }
+}
 
 #[derive(Debug)]
 struct RsaRequest {
     modulus_bits: usize,
-    public_exponent: rsa::BigUint,
+    exponent: rsa::BigUint,
 }
 
 #[derive(Debug)]
@@ -654,7 +195,7 @@ struct RsaKeyBytes {
     components: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum RsaWorkError {
     LowLevel,
     Cancelled,
@@ -662,21 +203,10 @@ enum RsaWorkError {
 
 type RsaWorkResult = Result<RsaKeyBytes, RsaWorkError>;
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct RsaResumeRecipe {
     result: RsaWorkResult,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-impl RsaResumeRecipe {
-    fn worker_dead() -> Self {
-        Self {
-            result: Err(RsaWorkError::Cancelled),
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ResumeRecipe for RsaResumeRecipe {
     fn resume(
         self: Box<Self>,
@@ -685,20 +215,18 @@ impl ResumeRecipe for RsaResumeRecipe {
         match self.result {
             Ok(key) => context.return_term(|builder, roots| {
                 debug_assert!(roots.is_empty());
-                let mut components = Vec::new();
-                components
-                    .try_reserve_exact(key.components.len())
-                    .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                if key.components.len() != 8 {
+                    return Err(RegionSetTermBuildRejection::Capacity);
+                }
+                let mut values = Vec::new();
+                values
+                    .try_reserve_exact(8)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                 for bytes in key.components {
-                    components.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
+                    values.push(builder.binary(OwnedBinaryBytes::from_vec(bytes))?);
                 }
-                if components.len() != 8 {
-                    return Err(dreamvm_term::RegionSetTermBuildRejection::Capacity);
-                }
-                let public = crate::trap_resume::binary_list(builder, &components[..2])?;
-                let private = crate::trap_resume::binary_list(builder, &components)?;
-                let tuple = builder.tuple(&[public, private])?;
-                builder.select_result(tuple)
+                let private = crate::trap_resume::binary_list(builder, &values)?;
+                builder.select_result(private)
             }),
             Err(RsaWorkError::LowLevel) => {
                 crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("error"))
@@ -710,113 +238,38 @@ impl ResumeRecipe for RsaResumeRecipe {
     }
 }
 
-fn bare_error_exception() -> Exception {
-    let atom = erly_symbols::Atom::from_utf8(b"error").expect("static atom");
-    Exception::error(Term::atom(atom))
-}
-
-fn rust_panic_exception() -> Exception {
-    let atom = erly_symbols::Atom::from_utf8(b"rust_panic").expect("static atom");
-    Exception::error(Term::atom(atom))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn rsa_dead_worker() -> Result<Term, Exception> {
-    Err(rust_panic_exception())
-}
-
-/// Match the Erlang wrapper clause and the OpenSSL 3 NIF's validation order.
-///
-/// The wrapper accepts RSA only as `{ModulusBits, PublicExponent}` with an
-/// `undefined` private input. The NIF then decodes an unsigned C integer and
-/// checks the 256-bit floor before it inspects the exponent binary.
-fn parse_rsa_request(params: &Term, priv_in: &Term) -> Result<RsaRequest, Exception> {
-    if !is_undefined(priv_in) {
-        return Err(Exception::function_clause_no_interner());
-    }
-    let parts = match params.view() {
-        ReprView::Tuple(parts) if parts.len() == 2 => parts,
-        _ => return Err(Exception::function_clause_no_interner()),
-    };
-
-    let modulus_bits = match parts[0].view() {
-        ReprView::Int(value) => u32::try_from(value).ok(),
-        ReprView::BigInt(value) => value.to_u32(),
-        _ => None,
-    }
-    .filter(|value| *value >= 256)
-    .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    let exponent = match parts[1].view() {
-        ReprView::Binary(bytes) => BigUint::from_bytes_be(bytes),
-        ReprView::Int(value) if value >= 0 => BigUint::from(value as u64),
-        ReprView::Int(value) => {
-            BigUint::from_bytes_be(&num_bigint::BigInt::from(value).to_signed_bytes_be())
-        }
-        ReprView::BigInt(value) if value.sign() == num_bigint::Sign::Minus => {
-            BigUint::from_bytes_be(&value.to_signed_bytes_be())
-        }
-        ReprView::BigInt(value) => value
-            .to_biguint()
-            .expect("non-negative BigInt must convert to BigUint"),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    Ok(RsaRequest {
-        modulus_bits: modulus_bits as usize,
-        public_exponent: to_rsa_biguint(&exponent),
-    })
-}
-
-/// Generate RSA components without constructing VM terms.
-///
-/// RustCrypto's prime-search primitive does not expose a cancellation
-/// callback. Check immediately before and after it; bounded worker admission
-/// prevents abandoned key generation from creating unbounded concurrency.
 fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult {
     if cancel.is_cancelled() {
         return Err(RsaWorkError::Cancelled);
     }
-    // RustCrypto's generator assumes a viable public exponent and can search
-    // forever for an even value. OpenSSL rejects values below three or even
-    // during key-generation setup, so reject the same backend-invalid domain
-    // before entering prime search.
-    let exponent_bytes = request.public_exponent.to_bytes_be();
-    if request.public_exponent < rsa::BigUint::from(3_u8)
+    let exponent_bytes = request.exponent.to_bytes_be();
+    if request.exponent < rsa::BigUint::from(3_u8)
         || !matches!(exponent_bytes.last(), Some(byte) if byte & 1 == 1)
     {
         return Err(RsaWorkError::LowLevel);
     }
-    let mut priv_key = rsa::RsaPrivateKey::new_with_exp(
+    let mut private = rsa::RsaPrivateKey::new_with_exp(
         &mut rand::rngs::OsRng,
         request.modulus_bits,
-        &request.public_exponent,
+        &request.exponent,
     )
     .map_err(|_| RsaWorkError::LowLevel)?;
     if cancel.is_cancelled() {
         return Err(RsaWorkError::Cancelled);
     }
-
-    // OTP's pinned OpenSSL 3 path returns exactly eight private components.
-    // Treat a missing CRT value as a low-level generation failure rather than
-    // publishing a shorter or invalid key.
-    priv_key.precompute().map_err(|_| RsaWorkError::LowLevel)?;
-
+    private.precompute().map_err(|_| RsaWorkError::LowLevel)?;
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-
     let mut components = vec![
-        priv_key.e().to_bytes_be(),
-        priv_key.n().to_bytes_be(),
-        priv_key.d().to_bytes_be(),
+        private.e().to_bytes_be(),
+        private.n().to_bytes_be(),
+        private.d().to_bytes_be(),
     ];
-    let [p, q, ..] = priv_key.primes() else {
+    let [p, q, ..] = private.primes() else {
         return Err(RsaWorkError::LowLevel);
     };
-    let dp = priv_key.dp().ok_or(RsaWorkError::LowLevel)?;
-    let dq = priv_key.dq().ok_or(RsaWorkError::LowLevel)?;
-    // `rsa::qinv()` is q^-1 mod p, the same coefficient OpenSSL reports as
-    // `rsa-coefficient1`. It must be positive for a valid generated key.
-    let qinv = priv_key
+    let dp = private.dp().ok_or(RsaWorkError::LowLevel)?;
+    let dq = private.dq().ok_or(RsaWorkError::LowLevel)?;
+    let coefficient = private
         .qinv()
         .and_then(|value| value.to_biguint())
         .ok_or(RsaWorkError::LowLevel)?;
@@ -825,9 +278,8 @@ fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult 
         q.to_bytes_be(),
         dp.to_bytes_be(),
         dq.to_bytes_be(),
-        qinv.to_bytes_be(),
+        coefficient.to_bytes_be(),
     ]);
-
     if cancel.is_cancelled() {
         Err(RsaWorkError::Cancelled)
     } else {
@@ -835,610 +287,570 @@ fn rsa_generate_work(request: RsaRequest, cancel: CancelToken) -> RsaWorkResult 
     }
 }
 
-fn finish_rsa_work(result: RsaWorkResult) -> Result<Term, Exception> {
-    let key = result.map_err(|error| match error {
-        RsaWorkError::LowLevel => bare_error_exception(),
-        RsaWorkError::Cancelled => rust_panic_exception(),
-    })?;
-    let mut private = Vec::with_capacity(key.components.len());
-    private.extend(key.components.into_iter().map(Term::binary));
-    let public = build_list(private[..2].to_vec());
-    Ok(make_tuple2(public, build_list(private)))
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "rsa_generate_key_nif",
+    arity = 2,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_rsa_generate_key_nif_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let bits = match read_u32(args, 0) {
+        Ok(bits @ 256..) => bits as usize,
+        Ok(_) => return raise(call, KeyFailure::Badarg),
+        Err(failure) => return raise(call, failure),
+    };
+    let exponent = match read_binary(args, 1) {
+        Ok(bytes) => rsa::BigUint::from_bytes_be(&bytes),
+        Err(failure) => return raise(call, failure),
+    };
+    let request = RsaRequest {
+        modulus_bits: bits,
+        exponent,
+    };
+    match trap_blocking_resume_future_with(
+        move |cancel| rsa_generate_work(request, cancel),
+        |result| -> Box<dyn ResumeRecipe + Send> { Box::new(RsaResumeRecipe { result }) },
+        || -> Box<dyn ResumeRecipe + Send> {
+            Box::new(RsaResumeRecipe {
+                result: Err(RsaWorkError::Cancelled),
+            })
+        },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => raise(call, KeyFailure::Allocation),
+    }
 }
 
-fn rsa_generate(params: &Term, priv_in: &Term) -> Result<NativeOutcome, Exception> {
-    let request = parse_rsa_request(params, priv_in)?;
-    let work = move |cancel| rsa_generate_work(request, cancel);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        dreamvm_resources::native_trap::trap_blocking_with(work, finish_rsa_work, rsa_dead_worker)
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "dh_generate_key_nif",
+    arity = 4,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_dh_generate_key_nif_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let private = match read_optional_binary(args, 0) {
+        Ok(private) => private,
+        Err(failure) => return raise(call, failure),
+    };
+    let (prime, generator) = match read_dh_params(args, 1) {
+        Ok(params) => params,
+        Err(failure) => return raise(call, failure),
+    };
+    // The public wrapper always selects mpint=0. Length limits only the fresh
+    // private exponent and does not affect a caller-supplied private value.
+    let mpint = match read_u32(args, 2) {
+        Ok(value) => value,
+        Err(failure) => return raise(call, failure),
+    };
+    let length = match read_u32(args, 3) {
+        Ok(value) => value,
+        Err(failure) => return raise(call, failure),
+    };
+    if mpint != 0 || prime < BigUint::from(5_u8) {
+        return raise(call, KeyFailure::Badarg);
     }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        dreamvm_resources::native_trap::trap_blocking_resume_with(
-            work,
-            finish_rsa_work,
-            |result| Box::new(RsaResumeRecipe { result }),
-            || Box::new(RsaResumeRecipe::worker_dead()),
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DH key generation
-// ---------------------------------------------------------------------------
-
-fn dh_generate(params: &Term, priv_term: &Term) -> Result<Term, Exception> {
-    // params = [P, G] or {P, G}
-    let (p_bn, g_bn) = parse_dh_params(params)?;
-
-    // Private exponent: given or random.
-    let x_bn: BigUint = if is_undefined(priv_term) {
-        // Random x in [2, p-2].  OTP uses a random private key of the same
-        // bit-width as p by default (dh_generate_key_nif, len=0 path).
-        // We generate a random value of equal byte-width and reduce mod (p-3),
-        // then add 2 to ensure x >= 2 and x <= p-2.
+    let _validated_private = private;
+    let private = {
         use rand::RngCore;
-        let p_bytes = p_bn.to_bytes_be();
-        let bit_len = p_bytes.len();
-        let mut buf = vec![0u8; bit_len];
-        rand::rngs::OsRng.fill_bytes(&mut buf);
-        let raw = BigUint::from_bytes_be(&buf);
-        // p must be >= 5 for safe x range; enforced by key-size guard below.
-        let range = &p_bn - BigUint::from(3u32); // p - 3
-        raw % &range + BigUint::from(2u32)
-    } else {
-        key_integer_to_biguint(priv_term)?
+        let width = if length == 0 {
+            prime.to_bytes_be().len()
+        } else {
+            (length as usize).div_ceil(8)
+        };
+        let mut bytes = vec![0; width];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let range = &prime - BigUint::from(3_u8);
+        BigUint::from_bytes_be(&bytes) % range + BigUint::from(2_u8)
     };
-
-    // Sanity: p must be at least 5.
-    if p_bn < BigUint::from(5u32) {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-
-    // Public value: y = g^x mod p.
-    let y_bn = g_bn.modpow(&x_bn, &p_bn);
-
-    Ok(make_tuple2(biguint_to_term(&y_bn), biguint_to_term(&x_bn)))
+    let public = generator.modpow(&private, &prime);
+    return_binary_pair(call, args, public.to_bytes_be(), private.to_bytes_be())
 }
 
-fn parse_dh_params(params: &Term) -> Result<(BigUint, BigUint), Exception> {
-    // Accept both list `[P, G]` and tuple `{P, G}` forms.
-    let items = collect_list(params)?;
-    let mut components = wrapped_key_integer_list_to_biguints(&items, 2)?.into_iter();
-    let p = components
-        .next()
-        .expect("two DH parameter components were required");
-    let g = components
-        .next()
-        .expect("two DH parameter components were required");
-    Ok((p, g))
-}
-
-/// Compute the classic Diffie-Hellman shared secret:
-/// `compute_key(dh, OthersPublic, MyPrivate, [P, G])` -> `OthersPublic^MyPrivate
-/// mod P`, returned as a big-endian binary.
-///
-/// OTP `dh_compute_key_nif` runs `DH_compute_key`, which yields the big-endian
-/// shared value with no fixed-width left-padding (a short result keeps its
-/// natural length) -- `BigUint::to_bytes_be` matches that. The `G` element of
-/// the params is unused for the agreement step (only `P` matters) but is
-/// accepted to mirror OTP's `[P, G]` param shape.
-///
-/// OTP source: `lib/crypto/c_src/dh.c:dh_compute_key_nif`,
-///             `lib/crypto/src/crypto.erl:compute_key/4` (dh arm).
-fn dh_compute(others_pub: &Term, my_priv: &Term, params: &Term) -> Result<Term, Exception> {
-    let (p_bn, _g_bn) = parse_dh_params(params)?;
-    if p_bn < BigUint::from(2u32) {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-    let y_bn = key_integer_to_biguint(others_pub)?;
-    let x_bn = key_integer_to_biguint(my_priv)?;
-    let secret = y_bn.modpow(&x_bn, &p_bn);
-    Ok(biguint_to_term(&secret))
-}
-
-// ---------------------------------------------------------------------------
-// EdDSA: Ed25519
-// ---------------------------------------------------------------------------
-
-/// Generate or re-derive an Ed25519 key pair.
-///
-/// When `priv_term` is `undefined`, a fresh 32-byte random seed is generated
-/// via `ring::rand::SystemRandom`.  The public key is derived from the seed
-/// via `ring::signature::Ed25519KeyPair::from_seed_unchecked`.
-///
-/// When `priv_term` is a binary (or key_integer), it must be exactly 32 bytes
-/// (the RFC 8032 private-key seed).  The public key is re-derived from it.
-///
-/// Returns `{PublicKey, PrivateKey}` where both are 32-byte binaries.
-///
-/// OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
-///             `lib/crypto/src/crypto.erl:generate_key/2,3`.
-fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
-    use ring::rand::SecureRandom;
-    use ring::signature::{Ed25519KeyPair, KeyPair as _};
-
-    let seed_bytes: Vec<u8> = if is_undefined(priv_term) {
-        let rng = ring::rand::SystemRandom::new();
-        let mut seed = vec![0u8; 32];
-        rng.fill(&mut seed)
-            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-        seed
-    } else {
-        match priv_term.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => key_integer_to_biguint(priv_term)?.to_bytes_be(),
-        }
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "dh_compute_key_nif",
+    arity = 3,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_dh_compute_key_nif_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let other = match read_binary(args, 0) {
+        Ok(bytes) => BigUint::from_bytes_be(&bytes),
+        Err(failure) => return raise(call, failure),
     };
-
-    if seed_bytes.len() != 32 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
-    }
-
-    let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed_bytes)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-
-    let pub_bytes = key_pair.public_key().as_ref().to_vec();
-    let priv_bytes = seed_bytes;
-
-    Ok(make_tuple2(
-        Term::binary(pub_bytes),
-        Term::binary(priv_bytes),
-    ))
-}
-
-// ---------------------------------------------------------------------------
-// Shared dispatch
-// ---------------------------------------------------------------------------
-
-/// Big-endian scalar for the OpenSSL-backed ECDH curves: `undefined` -> `None`
-/// (generate fresh), a binary or integer -> `Some(bytes)` (re-derive).
-fn ecdh_priv_scalar(priv_in: &Term) -> Result<Option<Vec<u8>>, Exception> {
-    if is_undefined(priv_in) {
-        return Ok(None);
-    }
-    Ok(Some(match priv_in.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        _ => key_integer_to_biguint(priv_in)?.to_bytes_be(),
-    }))
-}
-
-/// Ed448 seed for the OpenSSL-backed generate: `undefined` -> `None`, a binary
-/// 57-byte private -> `Some`. A non-binary private is a bad argument.
-fn ed448_seed(priv_in: &Term) -> Result<Option<Vec<u8>>, Exception> {
-    if is_undefined(priv_in) {
-        return Ok(None);
-    }
-    match priv_in.view() {
-        ReprView::Binary(b) => Ok(Some(b.to_vec())),
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    }
-}
-
-/// Big-endian bytes of the DSA domain params `[P, Q, G]` (three elements).
-fn dss_params(params: &Term) -> Result<Vec<Vec<u8>>, Exception> {
-    let items = collect_list(params)?;
-    wrapped_key_integer_list_to_biguints(&items, 3).map(|components| {
-        components
-            .into_iter()
-            .map(|component| component.to_bytes_be())
-            .collect()
-    })
-}
-
-fn generate_function_clause(type_term: &Term, params: &Term, priv_in: &Term) -> Exception {
-    Exception::function_clause_no_interner().with_synthetic_top_frame(
-        crypto_atom("crypto"),
-        crypto_atom("generate_key"),
-        proper_list([type_term.clone(), params.clone(), priv_in.clone()]),
-    )
-}
-
-fn generate_provider_error(
-    error: Exception,
-    type_term: &Term,
-    params: &Term,
-    priv_in: &Term,
-    public_arity: usize,
-) -> Exception {
-    let args = if public_arity == 2 {
-        vec![type_term.clone(), params.clone()]
-    } else {
-        vec![type_term.clone(), params.clone(), priv_in.clone()]
+    let private = match read_binary(args, 1) {
+        Ok(bytes) => BigUint::from_bytes_be(&bytes),
+        Err(failure) => return raise(call, failure),
     };
-    error.with_synthetic_top_frame(
-        crypto_atom("crypto"),
-        crypto_atom("generate_key"),
-        proper_list(args),
-    )
+    let (prime, _) = match read_dh_params(args, 2) {
+        Ok(params) => params,
+        Err(failure) => return raise(call, failure),
+    };
+    if prime < BigUint::from(2_u8) {
+        return raise(call, KeyFailure::Badarg);
+    }
+    return_binary(call, args, other.modpow(&private, &prime).to_bytes_be())
 }
 
-fn dispatch_generate_key_direct(
-    type_term: &Term,
-    params: &Term,
-    priv_in: &Term,
-    public_arity: usize,
-) -> Result<Term, Exception> {
-    let type_atom = match type_term.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(generate_function_clause(type_term, params, priv_in)),
-    };
+fn pad_scalar_be(bytes: &[u8], width: usize) -> Result<Vec<u8>, KeyFailure> {
+    let nonzero = bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len());
+    let significant = &bytes[nonzero..];
+    if significant.len() > width {
+        return Err(KeyFailure::Badarg);
+    }
+    let mut padded = vec![0; width - significant.len()];
+    padded.extend_from_slice(significant);
+    Ok(padded)
+}
 
-    match type_atom.as_str() {
-        "ecdh" => {
-            let curve = match params.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+fn generate_ec_named(
+    curve: &str,
+    private: Option<&[u8]>,
+) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
+    macro_rules! named_curve {
+        ($secret:ty, $encoded:ty, $width:expr) => {{
+            let secret = match private {
+                Some(bytes) => <$secret>::from_slice(&pad_scalar_be(bytes, $width)?)
+                    .map_err(|_| KeyFailure::Badarg)?,
+                None => <$secret>::random(&mut rand::rngs::OsRng),
             };
-            match curve.as_str() {
-                "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
-                "secp384r1" => ecdh_p384_generate(priv_in),
-                "secp521r1" => ecdh_p521_generate(priv_in),
-                "secp256k1" => ecdh_k256_generate(priv_in),
-                "x25519" => x25519_generate(priv_in),
-                // X448 is a safe-Rust default (the `x448` crate), alongside x25519.
-                "x448" => x448_generate(priv_in),
-                // Brainpool + binary (sect*/c2*) curves are closed by the
-                // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
-                // the default build gets `Ok(None)` and keeps `notsup`.
-                other if is_known_otp_ec_curve(other) => {
-                    match crate::backend::ecdh_generate(
-                        other,
-                        ecdh_priv_scalar(priv_in)?.as_deref(),
-                    )? {
-                        Some((pub_bytes, priv_bytes)) => Ok(make_tuple2(
-                            Term::binary(pub_bytes),
-                            Term::binary(priv_bytes),
-                        )),
-                        None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
-                    }
-                }
-                _ => Err(generate_provider_error(
-                    crypto_nif_error("ec.c", "badarg", 391, "Couldn't get Curve definition"),
-                    type_term,
-                    params,
-                    priv_in,
-                    public_arity,
-                )),
-            }
-        }
-        "eddsa" => {
-            let curve = match params.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+            let public = <$encoded>::from(&secret.public_key());
+            Ok((public.as_bytes().to_vec(), secret.to_bytes().to_vec()))
+        }};
+    }
+    match curve {
+        "secp256r1" | "prime256v1" => named_curve!(p256::SecretKey, p256::EncodedPoint, 32),
+        "secp384r1" => named_curve!(p384::SecretKey, p384::EncodedPoint, 48),
+        "secp521r1" => named_curve!(p521::SecretKey, p521::EncodedPoint, 66),
+        "secp256k1" => {
+            use k256::elliptic_curve::sec1::ToEncodedPoint;
+            let secret = match private {
+                Some(bytes) => k256::SecretKey::from_slice(&pad_scalar_be(bytes, 32)?)
+                    .map_err(|_| KeyFailure::Badarg)?,
+                None => k256::SecretKey::random(&mut rand::rngs::OsRng),
             };
-            match curve.as_str() {
-                "ed25519" => eddsa_ed25519_generate(priv_in),
-                // Ed448: ring 0.17 does not expose EVP_PKEY_ED448. Closed by the
-                // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
-                // default build -> notsup.
-                "ed448" => {
-                    let (pub_bytes, priv_bytes) =
-                        crate::backend::ed448_generate(ed448_seed(priv_in)?.as_deref())?;
-                    Ok(make_tuple2(
-                        Term::binary(pub_bytes),
-                        Term::binary(priv_bytes),
-                    ))
-                }
-                _ => Err(generate_function_clause(type_term, params, priv_in)),
-            }
+            let public = secret.public_key().to_encoded_point(false);
+            Ok((public.as_bytes().to_vec(), secret.to_bytes().to_vec()))
         }
-        // eddh (OTP 29): Edwards-curve Diffie-Hellman keygen. The math is
-        // identical to `ecdh` over the same Montgomery curve -- eddh/x25519 and
-        // ecdh/x25519 interoperate byte-for-byte (RFC 7748), so x25519 reuses the
-        // default x25519-dalek backend and x448 reuses the default `x448`-crate
-        // backend, exactly as ecdh/x448 does. OTP's `crypto.erl` defines eddh
-        // only for x25519/x448, so any other curve atom (or a non-atom) matches
-        // no clause and raises `function_clause`.
-        "eddh" => {
-            let curve = match params.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(generate_function_clause(type_term, params, priv_in)),
+        _ => Err(KeyFailure::Notsup),
+    }
+}
+
+fn compute_ec_named(curve: &str, other: &[u8], private: &[u8]) -> Result<Vec<u8>, KeyFailure> {
+    macro_rules! named_curve {
+        ($secret:ty, $public:ty, $ecdh:path, $width:expr) => {{
+            let secret = <$secret>::from_slice(&pad_scalar_be(private, $width)?)
+                .map_err(|_| KeyFailure::Badarg)?;
+            let peer = <$public>::from_sec1_bytes(other).map_err(|_| KeyFailure::Badarg)?;
+            let shared = $ecdh(secret.to_nonzero_scalar(), peer.as_affine());
+            Ok(shared.raw_secret_bytes().to_vec())
+        }};
+    }
+    match curve {
+        "secp256r1" | "prime256v1" => named_curve!(
+            p256::SecretKey,
+            p256::PublicKey,
+            p256::ecdh::diffie_hellman,
+            32
+        ),
+        "secp384r1" => named_curve!(
+            p384::SecretKey,
+            p384::PublicKey,
+            p384::ecdh::diffie_hellman,
+            48
+        ),
+        "secp521r1" => named_curve!(
+            p521::SecretKey,
+            p521::PublicKey,
+            p521::ecdh::diffie_hellman,
+            66
+        ),
+        "secp256k1" => named_curve!(
+            k256::SecretKey,
+            k256::PublicKey,
+            k256::ecdh::diffie_hellman,
+            32
+        ),
+        _ => Err(KeyFailure::Notsup),
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ec_generate_key_nif",
+    arity = 2,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_ec_generate_key_nif_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let curve = match read_curve_name(args, 0) {
+        Ok(curve) => curve,
+        Err(failure) => return raise(call, failure),
+    };
+    let private = match read_optional_binary(args, 1) {
+        Ok(private) => private,
+        Err(failure) => return raise(call, failure),
+    };
+    match generate_ec_named(&curve, private.as_deref()) {
+        Ok((public, private)) => return_binary_pair(call, args, public, private),
+        Err(failure) => raise(call, failure),
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "ecdh_compute_key_nif",
+    arity = 3,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_ecdh_compute_key_nif_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let other = match read_binary(args, 0) {
+        Ok(bytes) => bytes,
+        Err(failure) => return raise(call, failure),
+    };
+    let curve = match read_curve_name(args, 1) {
+        Ok(curve) => curve,
+        Err(failure) => return raise(call, failure),
+    };
+    let private = match read_binary(args, 2) {
+        Ok(bytes) => bytes,
+        Err(failure) => return raise(call, failure),
+    };
+    match compute_ec_named(&curve, &other, &private) {
+        Ok(secret) => return_binary(call, args, secret),
+        Err(failure) => raise(call, failure),
+    }
+}
+
+fn generate_evp_key(curve: &str, private: Option<&[u8]>) -> Result<(Vec<u8>, Vec<u8>), KeyFailure> {
+    match curve {
+        "x25519" => {
+            use x25519_dalek::{PublicKey, StaticSecret};
+            let secret = if let Some(bytes) = private {
+                let scalar: [u8; 32] = bytes.try_into().map_err(|_| KeyFailure::Badarg)?;
+                StaticSecret::from(scalar)
+            } else {
+                StaticSecret::random_from_rng(rand::rngs::OsRng)
             };
-            match curve.as_str() {
-                "x25519" => x25519_generate(priv_in),
-                "x448" => x448_generate(priv_in),
-                _ => Err(generate_function_clause(type_term, params, priv_in)),
-            }
+            let public = PublicKey::from(&secret);
+            Ok((public.to_bytes().to_vec(), secret.to_bytes().to_vec()))
         }
-        "rsa" => unreachable!("RSA is routed through the blocking-work seam"),
-        "dh" => dh_generate(params, priv_in),
-        "srp" => crate::srp::generate(params, priv_in),
-        // ML-KEM (FIPS 203 post-quantum KEM). OTP's `generate_key(Type, [],
-        // PrivKey)` clause dispatches mlkem512/768/1024 to evp_generate_key_nif;
-        // `Params` is `[]` and the keypair is freshly generated (PrivKeyIn is
-        // ignored, matching OTP's randomized keygen). See `mlkem.rs`.
+        "x448" => {
+            use rand::RngCore;
+            let scalar: [u8; 56] = if let Some(bytes) = private {
+                bytes.try_into().map_err(|_| KeyFailure::Badarg)?
+            } else {
+                let mut scalar = [0_u8; 56];
+                rand::rngs::OsRng.fill_bytes(&mut scalar);
+                scalar
+            };
+            let public =
+                x448::x448(scalar, x448::X448_BASEPOINT_BYTES).ok_or(KeyFailure::Badarg)?;
+            Ok((public.to_vec(), scalar.to_vec()))
+        }
+        "ed25519" => {
+            use ring::rand::SecureRandom;
+            use ring::signature::{Ed25519KeyPair, KeyPair as _};
+            let seed = if let Some(bytes) = private {
+                bytes.to_vec()
+            } else {
+                let mut seed = vec![0; 32];
+                ring::rand::SystemRandom::new()
+                    .fill(&mut seed)
+                    .map_err(|_| KeyFailure::Error)?;
+                seed
+            };
+            let pair =
+                Ed25519KeyPair::from_seed_unchecked(&seed).map_err(|_| KeyFailure::Badarg)?;
+            Ok((pair.public_key().as_ref().to_vec(), seed))
+        }
         "mlkem512" | "mlkem768" | "mlkem1024" => {
-            crate::mlkem::dispatch_generate(type_atom.as_str(), params)
+            #[allow(deprecated)]
+            use ml_kem::ExpandedKeyEncoding;
+            use ml_kem::kem::{Kem, KeyExport};
+            macro_rules! generate {
+                ($kem:ty) => {{
+                    let (private, public) = <$kem>::generate_keypair();
+                    #[allow(deprecated)]
+                    let private = private.to_expanded_bytes().to_vec();
+                    Ok((public.to_bytes().to_vec(), private))
+                }};
+            }
+            match curve {
+                "mlkem512" => generate!(ml_kem::MlKem512),
+                "mlkem768" => generate!(ml_kem::MlKem768),
+                _ => generate!(ml_kem::MlKem1024),
+            }
         }
-        // ML-DSA (FIPS 204 post-quantum signature). Same `generate_key(Type, [],
-        // PrivKey)` clause as ML-KEM: `Params` is `[]`, keypair freshly
-        // generated (PrivKeyIn ignored). See `mldsa.rs`.
-        "mldsa44" | "mldsa65" | "mldsa87" => crate::mldsa::dispatch_generate(type_atom.as_str()),
-        // DSA/DSS keygen over domain params `[P, Q, G]` -- optional OpenSSL C
-        // backend (ADR 0026); default build -> notsup. OTP source:
-        // lib/crypto/c_src/dh.c / evp.c (DSA generate path).
-        "dss" => {
-            let pqg = dss_params(params)?;
-            let (pub_bytes, priv_bytes) = crate::backend::dss_generate(&pqg[0], &pqg[1], &pqg[2])?;
-            Ok(make_tuple2(
-                Term::binary(pub_bytes),
-                Term::binary(priv_bytes),
-            ))
+        "mldsa44" | "mldsa65" | "mldsa87" => {
+            use ml_dsa::signature::Keypair;
+            use ml_dsa::{Generate, SigningKey};
+            macro_rules! generate {
+                ($params:ty) => {{
+                    let private = SigningKey::<$params>::generate();
+                    let public = private.verifying_key().encode().to_vec();
+                    #[allow(deprecated)]
+                    let private = private.expanded_key().to_expanded().to_vec();
+                    Ok((public, private))
+                }};
+            }
+            match curve {
+                "mldsa44" => generate!(ml_dsa::MlDsa44),
+                "mldsa65" => generate!(ml_dsa::MlDsa65),
+                _ => generate!(ml_dsa::MlDsa87),
+            }
         }
-        _ if matches!(params.view(), ReprView::Nil) => Err(generate_provider_error(
-            crypto_nif_error("evp.c", "badarg", 259, "Bad key type"),
-            type_term,
-            params,
-            priv_in,
-            public_arity,
-        )),
-        _ => Err(generate_function_clause(type_term, params, priv_in)),
+        "ed448" => Err(KeyFailure::Notsup),
+        _ => Err(KeyFailure::Badarg),
     }
 }
 
-fn dispatch_generate_key(
-    type_term: &Term,
-    params: &Term,
-    priv_in: &Term,
-    public_arity: usize,
-) -> Result<NativeOutcome, Exception> {
-    if matches!(type_term.view(), ReprView::Atom(a) if a.atom().as_str() == "rsa") {
-        rsa_generate(params, priv_in)
-    } else {
-        dispatch_generate_key_direct(type_term, params, priv_in, public_arity)
-            .map(NativeOutcome::Return)
+fn compute_evp_key(curve: &str, other: &[u8], private: &[u8]) -> Result<Vec<u8>, KeyFailure> {
+    match curve {
+        "x25519" => {
+            use x25519_dalek::{PublicKey, StaticSecret};
+            let peer: [u8; 32] = other.try_into().map_err(|_| KeyFailure::Badarg)?;
+            let scalar: [u8; 32] = private.try_into().map_err(|_| KeyFailure::Badarg)?;
+            let secret = StaticSecret::from(scalar).diffie_hellman(&PublicKey::from(peer));
+            Ok(secret.as_bytes().to_vec())
+        }
+        "x448" => {
+            let peer: [u8; 56] = other.try_into().map_err(|_| KeyFailure::Badarg)?;
+            let scalar: [u8; 56] = private.try_into().map_err(|_| KeyFailure::Badarg)?;
+            x448::x448(scalar, peer)
+                .map(|shared| shared.to_vec())
+                .ok_or(KeyFailure::Badarg)
+        }
+        _ => Err(KeyFailure::Badarg),
     }
 }
 
-// ---------------------------------------------------------------------------
-// BIF bodies
-// ---------------------------------------------------------------------------
-
-/// `crypto:generate_key(Type, Params) -> {Public, Private}`
-///
-/// Generates a fresh key pair for the given algorithm type.
-///
-/// OTP source: `lib/crypto/src/crypto.erl:generate_key/2`.
-///
-/// # Errors
-///
-/// Unknown types and unknown EdDH/EdDSA curves retain the Erlang wrapper's
-/// `function_clause`, except the generic `generate_key(Type, [], _)` provider
-/// path, which reports OTP's structured `evp.c` badarg. Invalid ECDH curves
-/// report the provider's structured `ec.c` badarg; known unavailable curves
-/// remain `error:notsup`.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 2, cost = 200)]
-pub fn bif_generate_key_2(type_term: Term, params: Term) -> Result<NativeOutcome, Exception> {
-    let undef = Term::atom(atom_undefined().clone());
-    dispatch_generate_key(&type_term, &params, &undef, 2)
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "evp_generate_key_nif",
+    arity = 2,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_evp_generate_key_nif_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let curve = match read_atom(args, 0) {
+        Ok(curve) => curve,
+        Err(failure) => return raise(call, failure),
+    };
+    let private = match read_optional_binary(args, 1) {
+        Ok(private) => private,
+        Err(failure) => return raise(call, failure),
+    };
+    match generate_evp_key(curve.as_str(), private.as_deref()) {
+        Ok((public, private)) => return_binary_pair(call, args, public, private),
+        Err(failure) => raise(call, failure),
+    }
 }
 
-/// `crypto:generate_key(Type, Params, PrivateKey) -> {Public, Private}`
-///
-/// Re-derives or generates a key pair. For ECDH/DH, `PrivateKey` may be
-/// an existing scalar (bytes or integer) to re-derive the public key from.
-/// For RSA, `PrivateKey` must be `undefined` (OTP only supports fresh RSA
-/// key generation).
-///
-/// OTP source: `lib/crypto/src/crypto.erl:generate_key/3`.
-///
-/// # Errors
-///
-/// Unknown types and unknown EdDH/EdDSA curves retain the Erlang wrapper's
-/// `function_clause`, except the generic `generate_key(Type, [], _)` provider
-/// path, which reports OTP's structured `evp.c` badarg. Invalid ECDH curves
-/// report the provider's structured `ec.c` badarg; known unavailable curves
-/// remain `error:notsup`.
-/// `PrivateKey` must be `undefined` for `rsa`; a scalar there is `badarg`.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "generate_key", arity = 3, cost = 200)]
-pub fn bif_generate_key_3(
-    type_term: Term,
-    params: Term,
-    priv_in: Term,
-) -> Result<NativeOutcome, Exception> {
-    dispatch_generate_key(&type_term, &params, &priv_in, 3)
-}
-
-/// `crypto:compute_key(Type, OthersPublicKey, MyPrivateKey, Params) -> SharedSecret`
-///
-/// Shared-secret derivation:
-/// - `Type = ecdh`, `Params` = curve atom: `x25519` (raw 32-byte secret),
-///   `secp256r1`/`prime256v1` (32-byte X-coord), `secp384r1` (48-byte X-coord),
-///   or `secp521r1` (66-byte X-coord).
-/// - `Type = dh`, `Params` = `[P, G]`: classic Diffie-Hellman, returns
-///   `OthersPublic^MyPrivate mod P` as a big-endian binary.
-/// - `Type = eddh`, `Params` = curve atom `x25519` (raw 32-byte secret) or
-///   `x448` (raw 56-byte secret via the safe-Rust `x448` crate). Byte-identical
-///   to the matching `ecdh` curve.
-///
-/// Unknown types and unknown EdDH curves raise `error:function_clause`.
-/// Unknown ECDH curves reach the native provider and raise its structured
-/// `error` reason; known curves without a configured backend remain `notsup`.
-///
-/// OTP source: `lib/crypto/src/crypto.erl:compute_key/4`,
-///             `lib/crypto/c_src/ec.c` (`ecdh_compute_key_nif`),
-///             `lib/crypto/c_src/dh.c` (`dh_compute_key_nif`).
-///
-/// # Errors
-///
-/// Raises `error:function_clause` when `Type` is unknown, and `error:badarg`
-/// when the peer public key
-/// or own private key is not a binary or integer of the length the curve or
-/// group requires, or when `Params` is not the shape that type expects, and
-/// `error:function_clause` for a `Params` list of the wrong arity. Raises
-/// `error:notsup` for a known named curve this build does not carry. Unknown
-/// ECDH curves retain the provider's structured `error` reason.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "compute_key", arity = 4, cost = 200)]
-pub fn bif_compute_key_4(
-    type_term: Term,
-    others_pub: Term,
-    my_priv: Term,
-    params: Term,
-) -> Result<Term, Exception> {
-    let stack_args = vec![
-        type_term.clone(),
-        others_pub.clone(),
-        my_priv.clone(),
-        params.clone(),
-    ];
-    let at_compute_key = |error: Exception| {
-        error.with_synthetic_top_frame(
-            crypto_atom("crypto"),
-            crypto_atom("compute_key"),
-            proper_list(stack_args.clone()),
-        )
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "evp_compute_key_nif",
+    arity = 3,
+    cost = 200,
+    visibility = "private_nif"
+)]
+pub fn bif_evp_compute_key_nif_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let curve = match read_atom(args, 0) {
+        Ok(curve) => curve,
+        Err(failure) => return raise(call, failure),
     };
-    let type_atom = match type_term.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(at_compute_key(Exception::function_clause_no_interner())),
+    let other = match read_binary(args, 1) {
+        Ok(bytes) => bytes,
+        Err(failure) => return raise(call, failure),
     };
-    match type_atom.as_str() {
-        // DH: Params is `[P, G]`, not a curve atom.
-        "dh" => dh_compute(&others_pub, &my_priv, &params),
-        "srp" => crate::srp::compute(&others_pub, &my_priv, &params),
-        // eddh: Edwards-curve DH shared-secret derivation. Byte-identical to the
-        // `ecdh` path over the same curve (eddh/x25519 == ecdh/x25519, RFC 7748).
-        // x448 uses the safe-Rust `x448`-crate default backend; any other curve
-        // is `function_clause`, matching OTP's `crypto.erl`.
-        "eddh" => {
-            let curve = match params.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(at_compute_key(Exception::function_clause_no_interner())),
-            };
-            match curve.as_str() {
-                "x25519" => x25519_compute(&others_pub, &my_priv),
-                "x448" => x448_compute(&others_pub, &my_priv),
-                _ => Err(at_compute_key(Exception::function_clause_no_interner())),
-            }
-        }
-        "ecdh" => {
-            let curve = match params.view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-            };
-            match curve.as_str() {
-                "x25519" => x25519_compute(&others_pub, &my_priv),
-                "secp256r1" | "prime256v1" => ecdh_p256_compute(&others_pub, &my_priv),
-                "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
-                "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
-                "secp256k1" => ecdh_k256_compute(&others_pub, &my_priv),
-                "x448" => x448_compute(&others_pub, &my_priv),
-                // Brainpool + binary curves via the optional OpenSSL C backend
-                // (ADR 0026); default build -> notsup.
-                other if is_known_otp_ec_curve(other) => {
-                    let others_bytes = match others_pub.view() {
-                        ReprView::Binary(b) => b.to_vec(),
-                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
-                    };
-                    let priv_bytes = match my_priv.view() {
-                        ReprView::Binary(b) => b.to_vec(),
-                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
-                    };
-                    match crate::backend::ecdh_compute(other, &others_bytes, &priv_bytes)? {
-                        Some(ss) => Ok(Term::binary(ss)),
-                        None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
-                    }
-                }
-                _ => Err(at_compute_key(crypto_nif_error(
-                    "ec.c",
-                    "error",
-                    84,
-                    "Bad curve def. Expect 5-tuple.",
-                ))),
-            }
-        }
-        _ => Err(at_compute_key(Exception::function_clause_no_interner())),
+    let private = match read_binary(args, 2) {
+        Ok(bytes) => bytes,
+        Err(failure) => return raise(call, failure),
+    };
+    match compute_evp_key(curve.as_str(), &other, &private) {
+        Ok(shared) => return_binary(call, args, shared),
+        Err(failure) => raise(call, failure),
     }
 }
 
 #[cfg(test)]
-mod scheduler_tests {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use std::task::{Context, Poll};
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use std::time::{Duration, Instant};
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use dreamvm_resources::{async_bif, blocking_pool};
-
+mod tests {
     use super::*;
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn atom(name: &[u8]) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(name).expect("static atom"))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn test_pid() -> dreamvm_term::Pid {
-        let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom");
-        dreamvm_term::Pid::external(erly_symbols::Pid::new(node, 1, 0, 0))
+    fn unhex(hex: &str) -> Vec<u8> {
+        let hex: String = hex.chars().filter(|ch| !ch.is_whitespace()).collect();
+        (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
+            .collect()
     }
 
     #[test]
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn attributed_rsa_traps_while_direct_curve_generation_stays_in_slot() {
-        let accounting = std::sync::Arc::new(
-            blocking_pool::BlockingPoolAccounting::with_known_pool_size(1),
+    fn pinned_otp_p256_public_and_shared_secret() {
+        let private = unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+        let other = unhex(
+            "04db26f7589c4d83fbb4916bcc6b9ec4584dc56ded4a1bf8f3dcbffed1e86c59a5\
+             4ed238213dbb28121273a28b2546df575b709cdbd4157f8155efcfea86825c62",
         );
-        blocking_pool::set_current(std::sync::Arc::clone(&accounting));
-        async_bif::set_current_pid(test_pid());
-
-        let direct =
-            bif_generate_key_3_inner(atom(b"ecdh"), atom(b"x25519"), Term::binary(vec![7; 32]))
-                .expect("x25519 key re-derivation");
-        assert!(
-            matches!(direct, NativeOutcome::Return(_)),
-            "OTP keeps EVP curve key generation on the ordinary scheduler"
+        let expected_public = unhex(
+            "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6\
+             7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299",
         );
+        let (public, roundtrip) = generate_ec_named("secp256r1", Some(&private)).unwrap();
+        assert_eq!(public, expected_public);
+        assert_eq!(roundtrip, private);
+        let shared = compute_ec_named("secp256r1", &other, &private).unwrap();
+        assert_eq!(
+            shared,
+            unhex("1f91af91c57f0dc55fd81fde382ae3b0d4c9fba45ec862d2f969edcd12a1910d")
+        );
+    }
 
-        let rsa = bif_generate_key_2_inner(
-            atom(b"rsa"),
-            Term::tuple(vec![Term::int(512), Term::int(65_537)]),
-        )
-        .expect("RSA worker admission");
-        async_bif::clear_current_pid();
-        blocking_pool::clear_current();
+    #[test]
+    fn pinned_otp_p384_public_and_shared_secret() {
+        let mut private_a = vec![0; 48];
+        private_a[47] = 1;
+        let mut private_b = vec![0; 48];
+        private_b[47] = 2;
+        let expected_a = unhex(
+            "04aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a38\
+             5502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f\
+             8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+        );
+        let expected_b = unhex(
+            "0408d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e\
+             4fe0e86ebe0e64f85b96a9c75295df618e80f1fa5b1b3cedb7bfe8dffd6dba74b\
+             275d875bc6cc43e904e505f256ab4255ffd43e94d39e22d61501e700a940e80",
+        );
+        let expected_shared = unhex(
+            "08d999057ba3d2d969260045c55b97f089025959a6f434d651d207d19fb96e9e\
+             4fe0e86ebe0e64f85b96a9c75295df61",
+        );
+        let (public_a, roundtrip_a) = generate_ec_named("secp384r1", Some(&private_a)).unwrap();
+        let (public_b, _) = generate_ec_named("secp384r1", Some(&private_b)).unwrap();
+        assert_eq!(public_a, expected_a);
+        assert_eq!(public_b, expected_b);
+        assert_eq!(roundtrip_a, private_a);
+        assert_eq!(
+            compute_ec_named("secp384r1", &public_b, &private_a).unwrap(),
+            expected_shared
+        );
+    }
 
-        let NativeOutcome::Trap(mut trap) = rsa else {
-            panic!("OTP schedules every RSA key generation as dirty CPU work");
-        };
-        let waker = std::task::Waker::noop();
-        let mut context = Context::from_waker(waker);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let result = loop {
-            match trap.as_mut().poll(&mut context) {
-                Poll::Ready(result) => break result.expect("RSA completion"),
-                Poll::Pending if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Poll::Pending => panic!("RSA generation trap did not complete"),
-            }
-        };
-        assert!(
-            matches!(result.view(), ReprView::Tuple(parts) if parts.len() == 2),
-            "resumed call must build the public/private tuple"
+    #[test]
+    fn pinned_otp_p521_key_agreement_round_trip() {
+        let mut private_a = vec![0; 66];
+        private_a[65] = 1;
+        let mut private_b = vec![0; 66];
+        private_b[65] = 2;
+        let (public_a, _) = generate_ec_named("secp521r1", Some(&private_a)).unwrap();
+        let (public_b, _) = generate_ec_named("secp521r1", Some(&private_b)).unwrap();
+        assert_eq!(public_a.len(), 133);
+        assert_eq!(public_b.len(), 133);
+        assert_eq!(
+            compute_ec_named("secp521r1", &public_b, &private_a).unwrap(),
+            compute_ec_named("secp521r1", &public_a, &private_b).unwrap()
+        );
+    }
+
+    #[test]
+    fn pinned_otp_dh_shared_secret() {
+        let prime = BigUint::from_bytes_be(&unhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74\
+             020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437\
+             4FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED\
+             EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF05\
+             98DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB\
+             9ED529077096966D670C354E4ABC9804F1746C08CA237327FFFFFFFFFFFFFFFF",
+        ));
+        let other = BigUint::from_bytes_be(&unhex(
+            "d515afdf966b10599209da213de3d74695112301ddb53b4f37e1d4cdaea94d24\
+             de0873fe73ff2c2ade74c9ec2b794fa0148a2730563d538256f342ecd6d52da0\
+             e201cad57c6f53d042d3d0c38b2188555e4c414e7e2133384fd0de5db5b03426\
+             7dbaf726f9c06f77056e4ff1f16e62597cf4753d3bf7bfbb35882f5572c7e173\
+             4d77f8673bc8b19e86d2dd244a45851cd5f0d6dd2300fa92012e0832aa34e8f4\
+             82d5527dd474c9b90b368d823c4e41ab5084c12d15489dd0f96627ff326d1020",
+        ));
+        let expected = unhex(
+            "8f84b47b644196ba23604fe3a21666a4dc64c83d1f2309ed48869f2bbf20fc4e\
+             0460930a45f2a6e89fb068b874981980df08702701f3fc23619c60aed569fbdc\
+             1b03ae7de29a8072e939ecc68630f5eb174d45944b7ea6dafcee0adb3de7597c\
+             7755204c2123cceec55293ac1f17f5e1d7912badcb515bee5a3bcca49eaca0b4\
+             1b1fb11ef0dc95591fd9771baad7d218d713fff71f39753afbab1aab5518c665\
+             1b51b92d6ac5c856d9375e619a34b4a0e89c71ea8a9e76422b1a2dbff7870cac",
         );
         assert_eq!(
-            accounting.in_flight(),
-            0,
-            "blocking-pool accounting must drain after completion"
+            other
+                .modpow(&BigUint::from(12345_u32), &prime)
+                .to_bytes_be(),
+            expected
         );
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
-    fn selected_rsa_recipe_exhausts_success_failure_cancel_and_death() {
-        use dreamvm_error::ResumeContextTerminal;
+    fn pinned_otp_x448_public_and_shared_secret() {
+        let private: Vec<u8> = (0..56).collect();
+        let other = unhex(
+            "0ED67B03D17AEB25A19D66518441E746220D612819248CBF65A7D05D1513FF15\
+             032BAD4A001434AEF7354EBCC4F9ED6708E484EA8BB645A9",
+        );
+        let (public, roundtrip) = generate_evp_key("x448", Some(&private)).unwrap();
+        assert_eq!(roundtrip, private);
+        assert_eq!(
+            public,
+            unhex(
+                "3C6FD1D02960E0D9E93308FC65736141C30DB307977F81B7B10996E51E53F573\
+                   E5C86621205FF491209D3B7CD7933428177BA4DEFAE14DC1"
+            )
+        );
+        assert_eq!(
+            compute_evp_key("x448", &other, &private).unwrap(),
+            unhex(
+                "A0D671860A4EDFA81BA07BD639E3952857B3C23D3707A57A8388EB846F8280E6\
+                   21776A93074DFC076E7A8A3FFE038609A582B8E0F2327B84"
+            )
+        );
+    }
 
-        let success = RsaResumeRecipe {
-            result: Ok(RsaKeyBytes {
-                components: (0_u8..8).map(|byte| vec![byte; 80]).collect(),
-            }),
-        };
+    #[test]
+    fn selected_rsa_recipe_covers_terminal_outcomes() {
+        use dreamvm_error::ResumeContextTerminal;
         let rows = [
-            (success, true),
+            (
+                RsaResumeRecipe {
+                    result: Ok(RsaKeyBytes {
+                        components: vec![vec![1]; 8],
+                    }),
+                },
+                true,
+            ),
             (
                 RsaResumeRecipe {
                     result: Err(RsaWorkError::LowLevel),
@@ -1451,7 +863,6 @@ mod scheduler_tests {
                 },
                 false,
             ),
-            (RsaResumeRecipe::worker_dead(), false),
         ];
         for (recipe, returns) in rows {
             let (terminal, return_count, raise_count) = crate::trap_resume::probe_recipe(recipe);

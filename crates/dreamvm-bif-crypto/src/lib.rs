@@ -92,6 +92,7 @@ mod dispatch;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod exor;
 mod extensions;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod generate_key;
 mod hash;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -156,6 +157,13 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         mod_exp_selected::bif_mod_exp_nif_4_selected_shim as *const (),
         pbkdf2::bif_pbkdf2_hmac_nif_5_selected_shim as *const (),
         mac::bif_mac_nif_4_selected_shim as *const (),
+        generate_key::bif_rsa_generate_key_nif_2_selected_shim as *const (),
+        generate_key::bif_dh_generate_key_nif_4_selected_shim as *const (),
+        generate_key::bif_dh_compute_key_nif_3_selected_shim as *const (),
+        generate_key::bif_ec_generate_key_nif_2_selected_shim as *const (),
+        generate_key::bif_ecdh_compute_key_nif_3_selected_shim as *const (),
+        generate_key::bif_evp_generate_key_nif_2_selected_shim as *const (),
+        generate_key::bif_evp_compute_key_nif_3_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

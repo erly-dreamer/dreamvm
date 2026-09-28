@@ -18,9 +18,6 @@ use crate::cipher::{
     bif_crypto_init_4_shim, bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim,
     bif_crypto_one_time_aead_6_shim, bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
-use crate::generate_key::{
-    bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
-};
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
@@ -68,11 +65,6 @@ const CRYPTO_SIGN_COST: u32 = 100;
 
 /// Baseline for OTP-direct public-key verification, including ML-DSA.
 const CRYPTO_VERIFY_COST: u32 = 80;
-
-/// Admission cost for `generate_key/{2,3}`. OTP keeps curve, DH, ML-KEM, and
-/// ML-DSA generation direct, while RSA parks on the bounded blocking pool for
-/// its prime search.
-const CRYPTO_GENERATE_KEY_COST: u32 = 200;
 
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs
@@ -237,34 +229,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 6,
         cost: CRYPTO_VERIFY_COST,
         func: bif_verify_6_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // v0.6 key generation: crypto:generate_key/{2,3}
-    // OTP source: lib/crypto/src/crypto.erl:generate_key/{2,3}
-    // Types: ecdh (secp256r1/secp384r1), rsa, dh.
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "crypto",
-        function: "generate_key",
-        arity: 2,
-        cost: CRYPTO_GENERATE_KEY_COST,
-        func: bif_generate_key_2_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "generate_key",
-        arity: 3,
-        cost: CRYPTO_GENERATE_KEY_COST,
-        func: bif_generate_key_3_shim,
-    },
-    // crypto:compute_key/4 -- ECDH shared-secret derivation (x25519 + NIST curves).
-    // OTP source: lib/crypto/src/crypto.erl:compute_key/4.
-    BifEntry {
-        module: "crypto",
-        function: "compute_key",
-        arity: 4,
-        cost: CRYPTO_GENERATE_KEY_COST,
-        func: bif_compute_key_4_shim,
     },
     // ---------------------------------------------------------------------------
     // ML-KEM (FIPS 203 post-quantum KEM): encapsulate_key/2 + decapsulate_key/3.

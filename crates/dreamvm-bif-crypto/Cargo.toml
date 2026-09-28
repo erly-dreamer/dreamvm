@@ -104,7 +104,7 @@ ed25519-dalek = { version = "2" }
 # is the mature, widely-deployed pure-Rust X448 (RFC 7748) implementation: a
 # stable (non-pre-release) 0.6.0 release of a fixed primitive, ~1.9M downloads.
 # Its raw 56-byte encodings and internal RFC 7748 scalar clamping match OTP's
-# wire format byte-for-byte (verified in tests/x448_oracle.rs). This moves X448
+# wire format byte-for-byte (verified in the selected key owner tests). This moves X448
 # off the optional `c-openssl` backend into the safe-Rust default build. (Ed448
 # stays on c-openssl: its only pure-Rust RFC 8032 signer, ed448-goldilocks
 # 0.14.x, is still pre-release and fails the workspace maturity bar -- see the

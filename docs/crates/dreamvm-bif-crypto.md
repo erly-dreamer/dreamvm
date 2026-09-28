@@ -159,6 +159,18 @@ Cipher states differ: `crypto_update/2` mutates the resource in place, matching
 OTP's stateful NIF contract. Code must not assume all crypto resources share one
 update model.
 
+OTP's public `crypto:generate_key/{2,3}` and `crypto:compute_key/4` remain in
+`crypto.beam`. DREAM supplies their private RSA, DH, EC, and EVP NIF leaves.
+The RSA leaf keeps the bounded worker and cancellation path and returns the
+private component list for the BEAM wrapper to split. DH and EC agreement
+return the same binary shape as their pinned OTP NIFs. The selected owner
+tests retain pinned P-256 and X448 public-key and shared-secret vectors.
+
+Exact EEP-54 errors for these leaves need the selected error-installer work
+described below. The optional `c-openssl` EC and Ed448 paths also need a
+selected typed backend adapter before that feature reaches parity; the
+default selected leaves return `notsup` for those curves.
+
 OTP's public `crypto:mac/4` remains in `crypto.beam`. Its wrapper converts the
 key from iodata to a binary and resolves cipher aliases before calling DREAM's
 private `mac_nif/4` leaf. The leaf accepts nested iodata text, computes HMAC,
@@ -453,9 +465,9 @@ The most useful focused suites are:
   `gcm_variv_kat`, `legacy_ciphers`, and `rc4` for symmetric crypto;
 - `oneshot_sweep_oracle` for utility operations; PBKDF2's pinned OTP byte
   vectors and direct/worker threshold have focused owner tests;
-- `generate_key`, `key_agreement_oracle`, `pss`, `oaep_padding`,
+- `pss`, `oaep_padding`,
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
-- `mlkem_kat`, `mldsa_kat`, `pqc_scheduler`, and `c_openssl_backend` for
+- `mlkem_kat`, `mldsa_kat`, and `c_openssl_backend` for
   optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
   `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
