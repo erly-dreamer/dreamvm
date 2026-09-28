@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
@@ -10,15 +11,85 @@ use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage,
 };
 use dreamvm_loader::LoadedModuleInfo;
-use dreamvm_term::VmIdentityDomain;
+use dreamvm_term::{SchedulerTermLease, TermDomainOwner, VmIdentityDomain, VmIdentityRuntimeOwner};
 use erly_symbols::Atom;
 
 pub fn atom(name: &str) -> Atom {
     Atom::from_utf8(name.as_bytes()).expect("test atom is valid UTF-8")
 }
 
-pub fn code_server() -> CodeServer {
-    CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
+pub struct TestCodeServer {
+    server: CodeServer,
+    lease: SchedulerTermLease,
+    _term_owner: TermDomainOwner,
+    _runtime_owner: VmIdentityRuntimeOwner,
+}
+
+impl Deref for TestCodeServer {
+    type Target = CodeServer;
+
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
+
+impl DerefMut for TestCodeServer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.server
+    }
+}
+
+impl TestCodeServer {
+    pub fn activate_direct(
+        &mut self,
+        module: Arc<DreamModule>,
+    ) -> Result<Arc<ActivatedExecutionModule>, StageModuleError> {
+        let info = module.loaded_info();
+        let mut claim = self.server.reserve_module_activation(module, info, None)?;
+        claim
+            .prepare_activation(&self.lease)
+            .expect("direct test module activates under its exact VM lease");
+        let candidate = claim
+            .into_prepared()
+            .expect("direct activation is complete");
+        Ok(self
+            .server
+            .complete_activated_direct(candidate)
+            .expect("direct candidate retains its exact reservation"))
+    }
+
+    pub fn stage_module(
+        &mut self,
+        module: Arc<DreamModule>,
+        info: LoadedModuleInfo,
+        source: Option<LoadedFilename>,
+    ) -> Result<dreamvm_code_server::StagedModuleToken, StageModuleError> {
+        let mut claim = self
+            .server
+            .reserve_module_activation(module, info, source)?;
+        claim
+            .prepare_activation(&self.lease)
+            .expect("test module activates under its exact VM lease");
+        let candidate = claim.into_prepared().expect("test activation is complete");
+        Ok(self
+            .server
+            .stage_activated(candidate)
+            .expect("prepared candidate retains its exact reservation"))
+    }
+}
+
+pub fn code_server() -> TestCodeServer {
+    let vm = VmIdentityDomain::new();
+    let runtime_owner = VmIdentityRuntimeOwner::new(vm.clone());
+    let (term_owner, lease) = runtime_owner
+        .claim_term_domain_owner()
+        .expect("one test VM claims its term domain");
+    TestCodeServer {
+        server: CodeServer::new(vm, Arc::new(AtomTable::default())),
+        lease,
+        _term_owner: term_owner,
+        _runtime_owner: runtime_owner,
+    }
 }
 
 pub fn synthetic_module(name: &str, arity: u32) -> (Arc<DreamModule>, LoadedModuleInfo) {
@@ -51,7 +122,7 @@ pub fn synthetic_module(name: &str, arity: u32) -> (Arc<DreamModule>, LoadedModu
 }
 
 pub fn stage_module(
-    server: &mut CodeServer,
+    server: &mut TestCodeServer,
     module: Arc<DreamModule>,
     info: LoadedModuleInfo,
     source: Option<LoadedFilename>,
@@ -60,7 +131,7 @@ pub fn stage_module(
 }
 
 pub fn publish_module(
-    server: &mut CodeServer,
+    server: &mut TestCodeServer,
     module: Arc<DreamModule>,
     info: LoadedModuleInfo,
 ) -> LoadResult {

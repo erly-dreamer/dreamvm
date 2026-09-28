@@ -4,7 +4,7 @@
 //! using `tokio::fs::read` (non-blocking) then decodes it synchronously with
 //! `dreamvm_loader::parse_beam`. The decoded `ModuleRepr` is returned to the
 //! caller; the caller is responsible for IR lowering (via `dreamvm_ir::lower`)
-//! and registration in `CodeServer::load_module`.
+//! and explicit activation and publication through `CodeServer`.
 //!
 //! # Why the async wrapper lives here
 //!
@@ -76,7 +76,7 @@ pub enum AsyncLoaderError {
 /// 2. Derive `repr.loaded_info()` and register it with the lowered module.
 ///
 /// Separating load from register keeps the registry mutation synchronous
-/// (no async in `CodeServer::load_module`), matching OTP's single-writer
+/// (no async in the `CodeServer` registry), matching OTP's single-writer
 /// code_server model.
 ///
 /// # Errors

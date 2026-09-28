@@ -15,14 +15,14 @@ use std::path::PathBuf;
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{
-    CodePath, CodePathSources, CodeServer, LoadResult, LoadedFilename, prepare_resolved_module,
+    CodePath, CodePathSources, LoadResult, LoadedFilename, prepare_resolved_module,
 };
 use erly_symbols::Atom;
 
 mod support;
 
 fn resolve_prepare_publish(
-    server: &mut CodeServer,
+    server: &mut support::TestCodeServer,
     path: &CodePath,
     module: &Atom,
     bifs: &BifTable,

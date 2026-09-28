@@ -42,11 +42,10 @@ it does not look up every call through the code-server mutex.
 and at most one non-callable pending candidate per module. Hook-aware loaders
 use an explicit transaction:
 
-- In the default runtime, `stage_module` activates a raw portable
-  `Arc<DreamModule>` and installs the resulting exact executable owner as a
-  pending candidate without changing `curr` or `old`. The selected 64-bit
-  runtime omits this entry point and accepts only a prepared candidate through
-  `stage_activated`.
+- `reserve_module_activation` claims the module mutation lane before portable
+  atom and literal activation. `stage_activated` accepts only the resulting
+  prepared candidate and installs it as pending without changing `curr` or
+  `old`.
 - A loaded sticky module, a pending candidate, or two occupied callable slots
   rejects a stage without mutation. A deleted module has only `old`, so its
   empty current slot remains available for reload. As in OTP, a sticky flag
@@ -83,21 +82,11 @@ pending state. Scheduler code operations classify this finite DREAM resource
 limit as BEAM `system_limit`. Atomic staging owns every prefix token and aborts
 that prefix on the first typed failure, so exhaustion cannot strand a pending
 candidate or publish part of a batch.
-`load_module` remains the immediate compatibility path: it stages and commits
-in one call and preserves the existing `Loaded`, `Upgraded`, and `NotPurged`
-result contract. Candidate-generation exhaustion therefore collapses to
-`NotPurged` only on this older compatibility surface; hook-aware staged callers
-retain the precise error.
-
-Both feature modes converge on `ActivatedExecutionModule` before registry
-storage. The default runtime resolves the complete portable atom image to one
-dense packed-atom image, converts the complete portable term image to its
-default detached representation, and binds both to the code-server identity
-and candidate generation while `stage_module` still owns the registry
-transaction. The selected runtime performs its fallible activation outside
-the registry lock as described below. In both modes, `PendingModule`, current,
-old, callable records, native generation records, on-load leases, and direct
-dispatch retain the same exact `Arc<ActivatedExecutionModule>`.
+The activated module binds the complete portable atom image and literal cohort
+to the code-server identity and candidate generation outside the registry
+lock. `PendingModule`, current, old, callable records, native generation
+records, on-load leases, and direct dispatch retain the same exact
+`Arc<ActivatedExecutionModule>`.
 
 The raw `Arc<DreamModule>` is preactivation input and remains private source
 storage inside the activated wrapper. `ActivatedExecutionModule::module`
@@ -118,7 +107,7 @@ consumes the already built `Arc<ActivatedExecutionModule>` without ordinary
 user-data failure. Batch reservation, preparation, stage, and abort remain
 all-or-none.
 
-`activate_default_direct` and `complete_activated_direct` support internal
+`complete_activated_direct` supports internal
 execution owners that must not enter registry publication. They still return
 an exact `Arc<ActivatedExecutionModule>` and consume a candidate generation;
 they do not make the module pending, current, old, callable, native-capable,
@@ -154,7 +143,7 @@ owner and VM pairing. Replacing and rolling back the same
 authority.
 
 The receipt cannot be reconstructed from a module name, current lookup, source
-digest, or numeric epoch. Raw `commit_staged_module`, immediate `load_module`,
+digest, or numeric epoch. Raw `commit_staged_module`,
 abort, failed `on_load`, registry mirror, and direct scheduler registration do
 not mint it. Batch finishing validates every exact record before installing
 any seal and moves only state reserved before the first commit. Foreign,
@@ -289,12 +278,9 @@ process-aware decision:
   validation keeps every later batch tied to that exact attempt.
 - `complete_old_callable_purge` consumes the token and retires the exact old
   slot. No raw old-removal API remains.
-- The default compatibility helper `kill_pids_in_old` signals only the
-  already-decided hard-purge holder set through the exact process-table route.
-  The selected build omits that legacy `ProcessTable` boundary. Its owning
-  scheduler publishes the scalar kill through the resident signal transaction,
-  so code-server never converts an `OwnedTerm` back through `Term` or
-  `OffHeapTerm` and never routes delivery over the raw control lane.
+- The owning scheduler publishes each hard-purge kill through the resident
+  signal transaction after identifying the old-code holders. The code server
+  never owns a process-table signal delivery path.
 - `dreamvm-interp` scans active, dispatch, return, higher-order, and catch
   owners by an opaque old-code identity. Soft purge refuses when any holder
   matches. Hard purge signals holders in bounded batches and completes only

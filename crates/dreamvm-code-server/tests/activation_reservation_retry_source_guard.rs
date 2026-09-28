@@ -146,18 +146,12 @@ fn interpreter_retains_one_operation_and_replays_only_direct_sites() {
     let take_retry = take_admission
         .find("let retry = state.retry.take()?;")
         .expect("retained retry take");
-    let restore_default_owner = take_admission
-        .find(
-            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n        if !state.direct && self.dispatch_module.is_none() {\n            let caller = self.ho_caller_modules.last()?;\n            self.dispatch_module = Some(caller.shared_execution_handle());\n        }",
-        )
-        .expect("default higher-order retry restores its absent dispatch owner");
     let selected_direct_only = take_admission
         .find(
             "#[cfg(feature = \"term-heap-kernel-migration\")]\n        debug_assert!(state.direct, \"selected callable admission is direct-only\");",
         )
         .expect("selected retry remains direct-only");
-    assert!(take_retry < restore_default_owner);
-    assert!(restore_default_owner < selected_direct_only);
+    assert!(take_retry < selected_direct_only);
     assert!(interp.contains("direct_module: site.is_direct().then_some(caller_module)"));
     assert!(interp.contains("self.process.fcalls = fcalls_before_instruction;"));
     assert!(interp.contains("resume_ip: self.process.ip"));

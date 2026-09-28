@@ -6,18 +6,19 @@
 
 use std::sync::Arc;
 
-use dreamvm_code_server::nif_interception::{ModuleNifInterception, VerifiedAgainst};
+use dreamvm_bif_traits::BifDeclaration;
+use dreamvm_code_server::nif_interception::{
+    ModuleNifInterception, SelectedModuleNifLoadInterception, VerifiedAgainst,
+};
 use dreamvm_code_server::{
     ActivatedExecutionModule, CallableGenerationLease, CodeServer, DeleteResult, LoadResult,
     ModuleNifLoadResult, PrepareCallablePurge, RollbackResult, StagedModuleToken,
 };
-use dreamvm_error::BifDeclaration;
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
 use dreamvm_resources::{
     NativeLoadTimeslice, NativeResourceDeclaration, NativeResourceRegistration,
 };
-use dreamvm_term::Term;
 use erly_symbols::Atom;
 
 mod support;
@@ -43,7 +44,7 @@ fn callback_only(
     _resource_domain: &Arc<dreamvm_resources::NativeResourceDomain>,
     _timeslice: &mut dyn NativeLoadTimeslice,
     _process: &mut dyn dreamvm_bif_traits::NifLoadProcessEnv,
-    _load_info: Term,
+    _load_info: dreamvm_bif_traits::NifLoadTermDocument,
 ) -> bool {
     true
 }
@@ -52,7 +53,6 @@ dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: MODULE,
         native_impl: "module-nif-lifecycle-test",
-        load: None,
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle test",
             min: "0.1.0",
@@ -65,7 +65,6 @@ dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: RESOURCE_ONLY_MODULE,
         native_impl: "module-nif-lifecycle-test",
-        load: None,
         verified_against: VerifiedAgainst {
             provenance: "resource-only lifecycle test",
             min: "0.1.0",
@@ -87,12 +86,19 @@ dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: CALLBACK_ONLY_MODULE,
         native_impl: "module-nif-lifecycle-test",
-        load: Some(callback_only),
         verified_against: VerifiedAgainst {
             provenance: "callback-only lifecycle test",
             min: "0.1.0",
             max: "0.1.0",
         },
+    }
+}
+
+dreamvm_code_server::inventory::submit! {
+    SelectedModuleNifLoadInterception {
+        module: CALLBACK_ONLY_MODULE,
+        native_impl: "module-nif-lifecycle-test",
+        load: callback_only,
     }
 }
 
@@ -109,7 +115,6 @@ dreamvm_code_server::inventory::submit! {
     ModuleNifInterception {
         module: UNOWNED_MODULE,
         native_impl: "missing-owner",
-        load: None,
         verified_against: VerifiedAgainst {
             provenance: "module NIF lifecycle owner test",
             min: "0.1.0",
@@ -381,7 +386,7 @@ fn module_object_identity_and_native_owner_are_both_required() {
 
     let (same_name_other_object, _) = module(MODULE, 2);
     let same_name_other_owner = server
-        .activate_default_direct(same_name_other_object)
+        .activate_direct(same_name_other_object)
         .expect("foreign same-name module activates outside the registry");
     assert_eq!(
         server.begin_module_nif_load(&same_name_other_owner),
@@ -454,7 +459,7 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     drop(committed);
 
     let same_name_foreign_object = server
-        .activate_default_direct(module(RESOURCE_ONLY_MODULE, 9).0)
+        .activate_direct(module(RESOURCE_ONLY_MODULE, 9).0)
         .expect("foreign resource owner activates");
     assert!(
         server
@@ -522,7 +527,7 @@ fn resource_only_and_callback_only_declarations_begin_without_owned_bifs() {
     else {
         panic!("callback-only declaration must start");
     };
-    assert!(callback_attempt.load_callback().is_some());
+    assert!(callback_attempt.selected_load_callback().is_some());
     server
         .finalize_module_nif_load(callback_attempt, Some(Default::default()))
         .unwrap();

@@ -7,7 +7,7 @@ license.workspace = true
 description = "BEAM code paths, module loading, versioning, purge, and boot scripts for DREAM"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-persistent-term/term-heap-kernel-migration",

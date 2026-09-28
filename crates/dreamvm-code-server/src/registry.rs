@@ -11,9 +11,8 @@
 //! the complete candidate, moving `curr` to `old` when necessary. A failed hook
 //! drops only the candidate. Staging is rejected if a candidate is pending or
 //! both callable slots are occupied; an old generation left by deletion does
-//! not block the empty current slot. `CodeServer::load_module` keeps the
-//! older immediate stage-and-commit behavior for callers without a hook
-//! transaction.
+//! not block the empty current slot. Activation and stage remain explicit
+//! transactions even when the module has no hook.
 //!
 //! # Process-stack scanning
 //!
@@ -40,17 +39,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::{ExitReason, ProcessTable, Signal};
 use dreamvm_term::{FunClosure, VmIdentityDomain};
 use erly_symbols::Atom;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use erly_symbols::Pid as ErlPid;
 use thiserror::Error;
 
 use crate::ActivatedExecutionModule;
-#[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-use crate::activated_module::DefaultActivatedExecutionModuleBuildRejection;
 
 // ---------------------------------------------------------------------------
 // ModuleGeneration
@@ -97,7 +90,6 @@ impl CandidateGenerationCursor {
         Some(current)
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn can_issue(self, count: usize) -> bool {
         if count == 0 {
             return true;
@@ -325,7 +317,6 @@ struct ModuleActivationControl {
 }
 
 impl ModuleActivationControl {
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn new() -> Self {
         let (resolved, _) = tokio::sync::watch::channel(None);
         Self {
@@ -416,12 +407,10 @@ impl std::fmt::Debug for ModuleActivationRetry {
 
 #[derive(Debug)]
 struct ModuleActivationReservation {
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     generation: NonZeroU64,
     control: Arc<ModuleActivationControl>,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 struct ModuleActivationClaimPayload {
     module: Arc<DreamModule>,
     info: LoadedModuleInfo,
@@ -450,7 +439,6 @@ impl CodeServerVmDomain {
 }
 
 /// Exclusive out-of-lock activation authority for one reserved module load.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "dropping a module activation claim aborts its reservation"]
 pub struct ModuleActivationClaim {
@@ -465,13 +453,11 @@ pub struct ModuleActivationClaim {
 }
 
 /// Unforgeable witness that the exact claim invoked wrapper preparation.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 pub(crate) struct ModuleActivationBindingAuthority {
     _private: (),
 }
 
 /// Why an exact claim could not prepare its activated executable owner.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ModuleActivationFailure {
@@ -501,7 +487,6 @@ pub enum ModuleActivationFailure {
 /// The complete atom image did not contain an identity reached by its term
 /// image. Lowering closes this set before activation, so this reports an IR
 /// construction invariant rather than destination atom-table failure.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[error("portable module atom image is missing {atom}")]
@@ -510,7 +495,6 @@ pub struct ModuleActivationAtomImageError {
 }
 
 /// Allocation-complete activated owner for one exact reserved generation.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "dropping a prepared activated candidate aborts its reservation"]
 pub struct PreparedActivatedModuleCandidate {
@@ -524,7 +508,6 @@ pub struct PreparedActivatedModuleCandidate {
     owns_reservation: bool,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl PreparedActivatedModuleCandidate {
     pub(crate) fn take_activated_for_binding(&mut self) -> Arc<ActivatedExecutionModule> {
         self.activated
@@ -534,7 +517,6 @@ impl PreparedActivatedModuleCandidate {
 }
 
 /// Complete all-or-none set of reserved module activation claims.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "dropping an activation batch aborts every reserved member"]
 pub struct ModuleActivationBatchClaim {
@@ -544,7 +526,6 @@ pub struct ModuleActivationBatchClaim {
 }
 
 /// Complete allocation-ready set for one atomic pending-stage operation.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "dropping a prepared activation batch aborts every member"]
 pub struct PreparedActivatedModuleBatchCandidate {
@@ -553,7 +534,6 @@ pub struct PreparedActivatedModuleBatchCandidate {
 }
 
 /// Fully activated batch whose final stage container is already allocated.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "dropping an activated batch aborts every member"]
 pub struct ActivatedModuleBatchClaim {
@@ -562,7 +542,6 @@ pub struct ActivatedModuleBatchClaim {
 }
 
 /// Why complete batch activation did not reach its infallible conversion.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Error)]
 pub enum ModuleActivationBatchPreparationFailure {
@@ -575,7 +554,6 @@ pub enum ModuleActivationBatchPreparationFailure {
 }
 
 /// Failed batch activation retaining every raw or activated owner.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "retain this rejection to retain or explicitly abort the batch owners"]
 pub struct ModuleActivationBatchPreparationRejection {
@@ -583,7 +561,6 @@ pub struct ModuleActivationBatchPreparationRejection {
     batch: ModuleActivationBatchClaim,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ModuleActivationBatchPreparationRejection {
     /// Typed reason the complete batch did not activate.
     #[must_use]
@@ -607,7 +584,6 @@ impl ModuleActivationBatchPreparationRejection {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl std::fmt::Debug for ModuleActivationBatchPreparationRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -618,13 +594,11 @@ impl std::fmt::Debug for ModuleActivationBatchPreparationRejection {
 }
 
 /// A claim cannot become allocation-complete before activation succeeds.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
 #[error("the module activation claim has no complete activated owner")]
 pub struct ModuleActivationNotPrepared;
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ModuleActivationClaim {
     fn map_build_rejection(
         rejection: crate::activated_module::ActivatedExecutionModuleBuildRejection,
@@ -832,7 +806,6 @@ impl ModuleActivationClaim {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl Drop for ModuleActivationClaim {
     fn drop(&mut self) {
         if self.owns_reservation {
@@ -841,7 +814,6 @@ impl Drop for ModuleActivationClaim {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl Drop for PreparedActivatedModuleCandidate {
     fn drop(&mut self) {
         if self.owns_reservation {
@@ -850,7 +822,6 @@ impl Drop for PreparedActivatedModuleCandidate {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ModuleActivationBatchClaim {
     /// Activate every reserved member outside the CodeServer lock.
     ///
@@ -895,7 +866,6 @@ impl ModuleActivationBatchClaim {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ActivatedModuleBatchClaim {
     /// Move the allocation-complete activated batch into final stage authority.
     ///
@@ -2160,11 +2130,6 @@ impl ModuleNifLoadAttempt {
         self.interception.native_impl
     }
 
-    /// Optional Rustler load callback for this declaration.
-    pub fn load_callback(&self) -> Option<crate::nif_interception::ModuleNifLoadCallback> {
-        self.interception.load
-    }
-
     /// Optional source-free Rustler load callback for selected execution.
     pub fn selected_load_callback(
         &self,
@@ -2197,15 +2162,12 @@ pub enum LoadResult {
     /// The caller should consider running `soft_purge` on the old version
     /// when the old generation is no longer needed.
     Upgraded,
-    /// Immediate load rejected because both callable generations or a pending
+    /// Publication rejected because both callable generations or a pending
     /// candidate already occupy the available slots.
-    ///
-    /// OTP's occupied-old case is `{error, not_purged}`. The compatibility API
-    /// uses the same result while a staged transaction is in progress.
     NotPurged,
 }
 
-/// Why [`CodeServer::stage_module`] rejected a candidate.
+/// Why activation reservation or staging rejected a candidate.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StageModuleError {
     /// VM shutdown closed this CodeServer to new activation claims.
@@ -2280,7 +2242,6 @@ pub enum StageModuleError {
 }
 
 /// Complete typed reason an atomic activation batch reserved no module.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ModuleActivationBatchReservationFailure {
@@ -2296,7 +2257,6 @@ pub enum ModuleActivationBatchReservationFailure {
 }
 
 /// Batch reservation rejection retaining every requested portable owner.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "retain this rejection until requested portable owners may be destroyed"]
 pub struct ModuleActivationBatchReservationRejection {
@@ -2304,7 +2264,6 @@ pub struct ModuleActivationBatchReservationRejection {
     requested: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ModuleActivationBatchReservationRejection {
     /// Complete typed batch validation result.
     #[must_use]
@@ -2340,7 +2299,6 @@ impl ModuleActivationBatchReservationRejection {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl std::fmt::Debug for ModuleActivationBatchReservationRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2355,7 +2313,6 @@ impl std::fmt::Debug for ModuleActivationBatchReservationRejection {
 ///
 /// Ordinary code cannot construct this error. It reports a framework bug,
 /// foreign CodeServer pairing, or internal lifecycle corruption.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum StageModuleInvariantError {
@@ -2378,7 +2335,6 @@ pub enum StageModuleInvariantError {
 
 /// Rejected single-module stage retaining every prepared owner for
 /// destruction after the CodeServer lock is released.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "retain this rejection until after releasing the code-server lock"]
 pub struct StageActivatedRejection {
@@ -2386,7 +2342,6 @@ pub struct StageActivatedRejection {
     _candidate: PreparedActivatedModuleCandidate,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl StageActivatedRejection {
     /// Framework invariant that rejected the prepared owner.
     #[must_use]
@@ -2395,7 +2350,6 @@ impl StageActivatedRejection {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl std::fmt::Debug for StageActivatedRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2410,7 +2364,6 @@ impl std::fmt::Debug for StageActivatedRejection {
 ///
 /// This terminal exists only for VM-internal executable records that must not
 /// enter pending, current, old, callable, native, NIF, or source state.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "retain this rejection until after releasing the code-server lock"]
 pub struct CompleteActivatedDirectRejection {
@@ -2418,7 +2371,6 @@ pub struct CompleteActivatedDirectRejection {
     _candidate: PreparedActivatedModuleCandidate,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl CompleteActivatedDirectRejection {
     /// Framework invariant that rejected the prepared owner.
     #[must_use]
@@ -2427,7 +2379,6 @@ impl CompleteActivatedDirectRejection {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl std::fmt::Debug for CompleteActivatedDirectRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -2439,7 +2390,6 @@ impl std::fmt::Debug for CompleteActivatedDirectRejection {
 
 /// Rejected batch stage retaining every prepared owner for destruction after
 /// the CodeServer lock is released.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 #[must_use = "retain this rejection until after releasing the code-server lock"]
 pub struct StageActivatedBatchRejection {
@@ -2447,7 +2397,6 @@ pub struct StageActivatedBatchRejection {
     _batch: PreparedActivatedModuleBatchCandidate,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl StageActivatedBatchRejection {
     /// Framework invariant that rejected the prepared batch.
     #[must_use]
@@ -2456,7 +2405,6 @@ impl StageActivatedBatchRejection {
     }
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl std::fmt::Debug for StageActivatedBatchRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -3702,205 +3650,7 @@ impl CodeServer {
     // Module loading
     // -----------------------------------------------------------------------
 
-    /// Stage one default-runtime candidate behind its exact activated owner.
-    ///
-    /// Default execution uses the same current, old, pending, callable, and
-    /// direct-owner lifecycle as the selected RegionSet runtime. Only the
-    /// activation-time literal representation differs.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StageModuleError::CodeServerClosed`] after shutdown;
-    /// [`StageModuleError::ModuleNameMismatch`] when the portable module and
-    /// loader metadata disagree; [`StageModuleError::StickyDirectory`] for a
-    /// loaded sticky module; [`StageModuleError::PendingCandidate`] when the
-    /// module already has a staged candidate; [`StageModuleError::NifLoadInFlight`]
-    /// while native initialization is running; or
-    /// [`StageModuleError::PublicationInFlight`] while generation publication
-    /// is unfinished. It returns [`StageModuleError::NotPurged`] when both
-    /// callable generations are occupied or the old generation is retiring;
-    /// [`StageModuleError::GenerationExhausted`] when the candidate-generation
-    /// clock is exhausted; [`StageModuleError::ActivationStorage`] when
-    /// reservation, atom, or activation storage cannot be allocated; and
-    /// [`StageModuleError::ActivationImage`] when the portable literal image
-    /// cannot be activated.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    pub fn stage_module(
-        &mut self,
-        module: Arc<DreamModule>,
-        info: LoadedModuleInfo,
-        source_path: Option<LoadedFilename>,
-    ) -> Result<StagedModuleToken, StageModuleError> {
-        if self.closed {
-            return Err(StageModuleError::CodeServerClosed);
-        }
-        let name = info.name.clone();
-        let actual = module.module_name();
-        if actual != &name {
-            return Err(StageModuleError::ModuleNameMismatch {
-                expected: name,
-                actual: actual.clone(),
-            });
-        }
-        self.reconcile_abandoned_hard_purge(&name);
-        let activates_preloaded_wrapper =
-            self.preloaded_set.contains(&name) && !self.is_curr_loaded(&name);
-        if self.is_sticky(&name) && !activates_preloaded_wrapper {
-            return Err(StageModuleError::StickyDirectory { module: name });
-        }
-        if let Some(entry) = self.modules.get(&name) {
-            if entry.pending.is_some() {
-                return Err(StageModuleError::PendingCandidate { module: name });
-            }
-            if entry.nif.as_ref().is_some_and(ModuleNifBinding::is_loading)
-                || entry
-                    .nif_old
-                    .as_ref()
-                    .is_some_and(ModuleNifBinding::is_loading)
-            {
-                return Err(StageModuleError::NifLoadInFlight { module: name });
-            }
-            if entry
-                .native_generation_record
-                .as_ref()
-                .is_some_and(|record| record.is_prepared())
-                || entry
-                    .native_generation_record_old
-                    .as_ref()
-                    .is_some_and(|record| record.is_prepared())
-            {
-                return Err(StageModuleError::PublicationInFlight { module: name });
-            }
-            if entry
-                .callable_old
-                .as_ref()
-                .is_some_and(CallableOldGeneration::is_retiring)
-                || entry.curr.is_some() && entry.old.is_some()
-            {
-                return Err(StageModuleError::NotPurged { module: name });
-            }
-        }
-        self.modules
-            .try_reserve(1)
-            .map_err(|_| StageModuleError::ActivationStorage)?;
-        let generation = self.candidate_generation.issue().ok_or_else(|| {
-            StageModuleError::GenerationExhausted {
-                module: name.clone(),
-            }
-        })?;
-        let activated = ActivatedExecutionModule::prepare_default(
-            self.domain.identity(),
-            &self.domain.atoms,
-            self.code_server_identity(),
-            generation,
-            module,
-        )
-        .map_err(|rejection| match rejection {
-            DefaultActivatedExecutionModuleBuildRejection::Allocation
-            | DefaultActivatedExecutionModuleBuildRejection::AtomIdentity => {
-                StageModuleError::ActivationStorage
-            }
-            DefaultActivatedExecutionModuleBuildRejection::Literal => {
-                StageModuleError::ActivationImage {
-                    module: name.clone(),
-                }
-            }
-        })?;
-        let callable = Arc::new(CallableGenerationRecord {
-            identity: CallableGenerationIdentity {
-                code_server: self.code_server_identity(),
-                generation,
-            },
-            module: Arc::clone(&activated),
-        });
-        let on_load = info
-            .on_load
-            .as_ref()
-            .map(|_| PendingOnLoadState::AwaitingResult);
-        let entry = self
-            .modules
-            .entry(name.clone())
-            .or_insert_with(|| ModuleEntry::new(name.clone()));
-        entry.pending = Some(PendingModule {
-            module: activated,
-            callable,
-            info,
-            source_path,
-            nif: None,
-            generation,
-            on_load,
-        });
-        Ok(StagedModuleToken {
-            module: name,
-            code_server_id: self.code_server_id,
-            generation,
-        })
-    }
-
-    /// Stage one complete default-runtime batch without partial publication.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    #[doc(hidden)]
-    pub fn stage_modules_atomically(
-        &mut self,
-        candidates: Vec<(Arc<DreamModule>, LoadedModuleInfo, Option<LoadedFilename>)>,
-    ) -> Result<Vec<StagedModuleToken>, StageModuleError> {
-        let mut staged = Vec::new();
-        staged
-            .try_reserve_exact(candidates.len())
-            .map_err(|_| StageModuleError::ActivationStorage)?;
-        for (module, info, source_path) in candidates {
-            match self.stage_module(module, info, source_path) {
-                Ok(token) => staged.push(token),
-                Err(error) => {
-                    for token in staged {
-                        self.abort_staged_module(token)
-                            .expect("an atomic stage prefix retains its exact candidates");
-                    }
-                    return Err(error);
-                }
-            }
-        }
-        Ok(staged)
-    }
-
-    /// Activate one hidden default-runtime module without registry publication.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    #[doc(hidden)]
-    pub fn activate_default_direct(
-        &mut self,
-        module: Arc<DreamModule>,
-    ) -> Result<Arc<ActivatedExecutionModule>, StageModuleError> {
-        if self.closed {
-            return Err(StageModuleError::CodeServerClosed);
-        }
-        let module_name = module.module_name().clone();
-        let generation = self.candidate_generation.issue().ok_or_else(|| {
-            StageModuleError::GenerationExhausted {
-                module: module_name.clone(),
-            }
-        })?;
-        ActivatedExecutionModule::prepare_default(
-            self.domain.identity(),
-            &self.domain.atoms,
-            self.code_server_identity(),
-            generation,
-            module,
-        )
-        .map_err(|rejection| match rejection {
-            DefaultActivatedExecutionModuleBuildRejection::Allocation
-            | DefaultActivatedExecutionModuleBuildRejection::AtomIdentity => {
-                StageModuleError::ActivationStorage
-            }
-            DefaultActivatedExecutionModuleBuildRejection::Literal => {
-                StageModuleError::ActivationImage {
-                    module: module_name,
-                }
-            }
-        })
-    }
-
     /// Reserve one module's mutation lane for out-of-lock VM activation.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     pub fn reserve_module_activation(
         &mut self,
@@ -3927,7 +3677,6 @@ impl CodeServer {
     /// No portable module owner enters registry state. Each affected
     /// `ModuleEntry` retains only a shared scalar control and the generation
     /// already burned from the nonwrapping clock.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     pub fn reserve_module_activation_batch(
         &mut self,
@@ -4205,7 +3954,6 @@ impl CodeServer {
         })
     }
 
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     fn validate_prepared_activation(
         &self,
         candidate: &PreparedActivatedModuleCandidate,
@@ -4252,7 +4000,6 @@ impl CodeServer {
 
     /// Install one allocation-complete activated generation as non-callable
     /// pending code.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn stage_activated(
@@ -4328,7 +4075,6 @@ impl CodeServer {
     /// for the same name unchanged. The returned owner is not pending,
     /// current, old, callable, native-capable, NIF-associated, source-backed,
     /// or visible to ordinary code queries.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn complete_activated_direct(
@@ -4369,7 +4115,6 @@ impl CodeServer {
 
     /// Install a complete prepared batch without exposing a partial pending
     /// subset.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     pub fn stage_activated_batch(
         &mut self,
@@ -4465,7 +4210,6 @@ impl CodeServer {
     /// Abort one exact live claim without dropping its portable owner while
     /// the registry lock is held. The caller drops `claim` after releasing the
     /// CodeServer lock.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     pub fn abort_module_activation(
         &mut self,
@@ -4503,7 +4247,6 @@ impl CodeServer {
     /// Validation completes for the whole batch before any control reaches a
     /// terminal state. The caller may therefore release the CodeServer lock
     /// before dropping the portable module owners retained by `batch`.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     #[doc(hidden)]
     pub fn abort_module_activation_batch(
         &mut self,
@@ -4730,15 +4473,14 @@ impl CodeServer {
         &self.observed_nif_interceptions
     }
 
-    /// Whether a `CodeServer::load_module` of `name` would succeed without a
-    /// preceding purge or pending-candidate finalization.
+    /// Whether a new activation of `name` could publish without a preceding
+    /// purge or pending-candidate finalization.
     ///
     /// This is the purge-state probe the cluster-reload coordinator needs at
     /// *prepare* time so that a `prepared` vote implies the per-node commit can
     /// install. A module that is unregistered, holds only a `curr`, or holds
     /// only a deleted `old` generation can load. A pending candidate or two
-    /// occupied callable slots makes the immediate compatibility load return
-    /// [`LoadResult::NotPurged`].
+    /// occupied callable slots make activation reservation reject the load.
     ///
     /// This is the pure-predicate version of OTP's `code_server` prepare-old
     /// branch, which returns `{error, not_purged}` when preparing a new
@@ -6107,2642 +5849,9 @@ impl CodeServer {
 }
 
 // ---------------------------------------------------------------------------
-// Hard-purge kill primitive
-// ---------------------------------------------------------------------------
-
-/// Send a `kill` exit signal to each pid holding a live frame in the old module
-/// generation.
-///
-/// The interpreter-layer purge orchestrator computes `pids_in_old` with a
-/// per-process `check_process_code` frame scan. This function accepts that
-/// already-decided set and only delivers the signals.
-///
-/// Each kill is `Signal::Exit { reason: ExitReason::Kill, link_exit: false }`,
-/// pushed via `Process::push_signal`; the interpreter converts `kill` to reason
-/// `killed` when it drains the signal queue. Bystander processes (not in the
-/// set) are untouched.
-///
-/// This mirrors OTP's `erts_code_purger` hard-purge path: after the per-process
-/// scan flags the holders, it sends each an exit signal.
-///
-/// # Panics
-///
-/// Never panics in practice: the internal
-/// `Atom::from_utf8(b"nonode@nohost").expect(...)` only fails if that fixed
-/// ASCII literal exceeded the atom table's 255-codepoint cap, which it does
-/// not.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[dreamvm_term::Pid]) {
-    use dreamvm_resources::cross_sched::CrossSchedSignal;
-    use dreamvm_term::{OffHeapTerm, Pid, Term};
-
-    // Hard purge originates from the code server rather than a user process.
-    let from_atom = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("static atom is valid");
-    let from_pid = Pid::external(ErlPid::new(from_atom, 0, 0, 0));
-    let kill_term = Term::atom(Atom::known("kill"));
-
-    for pid in pids_in_old {
-        if pid.local_parts(processes.identity_domain()).is_none() {
-            continue;
-        }
-        // The old-frame holder may live on another scheduler (or have migrated
-        // since its CPC verdict). Route the exit through the same consuming
-        // exact-route seam as linked exits before trying the resident table.
-        let routed = CrossSchedSignal::Exit {
-            target: pid.clone(),
-            from: from_pid.clone(),
-            reason: OffHeapTerm::detach(&kill_term),
-            link_exit: false,
-            priority: false,
-        };
-        if processes.try_route_cross_sched(routed) {
-            continue;
-        }
-
-        let signal = Signal::Exit {
-            from: from_pid.clone(),
-            reason: ExitReason::Kill,
-            link_exit: false,
-            normal_kills: false,
-            trace_token: None,
-            priority: false,
-        };
-
-        if let Some(proc) = processes.get_mut(pid) {
-            proc.push_signal(signal);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(
-    test,
-    feature = "term-heap-kernel-migration",
-    target_pointer_width = "64"
-))]
+#[cfg(test)]
 #[path = "registry_activation_claim_tests.rs"]
 mod activation_claim_tests;
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::sync::Arc;
-
-    use dreamvm_atom_table::AtomTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Label, PortableModuleAtomImage};
-    use dreamvm_loader::ModuleRepr;
-    use dreamvm_process::{ProcessTable, SpawnOpts};
-    use dreamvm_term::VmIdentityDomain;
-    use erly_symbols::Atom;
-
-    struct NoopNativeCodeFactory;
-
-    struct NoopNativeCodeLifecycle;
-
-    struct FirstBatchResource;
-
-    struct ExistingBatchResource;
-
-    struct ConflictingBatchResource;
-
-    impl dreamvm_native_code::NativeCodeServiceBackendFactory for NoopNativeCodeFactory {
-        fn build(
-            &self,
-            _plan: Arc<dreamvm_native_code::VmNativeTextPlan>,
-            _witness: dreamvm_native_code::NativeCodeBackendWitness,
-        ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
-            Box::new(NoopNativeCodeLifecycle)
-        }
-    }
-
-    impl dreamvm_native_code::NativeCodeServiceLifecycle for NoopNativeCodeLifecycle {
-        fn begin_close(&self) {}
-    }
-
-    fn native_text_plan() -> dreamvm_native_code::VmNativeTextPlan {
-        let runtime = dreamvm_native_code::RuntimeIdentity {
-            otp_release: "28".to_owned(),
-            runtime_profile: "generation-seal-test".to_owned(),
-            runtime_archives: BTreeMap::new(),
-            features: BTreeSet::new(),
-            capabilities: BTreeSet::new(),
-            helper_abi: dreamvm_native_code::Fingerprint::new([1; 32]),
-            bif_abi: dreamvm_native_code::Fingerprint::new([2; 32]),
-        };
-        dreamvm_native_code::VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
-            .bind_runtime("28", "generation-seal-test", BTreeMap::new())
-            .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
-            .expect("exact test runtime produces a native-text plan")
-    }
-
-    fn native_code_server() -> (CodeServer, dreamvm_native_code::NativeCodeServiceOwner) {
-        let factory = dreamvm_native_code::NativeCodeServiceFactory::new(NoopNativeCodeFactory);
-        let mut owner = factory.build(native_text_plan());
-        let grant = owner
-            .take_code_server_grant()
-            .expect("one owner has one code-server construction grant");
-        (
-            CodeServer::new_with_native_code(
-                VmIdentityDomain::new(),
-                Arc::new(AtomTable::default()),
-                grant,
-            ),
-            owner,
-        )
-    }
-
-    fn bound_resource_set<T: Send + Sync + 'static>(
-        server: &CodeServer,
-        module: &'static str,
-        name: &'static str,
-    ) -> Arc<dreamvm_resources::NativeResourceSet> {
-        let mut transaction =
-            dreamvm_resources::NativeResourceTransaction::new(module, "generation-seal-test");
-        transaction
-            .register(dreamvm_resources::NativeResourceRegistration::new::<T>().with_name(name))
-            .expect("test resource registration is unique within its set");
-        Arc::new(
-            transaction
-                .finish()
-                .bind_to_domain(server.native_resource_domain(), module),
-        )
-    }
-
-    fn publish_staged_generation(
-        server: &mut CodeServer,
-        module: Arc<DreamModule>,
-        info: LoadedModuleInfo,
-    ) -> GenerationSealCompletion {
-        let token = server
-            .stage_module(module, info, None)
-            .expect("test candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("test candidate commits with an exact receipt");
-        server
-            .finish_generation_publication(receipt)
-            .expect("exact postcommit receipt seals")
-    }
-
-    fn make_atom(s: &str) -> Atom {
-        Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-    }
-
-    fn test_code_server() -> CodeServer {
-        CodeServer::new(VmIdentityDomain::new(), Arc::new(AtomTable::default()))
-    }
-
-    fn publish_module(
-        server: &mut CodeServer,
-        module: Arc<DreamModule>,
-        info: LoadedModuleInfo,
-    ) -> LoadResult {
-        let token = server
-            .stage_module(module, info, None)
-            .expect("test module stages");
-        server
-            .commit_staged_module(token)
-            .expect("test module publishes")
-    }
-
-    trait RegistryTestExt {
-        fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult;
-        fn lookup_current(&self, name: &Atom) -> Option<Arc<ActivatedExecutionModule>>;
-    }
-
-    impl RegistryTestExt for CodeServer {
-        fn load_module(&mut self, module: Arc<DreamModule>, info: LoadedModuleInfo) -> LoadResult {
-            match self.stage_module(module, info, None) {
-                Ok(token) => self
-                    .commit_staged_module(token)
-                    .expect("test module publishes"),
-                Err(StageModuleError::NotPurged { .. })
-                | Err(StageModuleError::PendingCandidate { .. })
-                | Err(StageModuleError::GenerationExhausted { .. }) => LoadResult::NotPurged,
-                Err(error) => panic!("test module failed to stage: {error}"),
-            }
-        }
-
-        fn lookup_current(&self, name: &Atom) -> Option<Arc<ActivatedExecutionModule>> {
-            self.modules.get(name)?.curr.clone()
-        }
-    }
-
-    fn make_module_with_md5(name: &str, md5_byte: u8) -> (Arc<DreamModule>, LoadedModuleInfo) {
-        let atom = make_atom(name);
-        // Build a minimal portable module so activation remains VM-local.
-        let atom_image = PortableModuleAtomImage::new(vec![atom.clone()])
-            .expect("one canonical atom is a valid module image");
-        let idx = atom_image
-            .locus_of(&atom)
-            .expect("the module atom belongs to its image");
-        let mut dm = DreamModule::with_defaults(
-            atom_image,
-            idx,
-            vec![FunctionIr {
-                name: idx,
-                arity: 0,
-                entry: Label(1),
-            }],
-            vec![],
-            dreamvm_ir::LabelOffsets::new(),
-        );
-        dm.metadata.md5 = [md5_byte; 16];
-        dm.metadata.source_identity =
-            dreamvm_ir::BeamSourceIdentity::RawBeam(dreamvm_ir::RawBeamSha256::new([md5_byte; 32]));
-        let dm = Arc::new(dm);
-        let info = LoadedModuleInfo {
-            name: atom,
-            md5: [md5_byte; 16],
-            on_load: None,
-        };
-        (dm, info)
-    }
-
-    fn make_module(name: &str) -> (Arc<DreamModule>, LoadedModuleInfo) {
-        make_module_with_md5(name, 0)
-    }
-
-    #[test]
-    fn no_store_commit_and_raw_compatibility_load_mint_no_seal() {
-        let mut server = test_code_server();
-        let (module, info) = make_module("no_native_store");
-        let token = server
-            .stage_module(Arc::clone(&module), info.clone(), None)
-            .expect("candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("interpreter commit succeeds without a native service");
-        assert_eq!(
-            server
-                .finish_generation_publication(receipt)
-                .expect("disabled receipt is terminal"),
-            GenerationSealCompletion::NativeServiceDisabled
-        );
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current,),
-            None
-        );
-
-        let (replacement, replacement_info) = make_module("no_native_store");
-        assert_eq!(
-            publish_module(&mut server, replacement, replacement_info),
-            LoadResult::Upgraded
-        );
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current,),
-            None,
-            "the raw compatibility API cannot mint a generation seal"
-        );
-    }
-
-    #[test]
-    fn abandoned_postcommit_receipt_terminalizes_the_code_server_owned_record() {
-        let (mut server, _owner) = native_code_server();
-        let (module, info) = make_module("abandoned_seal");
-        let token = server
-            .stage_module(module, info.clone(), None)
-            .expect("candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("candidate commits");
-        let record = receipt.records[0].record.clone();
-        drop(receipt);
-        assert!(server.lookup_current(&info.name).is_some());
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current,),
-            None
-        );
-        let record = record
-            .upgrade()
-            .expect("the exact committed generation remains code-server-owned");
-        assert_eq!(
-            record
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .state,
-            GenerationRecordState::Abandoned,
-            "receipt drop terminalizes the unissued native authority",
-        );
-    }
-
-    #[test]
-    fn same_arc_replacement_waits_for_the_exact_publication_receipt() {
-        let (mut server, _owner) = native_code_server();
-        let (module, info) = make_module("same_arc_aba");
-        let token = server
-            .stage_module(Arc::clone(&module), info.clone(), None)
-            .expect("candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("candidate commits with an exact prepared record");
-        let record = receipt.records[0]
-            .record
-            .upgrade()
-            .expect("the committed entry owns the prepared record");
-        let first_owner = server
-            .lookup_current(&info.name)
-            .expect("the first activation is current");
-
-        assert!(matches!(
-            server.stage_module(Arc::clone(&module), info.clone(), None),
-            Err(StageModuleError::PublicationInFlight { module }) if module == info.name
-        ));
-        assert_eq!(
-            server
-                .finish_generation_publication(receipt)
-                .expect("the exact current owner seals before replacement"),
-            GenerationSealCompletion::Sealed { generations: 1 },
-        );
-        assert_eq!(
-            record
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .state,
-            GenerationRecordState::Sealed(CommittedGenerationLifecycle::Current),
-        );
-        assert_eq!(
-            server.load_module(Arc::clone(&module), info.clone()),
-            LoadResult::Upgraded,
-            "the same Arc can occupy a later interpreter generation after sealing",
-        );
-        assert_eq!(
-            server.rollback_to_old(&info.name),
-            RollbackResult::RolledBack,
-        );
-        assert!(
-            server
-                .lookup_current(&info.name)
-                .is_some_and(|current| Arc::ptr_eq(&current, &first_owner))
-        );
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current),
-            Some(CommittedGenerationSnapshot {
-                state: Some(CommittedGenerationLifecycle::Current),
-                revision: 3,
-                revision_exhausted: false,
-            }),
-        );
-    }
-
-    // Callable-generation authority
-
-    fn local_closure(module: &ActivatedExecutionModule, digest: u8) -> FunClosure {
-        let name = module
-            .atom(module.module().name)
-            .expect("the activated module owns its name atom")
-            .clone();
-        FunClosure {
-            module: name.clone(),
-            function: name,
-            arity: 0,
-            fun_label: 1,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: Some(Box::new([digest; 16])),
-            kind: dreamvm_term::FunKind::Local,
-            creator: None,
-        }
-    }
-
-    #[test]
-    fn publication_mints_a_private_callable_record_and_lease() {
-        let mut server = test_code_server();
-        let (module, info) = make_module_with_md5("callable_publish", 4);
-        let name = info.name.clone();
-        assert_eq!(
-            server.load_module(Arc::clone(&module), info),
-            LoadResult::Loaded
-        );
-        let snapshot = server
-            .callable_generation_snapshot(&name, ModuleGeneration::Current)
-            .expect("publication installs one callable record");
-        assert_eq!(snapshot.lifecycle, CallableGenerationLifecycle::Current);
-        assert_eq!(snapshot.live_leases, 0);
-        let current = server
-            .lookup_current(&name)
-            .expect("the published module is current");
-        let lease = match server.admit_local_fun(&local_closure(&current, 4)) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("published local fun must be callable: {other:?}"),
-        };
-        assert!(std::ptr::eq(lease.module(), current.as_ref()));
-        assert_eq!(
-            server
-                .callable_generation_snapshot(&name, ModuleGeneration::Current)
-                .expect("current record survives")
-                .live_leases,
-            1
-        );
-    }
-
-    #[test]
-    fn identical_byte_reload_resolves_current_first_with_distinct_identities() {
-        let mut server = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_identical", 7);
-        let (current, current_info) = make_module_with_md5("callable_identical", 7);
-        let name = old_info.name.clone();
-        server.load_module(Arc::clone(&old), old_info);
-        let old_owner = server
-            .lookup_current(&name)
-            .expect("first activation is current");
-        let old_identity = server
-            .callable_generation_snapshot(&name, ModuleGeneration::Current)
-            .expect("first publication");
-        server.load_module(Arc::clone(&current), current_info);
-        let current_owner = server
-            .lookup_current(&name)
-            .expect("replacement activation is current");
-        let current_identity = server
-            .callable_generation_snapshot(&name, ModuleGeneration::Current)
-            .expect("second publication");
-        assert_eq!(old_identity.code_server, current_identity.code_server);
-        assert_ne!(old_identity.generation, current_identity.generation);
-        let lease = match server.admit_local_fun(&local_closure(&old_owner, 7)) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("identical current bytes must win: {other:?}"),
-        };
-        assert!(std::ptr::eq(lease.module(), current_owner.as_ref()));
-        assert!(!std::ptr::eq(lease.module(), old_owner.as_ref()));
-    }
-
-    #[test]
-    fn old_code_scan_identity_distinguishes_same_arc_and_foreign_callable_records() {
-        let mut server = test_code_server();
-        let (shared, first_info) = make_module_with_md5("callable_cpc_identity", 7);
-        let name = first_info.name.clone();
-        server.load_module(Arc::clone(&shared), first_info);
-        let old_owner = server.lookup_current(&name).expect("first activation");
-        let old_lease = match server.admit_local_fun(&local_closure(&old_owner, 7)) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("first generation must admit: {other:?}"),
-        };
-        let (_, second_info) = make_module_with_md5("callable_cpc_identity", 7);
-        server.load_module(Arc::clone(&shared), second_info);
-        let current_owner = server.lookup_current(&name).expect("second activation");
-        let current_lease = match server.admit_local_fun(&local_closure(&current_owner, 7)) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("identical current generation must admit first: {other:?}"),
-        };
-        let scan = server
-            .old_code_scan_identity(&name)
-            .expect("the first generation remains the old CPC target");
-        assert!(scan.matches_callable_lease(&old_lease));
-        assert!(
-            !scan.matches_callable_lease(&current_lease),
-            "the same DreamModule Arc does not collapse two generation records",
-        );
-
-        let mut foreign = test_code_server();
-        let (_, foreign_info) = make_module_with_md5("callable_cpc_identity", 7);
-        foreign.load_module(Arc::clone(&shared), foreign_info);
-        let foreign_owner = foreign.lookup_current(&name).expect("foreign activation");
-        let foreign_lease = match foreign.admit_local_fun(&local_closure(&foreign_owner, 7)) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("foreign server generation must admit locally: {other:?}"),
-        };
-        assert!(
-            !scan.matches_callable_lease(&foreign_lease),
-            "a shared module Arc cannot cross code-server generation authority",
-        );
-    }
-
-    #[test]
-    fn pending_purge_refuses_new_old_leases_then_abort_and_complete_wake_retry() {
-        let mut server = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_purge", 1);
-        let (current, current_info) = make_module_with_md5("callable_purge", 2);
-        let name = old_info.name.clone();
-        server.load_module(Arc::clone(&old), old_info);
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        server.load_module(current, current_info);
-        let closure = local_closure(&old_owner, 1);
-
-        let first = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("old generation must prepare: {other:?}"),
-        };
-        let stale_first = CallablePurgeToken {
-            module: first.module.clone(),
-            code_server: first.code_server,
-            generation: first.generation,
-            attempt: first.attempt,
-            control: Arc::clone(&first.control),
-        };
-        let retry = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Pending(retry) => retry,
-            other => panic!("pending purge must refuse a fresh lease: {other:?}"),
-        };
-        assert_eq!(retry.current_resolution(), None);
-        server
-            .abort_old_callable_purge(first)
-            .expect("the exact attempt aborts");
-        assert_eq!(
-            retry.current_resolution(),
-            Some(CallablePurgeResolution::Aborted)
-        );
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::Callable(_)
-        ));
-
-        let second = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("restored old generation must prepare again: {other:?}"),
-        };
-        assert_eq!(
-            server.complete_old_callable_purge(stale_first),
-            Err(CallablePurgeTokenError::Stale),
-            "the earlier token cannot terminate a later attempt"
-        );
-        let retry = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Pending(retry) => retry,
-            other => panic!("the second attempt closes entry: {other:?}"),
-        };
-        server
-            .complete_old_callable_purge(second)
-            .expect("the exact second attempt completes");
-        assert_eq!(
-            retry.current_resolution(),
-            Some(CallablePurgeResolution::Completed)
-        );
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::Unloaded
-        ));
-    }
-
-    #[test]
-    fn abandoned_pending_purge_token_reopens_admission_without_a_module_owner() {
-        let mut server = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_abandoned_scan", 1);
-        let (current, current_info) = make_module_with_md5("callable_abandoned_scan", 2);
-        let name = old_info.name.clone();
-        server.load_module(Arc::clone(&old), old_info);
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        server.load_module(current, current_info);
-        let closure = local_closure(&old_owner, 1);
-        let token = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("old generation must prepare: {other:?}"),
-        };
-        let retry = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Pending(retry) => retry,
-            other => panic!("scan overlap must suspend: {other:?}"),
-        };
-        drop(token);
-        assert_eq!(
-            retry.current_resolution(),
-            Some(CallablePurgeResolution::Aborted)
-        );
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::Callable(_)
-        ));
-        let reconciled = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("a later attempt reconciles the abandoned scan: {other:?}"),
-        };
-        server
-            .abort_old_callable_purge(reconciled)
-            .expect("the reconciled attempt remains usable");
-    }
-
-    #[test]
-    fn token_drop_races_keep_pending_reopenable_and_hard_claim_closed() {
-        use std::sync::{Barrier, Mutex, mpsc};
-
-        let mut initial = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_drop_race", 1);
-        let (current, current_info) = make_module_with_md5("callable_drop_race", 2);
-        let name = old_info.name.clone();
-        initial.load_module(Arc::clone(&old), old_info);
-        let old_owner = initial.lookup_current(&name).expect("old activation");
-        initial.load_module(current, current_info);
-        let closure = local_closure(&old_owner, 1);
-        let server = Arc::new(Mutex::new(initial));
-
-        let pending_token = match server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prepare_old_callable_purge(&name)
-        {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("old generation must prepare: {other:?}"),
-        };
-        let pending_start = Arc::new(Barrier::new(3));
-        let (pending_send, pending_receive) = mpsc::sync_channel(1);
-        std::thread::scope(|scope| {
-            let start = Arc::clone(&pending_start);
-            scope.spawn(move || {
-                start.wait();
-                drop(pending_token);
-            });
-            let start = Arc::clone(&pending_start);
-            let server = Arc::clone(&server);
-            let old_owner = Arc::clone(&old_owner);
-            scope.spawn(move || {
-                start.wait();
-                let admission = server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .admit_local_fun(&local_closure(&old_owner, 1));
-                pending_send
-                    .send(admission)
-                    .expect("pending race observation receiver remains live");
-            });
-            pending_start.wait();
-        });
-        match pending_receive
-            .recv()
-            .expect("pending race produces one observation")
-        {
-            CallableGenerationAdmission::Callable(lease) => drop(lease),
-            CallableGenerationAdmission::Pending(retry) => assert_eq!(
-                retry.current_resolution(),
-                Some(CallablePurgeResolution::Aborted),
-                "a retry observed before token drop wakes to the abort terminal",
-            ),
-            other => panic!("pending token drop cannot close old admission: {other:?}"),
-        }
-        assert!(matches!(
-            server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit_local_fun(&closure),
-            CallableGenerationAdmission::Callable(_)
-        ));
-
-        let retained = match server
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .admit_local_fun(&closure)
-        {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("restored old generation must admit: {other:?}"),
-        };
-        let killing_token = {
-            let mut server = server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let token = match server.prepare_old_callable_purge(&name) {
-                PrepareCallablePurge::Prepared(token) => token,
-                other => panic!("restored old generation must prepare: {other:?}"),
-            };
-            server
-                .claim_hard_callable_purge(&token)
-                .expect("the exact attempt claims before the drop race");
-            token
-        };
-        let killing_start = Arc::new(Barrier::new(3));
-        let (killing_send, killing_receive) = mpsc::sync_channel(1);
-        std::thread::scope(|scope| {
-            let start = Arc::clone(&killing_start);
-            scope.spawn(move || {
-                start.wait();
-                drop(killing_token);
-            });
-            let start = Arc::clone(&killing_start);
-            let server = Arc::clone(&server);
-            let old_owner = Arc::clone(&old_owner);
-            scope.spawn(move || {
-                start.wait();
-                let admission = server
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .admit_local_fun(&local_closure(&old_owner, 1));
-                killing_send
-                    .send(admission)
-                    .expect("hard-claim race observation receiver remains live");
-            });
-            killing_start.wait();
-        });
-        match killing_receive
-            .recv()
-            .expect("hard-claim race produces one observation")
-        {
-            CallableGenerationAdmission::Unloaded => {}
-            CallableGenerationAdmission::Pending(retry) => assert_eq!(
-                retry.current_resolution(),
-                Some(CallablePurgeResolution::Completed),
-                "a retry observed before claimed-token drop wakes terminally closed",
-            ),
-            other => panic!("hard-claimed token drop must never reopen entry: {other:?}"),
-        }
-        assert!(matches!(
-            server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .admit_local_fun(&closure),
-            CallableGenerationAdmission::Unloaded
-        ));
-        drop(retained);
-    }
-
-    #[test]
-    fn abandoned_hard_purge_retires_logically_then_reconciles_after_lease_drain() {
-        let mut server = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_abandoned_kill", 1);
-        let (current, current_info) = make_module_with_md5("callable_abandoned_kill", 2);
-        let name = old_info.name.clone();
-        server.load_module(Arc::clone(&old), old_info);
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        let old_path = LoadedFilename::Path(PathBuf::from("/old/callable_abandoned_kill.beam"));
-        server
-            .set_loaded_filename(&name, old_path.clone())
-            .expect("unreserved test filename mutation succeeds");
-        server.load_module(current, current_info);
-        let closure = local_closure(&old_owner, 1);
-        let lease = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("old generation admits before purge: {other:?}"),
-        };
-        let token = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("old generation must prepare: {other:?}"),
-        };
-        let retry = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Pending(retry) => retry,
-            other => panic!("pending generation must return retry: {other:?}"),
-        };
-        server
-            .claim_hard_callable_purge(&token)
-            .expect("the exact attempt claims before any hard action");
-        drop(token);
-
-        assert_eq!(
-            retry.current_resolution(),
-            Some(CallablePurgeResolution::Completed),
-            "coordinator teardown wakes waiters without reopening admission",
-        );
-        let retiring = server
-            .callable_generation_snapshot(&name, ModuleGeneration::Old)
-            .expect("a live lease keeps the retiring generation observable");
-        assert_eq!(
-            retiring.lifecycle,
-            CallableGenerationLifecycle::PurgeRetiring
-        );
-        assert_eq!(retiring.live_leases, 1);
-        assert!(server.has_old_code(&name));
-        assert!(server.old_code_scan_identity(&name).is_some());
-        assert!(!server.can_load(&name));
-        assert!(matches!(
-            server.prepare_old_callable_purge(&name),
-            PrepareCallablePurge::AlreadyKilling(_)
-        ));
-        let (blocked, blocked_info) = make_module_with_md5("callable_abandoned_kill", 3);
-        assert_eq!(
-            server
-                .stage_module(blocked, blocked_info, None)
-                .expect_err("a live retiring generation keeps the old slot occupied"),
-            StageModuleError::NotPurged {
-                module: name.clone(),
-            }
-        );
-        assert_eq!(
-            server.rollback_to_old(&name),
-            RollbackResult::PurgeInProgress
-        );
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::Unloaded
-        ));
-        assert_eq!(
-            server.entry(&name).unwrap().source_path_old.as_ref(),
-            Some(&old_path),
-            "retirement keeps old metadata until the last callable holder drains",
-        );
-        assert!(
-            server
-                .module_snapshot()
-                .iter()
-                .any(|module| module.name == name.as_str() && module.old_size_bytes.is_some())
-        );
-
-        drop(lease);
-        assert!(!server.has_old_code(&name));
-        assert!(server.old_code_scan_identity(&name).is_none());
-        assert!(server.can_load(&name));
-        assert_eq!(
-            server.callable_generation_snapshot(&name, ModuleGeneration::Old),
-            None,
-        );
-        assert!(matches!(
-            server.prepare_old_callable_purge(&name),
-            PrepareCallablePurge::NoOldGeneration
-        ));
-        assert!(server.entry(&name).unwrap().old.is_none());
-        let (replacement, replacement_info) = make_module_with_md5("callable_abandoned_kill", 4);
-        assert_eq!(
-            server.load_module(replacement, replacement_info),
-            LoadResult::Upgraded,
-            "the first later load reconciles and reuses the drained old slot",
-        );
-    }
-
-    #[test]
-    fn abandoned_old_only_hard_purge_never_exposes_physical_retiring_code() {
-        let mut server = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_old_only_retiring", 1);
-        let name = old_info.name.clone();
-        server.load_module(Arc::clone(&old), old_info);
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        let closure = local_closure(&old_owner, 1);
-        let lease = match server.admit_local_fun(&closure) {
-            CallableGenerationAdmission::Callable(lease) => lease,
-            other => panic!("the current generation admits before deletion: {other:?}"),
-        };
-        assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
-        let token = match server.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("the deleted generation must prepare: {other:?}"),
-        };
-        server
-            .claim_hard_callable_purge(&token)
-            .expect("the exact old-only attempt claims");
-        drop(token);
-
-        assert!(server.has_old_code(&name));
-        assert_eq!(
-            server
-                .callable_generation_snapshot(&name, ModuleGeneration::Old)
-                .expect("the lease keeps retiring code visible to CPC")
-                .lifecycle,
-            CallableGenerationLifecycle::PurgeRetiring,
-        );
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::NoModule
-        ));
-
-        drop(lease);
-        assert!(!server.has_old_code(&name));
-        assert!(matches!(
-            server.admit_local_fun(&closure),
-            CallableGenerationAdmission::NoModule
-        ));
-    }
-
-    #[test]
-    fn raw_module_clones_and_other_code_servers_cannot_resurrect_authority() {
-        let mut first = test_code_server();
-        let second = test_code_server();
-        let (old, old_info) = make_module_with_md5("callable_isolation", 1);
-        let (current, current_info) = make_module_with_md5("callable_isolation", 2);
-        let name = old_info.name.clone();
-        first.load_module(Arc::clone(&old), old_info);
-        let old_owner = first.lookup_current(&name).expect("old activation");
-        first.load_module(current, current_info);
-        let closure = local_closure(&old_owner, 1);
-        assert!(matches!(
-            second.admit_local_fun(&closure),
-            CallableGenerationAdmission::NoModule
-        ));
-        let token = match first.prepare_old_callable_purge(&name) {
-            PrepareCallablePurge::Prepared(token) => token,
-            other => panic!("old generation must prepare: {other:?}"),
-        };
-        first
-            .complete_old_callable_purge(token)
-            .expect("exact purge completes");
-        assert!(Arc::strong_count(&old) >= 1, "the test retains a raw clone");
-        assert!(matches!(
-            first.admit_local_fun(&closure),
-            CallableGenerationAdmission::Unloaded
-        ));
-    }
-
-    #[test]
-    fn retained_receipt_does_not_pin_a_torn_down_code_server_record() {
-        let (mut server, owner) = native_code_server();
-        let (module, info) = make_module("receipt_teardown");
-        let token = server
-            .stage_module(module, info, None)
-            .expect("candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("candidate commits with an exact prepared record");
-        let record = receipt.records[0].record.clone();
-
-        drop(server);
-        assert!(
-            record.upgrade().is_none(),
-            "the receipt carries only a weak one-shot reference",
-        );
-        drop(receipt);
-        drop(owner);
-    }
-
-    #[test]
-    fn abort_raw_commit_and_current_lookup_cannot_create_native_authority() {
-        let (mut server, _owner) = native_code_server();
-        let (aborted, aborted_info) = make_module("aborted_native_seal");
-        let token = server
-            .stage_module(aborted, aborted_info.clone(), None)
-            .expect("candidate stages");
-        server
-            .abort_staged_module(token)
-            .expect("exact staged token aborts");
-        assert_eq!(
-            server.committed_generation_snapshot(&aborted_info.name, ModuleGeneration::Current,),
-            None
-        );
-
-        let (raw, raw_info) = make_module("raw_native_seal");
-        assert_eq!(
-            server.load_module(raw, raw_info.clone()),
-            LoadResult::Loaded
-        );
-        let _current = server
-            .lookup_current(&raw_info.name)
-            .expect("raw compatibility load is callable to the interpreter");
-        assert_eq!(
-            server.committed_generation_snapshot(&raw_info.name, ModuleGeneration::Current,),
-            None,
-            "neither raw commit nor current lookup mints a seal"
-        );
-    }
-
-    #[test]
-    fn exact_postcommit_receipt_seals_once_and_retains_the_module_owner() {
-        let (mut server, _owner) = native_code_server();
-        let (module, info) = make_module("sealed_once");
-        assert_eq!(
-            publish_staged_generation(&mut server, module, info.clone()),
-            GenerationSealCompletion::Sealed { generations: 1 }
-        );
-        let exact_module = server
-            .lookup_current(&info.name)
-            .expect("sealed generation is current");
-        let entry = server
-            .entry(&info.name)
-            .expect("generation remains current");
-        let seal = entry
-            .native_generation
-            .as_ref()
-            .expect("postcommit retained the sole seal");
-        assert!(Arc::ptr_eq(&seal.record.module, &exact_module));
-        assert_eq!(
-            seal.record.snapshot(),
-            CommittedGenerationSnapshot {
-                state: Some(CommittedGenerationLifecycle::Current),
-                revision: 1,
-                revision_exhausted: false,
-            }
-        );
-    }
-
-    #[test]
-    fn foreign_receipt_cannot_cross_equal_plan_vm_boundary() {
-        let (mut first, _first_owner) = native_code_server();
-        let (mut second, _second_owner) = native_code_server();
-        let (first_module, first_info) = make_module("vm_local_seal");
-        let token = first
-            .stage_module(first_module, first_info.clone(), None)
-            .expect("first candidate stages");
-        let (_, foreign_receipt) = first
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("first candidate commits");
-        assert_eq!(
-            second.finish_generation_publication(foreign_receipt),
-            Err(GenerationSealError::ForeignReceipt)
-        );
-        assert_eq!(
-            first.committed_generation_snapshot(&first_info.name, ModuleGeneration::Current,),
-            None,
-            "a foreign consume drops the prepared record without sealing it"
-        );
-
-        let _current = first
-            .lookup_current(&first_info.name)
-            .expect("interpreter generation remains current");
-        assert_eq!(
-            first.committed_generation_snapshot(&first_info.name, ModuleGeneration::Current,),
-            None,
-            "current lookup cannot reconstruct an abandoned generation receipt",
-        );
-
-        let (second_module, second_info) = make_module("vm_local_seal");
-        publish_staged_generation(&mut second, second_module, second_info.clone());
-        assert!(
-            second
-                .entry(&second_info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn generation_identity_exhaustion_is_typed_and_keeps_interpreter_commit() {
-        let (mut server, _owner) = native_code_server();
-        server.next_native_generation = u64::MAX;
-        let (module, info) = make_module("generation_exhausted");
-        let token = server
-            .stage_module(module, info.clone(), None)
-            .expect("candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![token])
-            .expect("interpreter commit remains valid");
-        assert_eq!(
-            server
-                .finish_generation_publication(receipt)
-                .expect("exhaustion is a typed terminal"),
-            GenerationSealCompletion::GenerationExhausted
-        );
-        assert!(server.lookup_current(&info.name).is_some());
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current,),
-            None
-        );
-        assert_eq!(server.next_native_generation, u64::MAX);
-    }
-
-    #[test]
-    fn duplicate_batch_fails_before_identity_reservation_or_interpreter_commit() {
-        let (mut server, _owner) = native_code_server();
-        let (module, info) = make_module("duplicate_batch");
-        let token = server
-            .stage_module(module, info.clone(), None)
-            .expect("candidate stages");
-        let duplicate = StagedModuleToken {
-            module: token.module.clone(),
-            code_server_id: token.code_server_id,
-            generation: token.generation,
-        };
-
-        assert!(matches!(
-            server.commit_staged_modules_for_publication(vec![token, duplicate]),
-            Err(GenerationCommitError::DuplicateModule { module })
-                if module == info.name
-        ));
-        assert_eq!(server.next_native_generation, 1);
-        assert!(server.pending_module(&info.name).is_none());
-        assert!(server.lookup_current(&info.name).is_none());
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Current,),
-            None,
-        );
-    }
-
-    #[test]
-    fn stale_batch_member_fails_before_any_interpreter_commit() {
-        let (mut server, _owner) = native_code_server();
-        let (first, first_info) = make_module("preflight_batch_first");
-        let (second, second_info) = make_module("preflight_batch_second");
-        let first_token = server
-            .stage_module(first, first_info.clone(), None)
-            .expect("first candidate stages");
-        let stale_second = server
-            .stage_module(second, second_info.clone(), None)
-            .expect("second candidate stages");
-        let stale_copy = StagedModuleToken {
-            module: stale_second.module.clone(),
-            code_server_id: stale_second.code_server_id,
-            generation: stale_second.generation,
-        };
-        server
-            .abort_staged_module(stale_second)
-            .expect("second candidate aborts");
-        let (replacement, replacement_info) = make_module("preflight_batch_second");
-        let _replacement_token = server
-            .stage_module(replacement, replacement_info, None)
-            .expect("replacement occupies the pending slot");
-
-        assert!(matches!(
-            server.commit_staged_modules_for_publication(vec![
-                first_token,
-                stale_copy,
-            ]),
-            Err(GenerationCommitError::Pending(
-                PendingModuleError::StaleCandidate { module }
-            )) if module == second_info.name
-        ));
-        assert_eq!(server.next_native_generation, 1);
-        assert!(server.pending_module(&first_info.name).is_none());
-        assert!(server.pending_module(&second_info.name).is_some());
-        assert!(server.lookup_current(&first_info.name).is_none());
-        assert!(server.lookup_current(&second_info.name).is_none());
-    }
-
-    #[test]
-    fn resource_collision_rolls_back_rows_and_terminalizes_the_exact_batch() {
-        const FIRST: &str = "seal_resource_first";
-        const CONFLICT: &str = "seal_resource_conflict";
-
-        let (mut server, _owner) = native_code_server();
-        let (existing_module, existing_info) = make_module(CONFLICT);
-        assert_eq!(
-            server.load_module(Arc::clone(&existing_module), existing_info.clone()),
-            LoadResult::Loaded,
-        );
-        let existing_resources =
-            bound_resource_set::<ExistingBatchResource>(&server, CONFLICT, "shared");
-        existing_resources
-            .open_resource_types(dreamvm_resources::NativeResourceOpenMode::Create)
-            .expect("existing current generation publishes its test resource");
-        let existing_entry = server
-            .modules
-            .get_mut(&existing_info.name)
-            .expect("existing generation remains registered");
-        existing_entry.nif = Some(ModuleNifBinding::Loaded {
-            resources: Arc::clone(&existing_resources),
-            searchable: true,
-        });
-
-        let (first_module, first_info) = make_module(FIRST);
-        let first_token = server
-            .stage_module(first_module, first_info.clone(), None)
-            .expect("first batch candidate stages");
-        let first_resources = bound_resource_set::<FirstBatchResource>(&server, FIRST, "first");
-        let first_pending = server
-            .modules
-            .get_mut(&first_info.name)
-            .and_then(|entry| entry.pending.as_mut())
-            .expect("first batch candidate remains pending");
-        first_pending.nif = Some(ModuleNifBinding::Loaded {
-            resources: Arc::clone(&first_resources),
-            searchable: false,
-        });
-
-        let (conflicting_module, conflicting_info) = make_module(CONFLICT);
-        let conflicting_token = server
-            .stage_module(conflicting_module, conflicting_info.clone(), None)
-            .expect("conflicting replacement stages");
-        let conflicting_resources =
-            bound_resource_set::<ConflictingBatchResource>(&server, CONFLICT, "shared");
-        let conflicting_pending = server
-            .modules
-            .get_mut(&conflicting_info.name)
-            .and_then(|entry| entry.pending.as_mut())
-            .expect("conflicting batch candidate remains pending");
-        conflicting_pending.nif = Some(ModuleNifBinding::Loaded {
-            resources: Arc::clone(&conflicting_resources),
-            searchable: false,
-        });
-
-        assert!(matches!(
-            server.commit_staged_modules_for_publication(vec![
-                first_token,
-                conflicting_token,
-            ]),
-            Err(GenerationCommitError::Pending(
-                PendingModuleError::ResourceType {
-                    module,
-                    source: dreamvm_resources::NativeResourceOpenError::AlreadyExists {
-                        module: CONFLICT,
-                        name: "shared",
-                    },
-                }
-            )) if module == conflicting_info.name
-        ));
-
-        assert_eq!(
-            server.next_native_generation, 3,
-            "abandoned identities are released but never reused",
-        );
-        assert!(server.pending_module(&first_info.name).is_none());
-        assert!(server.pending_module(&conflicting_info.name).is_none());
-        assert!(server.lookup_current(&first_info.name).is_none());
-        let existing_owner = server
-            .lookup_current(&existing_info.name)
-            .expect("existing generation remains current");
-        assert!(
-            server
-                .lookup_current(&existing_info.name)
-                .is_some_and(|current| Arc::ptr_eq(&current, &existing_owner))
-        );
-        assert!(!first_resources.is_resource_type_searchable("first"));
-        assert!(!conflicting_resources.is_resource_type_searchable("shared"));
-        assert!(existing_resources.is_resource_type_searchable("shared"));
-        assert_eq!(
-            server.committed_generation_snapshot(&existing_info.name, ModuleGeneration::Current,),
-            None,
-            "resource rollback cannot mint a seal for raw current code",
-        );
-    }
-
-    #[test]
-    fn shared_batch_receipt_blocks_member_replacement_until_atomic_finish() {
-        let (mut server, _owner) = native_code_server();
-        let (first, first_info) = make_module("batch_first");
-        let (second, second_info) = make_module("batch_second");
-        let first_token = server
-            .stage_module(first, first_info.clone(), None)
-            .expect("first candidate stages");
-        let second_token = server
-            .stage_module(second, second_info.clone(), None)
-            .expect("second candidate stages");
-        let (_, receipt) = server
-            .commit_staged_modules_for_publication(vec![first_token, second_token])
-            .expect("batch commits under one code-server owner");
-
-        let (replacement, replacement_info) = make_module("batch_second");
-        assert!(matches!(
-            server.stage_module(Arc::clone(&replacement), replacement_info.clone(), None),
-            Err(StageModuleError::PublicationInFlight { module }) if module == second_info.name
-        ));
-        assert_eq!(
-            server
-                .finish_generation_publication(receipt)
-                .expect("the full exact batch seals together"),
-            GenerationSealCompletion::Sealed { generations: 2 },
-        );
-        assert_eq!(
-            server.load_module(replacement, replacement_info),
-            LoadResult::Upgraded,
-        );
-        assert_eq!(
-            server.committed_generation_snapshot(&first_info.name, ModuleGeneration::Current,),
-            Some(CommittedGenerationSnapshot {
-                state: Some(CommittedGenerationLifecycle::Current),
-                revision: 1,
-                revision_exhausted: false,
-            }),
-        );
-        assert!(matches!(
-            server.committed_generation_snapshot(&second_info.name, ModuleGeneration::Old,),
-            Some(CommittedGenerationSnapshot {
-                state: Some(CommittedGenerationLifecycle::Old),
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn identical_reload_keeps_distinct_current_and_old_generation_records() {
-        let (mut server, _owner) = native_code_server();
-        let (first, first_info) = make_module_with_md5("identical_reload", 7);
-        publish_staged_generation(&mut server, first, first_info.clone());
-        let first_record = Arc::clone(
-            &server
-                .entry(&first_info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .expect("first seal exists")
-                .record,
-        );
-
-        let (second, second_info) = make_module_with_md5("identical_reload", 7);
-        publish_staged_generation(&mut server, second, second_info.clone());
-        let entry = server.entry(&second_info.name).expect("reload is retained");
-        let current = &entry
-            .native_generation
-            .as_ref()
-            .expect("second seal exists")
-            .record;
-        let old = &entry
-            .native_generation_old
-            .as_ref()
-            .expect("first seal moved to old")
-            .record;
-        assert!(!Arc::ptr_eq(current, old));
-        assert!(Arc::ptr_eq(old, &first_record));
-        assert_ne!(current._generation, old._generation);
-        assert_eq!(
-            current.snapshot().state,
-            Some(CommittedGenerationLifecycle::Current)
-        );
-        assert_eq!(
-            old.snapshot().state,
-            Some(CommittedGenerationLifecycle::Old)
-        );
-    }
-
-    #[test]
-    fn delete_rollback_and_purge_drive_distinct_terminal_lifecycles() {
-        let (mut server, _owner) = native_code_server();
-        let (first, first_info) = make_module("seal_lifecycle");
-        publish_staged_generation(&mut server, first, first_info.clone());
-        let first_record = Arc::clone(
-            &server
-                .entry(&first_info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .expect("first seal exists")
-                .record,
-        );
-        assert_eq!(
-            server.delete_current(&first_info.name),
-            DeleteResult::Deleted
-        );
-        assert_eq!(
-            first_record.snapshot().state,
-            Some(CommittedGenerationLifecycle::Old)
-        );
-        server.complete_old_callable_purge_for_test(&first_info.name);
-        assert_eq!(
-            first_record.snapshot().state,
-            Some(CommittedGenerationLifecycle::Retired)
-        );
-        assert_eq!(first_record.snapshot().revision, 4);
-
-        let (old, info) = make_module("seal_rollback");
-        publish_staged_generation(&mut server, old, info.clone());
-        let old_record = Arc::clone(
-            &server
-                .entry(&info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .expect("old candidate starts current")
-                .record,
-        );
-        let (new, new_info) = make_module("seal_rollback");
-        publish_staged_generation(&mut server, new, new_info);
-        let replaced_record = Arc::clone(
-            &server
-                .entry(&info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .expect("replacement seal exists")
-                .record,
-        );
-        assert_eq!(
-            server.rollback_to_old(&info.name),
-            RollbackResult::RolledBack
-        );
-        assert_eq!(
-            replaced_record.snapshot().state,
-            Some(CommittedGenerationLifecycle::Retired)
-        );
-        assert_eq!(
-            old_record.snapshot().state,
-            Some(CommittedGenerationLifecycle::Current)
-        );
-    }
-
-    #[test]
-    fn lifecycle_revision_exhaustion_retires_instead_of_wrapping() {
-        let (mut server, _owner) = native_code_server();
-        let (module, info) = make_module("route_exhaustion");
-        publish_staged_generation(&mut server, module, info.clone());
-        let record = Arc::clone(
-            &server
-                .entry(&info.name)
-                .and_then(|entry| entry.native_generation.as_ref())
-                .expect("seal exists")
-                .record,
-        );
-        {
-            let mut lifecycle = record
-                .lifecycle
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            lifecycle.revision = u64::MAX;
-        }
-        assert_eq!(server.delete_current(&info.name), DeleteResult::Deleted);
-        assert_eq!(
-            record.snapshot(),
-            CommittedGenerationSnapshot {
-                state: Some(CommittedGenerationLifecycle::Retired),
-                revision: u64::MAX,
-                revision_exhausted: true,
-            }
-        );
-        assert_eq!(
-            server.committed_generation_snapshot(&info.name, ModuleGeneration::Old),
-            None,
-            "an exhausted route retains no callable seal"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Two-version model: basic load paths
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn load_into_empty_server_gives_loaded() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("mymod");
-        let result = cs.load_module(dm, repr);
-        assert_eq!(result, LoadResult::Loaded);
-    }
-
-    #[test]
-    fn second_load_promotes_curr_to_old() {
-        let mut cs = test_code_server();
-        let (dm1, repr1) = make_module("mymod");
-        let (dm2, repr2) = make_module("mymod");
-        cs.load_module(dm1, repr1);
-        let result = cs.load_module(dm2, repr2);
-        assert_eq!(result, LoadResult::Upgraded);
-        let entry = cs.entry(&make_atom("mymod")).unwrap();
-        assert!(entry.curr.is_some(), "curr must be set after upgrade");
-        assert!(entry.old.is_some(), "old must be set after upgrade");
-    }
-
-    #[test]
-    fn third_load_fails_with_not_purged() {
-        let mut cs = test_code_server();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("mymod");
-            cs.load_module(dm, repr);
-        }
-        let (dm3, repr3) = make_module("mymod");
-        let result = cs.load_module(dm3, repr3);
-        assert_eq!(result, LoadResult::NotPurged);
-    }
-
-    #[test]
-    fn staged_first_load_is_explicit_and_not_current_until_commit() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let path = LoadedFilename::Path(PathBuf::from("/candidate/m.beam"));
-        let (module, info) = make_module_with_md5("m", 1);
-        let expected_info = info.clone();
-
-        let token = cs
-            .stage_module(module, info, Some(path.clone()))
-            .expect("empty module slot accepts a candidate");
-
-        assert!(cs.lookup_current(&name).is_none());
-        assert!(!cs.is_loaded(&name));
-        assert!(cs.source_path(&name).is_none());
-        assert_eq!(
-            cs.iter().filter(|(_, entry)| entry.curr.is_some()).count(),
-            0,
-            "all_loaded's current-entry enumeration excludes the candidate"
-        );
-        assert!(
-            cs.module_snapshot().is_empty(),
-            "a pending first load is not reported as loaded in a crashdump"
-        );
-        let pending = cs.pending_module(&name).expect("candidate is explicit");
-        let pending_ptr = std::ptr::from_ref(pending.module());
-        assert_eq!(pending.info(), &expected_info);
-        assert_eq!(pending.source_path(), Some(&path));
-
-        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
-        assert!(cs.pending_module(&name).is_none());
-        assert_eq!(
-            std::ptr::from_ref(cs.current_module(&name).expect("candidate becomes current")),
-            pending_ptr
-        );
-        assert_eq!(cs.source_path(&name), Some(&path));
-        assert_eq!(cs.module_snapshot().len(), 1);
-    }
-
-    #[test]
-    fn preloaded_source_path_is_the_fallback_for_an_installed_generation() {
-        let mut cs = test_code_server();
-        let name = make_atom("preloaded_module");
-        cs.register_preloaded(name.clone())
-            .expect("unreserved test preload mutation succeeds");
-        assert!(cs.is_flagged_sticky(&name));
-        assert!(cs.is_sticky(&name));
-
-        let (module, info) = make_module("preloaded_module");
-        assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
-        assert_eq!(
-            cs.source_path(&name),
-            Some(LoadedFilename::preloaded_ref()),
-            "an installed wrapper generation does not hide the preloaded identity"
-        );
-
-        let (blocked, blocked_info) = make_module("preloaded_module");
-        assert_eq!(
-            cs.stage_module(blocked, blocked_info, None)
-                .expect_err("a populated preloaded module rejects replacement"),
-            StageModuleError::StickyDirectory {
-                module: name.clone()
-            }
-        );
-
-        let recorded = LoadedFilename::Atom("cover_compiled".to_owned());
-        cs.set_loaded_filename(&name, recorded.clone())
-            .expect("unreserved test filename mutation succeeds");
-        assert_eq!(
-            cs.source_path(&name),
-            Some(&recorded),
-            "an explicit current-generation filename takes precedence"
-        );
-    }
-
-    #[test]
-    fn stage_rejects_a_loaded_sticky_module_without_mutation() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (current, current_info) = make_module("m");
-        assert_eq!(cs.load_module(current, current_info), LoadResult::Loaded);
-        let current_owner = cs.lookup_current(&name).expect("current activation");
-        cs.stick_module(name.clone())
-            .expect("unreserved test sticky mutation succeeds");
-
-        let (candidate, candidate_info) = make_module("m");
-        assert_eq!(
-            cs.stage_module(candidate, candidate_info, None)
-                .expect_err("a loaded sticky module rejects a candidate"),
-            StageModuleError::StickyDirectory {
-                module: name.clone()
-            }
-        );
-        assert!(Arc::ptr_eq(
-            &cs.lookup_current(&name).expect("current remains installed"),
-            &current_owner
-        ));
-        assert!(cs.pending_module(&name).is_none());
-        assert!(!cs.has_old_code(&name));
-    }
-
-    #[test]
-    fn stage_allows_a_flagged_module_that_is_not_loaded() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        cs.stick_module(name.clone())
-            .expect("unreserved test sticky mutation succeeds");
-        assert!(!cs.is_sticky(&name));
-
-        let (candidate, candidate_info) = make_module("m");
-        let token = cs
-            .stage_module(candidate, candidate_info, None)
-            .expect("OTP allows the first load of an unloaded flagged module");
-        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
-        assert!(cs.is_sticky(&name));
-    }
-
-    #[test]
-    fn staged_upgrade_preserves_current_then_commits_complete_generations() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
-        let new_path = LoadedFilename::Atom("cover_compiled".to_owned());
-        let (old_module, old_info) = make_module_with_md5("m", 1);
-        let expected_old_info = old_info.clone();
-        cs.load_module(old_module, old_info);
-        let old_module_owner = cs.lookup_current(&name).expect("old activation");
-        cs.set_loaded_filename(&name, old_path.clone())
-            .expect("unreserved test filename mutation succeeds");
-
-        let (candidate, candidate_info) = make_module_with_md5("m", 2);
-        let expected_candidate_info = candidate_info.clone();
-        let token = cs
-            .stage_module(candidate, candidate_info, Some(new_path.clone()))
-            .expect("free old and pending slots accept an upgrade candidate");
-        let candidate_ptr = std::ptr::from_ref(
-            cs.pending_module(&name)
-                .expect("candidate remains pending")
-                .module(),
-        );
-
-        assert!(Arc::ptr_eq(
-            &cs.lookup_current(&name)
-                .expect("old current stays callable"),
-            &old_module_owner
-        ));
-        assert!(!cs.has_old_code(&name));
-        assert_eq!(cs.source_path(&name), Some(&old_path));
-
-        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Upgraded));
-        let entry = cs.entry(&name).expect("committed entry remains registered");
-        assert_eq!(
-            std::ptr::from_ref(entry.current_module().unwrap()),
-            candidate_ptr
-        );
-        assert_eq!(entry.info.as_ref(), Some(&expected_candidate_info));
-        assert!(std::ptr::eq(
-            entry.old_module().unwrap(),
-            old_module_owner.as_ref()
-        ));
-        assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
-        assert_eq!(entry.source_path.as_ref(), Some(&new_path));
-        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
-    }
-
-    #[test]
-    fn stage_rejections_do_not_mutate_current_or_existing_candidate() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (current, current_repr) = make_module("m");
-        cs.load_module(current, current_repr);
-        let current_owner = cs.lookup_current(&name).expect("current activation");
-
-        let (first, first_repr) = make_module("m");
-        let _token = cs
-            .stage_module(first, first_repr, None)
-            .expect("first candidate stages");
-        let first_ptr = std::ptr::from_ref(cs.pending_module(&name).unwrap().module());
-        let (second, second_repr) = make_module("m");
-        assert_eq!(
-            cs.stage_module(second, second_repr, None)
-                .expect_err("a second pending candidate is rejected"),
-            StageModuleError::PendingCandidate {
-                module: name.clone()
-            }
-        );
-        assert!(Arc::ptr_eq(
-            &cs.lookup_current(&name).unwrap(),
-            &current_owner
-        ));
-        assert_eq!(
-            std::ptr::from_ref(cs.pending_module(&name).unwrap().module()),
-            first_ptr
-        );
-        assert!(!cs.can_load(&name));
-
-        let (immediate, immediate_repr) = make_module("m");
-        assert_eq!(
-            cs.load_module(immediate, immediate_repr),
-            LoadResult::NotPurged,
-            "the immediate compatibility path must not displace a candidate"
-        );
-        assert_eq!(
-            std::ptr::from_ref(cs.pending_module(&name).unwrap().module()),
-            first_ptr
-        );
-    }
-
-    #[test]
-    fn final_candidate_generation_commits_once_then_exhausts_without_reuse() {
-        let mut server = test_code_server();
-        server.candidate_generation = CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (final_module, final_info) = make_module_with_md5("final_candidate_commit", 7);
-        let final_token = server
-            .stage_module(final_module, final_info.clone(), None)
-            .expect("the final candidate generation remains issuable");
-        let final_ptr = std::ptr::from_ref(
-            server
-                .pending_module(&final_info.name)
-                .expect("final candidate remains pending")
-                .module(),
-        );
-        assert_eq!(final_token.generation, NonZeroU64::MAX);
-        assert_eq!(
-            server.candidate_generation,
-            CandidateGenerationCursor::Exhausted,
-            "issuing the final token latches exhaustion before publication",
-        );
-        assert_eq!(
-            server.commit_staged_module(final_token),
-            Ok(LoadResult::Loaded)
-        );
-
-        let (rejected, rejected_info) = make_module("after_final_candidate_commit");
-        assert_eq!(
-            server
-                .stage_module(rejected, rejected_info.clone(), None)
-                .expect_err("the candidate generation cannot wrap"),
-            StageModuleError::GenerationExhausted {
-                module: rejected_info.name.clone(),
-            }
-        );
-        assert!(!server.is_registered(&rejected_info.name));
-        assert_eq!(
-            std::ptr::from_ref(
-                server
-                    .current_module(&final_info.name)
-                    .expect("the final committed generation remains current"),
-            ),
-            final_ptr,
-        );
-        assert!(server.pending_module(&final_info.name).is_none());
-
-        let (compatibility, compatibility_info) = make_module("compatibility_exhausted");
-        assert_eq!(
-            server.load_module(compatibility, compatibility_info.clone()),
-            LoadResult::NotPurged,
-            "the immediate compatibility path keeps its collapsed result surface",
-        );
-        assert!(!server.is_registered(&compatibility_info.name));
-    }
-
-    #[test]
-    fn aborting_final_candidate_burns_id_and_preserves_all_existing_slots() {
-        let mut server = test_code_server();
-        let name = make_atom("stable_candidate_state");
-        let old_path = LoadedFilename::Path(PathBuf::from("/old/stable.beam"));
-        let current_path = LoadedFilename::Atom("cover_compiled".to_owned());
-        let (old, old_info) = make_module_with_md5("stable_candidate_state", 1);
-        server.load_module(old, old_info.clone());
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        server
-            .set_loaded_filename(&name, old_path.clone())
-            .expect("unreserved test filename mutation succeeds");
-        let (current, current_info) = make_module_with_md5("stable_candidate_state", 2);
-        server.load_module(current, current_info.clone());
-        let current_owner = server.lookup_current(&name).expect("current activation");
-        server
-            .set_loaded_filename(&name, current_path.clone())
-            .expect("unreserved test filename mutation succeeds");
-
-        server.candidate_generation = CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (aborted, aborted_info) = make_module("final_candidate_abort");
-        let final_token = server
-            .stage_module(aborted, aborted_info.clone(), None)
-            .expect("the final candidate generation stages");
-        let stale_final = StagedModuleToken {
-            module: final_token.module.clone(),
-            code_server_id: final_token.code_server_id,
-            generation: final_token.generation,
-        };
-
-        let (blocked_pending, blocked_pending_info) = make_module("final_candidate_abort");
-        assert_eq!(
-            server
-                .stage_module(blocked_pending, blocked_pending_info, None)
-                .expect_err("pending state precedes clock exhaustion"),
-            StageModuleError::PendingCandidate {
-                module: aborted_info.name.clone(),
-            }
-        );
-        let (rejected, rejected_info) = make_module("after_final_candidate_abort");
-        assert_eq!(
-            server
-                .stage_module(rejected, rejected_info.clone(), None)
-                .expect_err("a later batch member observes terminal exhaustion"),
-            StageModuleError::GenerationExhausted {
-                module: rejected_info.name.clone(),
-            }
-        );
-        assert!(!server.is_registered(&rejected_info.name));
-        server
-            .abort_staged_module(final_token)
-            .expect("batch rollback aborts the earlier final candidate");
-        assert!(!server.is_registered(&aborted_info.name));
-        assert_eq!(
-            server.commit_staged_module(stale_final),
-            Err(PendingModuleError::NoCandidate {
-                module: aborted_info.name.clone(),
-            }),
-            "a retained test duplicate cannot resurrect the exhausted ID",
-        );
-
-        let entry = server
-            .entry(&name)
-            .expect("existing slots remain registered");
-        assert!(std::ptr::eq(
-            entry.current_module().unwrap(),
-            current_owner.as_ref()
-        ));
-        assert!(std::ptr::eq(
-            entry.old_module().unwrap(),
-            old_owner.as_ref()
-        ));
-        assert_eq!(entry.info.as_ref(), Some(&current_info));
-        assert_eq!(entry.info_old.as_ref(), Some(&old_info));
-        assert_eq!(entry.source_path.as_ref(), Some(&current_path));
-        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
-        assert!(entry.pending.is_none());
-        assert!(entry.nif.is_none());
-        assert!(entry.nif_old.is_none());
-        assert!(entry.native_generation.is_none());
-        assert!(entry.native_generation_old.is_none());
-        assert!(entry.native_generation_record.is_none());
-        assert!(entry.native_generation_record_old.is_none());
-
-        let (not_purged, not_purged_info) = make_module("stable_candidate_state");
-        assert_eq!(
-            server
-                .stage_module(not_purged, not_purged_info, None)
-                .expect_err("occupied callable slots precede exhaustion"),
-            StageModuleError::NotPurged {
-                module: name.clone(),
-            }
-        );
-        server
-            .stick_module(name.clone())
-            .expect("unreserved test sticky mutation succeeds");
-        let (sticky, sticky_info) = make_module("stable_candidate_state");
-        assert_eq!(
-            server
-                .stage_module(sticky, sticky_info, None)
-                .expect_err("sticky state precedes exhaustion"),
-            StageModuleError::StickyDirectory { module: name }
-        );
-    }
-
-    #[test]
-    fn exhausted_stage_preserves_deleted_old_generation_exactly() {
-        let mut server = test_code_server();
-        let name = make_atom("exhausted_deleted_old");
-        let path = LoadedFilename::Path(PathBuf::from("/old/deleted.beam"));
-        let (old, old_info) = make_module_with_md5("exhausted_deleted_old", 3);
-        server.load_module(old, old_info.clone());
-        let old_owner = server.lookup_current(&name).expect("old activation");
-        server
-            .set_loaded_filename(&name, path.clone())
-            .expect("unreserved test filename mutation succeeds");
-        assert_eq!(server.delete_current(&name), DeleteResult::Deleted);
-        server.candidate_generation = CandidateGenerationCursor::Exhausted;
-
-        let (candidate, candidate_info) = make_module("exhausted_deleted_old");
-        assert_eq!(
-            server
-                .stage_module(candidate, candidate_info, None)
-                .expect_err("old-only shape is admissible until clock exhaustion"),
-            StageModuleError::GenerationExhausted {
-                module: name.clone(),
-            }
-        );
-        let entry = server.entry(&name).expect("old-only entry remains exact");
-        assert!(entry.curr.is_none());
-        assert!(std::ptr::eq(
-            entry.old_module().unwrap(),
-            old_owner.as_ref()
-        ));
-        assert_eq!(entry.info_old.as_ref(), Some(&old_info));
-        assert_eq!(entry.source_path_old.as_ref(), Some(&path));
-        assert!(entry.pending.is_none());
-        assert!(entry.nif.is_none());
-        assert!(entry.nif_old.is_none());
-        assert!(entry.native_generation.is_none());
-        assert!(entry.native_generation_old.is_none());
-        assert!(entry.native_generation_record.is_none());
-        assert!(entry.native_generation_record_old.is_none());
-    }
-
-    #[test]
-    fn semantic_stage_rejections_do_not_burn_the_final_generation() {
-        let mut sticky_server = test_code_server();
-        let sticky_name = make_atom("final_generation_sticky");
-        let (sticky_current, sticky_current_info) = make_module("final_generation_sticky");
-        sticky_server.load_module(sticky_current, sticky_current_info);
-        let sticky_current_owner = sticky_server
-            .lookup_current(&sticky_name)
-            .expect("sticky current activation");
-        sticky_server
-            .stick_module(sticky_name.clone())
-            .expect("unreserved test sticky mutation succeeds");
-        sticky_server.candidate_generation =
-            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (sticky_candidate, sticky_info) = make_module("final_generation_sticky");
-        assert_eq!(
-            sticky_server
-                .stage_module(sticky_candidate, sticky_info, None)
-                .expect_err("sticky rejection precedes generation issue"),
-            StageModuleError::StickyDirectory {
-                module: sticky_name.clone(),
-            }
-        );
-        assert_eq!(
-            sticky_server.candidate_generation,
-            CandidateGenerationCursor::Next(NonZeroU64::MAX),
-        );
-        assert!(Arc::ptr_eq(
-            &sticky_server.lookup_current(&sticky_name).unwrap(),
-            &sticky_current_owner,
-        ));
-        sticky_server
-            .unstick_module(&sticky_name)
-            .expect("unreserved test sticky mutation succeeds");
-        let (sticky_retry, sticky_retry_info) = make_module("final_generation_sticky");
-        let sticky_token = sticky_server
-            .stage_module(sticky_retry, sticky_retry_info, None)
-            .expect("the sticky rejection did not burn the final ID");
-        assert_eq!(sticky_token.generation, NonZeroU64::MAX);
-        sticky_server.abort_staged_module(sticky_token).unwrap();
-
-        let mut pending_server = test_code_server();
-        let pending_name = make_atom("final_generation_pending");
-        let (pending_current, pending_current_info) = make_module("final_generation_pending");
-        pending_server.load_module(pending_current, pending_current_info);
-        let pending_current_owner = pending_server
-            .lookup_current(&pending_name)
-            .expect("pending current activation");
-        let (pending, pending_info) = make_module_with_md5("final_generation_pending", 1);
-        let pending_token = pending_server
-            .stage_module(pending, pending_info, None)
-            .expect("setup candidate stages");
-        let pending_ptr = std::ptr::from_ref(
-            pending_server
-                .pending_module(&pending_name)
-                .unwrap()
-                .module(),
-        );
-        pending_server.candidate_generation =
-            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (pending_blocked, pending_blocked_info) = make_module("final_generation_pending");
-        assert_eq!(
-            pending_server
-                .stage_module(pending_blocked, pending_blocked_info, None)
-                .expect_err("pending rejection precedes generation issue"),
-            StageModuleError::PendingCandidate {
-                module: pending_name.clone(),
-            }
-        );
-        assert_eq!(
-            pending_server.candidate_generation,
-            CandidateGenerationCursor::Next(NonZeroU64::MAX),
-        );
-        assert!(Arc::ptr_eq(
-            &pending_server.lookup_current(&pending_name).unwrap(),
-            &pending_current_owner,
-        ));
-        assert_eq!(
-            std::ptr::from_ref(
-                pending_server
-                    .pending_module(&pending_name)
-                    .unwrap()
-                    .module(),
-            ),
-            pending_ptr,
-        );
-        pending_server.abort_staged_module(pending_token).unwrap();
-        let (pending_retry, pending_retry_info) = make_module("final_generation_pending");
-        let pending_retry_token = pending_server
-            .stage_module(pending_retry, pending_retry_info, None)
-            .expect("the pending rejection did not burn the final ID");
-        assert_eq!(pending_retry_token.generation, NonZeroU64::MAX);
-        pending_server
-            .abort_staged_module(pending_retry_token)
-            .unwrap();
-
-        let mut occupied_server = test_code_server();
-        let occupied_name = make_atom("final_generation_not_purged");
-        let (occupied_old, occupied_old_info) = make_module("final_generation_not_purged");
-        occupied_server.load_module(occupied_old, occupied_old_info);
-        let occupied_old_owner = occupied_server
-            .lookup_current(&occupied_name)
-            .expect("occupied old activation");
-        let (occupied_current, occupied_current_info) =
-            make_module_with_md5("final_generation_not_purged", 2);
-        occupied_server.load_module(occupied_current, occupied_current_info);
-        let occupied_current_owner = occupied_server
-            .lookup_current(&occupied_name)
-            .expect("occupied current activation");
-        occupied_server.candidate_generation =
-            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (occupied_candidate, occupied_info) = make_module("final_generation_not_purged");
-        assert_eq!(
-            occupied_server
-                .stage_module(occupied_candidate, occupied_info, None)
-                .expect_err("occupied slots precede generation issue"),
-            StageModuleError::NotPurged {
-                module: occupied_name.clone(),
-            }
-        );
-        assert_eq!(
-            occupied_server.candidate_generation,
-            CandidateGenerationCursor::Next(NonZeroU64::MAX),
-        );
-        let occupied_entry = occupied_server.entry(&occupied_name).unwrap();
-        assert!(std::ptr::eq(
-            occupied_entry.current_module().unwrap(),
-            occupied_current_owner.as_ref(),
-        ));
-        assert!(std::ptr::eq(
-            occupied_entry.old_module().unwrap(),
-            occupied_old_owner.as_ref(),
-        ));
-        occupied_server.complete_old_callable_purge_for_test(&occupied_name);
-        let (occupied_retry, occupied_retry_info) = make_module("final_generation_not_purged");
-        let occupied_token = occupied_server
-            .stage_module(occupied_retry, occupied_retry_info, None)
-            .expect("the occupied-slot rejection did not burn the final ID");
-        assert_eq!(occupied_token.generation, NonZeroU64::MAX);
-        occupied_server.abort_staged_module(occupied_token).unwrap();
-    }
-
-    #[test]
-    fn atomic_stage_exhaustion_aborts_every_issued_prefix() {
-        let mut first_server = test_code_server();
-        first_server.candidate_generation = CandidateGenerationCursor::Exhausted;
-        let (first, first_info) = make_module("atomic_exhausted_first");
-        let first_owner = Arc::downgrade(&first);
-        let (second, second_info) = make_module("atomic_exhausted_later");
-        let second_owner = Arc::downgrade(&second);
-        assert_eq!(
-            first_server
-                .stage_modules_atomically(vec![
-                    (first, first_info.clone(), None),
-                    (second, second_info.clone(), None),
-                ])
-                .expect_err("first batch member observes terminal exhaustion"),
-            StageModuleError::GenerationExhausted {
-                module: first_info.name.clone(),
-            }
-        );
-        assert!(!first_server.is_registered(&first_info.name));
-        assert!(!first_server.is_registered(&second_info.name));
-        assert!(first_owner.upgrade().is_none());
-        assert!(second_owner.upgrade().is_none());
-
-        let mut prefix_server = test_code_server();
-        let (unrelated, unrelated_info) = make_module("atomic_unrelated_pending");
-        let unrelated_token = prefix_server
-            .stage_module(unrelated, unrelated_info.clone(), None)
-            .expect("unrelated candidate stages before the batch");
-        let unrelated_owner = std::ptr::from_ref(
-            prefix_server
-                .pending_module(&unrelated_info.name)
-                .unwrap()
-                .module(),
-        );
-        prefix_server.candidate_generation =
-            CandidateGenerationCursor::starting_at(NonZeroU64::MAX);
-        let (prefix, prefix_info) = make_module("atomic_exhausted_prefix");
-        let prefix_owner = Arc::downgrade(&prefix);
-        let (failing, failing_info) = make_module("atomic_exhausted_second");
-        let failing_owner = Arc::downgrade(&failing);
-        assert_eq!(
-            prefix_server
-                .stage_modules_atomically(vec![
-                    (prefix, prefix_info.clone(), None),
-                    (failing, failing_info.clone(), None),
-                ])
-                .expect_err("second batch member observes terminal exhaustion"),
-            StageModuleError::GenerationExhausted {
-                module: failing_info.name.clone(),
-            }
-        );
-        assert_eq!(
-            prefix_server.candidate_generation,
-            CandidateGenerationCursor::Exhausted,
-        );
-        assert!(!prefix_server.is_registered(&prefix_info.name));
-        assert!(!prefix_server.is_registered(&failing_info.name));
-        assert_eq!(
-            std::ptr::from_ref(
-                prefix_server
-                    .pending_module(&unrelated_info.name)
-                    .expect("batch rollback preserves unrelated pending state")
-                    .module(),
-            ),
-            unrelated_owner,
-        );
-        assert!(prefix_owner.upgrade().is_none());
-        assert!(failing_owner.upgrade().is_none());
-        prefix_server
-            .abort_staged_module(unrelated_token)
-            .expect("unrelated candidate retains its exact token");
-    }
-
-    #[test]
-    fn two_occupied_callable_slots_reject_staging_without_mutating_current() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (v1, repr1) = make_module("m");
-        cs.load_module(v1, repr1);
-        let (v2, repr2) = make_module("m");
-        cs.load_module(v2, repr2);
-        let v2_owner = cs.lookup_current(&name).expect("v2 activation");
-
-        let (v3, repr3) = make_module("m");
-        assert_eq!(
-            cs.stage_module(v3, repr3, None)
-                .expect_err("two occupied callable generations reject staging"),
-            StageModuleError::NotPurged {
-                module: name.clone()
-            }
-        );
-        assert!(Arc::ptr_eq(&cs.lookup_current(&name).unwrap(), &v2_owner));
-        assert!(cs.pending_module(&name).is_none());
-    }
-
-    #[test]
-    fn deleted_old_generation_leaves_current_slot_available_for_reload() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let old_path = LoadedFilename::Path(PathBuf::from("/old/m.beam"));
-        let new_path = LoadedFilename::Path(PathBuf::from("/new/m.beam"));
-        let (old, old_info) = make_module_with_md5("m", 1);
-        let expected_old_info = old_info.clone();
-        cs.load_module(old, old_info);
-        let old_owner = cs.lookup_current(&name).expect("old activation");
-        cs.set_loaded_filename(&name, old_path.clone())
-            .expect("unreserved test filename mutation succeeds");
-
-        // Registry shape after code:delete/1: the complete current
-        // generation becomes old and the current slot is empty.
-        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
-        assert!(
-            cs.can_load(&name),
-            "delete leaves room for replacement code"
-        );
-
-        let (replacement, replacement_repr) = make_module("m");
-        let token = cs
-            .stage_module(replacement, replacement_repr, Some(new_path.clone()))
-            .expect("an empty current slot accepts a replacement candidate");
-        let replacement_ptr = std::ptr::from_ref(cs.pending_module(&name).unwrap().module());
-        assert!(cs.lookup_current(&name).is_none());
-        assert_eq!(cs.commit_staged_module(token), Ok(LoadResult::Loaded));
-
-        let entry = cs.entry(&name).expect("reload keeps the module registered");
-        assert_eq!(
-            std::ptr::from_ref(entry.current_module().unwrap()),
-            replacement_ptr
-        );
-        assert!(std::ptr::eq(
-            entry.old_module().unwrap(),
-            old_owner.as_ref()
-        ));
-        assert_eq!(entry.info_old.as_ref(), Some(&expected_old_info));
-        assert_eq!(entry.source_path.as_ref(), Some(&new_path));
-        assert_eq!(entry.source_path_old.as_ref(), Some(&old_path));
-    }
-
-    #[test]
-    fn abort_preserves_current_and_removes_an_empty_first_load_entry() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (candidate, candidate_repr) = make_module("m");
-        let token = cs
-            .stage_module(candidate, candidate_repr, None)
-            .expect("first-load candidate stages");
-        cs.abort_staged_module(token)
-            .expect("first-load candidate aborts");
-        assert!(!cs.is_registered(&name));
-        assert!(cs.lookup_current(&name).is_none());
-
-        let (current, current_repr) = make_module("m");
-        cs.load_module(current, current_repr);
-        let current_owner = cs.lookup_current(&name).expect("current activation");
-        let (replacement, replacement_repr) = make_module("m");
-        let token = cs
-            .stage_module(replacement, replacement_repr, None)
-            .expect("upgrade candidate stages");
-        cs.abort_staged_module(token)
-            .expect("upgrade candidate aborts");
-        assert!(Arc::ptr_eq(
-            &cs.lookup_current(&name).unwrap(),
-            &current_owner
-        ));
-        assert!(!cs.has_old_code(&name));
-        assert!(cs.pending_module(&name).is_none());
-    }
-
-    #[test]
-    fn stale_candidate_token_cannot_finalize_a_replacement() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (candidate_a, repr_a) = make_module("m");
-        let token_a = cs
-            .stage_module(candidate_a, repr_a, None)
-            .expect("candidate A stages");
-        // Tests inside the registry can model a delayed duplicate capability;
-        // public callers cannot clone or construct this opaque token.
-        let late_a = StagedModuleToken {
-            module: token_a.module.clone(),
-            code_server_id: token_a.code_server_id,
-            generation: token_a.generation,
-        };
-        cs.abort_staged_module(token_a)
-            .expect("coordinator aborts candidate A");
-
-        let (candidate_b, repr_b) = make_module("m");
-        let token_b = cs
-            .stage_module(candidate_b, repr_b, None)
-            .expect("candidate B stages after A aborts");
-        let candidate_b_ptr = std::ptr::from_ref(cs.pending_module(&name).unwrap().module());
-        assert_eq!(
-            cs.commit_staged_module(late_a),
-            Err(PendingModuleError::StaleCandidate {
-                module: name.clone()
-            })
-        );
-        assert!(cs.lookup_current(&name).is_none());
-        assert_eq!(
-            std::ptr::from_ref(cs.pending_module(&name).unwrap().module()),
-            candidate_b_ptr
-        );
-        assert_eq!(cs.commit_staged_module(token_b), Ok(LoadResult::Loaded));
-    }
-
-    // -----------------------------------------------------------------------
-    // Sticky-module tracking (code:is_sticky/1, stick_dir/1, unstick_dir/1)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn is_sticky_is_false_for_unloaded_module_even_when_flagged() {
-        // OTP: `is_sticky/2` is `module_loaded(M) andalso flag_set`. A module
-        // flagged sticky but NOT loaded is `false` -- the flag alone is not
-        // enough.
-        let mut cs = test_code_server();
-        cs.stick_module(make_atom("ghost"))
-            .expect("unreserved test sticky mutation succeeds");
-        assert!(
-            !cs.is_sticky(&make_atom("ghost")),
-            "a flagged-but-unloaded module must not be sticky"
-        );
-    }
-
-    #[test]
-    fn is_sticky_is_false_for_loaded_unflagged_module() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("mymod");
-        cs.load_module(dm, repr);
-        assert!(
-            !cs.is_sticky(&make_atom("mymod")),
-            "a loaded module without the sticky flag must not be sticky"
-        );
-    }
-
-    #[test]
-    fn is_sticky_is_true_only_when_loaded_and_flagged() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("mymod");
-        cs.load_module(dm, repr);
-        cs.stick_module(make_atom("mymod"))
-            .expect("unreserved test sticky mutation succeeds");
-        assert!(
-            cs.is_sticky(&make_atom("mymod")),
-            "a loaded + flagged module must be sticky"
-        );
-        cs.unstick_module(&make_atom("mymod"))
-            .expect("unreserved test sticky mutation succeeds");
-        assert!(
-            !cs.is_sticky(&make_atom("mymod")),
-            "unstick clears the flag"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // can_load: the prepare-time purge-state probe
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn can_load_is_true_for_unregistered_module() {
-        let cs = test_code_server();
-        assert!(cs.can_load(&make_atom("ghost")));
-    }
-
-    #[test]
-    fn can_load_is_true_when_only_curr_present() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        assert!(cs.can_load(&make_atom("m")), "free old slot can load");
-    }
-
-    #[test]
-    fn can_load_is_true_when_only_deleted_old_present() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
-        assert!(cs.can_load(&name), "empty current slot can be reloaded");
-    }
-
-    #[test]
-    fn can_load_is_false_when_both_slots_occupied() {
-        let mut cs = test_code_server();
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
-        assert!(
-            !cs.can_load(&make_atom("m")),
-            "two occupied callable slots would return NotPurged; can_load must say no"
-        );
-        // And it agrees with what a real load would actually return.
-        let (dm3, repr3) = make_module("m");
-        assert_eq!(cs.load_module(dm3, repr3), LoadResult::NotPurged);
-    }
-
-    // -----------------------------------------------------------------------
-    // rollback_to_old: the registry leg of cluster rollback
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn rollback_re_promotes_old_to_curr() {
-        let mut cs = test_code_server();
-        let (dm1, repr1) = make_module("m");
-        cs.load_module(dm1, repr1);
-        let dm1_owner = cs
-            .lookup_current(&make_atom("m"))
-            .expect("first activation");
-        let (dm2, repr2) = make_module("m");
-        assert_eq!(cs.load_module(dm2, repr2), LoadResult::Upgraded);
-
-        // Roll back: v1 (old) must become curr again, v2 discarded.
-        assert_eq!(
-            cs.rollback_to_old(&make_atom("m")),
-            RollbackResult::RolledBack
-        );
-        let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(std::ptr::eq(
-            entry.current_module().unwrap(),
-            dm1_owner.as_ref()
-        ));
-        assert!(entry.old.is_none(), "old slot empty after re-promotion");
-    }
-
-    #[test]
-    fn rollback_restores_old_generations_source_path() {
-        // v1 loaded from /old/m.beam, upgraded to v2 from /new/m.beam.
-        // After a rollback to v1, is_loaded must report /old/m.beam, not /new.
-        let mut cs = test_code_server();
-        let m = make_atom("m");
-        let old_path = PathBuf::from("/old/m.beam");
-        let new_path = PathBuf::from("/new/m.beam");
-
-        let (dm1, repr1) = make_module("m");
-        cs.load_module(dm1, repr1);
-        cs.set_source_path(&m, old_path.clone())
-            .expect("unreserved test source mutation succeeds");
-
-        let (dm2, repr2) = make_module("m");
-        assert_eq!(cs.load_module(dm2, repr2), LoadResult::Upgraded);
-        cs.set_source_path(&m, new_path.clone())
-            .expect("unreserved test source mutation succeeds");
-        assert_eq!(
-            cs.source_path(&m),
-            Some(&LoadedFilename::Path(new_path)),
-            "v2 path before rollback"
-        );
-
-        assert_eq!(cs.rollback_to_old(&m), RollbackResult::RolledBack);
-        assert_eq!(
-            cs.source_path(&m),
-            Some(&LoadedFilename::Path(old_path)),
-            "after rollback, is_loaded must report v1's recorded path, not v2's"
-        );
-    }
-
-    #[test]
-    fn set_loaded_filename_preserves_atom_verbatim() {
-        // A `code:load_binary/3` with an atom filename (the `cover` tool's
-        // `cover_compiled`) must round-trip as an atom, not a path.
-        let mut cs = test_code_server();
-        let m = make_atom("m");
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr);
-        cs.set_loaded_filename(&m, LoadedFilename::Atom("cover_compiled".to_owned()))
-            .expect("unreserved test filename mutation succeeds");
-        assert_eq!(
-            cs.source_path(&m),
-            Some(&LoadedFilename::Atom("cover_compiled".to_owned())),
-            "an atom filename must be recorded and returned verbatim"
-        );
-    }
-
-    #[test]
-    fn rollback_with_no_old_reports_no_prior_generation() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("m");
-        cs.load_module(dm, repr); // fresh load, no old
-        assert_eq!(
-            cs.rollback_to_old(&make_atom("m")),
-            RollbackResult::NoPriorGeneration,
-            "a fresh load has nothing to roll back to"
-        );
-        // curr is left intact (we do not blow away the only version).
-        assert!(cs.is_loaded(&make_atom("m")));
-    }
-
-    #[test]
-    fn rollback_of_unregistered_module_reports_no_prior_generation() {
-        let mut cs = test_code_server();
-        assert_eq!(
-            cs.rollback_to_old(&make_atom("ghost")),
-            RollbackResult::NoPriorGeneration
-        );
-    }
-
-    #[test]
-    fn lookup_current_returns_none_for_unknown_module() {
-        let cs = test_code_server();
-        assert!(cs.lookup_current(&make_atom("ghost")).is_none());
-    }
-
-    #[test]
-    fn lookup_current_returns_module_after_load() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("mymod");
-        cs.load_module(dm, repr);
-        assert!(cs.lookup_current(&make_atom("mymod")).is_some());
-    }
-
-    #[test]
-    fn is_loaded_is_false_before_load() {
-        let cs = test_code_server();
-        assert!(!cs.is_loaded(&make_atom("x")));
-    }
-
-    #[test]
-    fn is_loaded_is_true_after_load() {
-        let mut cs = test_code_server();
-        let (dm, repr) = make_module("x");
-        cs.load_module(dm, repr);
-        assert!(cs.is_loaded(&make_atom("x")));
-    }
-
-    #[test]
-    fn len_tracks_distinct_modules() {
-        let mut cs = test_code_server();
-        assert_eq!(cs.len(), 0);
-        let (dm, repr) = make_module("a");
-        cs.load_module(dm, repr);
-        assert_eq!(cs.len(), 1);
-        let (dm2, repr2) = make_module("b");
-        cs.load_module(dm2, repr2);
-        assert_eq!(cs.len(), 2);
-    }
-
-    // -----------------------------------------------------------------------
-    // Soft purge
-    // -----------------------------------------------------------------------
-
-    // The DECISION (which processes hold a live frame in the old instance) is
-    // made by the interpreter-layer orchestrator over a real frame scan and
-    // proven end-to-end by the `purge_live_frame` differential oracle. These
-    // unit tests cover the registry's typed prepare/complete terminal and the
-    // already-decided hard-purge signal set.
-
-    #[test]
-    fn complete_old_purge_on_absent_module_is_a_noop() {
-        let mut cs = test_code_server();
-        // No panic, no entry created.
-        cs.complete_old_callable_purge_for_test(&make_atom("ghost"));
-        assert!(cs.entry(&make_atom("ghost")).is_none());
-    }
-
-    #[test]
-    fn complete_old_purge_clears_the_old_generation() {
-        let mut cs = test_code_server();
-        // Load twice to create curr + old.
-        for _ in 0..2 {
-            let (dm, repr) = make_module("m");
-            cs.load_module(dm, repr);
-        }
-        assert!(cs.entry(&make_atom("m")).unwrap().old.is_some());
-        cs.complete_old_callable_purge_for_test(&make_atom("m"));
-        let entry = cs.entry(&make_atom("m")).unwrap();
-        assert!(entry.old.is_none(), "old must be cleared after completion");
-        assert!(entry.curr.is_some(), "curr must be untouched by completion");
-    }
-
-    #[test]
-    fn complete_old_purge_prunes_a_deleted_module_entry() {
-        let mut cs = test_code_server();
-        let name = make_atom("m");
-        let (module, info) = make_module("m");
-        assert_eq!(cs.load_module(module, info), LoadResult::Loaded);
-        assert_eq!(cs.delete_current(&name), DeleteResult::Deleted);
-        assert!(cs.is_registered(&name));
-
-        cs.complete_old_callable_purge_for_test(&name);
-
-        assert!(!cs.is_registered(&name));
-        assert!(cs.entry(&name).is_none());
-        assert_eq!(cs.len(), 0);
-        assert_eq!(cs.iter().count(), 0);
-    }
-
-    #[test]
-    fn kill_pids_in_old_signals_only_the_named_set() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let victim = pt.spawn(SpawnOpts::default());
-        let bystander = pt.spawn(SpawnOpts::default());
-
-        // The orchestrator decided `victim` holds a live old frame; `bystander`
-        // does not. Only `victim` is in the set.
-        kill_pids_in_old(&mut pt, std::slice::from_ref(&victim));
-
-        assert!(
-            pt.get(&victim)
-                .expect("victim in table")
-                .has_pending_signals(),
-            "the named victim must have a kill signal queued"
-        );
-        assert!(
-            !pt.get(&bystander)
-                .expect("bystander in table")
-                .has_pending_signals(),
-            "a bystander not in the decided set must be untouched"
-        );
-    }
-
-    #[test]
-    fn kill_pids_in_old_uses_exact_route_when_pure_home_is_stale() {
-        use dreamvm_resources::cross_sched::{Channel, CrossSchedSignal};
-
-        let atoms = Arc::new(AtomTable::default());
-        let mut source = ProcessTable::new(Arc::clone(&atoms));
-        let mut owner = ProcessTable::with_pid_directory_in_domain(
-            source.pid_directory_handle(),
-            atoms,
-            source.identity_domain().clone(),
-        );
-        let victim = owner.spawn(SpawnOpts::default());
-        let producer = owner
-            .get(&victim)
-            .expect("victim is resident on its owner")
-            .inbox
-            .producer();
-        let pid_directory = source.pid_directory_handle();
-        let inbox_directory = pid_directory.enable_inbox_routes();
-        let generation = pid_directory
-            .directory_generation(&victim)
-            .expect("victim has one live directory generation");
-        pid_directory
-            .seed_initial_route(&victim, generation, 1, producer)
-            .expect("victim receives one exact route");
-
-        let (raw_zero_tx, raw_zero_rx) = Channel::<CrossSchedSignal>::new();
-        let (raw_one_tx, raw_one_rx) = Channel::<CrossSchedSignal>::new();
-        source.install_cross_sched_outbox(0, vec![raw_zero_tx, raw_one_tx], Box::new(|_| 0));
-        let (exact_zero_tx, exact_zero_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        let (exact_one_tx, exact_one_rx) = Channel::<dreamvm_process::RoutedPidSignal>::new();
-        source.install_routed_cross_sched_outbox(
-            vec![exact_zero_tx, exact_one_tx],
-            Box::new(|_| None),
-        );
-        source.install_inbox_directory(inbox_directory);
-
-        kill_pids_in_old(&mut source, std::slice::from_ref(&victim));
-
-        assert!(raw_zero_rx.drain().is_empty());
-        assert!(raw_one_rx.drain().is_empty());
-        assert!(exact_zero_rx.drain().is_empty());
-        assert!(matches!(
-            exact_one_rx.drain().as_slice(),
-            [routed]
-                if matches!(routed.signal(), CrossSchedSignal::Wake { target } if target == &victim)
-        ));
-        assert_eq!(
-            owner
-                .get(&victim)
-                .expect("victim remains resident before owner drain")
-                .inbox
-                .signal_len(),
-            0,
-            "hard-purge exit remains staged until the exact owner ingests"
-        );
-        owner.ingest(&victim);
-        assert!(
-            owner
-                .get(&victim)
-                .expect("victim remains resident after ingest")
-                .has_pending_signals(),
-            "the exact producer receives the hard-purge exit"
-        );
-    }
-
-    #[test]
-    fn kill_pids_in_old_with_empty_set_is_a_noop() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = ProcessTable::new(at);
-        let p = pt.spawn(SpawnOpts::default());
-        kill_pids_in_old(&mut pt, &[]);
-        assert!(
-            !pt.get(&p).expect("process in table").has_pending_signals(),
-            "an empty holder set must signal nobody"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // on_load detection (real OTP-compiled fixtures, ADR 0008)
-    //
-    // OTP strips the `on_load` key from the Attr chunk and encodes an `on_load`
-    // instruction in the Code chunk (`beam_asm.erl:101-122`). Detection must
-    // therefore read the Code chunk, not the attributes. These tests use real
-    // `.beam` bytes produced by the pinned OTP `erlc` (29.0.5); a constructed
-    // Attr term would never reproduce what `erlc` actually emits and would let
-    // the Attr-scan bug pass undetected.
-    // -----------------------------------------------------------------------
-
-    /// `tests/fixtures/on_load_test.beam` -- `-on_load(init/0)`, compiled
-    /// against the pinned OTP. The `on_load` instruction lives in `init/0`'s
-    /// body; the Attr chunk carries only `vsn` (no `on_load` key).
-    static ON_LOAD_TEST_BEAM: &[u8] = include_bytes!("../tests/fixtures/on_load_test.beam");
-
-    /// `factorial.beam` -- a module with no `-on_load` directive, used as the
-    /// negative case.
-    fn factorial_repr() -> ModuleRepr {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        dreamvm_loader::parse_beam(bytes).expect("factorial fixture parses")
-    }
-
-    #[test]
-    fn on_load_detected_from_code_chunk_not_attr() {
-        let repr = dreamvm_loader::parse_beam(ON_LOAD_TEST_BEAM).expect("on_load fixture parses");
-
-        // The Attr chunk must NOT carry the on_load key (OTP deletes it);
-        // detection has to come from the Code-chunk instruction.
-        if let Some(attrs) = &repr.attributes {
-            let has_on_load_attr = match attrs {
-                erly_etf::Term::List { elements, .. } => elements.iter().any(|item| {
-                    matches!(item, erly_etf::Term::Tuple(t)
-                        if matches!(&t.first(), Some(erly_etf::Term::Atom(a)) if a.as_str() == "on_load"))
-                }),
-                _ => false,
-            };
-            assert!(
-                !has_on_load_attr,
-                "OTP strips on_load from Attr; fixture must not carry it"
-            );
-        }
-
-        let fn_name = repr.loaded_info().on_load.map(|mfa| mfa.function);
-        assert_eq!(
-            fn_name.map(|a| a.as_str().to_string()),
-            Some("init".to_string()),
-            "on_load function must be detected from the Code-chunk instruction"
-        );
-    }
-
-    #[test]
-    fn on_load_function_absent_when_no_directive() {
-        let repr = factorial_repr();
-        assert!(
-            repr.loaded_info().on_load.is_none(),
-            "a module without -on_load must report no on_load function"
-        );
-    }
-}

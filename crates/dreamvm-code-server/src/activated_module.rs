@@ -4,19 +4,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use dreamvm_ir::{DreamModule, ModuleAtomIndex};
-use dreamvm_term::{AtomIndex, VmIdentityDomain};
-#[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-use dreamvm_term::{FunClosure, FunKind, OffHeapTerm, Term};
-
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use dreamvm_ir::{ModuleTermIndex, ModuleValue};
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 use dreamvm_term::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralSelection,
     ActivatedModuleLiteralSemanticCapability, ModuleLiteralActivationIdentity,
 };
+use dreamvm_term::{AtomIndex, VmIdentityDomain};
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 fn is_nif_intercept(
     module: &DreamModule,
     function_index: usize,
@@ -48,14 +42,12 @@ fn is_nif_intercept(
 /// The descriptor carries the activated function identity rather than a
 /// portable atom locus. Its order is the module's declared function order,
 /// matching the order retained by OTP's loaded NIF function table.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivatedNifDescriptor {
     name: AtomIndex,
     arity: u32,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl ActivatedNifDescriptor {
     /// Borrow the VM-qualified function atom.
     #[must_use]
@@ -83,11 +75,7 @@ pub struct ActivatedExecutionModule {
     module: Arc<DreamModule>,
     atoms: Box<[AtomIndex]>,
     vm: VmIdentityDomain,
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     literals: ActivatedModuleLiteralCohort,
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    literals: Box<[OffHeapTerm]>,
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     nifs: Box<[ActivatedNifDescriptor]>,
     code_server_id: NonZeroU64,
     generation: NonZeroU64,
@@ -98,12 +86,10 @@ pub struct ActivatedExecutionModule {
 /// The selection is non-cloneable and cannot outlive the activated module it
 /// borrows. It carries no raw word, owner, Fragment root, Store, or image
 /// ordinal.
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 pub struct ActivatedModuleOperandRef<'activation> {
     selection: ActivatedModuleLiteralSelection<'activation>,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 impl<'activation> ActivatedModuleOperandRef<'activation> {
     /// Lend this operand through one non-escaping activated semantic view.
     ///
@@ -125,37 +111,24 @@ impl<'activation> ActivatedModuleOperandRef<'activation> {
 }
 /// Why the code server could not bind one activated executable generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 pub(crate) enum ActivatedExecutionModuleBuildRejection {
     /// The destination atom image does not cover the complete portable image.
     AtomImageArity { image: usize, activated: usize },
     /// A destination atom does not preserve the canonical source identity.
     AtomIdentity,
     /// The literal cohort belongs to another VM.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     SourceVmMismatch,
     /// The literal cohort was minted for another reserved generation.
     SourceActivationMismatch,
     /// The activated cohort and portable image do not describe the same
     /// complete set of stable image loci.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     LiteralImageArity { image: usize, activated: usize },
     /// Retained typed-locus storage could not be reserved before publication.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     Allocation,
-}
-
-#[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DefaultActivatedExecutionModuleBuildRejection {
-    Allocation,
-    AtomIdentity,
-    Literal,
 }
 
 /// Why one portable executable operand could not bind to this activation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 pub enum ActivatedModuleOperandRejection {
     /// The value carries a locus or atom absent from this exact module image.
     ForeignLocus,
@@ -164,90 +137,12 @@ pub enum ActivatedModuleOperandRejection {
 }
 
 impl ActivatedExecutionModule {
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    pub(crate) fn prepare_default(
-        vm: &VmIdentityDomain,
-        atoms: &dreamvm_atom_table::AtomTable,
-        code_server_id: NonZeroU64,
-        generation: NonZeroU64,
-        module: Arc<DreamModule>,
-    ) -> Result<Arc<Self>, DefaultActivatedExecutionModuleBuildRejection> {
-        let atom_count = module.atom_image.len();
-        let mut activated_atoms = Vec::new();
-        activated_atoms
-            .try_reserve_exact(atom_count)
-            .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::Allocation)?;
-        if activated_atoms.capacity() != atom_count {
-            return Err(DefaultActivatedExecutionModuleBuildRejection::Allocation);
-        }
-        for canonical in module.atom_image.iter() {
-            let activated = atoms
-                .intern(canonical.as_str())
-                .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::AtomIdentity)?;
-            if activated.atom() != canonical
-                || atoms.by_index(activated.clone()).as_deref() != Some(canonical.as_str())
-            {
-                return Err(DefaultActivatedExecutionModuleBuildRejection::AtomIdentity);
-            }
-            activated_atoms.push(activated);
-        }
-
-        let literal_count = module.literal_image.len();
-        let mut literals = Vec::new();
-        literals
-            .try_reserve_exact(literal_count)
-            .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::Allocation)?;
-        if literals.capacity() != literal_count {
-            return Err(DefaultActivatedExecutionModuleBuildRejection::Allocation);
-        }
-        for literal in module.literal_image.iter() {
-            let literal = match literal {
-                dreamvm_ir::PortableModuleTermRef::Etf(term) => {
-                    dreamvm_etf::etf_to_dream_in_domain(term, atoms, vm, None)
-                        .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::Literal)?
-                }
-                dreamvm_ir::PortableModuleTermRef::LocalFun(fun) => {
-                    let module_atom = atoms
-                        .intern(fun.module.as_str())
-                        .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::AtomIdentity)?;
-                    let function = atoms
-                        .intern(fun.function.as_str())
-                        .map_err(|_| DefaultActivatedExecutionModuleBuildRejection::AtomIdentity)?;
-                    Term::fun(FunClosure {
-                        module: module_atom,
-                        function,
-                        arity: fun.arity,
-                        fun_label: fun.fun_label,
-                        env: Vec::new(),
-                        index: fun.index,
-                        old_index: fun.old_index,
-                        old_uniq: fun.old_uniq,
-                        new_uniq: fun.new_uniq.map(Box::new),
-                        kind: FunKind::Local,
-                        creator: None,
-                    })
-                }
-            };
-            literals.push(OffHeapTerm::detach(&literal));
-        }
-
-        Ok(Arc::new(Self {
-            module,
-            atoms: activated_atoms.into_boxed_slice(),
-            vm: vm.clone(),
-            literals: literals.into_boxed_slice(),
-            code_server_id,
-            generation,
-        }))
-    }
-
     /// Move the already allocated exact wrapper out of one prepared claim.
     ///
     /// Candidate construction is private to `ModuleActivationClaim`, so this
     /// terminal performs no user-data validation or allocation. CodeServer
     /// validates the reservation, VM, module, and generation before calling
     /// this method.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub(crate) fn bind_candidate(
         candidate: &mut crate::registry::PreparedActivatedModuleCandidate,
     ) -> Arc<Self> {
@@ -260,7 +155,6 @@ impl ActivatedExecutionModule {
     /// This remains crate-private so only the CodeServer staging transaction
     /// can mint an executable wrapper. All validation and retained allocation
     /// complete before the wrapper can enter a registry slot.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub(crate) fn prepare_candidate(
         _authority: crate::registry::ModuleActivationBindingAuthority,
         vm: &VmIdentityDomain,
@@ -356,29 +250,6 @@ impl ActivatedExecutionModule {
         self.module.atom_image.project_dense(index, &self.atoms)
     }
 
-    /// Lend one default-runtime operand through this exact activated owner.
-    #[cfg(not(all(feature = "term-heap-kernel-migration", target_pointer_width = "64")))]
-    pub fn with_default_operand<R>(
-        &self,
-        value: &dreamvm_ir::ModuleValue,
-        read: impl for<'term> FnOnce(&'term Term) -> R,
-    ) -> Option<R> {
-        match value {
-            dreamvm_ir::ModuleValue::Small(value) => Some(read(&Term::int(*value))),
-            dreamvm_ir::ModuleValue::Atom(index) => {
-                Some(read(&Term::atom(self.atom(*index)?.atom().clone())))
-            }
-            dreamvm_ir::ModuleValue::Nil => Some(read(&Term::nil())),
-            dreamvm_ir::ModuleValue::Image(index) => {
-                let literal = self
-                    .module
-                    .literal_image
-                    .project_dense(*index, &self.literals)?;
-                Some(read(literal.as_term()))
-            }
-        }
-    }
-
     /// Whether this executable generation belongs to the exact VM domain.
     #[must_use]
     pub fn belongs_to_vm(&self, vm: &VmIdentityDomain) -> bool {
@@ -387,7 +258,6 @@ impl ActivatedExecutionModule {
 
     /// Borrow the ordered NIF descriptor snapshot for this exact generation.
     #[must_use]
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub fn nif_descriptors(&self) -> &[ActivatedNifDescriptor] {
         &self.nifs
     }
@@ -395,7 +265,6 @@ impl ActivatedExecutionModule {
     /// Select one VM-qualified value through this generation's typed image
     /// locus.
     #[must_use]
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub fn literal(&self, index: ModuleTermIndex) -> Option<ActivatedModuleOperandRef<'_>> {
         let role = self
             .module
@@ -413,7 +282,6 @@ impl ActivatedExecutionModule {
     /// ordinal, Store, backing, semantic root, or topology count.
     #[doc(hidden)]
     #[must_use]
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub fn lexical_semantic_capability(&self) -> ActivatedModuleLiteralSemanticCapability<'_> {
         self.literals.lexical_semantic_capability()
     }
@@ -429,7 +297,6 @@ impl ActivatedExecutionModule {
     /// operand does not belong to this module image, or
     /// [`ActivatedModuleOperandRejection::InlineRepresentation`] when an
     /// inline value cannot fit the selected execution-word representation.
-    #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
     pub fn operand(
         &self,
         value: &ModuleValue,
@@ -467,7 +334,6 @@ impl std::fmt::Debug for ActivatedExecutionModule {
             .field("atom_count", &self.atoms.len())
             .field("code_server", &self.code_server_id)
             .field("generation", &self.generation);
-        #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
         debug.field("literal_count", &self.literals.len());
         debug.finish_non_exhaustive()
     }

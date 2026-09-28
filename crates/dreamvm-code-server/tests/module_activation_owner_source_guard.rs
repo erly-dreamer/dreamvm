@@ -84,23 +84,12 @@ fn activation_construction_and_registry_storage_are_exact() {
         registry.matches("pub fn abort_module_activation(").count(),
         1
     );
-    let default_stage_module = concat!(
-        "#[cfg(not(all(feature = \"term-heap-kernel-migration\", ",
-        "target_pointer_width = \"64\")))]\n",
-        "    pub fn stage_module(\n",
-        "        &mut self,\n",
-        "        module: Arc<DreamModule>,",
-    );
     assert_eq!(
         registry.matches("pub fn stage_module(").count(),
-        1,
-        "only the default runtime may stage a raw executable DreamModule"
+        0,
+        "no raw executable module may be staged"
     );
-    assert_eq!(
-        registry.matches(default_stage_module).count(),
-        1,
-        "the raw DreamModule lifecycle must remain cfg-default-only"
-    );
+    assert!(!activated.contains("prepare_default("));
     assert!(!registry.contains("pub fn load_module("));
     assert!(
         registry.contains("let module = ActivatedExecutionModule::bind_candidate(&mut candidate);")

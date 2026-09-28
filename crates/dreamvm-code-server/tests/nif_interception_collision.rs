@@ -10,8 +10,6 @@
 //! for introspection and (b) drives the version-drift path off the loaded
 //! module's real lowered `vsn` attribute.
 
-#![cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
-
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;

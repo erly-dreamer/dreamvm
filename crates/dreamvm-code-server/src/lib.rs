@@ -96,10 +96,8 @@ pub mod runtime_bundle;
 
 #[doc(hidden)]
 pub use activated_module::ActivatedExecutionModule;
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use activated_module::ActivatedNifDescriptor;
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use activated_module::{ActivatedModuleOperandRef, ActivatedModuleOperandRejection};
 pub use application_bundle::{
@@ -129,9 +127,6 @@ pub use embedded::{
     EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedArchive, EmbeddedFileMetadata,
     EmbeddedFileType,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use registry::kill_pids_in_old;
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
 #[doc(hidden)]
 pub use registry::{
     ActivatedModuleBatchClaim, ModuleActivationBatchPreparationFailure,
