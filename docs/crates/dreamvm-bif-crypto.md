@@ -159,6 +159,19 @@ Cipher states differ: `crypto_update/2` mutates the resource in place, matching
 OTP's stateful NIF contract. Code must not assume all crypto resources share one
 update model.
 
+OTP's public `crypto:mac/4` remains in `crypto.beam`. Its wrapper converts the
+key from iodata to a binary and resolves cipher aliases before calling DREAM's
+private `mac_nif/4` leaf. The leaf accepts nested iodata text, computes HMAC,
+CMAC, or Poly1305, and moves text above 20,000 bytes to the bounded worker
+pool, matching OTP's direct and dirty CPU split. Pinned OTP MAC byte vectors
+remain in the owner tests. The real-BEAM `dreamvm` `pubkey_crypto_diff`
+fixture covers public HMAC calls through `crypto.beam`.
+
+Exact EEP-54 MAC error reasons still need the same selected error-installer
+extension described for PBKDF2 below. The pinned `lib/crypto/c_src/mac.c`
+uses indexed `EXCP_BADARG_N`, `EXCP_NOTSUP_N`, and `EXCP_ERROR` messages;
+the selected `NativeCall` and resume recipe currently emit bare reason atoms.
+
 OTP's public `crypto:pbkdf2_hmac/5` stays in `crypto.beam`; DREAM provides its
 private `pbkdf2_hmac_nif/5` leaf. It accepts the narrower SHA-1/SHA-2 digest
 set OTP marks eligible.
@@ -432,8 +445,8 @@ cargo test -p dreamvm-bif-crypto --features c-openssl
 
 The most useful focused suites are:
 
-- `oracle`, `mac_oracle`, and `error_class_parity` for hashes, MACs, and
-  exception shapes; the selected real-BEAM `dreamvm-host-runtime`
+- `oracle` and `error_class_parity` for remaining raw hash and exception
+  shapes; the selected real-BEAM `dreamvm-host-runtime`
   `crypto_streaming_diff` test covers streaming hash behavior;
 - `cipher_oracle`, `cipher_mode_kat`, `cipher_padding_oracle`,
   `cipher_lifecycle_oracle`, `crypto_update_buffer`, `sm4_aead_oracle`,

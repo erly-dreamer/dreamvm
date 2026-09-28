@@ -14,7 +14,6 @@
 //!
 //! - `function = "hash"`: `crypto:hash/2`. Fields: `algo`, `input_hex`.
 //! - `function = "hash_xof"`: `crypto:hash_xof/3`. Fields: `algo`, `input_hex`, `output_bits`.
-//! - `function = "mac"`: `crypto:mac/4`. Fields: `mac_type`, `algo`, `key_hex`, `input_hex`.
 //!
 //! # OTP verification provenance
 //!
@@ -49,7 +48,7 @@ struct Provenance {
 struct CryptoEntry {
     name: String,
     function: String,
-    /// Algorithm atom string (for hash/hash_xof/mac entries).
+    /// Algorithm atom string (for hash and hash_xof entries).
     #[serde(default)]
     algo: String,
     /// Hex-encoded input bytes (empty string = zero-length input).
@@ -58,12 +57,6 @@ struct CryptoEntry {
     /// Output length in bits (for hash_xof entries).
     #[serde(default)]
     output_bits: u64,
-    /// MAC type atom (for mac entries, e.g. "hmac").
-    #[serde(default)]
-    mac_type: String,
-    /// Hex-encoded key bytes (for mac entries).
-    #[serde(default)]
-    key_hex: String,
     /// Hex-encoded expected output (present for success cases).
     expected_hex: Option<String>,
     /// Expected exception in "class:reason" form (e.g. "error:notsup").
@@ -184,43 +177,6 @@ fn crypto_oracle_hash_xof_passes() {
 
     eprintln!(
         "crypto_oracle_hash_xof_passes: {count} hash_xof entries dispatched \
-         via BifTable against OTP {}",
-        oracle.provenance.otp_version
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Oracle: crypto:mac/4
-// ---------------------------------------------------------------------------
-
-/// Assert every `function = "mac"` entry passes against DREAM's BIF.
-#[test]
-fn crypto_oracle_mac_passes() {
-    let oracle = load_oracle();
-    let bif_table = BifTable::new();
-    let mut count = 0usize;
-
-    for entry in oracle.entries.iter().filter(|e| e.function == "mac") {
-        count += 1;
-
-        let mac_type_term = atom_term(&entry.mac_type);
-        let algo_term = atom_term(&entry.algo);
-        let key_bytes = from_hex(&entry.key_hex);
-        let key_term = Term::binary(key_bytes);
-        let input_bytes = from_hex(&entry.input_hex);
-        let data_term = Term::binary(input_bytes);
-
-        let bif_ref = bif_table
-            .lookup("crypto", "mac", 4)
-            .expect("crypto:mac/4 must be in BifTable");
-
-        let result = bif_table.dispatch(bif_ref, &[mac_type_term, algo_term, key_term, data_term]);
-
-        check_result(&result, entry, "crypto:mac");
-    }
-
-    eprintln!(
-        "crypto_oracle_mac_passes: {count} mac entries dispatched \
          via BifTable against OTP {}",
         oracle.provenance.otp_version
     );
@@ -395,56 +351,7 @@ fn hash_xof_with_a_fixed_algo_at_the_wrong_length_raises() {
 }
 
 // ---------------------------------------------------------------------------
-// mac/4 error cases
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(cmac, sha256, Key, Data)` raises an exception (sha256 is not a
-/// valid CMAC cipher sub-type; CMAC requires an AES cipher atom).
-///
-/// OTP 29.0.5: `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
-/// The test only checks `is_err()`; the exact reason atom is in `error_class_parity.rs`.
-#[test]
-fn mac_cmac_sha256_subtype_raises_error() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table
-        .lookup("crypto", "mac", 4)
-        .expect("crypto:mac/4 must be in BifTable");
-
-    let mac_type = atom_term("cmac");
-    let algo = atom_term("sha256");
-    let key = Term::binary(b"key".to_vec());
-    let data = Term::binary(b"data".to_vec());
-    let result = bif_table.dispatch(bif_ref, &[mac_type, algo, key, data]);
-    assert!(result.is_err(), "mac(cmac, ...) must raise an exception");
-}
-
-/// `crypto:mac(hmac, shake128, Key, Data)` raises an exception (SHAKE is
-/// not a valid HMAC hash type).
-///
-/// OTP 29.0.5: raises `error:{error,{"mac.c",405},"Couldn't get mac"}` (unusual
-/// OTP error shape -- an OpenSSL error propagated through). DREAM raises
-/// `error:badarg`; the key invariant is that `notsup` is NOT the correct class.
-/// See `error_class_parity.rs` for the OTP-specific assertion.
-#[test]
-fn mac_hmac_shake_raises_error() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table
-        .lookup("crypto", "mac", 4)
-        .expect("crypto:mac/4 must be in BifTable");
-
-    let mac_type = atom_term("hmac");
-    let algo = atom_term("shake128");
-    let key = Term::binary(b"key".to_vec());
-    let data = Term::binary(b"data".to_vec());
-    let result = bif_table.dispatch(bif_ref, &[mac_type, algo, key, data]);
-    assert!(
-        result.is_err(),
-        "mac(hmac, shake128, ...) must raise an exception"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// iodata() acceptance: hash/2 and mac/4 accept iolists
+// iodata() acceptance: hash/2 accepts iolists
 //
 // OTP normalises public streaming hash iodata via crypto.erl before the private
 // NIF; the real-BEAM crypto_streaming_diff test owns that wrapper contract.
@@ -506,51 +413,6 @@ fn hash_iolist_out_of_range_byte_raises_badarg() {
     let bad = cons(Term::int(256), Term::nil());
     let result = bif_table.dispatch(hash_ref, &[atom_term("sha256"), bad]);
     assert!(result.is_err(), "hash(sha256, [256]) must raise badarg");
-}
-
-/// `crypto:mac(hmac, sha256, [<<"te">>, "stkey"], [<<"hello ">>, "world"])`
-/// equals the flattened-binary MAC.
-#[test]
-fn mac_accepts_iolist_key_and_data() {
-    let bif_table = BifTable::new();
-    let mac_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-
-    let key_iolist = cons(
-        Term::binary(b"te".to_vec()),
-        cons(string_list("stkey"), Term::nil()),
-    );
-    let data_iolist = cons(
-        Term::binary(b"hello ".to_vec()),
-        cons(string_list("world"), Term::nil()),
-    );
-
-    let from_iolist = bif_table
-        .dispatch(
-            mac_ref,
-            &[
-                atom_term("hmac"),
-                atom_term("sha256"),
-                key_iolist,
-                data_iolist,
-            ],
-        )
-        .expect("mac with iolist key/data must succeed");
-    let from_binary = bif_table
-        .dispatch(
-            mac_ref,
-            &[
-                atom_term("hmac"),
-                atom_term("sha256"),
-                Term::binary(b"testkey".to_vec()),
-                Term::binary(b"hello world".to_vec()),
-            ],
-        )
-        .expect("mac with binary key/data must succeed");
-
-    assert_eq!(
-        from_iolist, from_binary,
-        "mac of iolist key/data must equal mac of flattened binaries"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -638,107 +500,14 @@ fn hash_xof_unknown_atom_algo_raises_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// mac/4 error paths (F-0005)
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(hmac, sha256, not_a_binary, <<"data">>)` raises `error:badarg`.
-#[test]
-fn mac_non_binary_key_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("sha256"),
-            Term::int(42),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(error_reason(&result), "badarg");
-}
-
-/// `crypto:mac(hmac, sha256, <<"key">>, not_a_binary)` raises `error:badarg`.
-#[test]
-fn mac_non_binary_data_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("sha256"),
-            Term::binary(b"key".to_vec()),
-            Term::int(42),
-        ],
-    );
-    assert_eq!(error_reason(&result), "badarg");
-}
-
-/// `crypto:mac(not_an_atom, sha256, <<"key">>, <<"data">>)` raises `error:badarg`.
-#[test]
-fn mac_non_atom_mac_type_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            Term::int(1),
-            atom_term("sha256"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(error_reason(&result), "badarg");
-}
-
-/// `crypto:mac(hmac, not_an_atom, <<"key">>, <<"data">>)` raises `error:badarg`.
-#[test]
-fn mac_non_atom_hash_algo_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            Term::int(7),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(error_reason(&result), "badarg");
-}
-
-/// `crypto:mac(hmac, blake3, <<"key">>, <<"data">>)` raises `error:badarg`.
-///
-/// OTP 29.0.5: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
-/// Corrected from the earlier DREAM assumption of `notsup`.
-#[test]
-fn mac_unknown_hash_algo_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("blake3"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(error_reason(&result), "badarg");
-}
-
-// ---------------------------------------------------------------------------
-// The `sha1` atom is rejected everywhere in the public crypto BIF surface,
+// The `sha1` atom is rejected by OTP digest decoders,
 // matching OTP 29.0.5. The canonical SHA-1 algorithm name is `sha`; OTP's C
 // digest decoders register only the atom `sha`, so `sha1` raises
-// `error:badarg` "Bad digest type" in hash/2, hash_init/1, and HMAC mac/4
+// `error:badarg` "Bad digest type" in hash/2 and hash_init/1
 // (probed live against OTP 29.0.5):
 //
 //   crypto:hash(sha1, <<>>)            => error:{badarg,{"hash.c",111},...}
 //   crypto:hash_init(sha1)             => error:{badarg,{"hash.c",175},...}
-//   crypto:mac(hmac, sha1, K, D)       => error:{badarg,{"mac.c",281},...}
 //   lists:member(sha1, crypto:supports(hashs)) => false
 //
 // Accepting `sha1` (DREAM's former "intentional alias") was a BEAM-compat
@@ -774,45 +543,6 @@ fn hash_sha_atom_still_succeeds() {
         }),
         "da39a3ee5e6b4b0d3255bfef95601890afd80709"
     );
-}
-
-/// `crypto:mac(hmac, sha1, K, D)` raises `error:badarg`, matching OTP 29.0.5.
-#[test]
-fn mac_hmac_sha1_atom_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("sha1"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "crypto:mac(hmac, sha1, _, _) must raise badarg like OTP 29.0.5"
-    );
-}
-
-/// `crypto:mac(hmac, sha, K, D)` (the canonical atom) still succeeds.
-#[test]
-fn mac_hmac_sha_atom_still_succeeds() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).unwrap();
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("sha"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    let term = unwrap_bif_return(result).expect("crypto:mac(hmac, sha, _, _) must succeed");
-    assert!(matches!(term.view(), ReprView::Binary(_)));
 }
 
 // ---------------------------------------------------------------------------

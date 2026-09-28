@@ -15,7 +15,6 @@
 //!   including a non-zero initial counter and a multi-block (>64 byte) message
 //!   that exercises the counter advance, plus an odd-length round-trip.
 //! - `crypto:hash(md4, ...)` -- MD4 (RFC 1320; OTP `md4` atom).
-//! - `crypto:mac(cmac, aes_128_cbc, ...)` and `crypto:mac(poly1305, ...)` KATs.
 //! - `crypto:mod_pow/3` -- zero-result encodes as `<<>>` (not `<<0>>`), and a
 //!   zero modulus raises `error:badarg` (not the atom `error`). Both probed
 //!   live against OTP 29.0.5.
@@ -301,61 +300,6 @@ fn md4_hash_matches_otp() {
     ))
     .expect("hash(md4, <<>>)");
     assert_eq!(hex(&term_bytes(&empty)), "31d6cfe0d16ae931b73c59d7e0c089c0");
-}
-
-// ---------------------------------------------------------------------------
-// CMAC + Poly1305 KAT
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(cmac, aes_128_cbc, ...)` matches OTP 29.0.5. The empty-message
-/// case is the RFC 4493 example-key K1 derivation anchor.
-#[test]
-fn cmac_aes128_matches_otp() {
-    let table = BifTable::new();
-    let key = from_hex("2b7e151628aed2a6abf7158809cf4f3c");
-    let empty = call(
-        &table,
-        "mac",
-        &[atom("cmac"), atom("aes_128_cbc"), bin(&key), bin(b"")],
-    )
-    .expect("cmac empty");
-    assert_eq!(hex(&term_bytes(&empty)), "bb1d6929e95937287fa37d129b756746");
-
-    let hello = call(
-        &table,
-        "mac",
-        &[
-            atom("cmac"),
-            atom("aes_128_cbc"),
-            bin(&key),
-            bin(b"hello world"),
-        ],
-    )
-    .expect("cmac hello");
-    assert_eq!(hex(&term_bytes(&hello)), "51c8d6fecbc3d0c8a16feee9f450fb55");
-}
-
-/// `crypto:mac(poly1305, Key, Data)` matches the RFC 8439 2.5.2 vector
-/// (cross-checked against OTP 29.0.5).
-#[test]
-fn poly1305_rfc8439_matches_otp() {
-    let table = BifTable::new();
-    let key = from_hex("85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b");
-    // mac/3 form: crypto:mac(poly1305, Key, Data). The SubType is `undefined`
-    // (poly1305 takes no sub-algorithm); the BIF is mac/4 with hash_algo ignored
-    // for poly1305, so pass `undefined` as the sub-type.
-    let mac = call(
-        &table,
-        "mac",
-        &[
-            atom("poly1305"),
-            atom("undefined"),
-            bin(&key),
-            bin(b"Cryptographic Forum Research Group"),
-        ],
-    )
-    .expect("poly1305");
-    assert_eq!(hex(&term_bytes(&mac)), "a8061dc1305136c6c22b8baf0c0127a9");
 }
 
 // ---------------------------------------------------------------------------

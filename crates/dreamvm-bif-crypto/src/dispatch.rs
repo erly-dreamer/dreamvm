@@ -21,7 +21,6 @@ use crate::cipher::{
 use crate::generate_key::{
     bif_compute_key_4_shim, bif_generate_key_2_shim, bif_generate_key_3_shim,
 };
-use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
@@ -40,9 +39,6 @@ pub use dreamvm_error::BifFn;
 // ---------------------------------------------------------------------------
 // Reduction costs
 // ---------------------------------------------------------------------------
-
-/// Baseline cost for HMAC (two hash passes over the data).
-const CRYPTO_MAC_COST: u32 = 20;
 
 /// Baseline cost for `crypto_init/{3,4}` (state allocation + key schedule).
 const CRYPTO_CIPHER_INIT_COST: u32 = 10;
@@ -112,13 +108,6 @@ pub struct BifEntry {
 
 /// Native `crypto:*` and `public_key:*` entries supplied by this crate.
 pub static BIF_REGISTRY: &[BifEntry] = &[
-    BifEntry {
-        module: "crypto",
-        function: "mac",
-        arity: 4,
-        cost: CRYPTO_MAC_COST,
-        func: bif_mac_4_shim,
-    },
     // ---------------------------------------------------------------------------
     // v0.6 streaming cipher API (OTP 22+; replaces deprecated block_encrypt/decrypt)
     // ---------------------------------------------------------------------------

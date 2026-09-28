@@ -1,39 +1,23 @@
-//! `crypto:mac/4`: HMAC, CMAC, and Poly1305 authentication codes.
+//! Selected private `crypto:mac_nif/4` behind OTP's `crypto.beam:mac/4`.
 //!
-//! ## OTP semantics
-//!
-//! ```erlang
-//! crypto:mac(hmac, sha256, Key, Data) -> <<...32 bytes...>>
-//! crypto:mac(cmac, aes_128_cbc, Key, Data) -> <<...16 bytes...>>
-//! crypto:mac(poly1305, undefined, Key, Data) -> <<...16 bytes...>>
-//! ```
-//!
-//! Three mac types are implemented:
-//! - `hmac`: HMAC over any supported fixed-length hash algorithm.
-//! - `cmac`: AES-CMAC per RFC 4493. SubType is the AES cipher variant
-//!   (`aes_128_cbc`, `aes_192_cbc`, `aes_256_cbc`, `aes_cbc`).
-//!   Key length selects the AES variant when `aes_cbc` is used.
-//! - `poly1305`: Poly1305 MAC (RFC 8439). SubType must be `undefined`.
-//!   Key must be 32 bytes.
-//!
-//! Raises `error:badarg` if Key or Data are not iodata, or if the SubType
-//! is invalid for the given Type.
-//! Raises a structured `error:badarg` if the MAC type is not recognised.
-//!
-//! DREAM backends:
-//! - hmac: `hmac` + RustCrypto digest crates (RFC 2104-identical to OpenSSL).
-//! - cmac: `cmac` crate (RustCrypto AES-CMAC; RFC 4493-identical).
-//! - poly1305: `poly1305` crate (RustCrypto; RFC 8439-identical).
-//!
-//! ## OTP algorithm-atom types
-//!
-//! `hmac_hash_algorithm() :: sha1() | sha2() | sha3() | sm3 | compatibility_only_hash()`
-//! and `cmac_cipher_algorithm() :: aes_128_cbc | aes_192_cbc | aes_256_cbc | aes_cbc | ...`
-//! name the accepted subtype atoms.
+//! The BEAM wrapper converts the key to a binary and resolves cipher aliases.
+//! The NIF accepts nested iodata for its text and key, then computes HMAC,
+//! CMAC, or Poly1305. OTP moves text above 20,000 bytes to a dirty CPU worker.
 
 use aes::{Aes128, Aes192, Aes256};
 use blake2::{Blake2b512, Blake2s256};
 use cmac::{Cmac, Mac as CmacTrait};
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
+};
+use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_resources::CancelToken;
+use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
+use dreamvm_term::{
+    LexicalTermClass, OwnedBinaryBytes, RegionSetTermBuildRejection,
+    RegionSetTermProjectionRejection,
+};
 use hmac::Hmac;
 use md4::Md4;
 use md5::Md5;
@@ -43,399 +27,399 @@ use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512};
 use sm3::Sm3;
 
-use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+const DIRECT_TEXT_MAX: usize = 20_000;
 
-use crate::hash::{atom_badarg, flatten_iodata};
+#[derive(Clone, Copy, Debug)]
+enum MacFailure {
+    Badarg,
+    Error,
+    Allocation,
+    Cancelled,
+}
 
-/// `crypto:mac(Type, SubType, Key, Data) -> binary()`
-///
-/// Computes a MAC over `Data` with `Key`.
-/// `Type` selects the MAC algorithm (`hmac`, `cmac`, `poly1305`).
-/// `SubType` is the hash algorithm for hmac, cipher for cmac, or `undefined`
-/// for poly1305.
-///
-/// OTP source: `lib/crypto/src/crypto.erl:mac/4`
-/// C NIF:      `lib/crypto/c_src/mac.c:mac_nif`
-///
-/// # Errors
-///
-/// Raises `error:badarg` if Key or Data are not iodata or SubType is invalid.
-/// Raises a structured `error:badarg` if `mac_type` is unknown.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "mac", arity = 4, cost = 50)]
-pub fn bif_mac_4(
-    mac_type: Term,
-    hash_algo: Term,
-    key: Term,
-    data: Term,
-) -> Result<Term, Exception> {
-    let mac_type_str = match mac_type.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
+type MacResult = Result<Vec<u8>, MacFailure>;
 
-    match mac_type_str.as_str() {
-        "hmac" => bif_mac_hmac(hash_algo, key, data),
-        "cmac" => bif_mac_cmac(hash_algo, key, data),
-        "poly1305" => bif_mac_poly1305(key, data),
-        // Unknown mac type: badarg, matching OTP 29.0.5.
-        // OTP: `crypto:mac(unknown_type, sha256, K, D)` raises
-        // `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}` (probed live).
-        // OTP source: `lib/crypto/c_src/mac.c:251`, get_mac_type_no_fips() fail.
-        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+fn exception(failure: MacFailure) -> ExceptionSpec {
+    match failure {
+        MacFailure::Badarg => ExceptionSpec::Badarg,
+        MacFailure::Error => ExceptionSpec::ErrorName("error"),
+        MacFailure::Allocation => ExceptionSpec::SystemLimit,
+        MacFailure::Cancelled => ExceptionSpec::RustPanic,
     }
 }
 
-/// HMAC dispatch (inner helper).
-fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exception> {
-    let key_cow = flatten_iodata(&key)?;
-    let key_bytes = key_cow.as_ref();
-    let data_cow = flatten_iodata(&data)?;
-    let data_bytes = data_cow.as_ref();
+fn raise<'call>(call: &mut NativeCall<'call>, failure: MacFailure) -> NativeOutcome<'call> {
+    call.raise(exception(failure))
+        .expect("a rejected MAC call leaves its exception terminal available")
+}
 
-    let mac_bytes: Vec<u8> = match hash_algo.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            // SHA-1 (canonical -- and only -- OTP atom: `sha`).
-            // OTP: lib/crypto/c_src/mac.c, HMAC-SHA1 path.
-            // The `hmac` crate requires a RustCrypto digest::Mac implementor.
-            // ring does not implement that trait for its SHA-1; use ring::hmac
-            // directly. HMAC-SHA1 bytes are algorithm-defined (RFC 2104) and
-            // identical regardless of backend.
-            "sha" => hmac_ring_sha1(key_bytes, data_bytes),
-            // `sha1` is NOT an OTP HMAC hash type -- OTP raises error:badarg
-            // "Bad digest algorithm for HMAC" (`lib/crypto/c_src/mac.c:281`;
-            // probed live against OTP 29.0.5). Reject the former DREAM alias
-            // with badarg (the unknown-atom fallback below raises notsup, which
-            // would itself diverge from OTP).
-            "sha1" => {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+fn projection_error(error: RegionSetTermProjectionRejection) -> MacFailure {
+    match error {
+        RegionSetTermProjectionRejection::Allocation => MacFailure::Allocation,
+        _ => MacFailure::Cancelled,
+    }
+}
+
+fn access_error(error: BifArgAccessRejection) -> MacFailure {
+    match error {
+        BifArgAccessRejection::Projection(error) => projection_error(error),
+        _ => MacFailure::Cancelled,
+    }
+}
+
+fn read_atom(args: BifArgs<'_>, index: usize) -> Result<String, MacFailure> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => Ok(atom.as_str().to_owned()),
+        Ok(Ok(None)) => Err(MacFailure::Badarg),
+        Ok(Err(error)) => Err(projection_error(error)),
+        Err(error) => Err(access_error(error)),
+    }
+}
+
+/// Flatten nested iodata with the resident owner's stackless lexical walk.
+/// An integer is valid only as a list head; a binary is valid at any edge.
+fn read_iodata(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, MacFailure> {
+    let read = args.with_term_ref(index, |root| {
+        let mut bytes = Vec::new();
+        let mut failure = None;
+        let visit = root.walk_selected(|event| {
+            let TermRefWalkEvent::Enter { edge, value } = event else {
+                return TermRefWalkControl::Skip;
+            };
+            let class = match value.class() {
+                Ok(class) => class,
+                Err(error) => {
+                    failure = Some(projection_error(error));
+                    return TermRefWalkControl::Stop;
+                }
+            };
+            match class {
+                LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
+                LexicalTermClass::Nil => TermRefWalkControl::Skip,
+                LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+                    match value.as_small() {
+                        Some(byte @ 0..=255) => {
+                            if bytes.try_reserve(1).is_err() {
+                                failure = Some(MacFailure::Allocation);
+                                return TermRefWalkControl::Stop;
+                            }
+                            bytes.push(byte as u8);
+                        }
+                        _ => {
+                            failure = Some(MacFailure::Badarg);
+                            return TermRefWalkControl::Stop;
+                        }
+                    }
+                    TermRefWalkControl::Skip
+                }
+                LexicalTermClass::Binary { .. } => {
+                    match value.as_binary_bytes() {
+                        Ok(Some(chunk)) => {
+                            if bytes.try_reserve(chunk.len()).is_err() {
+                                failure = Some(MacFailure::Allocation);
+                                return TermRefWalkControl::Stop;
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Ok(None) => {
+                            failure = Some(MacFailure::Badarg);
+                            return TermRefWalkControl::Stop;
+                        }
+                        Err(error) => {
+                            failure = Some(projection_error(error));
+                            return TermRefWalkControl::Stop;
+                        }
+                    }
+                    TermRefWalkControl::Skip
+                }
+                _ => {
+                    failure = Some(MacFailure::Badarg);
+                    TermRefWalkControl::Stop
+                }
             }
-            "sha224" => {
-                type HmacSha224 = Hmac<Sha224>;
-                let mut mac = HmacSha224::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha256" => {
-                type HmacSha256 = Hmac<Sha256>;
-                let mut mac = HmacSha256::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha384" => {
-                type HmacSha384 = Hmac<Sha384>;
-                let mut mac = HmacSha384::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha512" => {
-                type HmacSha512 = Hmac<Sha512>;
-                let mut mac = HmacSha512::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha512_224" => {
-                type HmacSha512_224 = Hmac<Sha512_224>;
-                let mut mac = HmacSha512_224::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha512_256" => {
-                type HmacSha512_256 = Hmac<Sha512_256>;
-                let mut mac = HmacSha512_256::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha3_224" => {
-                type HmacSha3_224 = Hmac<Sha3_224>;
-                let mut mac = HmacSha3_224::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha3_256" => {
-                type HmacSha3_256 = Hmac<Sha3_256>;
-                let mut mac = HmacSha3_256::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha3_384" => {
-                type HmacSha3_384 = Hmac<Sha3_384>;
-                let mut mac = HmacSha3_384::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sha3_512" => {
-                type HmacSha3_512 = Hmac<Sha3_512>;
-                let mut mac = HmacSha3_512::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "md5" => {
-                type HmacMd5 = Hmac<Md5>;
-                let mut mac = HmacMd5::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "ripemd160" => {
-                type HmacRipemd160 = Hmac<Ripemd160>;
-                let mut mac = HmacRipemd160::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            "sm3" => {
-                type HmacSm3 = Hmac<Sm3>;
-                let mut mac = HmacSm3::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            // md4: OTP's compatibility_only_hash() includes md4 (deprecated,
-            // RFC 1320). lib/crypto/src/crypto.erl:1164 hmac_hash_algorithm().
-            "md4" => {
-                type HmacMd4 = Hmac<Md4>;
-                let mut mac = HmacMd4::new_from_slice(key_bytes)
-                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-                mac.update(data_bytes);
-                mac.finalize().into_bytes().to_vec()
-            }
-            // BLAKE2b-512 / BLAKE2s-256. OTP 22+ accepts blake2b/blake2s as
-            // HMAC hash sub-types (probed live against OTP 29.0.5). DREAM
-            // advertises both in crypto:supports(hashs), so they MUST work as
-            // HMAC sub-types -- an earlier version raised notsup here, a
-            // claimed-but-broken divergence (a `supports`-gated caller would
-            // crash where OTP succeeds), now fixed. KAT-pinned in
-            // tests/mac_oracle.rs.
-            //
-            // The `hmac` crate's `Hmac<D>` requires an EAGER-buffered digest
-            // core; blake2's Blake2b512/Blake2s256 are LAZY-buffered
-            // (variable-output cores), so `Hmac<Blake2*>` does not type-check.
-            // OTP/OpenSSL compute HMAC-BLAKE2 as plain RFC 2104 over EVP_blake2*
-            // with the digest's native block size (128 for blake2b, 64 for
-            // blake2s), so apply RFC 2104 directly via `hmac_rfc2104`.
-            "blake2b" => hmac_rfc2104::<Blake2b512>(key_bytes, data_bytes, 128),
-            "blake2s" => hmac_rfc2104::<Blake2s256>(key_bytes, data_bytes, 64),
-            // SHAKE128/256 are XOF algorithms and are not valid HMAC hash types.
-            // OTP 29.0.5: `crypto:mac(hmac, shake128, K, D)` raises
-            // `error:{error,{"mac.c",405},"Couldn't get mac"}` -- an OpenSSL
-            // error propagated through the NIF. DREAM raises badarg (the
-            // standard class for "invalid algorithm argument"), which is closer
-            // to OTP's intent than notsup. The key invariant: NOT notsup.
-            "shake128" | "shake256" => {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            // Unknown HMAC hash algorithm: badarg, matching OTP 29.0.5.
-            // OTP: `crypto:mac(hmac, unknown_algo, K, D)` raises
-            // `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
-            // OTP source: `lib/crypto/c_src/mac.c:281`, get_mac_type_no_fips() fail.
-            _ => {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-        },
-        _ => {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
         }
+        match visit {
+            Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
+            Ok(TermRefWalkVisit::Stopped { .. } | TermRefWalkVisit::Cycle { .. }) => {
+                Err(MacFailure::Badarg)
+            }
+            Err(error) => Err(projection_error(error)),
+        }
+    });
+    read.map_err(access_error)?
+}
+
+fn return_binary<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    bytes: Vec<u8>,
+) -> NativeOutcome<'call> {
+    match call.return_binary(args, bytes) {
+        Ok(outcome) => outcome,
+        Err(
+            NativeCallInstallRejection::Allocation
+            | NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+            ),
+        ) => raise(call, MacFailure::Allocation),
+        Err(_) => raise(call, MacFailure::Cancelled),
+    }
+}
+
+struct MacResumeRecipe {
+    result: MacResult,
+}
+
+impl ResumeRecipe for MacResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.result {
+            Ok(bytes) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
+                builder.select_result(binary)
+            }),
+            Err(failure) => {
+                let atom = match failure {
+                    MacFailure::Badarg => "badarg",
+                    MacFailure::Error => "error",
+                    MacFailure::Allocation => "system_limit",
+                    MacFailure::Cancelled => "rust_panic",
+                };
+                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known(atom))
+            }
+        }
+    }
+}
+
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "mac_nif",
+    arity = 4,
+    cost = 50,
+    visibility = "private_nif"
+)]
+pub fn bif_mac_nif_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    // The NIF checks text before key or algorithms. The public BEAM wrapper
+    // already converted Key0 to binary before reaching this private leaf.
+    let data = match read_iodata(args, 3) {
+        Ok(data) if data.len() <= i32::MAX as usize => data,
+        Ok(_) => return raise(call, MacFailure::Badarg),
+        Err(failure) => return raise(call, failure),
     };
-
-    Ok(Term::binary(mac_bytes))
+    let key = match read_iodata(args, 2) {
+        Ok(key) => key,
+        Err(failure) => return raise(call, failure),
+    };
+    let mac_type = match read_atom(args, 0) {
+        Ok(mac_type) => mac_type,
+        Err(failure) => return raise(call, failure),
+    };
+    let subtype = match mac_type.as_str() {
+        "hmac" | "cmac" => match read_atom(args, 1) {
+            Ok(subtype) => subtype,
+            Err(failure) => return raise(call, failure),
+        },
+        _ => String::new(),
+    };
+    if data.len() <= DIRECT_TEXT_MAX {
+        return match compute_mac(&mac_type, &subtype, &key, &data, &CancelToken::never()) {
+            Ok(bytes) => return_binary(call, args, bytes),
+            Err(failure) => raise(call, failure),
+        };
+    }
+    let work = move |cancel| compute_mac(&mac_type, &subtype, &key, &data, &cancel);
+    match trap_blocking_resume_future_with(
+        work,
+        |result| -> Box<dyn ResumeRecipe + Send> { Box::new(MacResumeRecipe { result }) },
+        || -> Box<dyn ResumeRecipe + Send> {
+            Box::new(MacResumeRecipe {
+                result: Err(MacFailure::Cancelled),
+            })
+        },
+    ) {
+        Ok(future) => NativeOutcome::TrapFuture(future),
+        Err(_) => raise(call, MacFailure::Allocation),
+    }
 }
 
-// ---------------------------------------------------------------------------
-// SHA-1 HMAC via ring (ring provides SHA-1 but not through the digest trait)
-// ---------------------------------------------------------------------------
-
-/// Compute HMAC-SHA1 using `ring::hmac`.
-///
-/// The `hmac` crate requires a `digest::Mac + KeyInit` implementation.
-/// `ring` does not implement the RustCrypto digest trait; it has its own
-/// `ring::hmac` API. We use that for SHA-1 HMAC specifically.
-///
-/// OTP: HMAC-SHA1 is RFC 2104 / FIPS 198-1; bytes identical to OpenSSL's
-///      HMAC-SHA1 regardless of SHA-1 backend.
-fn hmac_ring_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
-    ring::hmac::sign(&key, data).as_ref().to_vec()
+fn compute_mac(
+    mac_type: &str,
+    subtype: &str,
+    key: &[u8],
+    data: &[u8],
+    cancel: &CancelToken,
+) -> MacResult {
+    if cancel.is_cancelled() {
+        return Err(MacFailure::Cancelled);
+    }
+    let result = match mac_type {
+        "hmac" => hmac_bytes(subtype, key, data),
+        "cmac" => cmac_bytes(subtype, key, data),
+        "poly1305" => poly1305_bytes(key, data),
+        _ => Err(MacFailure::Badarg),
+    }?;
+    if cancel.is_cancelled() {
+        Err(MacFailure::Cancelled)
+    } else {
+        Ok(result)
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Generic RFC 2104 HMAC for digests the `hmac` crate cannot wrap directly
-// ---------------------------------------------------------------------------
+macro_rules! hmac_digest {
+    ($digest:ty, $key:expr, $data:expr) => {{
+        let mut mac = Hmac::<$digest>::new_from_slice($key).map_err(|_| MacFailure::Badarg)?;
+        mac.update($data);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }};
+}
 
-/// Compute HMAC per RFC 2104 over a fixed-output `Digest`, parameterised by the
-/// digest's block size `B` in bytes.
-///
-/// The `hmac` crate's `Hmac<D>` only accepts eager-buffered cores, which
-/// excludes blake2's variable-output cores (`Blake2b512` / `Blake2s256`). This
-/// applies the textbook construction directly:
-///
-/// ```text
-/// HMAC(K, m) = H((K' xor opad) || H((K' xor ipad) || m))
-/// K' = H(K)        if len(K) > B
-/// K' = K           otherwise   (zero-padded to B)
-/// ```
-///
-/// with `ipad = 0x36 * B`, `opad = 0x5c * B`. For blake2b `B = 128`, for
-/// blake2s `B = 64` (the EVP block sizes OpenSSL uses, which OTP's HMAC-BLAKE2
-/// matches). Cross-checked byte-for-byte against OTP 29.0.5 in
-/// `tests/mac_oracle.rs`.
+fn hmac_bytes(subtype: &str, key: &[u8], data: &[u8]) -> MacResult {
+    match subtype {
+        "sha" => {
+            let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+            Ok(ring::hmac::sign(&key, data).as_ref().to_vec())
+        }
+        "sha224" => hmac_digest!(Sha224, key, data),
+        "sha256" => hmac_digest!(Sha256, key, data),
+        "sha384" => hmac_digest!(Sha384, key, data),
+        "sha512" => hmac_digest!(Sha512, key, data),
+        "sha512_224" => hmac_digest!(Sha512_224, key, data),
+        "sha512_256" => hmac_digest!(Sha512_256, key, data),
+        "sha3_224" => hmac_digest!(Sha3_224, key, data),
+        "sha3_256" => hmac_digest!(Sha3_256, key, data),
+        "sha3_384" => hmac_digest!(Sha3_384, key, data),
+        "sha3_512" => hmac_digest!(Sha3_512, key, data),
+        "md5" => hmac_digest!(Md5, key, data),
+        "ripemd160" => hmac_digest!(Ripemd160, key, data),
+        "sm3" => hmac_digest!(Sm3, key, data),
+        "md4" => hmac_digest!(Md4, key, data),
+        "blake2b" => Ok(hmac_rfc2104::<Blake2b512>(key, data, 128)),
+        "blake2s" => Ok(hmac_rfc2104::<Blake2s256>(key, data, 64)),
+        "shake128" | "shake256" => Err(MacFailure::Error),
+        _ => Err(MacFailure::Badarg),
+    }
+}
+
+/// HMAC over variable-output BLAKE2 cores with OpenSSL's native block sizes.
 fn hmac_rfc2104<D: digest::Digest>(key: &[u8], data: &[u8], block_size: usize) -> Vec<u8> {
-    // Step 1: derive the block-sized key K'.
-    let mut k = vec![0u8; block_size];
+    let mut block_key = vec![0u8; block_size];
     if key.len() > block_size {
         let hashed = D::digest(key);
-        k[..hashed.len()].copy_from_slice(&hashed);
+        block_key[..hashed.len()].copy_from_slice(&hashed);
     } else {
-        k[..key.len()].copy_from_slice(key);
+        block_key[..key.len()].copy_from_slice(key);
     }
-
-    // Step 2: inner hash H((K' xor ipad) || data).
     let mut inner = D::new();
-    let ipad: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    let ipad: Vec<u8> = block_key.iter().map(|byte| byte ^ 0x36).collect();
     inner.update(&ipad);
     inner.update(data);
     let inner_digest = inner.finalize();
-
-    // Step 3: outer hash H((K' xor opad) || inner_digest).
     let mut outer = D::new();
-    let opad: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    let opad: Vec<u8> = block_key.iter().map(|byte| byte ^ 0x5c).collect();
     outer.update(&opad);
     outer.update(&inner_digest);
     outer.finalize().to_vec()
 }
 
-// ---------------------------------------------------------------------------
-// CMAC dispatch
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(cmac, CipherAlgo, Key, Data) -> binary()`
-///
-/// AES-CMAC per RFC 4493. SubType selects the AES variant:
-///   `aes_128_cbc`: AES-128 (16-byte key)
-///   `aes_192_cbc`: AES-192 (24-byte key)
-///   `aes_256_cbc`: AES-256 (32-byte key)
-///   `aes_cbc`:     key length selects AES-128/192/256
-///
-/// OTP: lib/crypto/c_src/mac.c, EVP_MAC with "CMAC" provider.
-/// All produce the RFC 4493-defined AES-CMAC bytes.
-fn bif_mac_cmac(sub_type: Term, key: Term, data: Term) -> Result<Term, Exception> {
-    let key_bytes = flatten_iodata(&key)?;
-    let data_bytes = flatten_iodata(&data)?;
-
-    let sub_str = match sub_type.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    // Dispatch on explicit cipher name, or on key length for `aes_cbc`.
-    let mac_bytes: Vec<u8> = match sub_str.as_str() {
-        "aes_128_cbc" => {
-            if key_bytes.len() != 16 {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            cmac_aes128(&key_bytes, &data_bytes)?
-        }
-        "aes_192_cbc" => {
-            if key_bytes.len() != 24 {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            cmac_aes192(&key_bytes, &data_bytes)?
-        }
-        "aes_256_cbc" => {
-            if key_bytes.len() != 32 {
-                return Err(Exception::error(Term::atom(atom_badarg().clone())));
-            }
-            cmac_aes256(&key_bytes, &data_bytes)?
-        }
-        "aes_cbc" => {
-            // Key length selects the AES variant.
-            match key_bytes.len() {
-                16 => cmac_aes128(&key_bytes, &data_bytes)?,
-                24 => cmac_aes192(&key_bytes, &data_bytes)?,
-                32 => cmac_aes256(&key_bytes, &data_bytes)?,
-                _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-            }
-        }
-        // Unknown CMAC cipher sub-type: badarg, matching OTP 29.0.5.
-        // OTP: `crypto:mac(cmac, sha256, K, D)` raises
-        // `error:{badarg,{"mac.c",331},"Unknown cipher"}` (probed live).
-        // DREAM raises the bare atom `badarg` (the common OTP error convention);
-        // the full 3-tuple reason shape is OTP-internal and not pattern-matched
-        // by standard pure-BEAM error handling.
-        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
-    };
-
-    Ok(Term::binary(mac_bytes))
+macro_rules! cmac_digest {
+    ($cipher:ty, $key:expr, $data:expr) => {{
+        let mut mac =
+            <Cmac<$cipher> as CmacTrait>::new_from_slice($key).map_err(|_| MacFailure::Badarg)?;
+        CmacTrait::update(&mut mac, $data);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }};
 }
 
-fn cmac_aes128(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
-    let mut mac = <Cmac<Aes128> as CmacTrait>::new_from_slice(key)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    CmacTrait::update(&mut mac, data);
-    Ok(mac.finalize().into_bytes().to_vec())
+fn cmac_bytes(subtype: &str, key: &[u8], data: &[u8]) -> MacResult {
+    match (subtype, key.len()) {
+        ("aes_128_cbc" | "aes_cbc", 16) => cmac_digest!(Aes128, key, data),
+        ("aes_192_cbc" | "aes_cbc", 24) => cmac_digest!(Aes192, key, data),
+        ("aes_256_cbc" | "aes_cbc", 32) => cmac_digest!(Aes256, key, data),
+        _ => Err(MacFailure::Badarg),
+    }
 }
 
-fn cmac_aes192(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
-    let mut mac = <Cmac<Aes192> as CmacTrait>::new_from_slice(key)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    CmacTrait::update(&mut mac, data);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
-fn cmac_aes256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
-    let mut mac = <Cmac<Aes256> as CmacTrait>::new_from_slice(key)
-        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    CmacTrait::update(&mut mac, data);
-    Ok(mac.finalize().into_bytes().to_vec())
-}
-
-// ---------------------------------------------------------------------------
-// Poly1305 dispatch
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(poly1305, undefined, Key, Data) -> binary()`
-///
-/// Poly1305 MAC per RFC 8439. Key must be 32 bytes. SubType (`hash_algo`
-/// argument in mac/4) must be `undefined`.
-///
-/// OTP: lib/crypto/c_src/mac.c, EVP_MAC with "POLY1305" provider.
-/// Bytes are RFC 8439-defined and identical to OpenSSL's Poly1305.
-fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
+fn poly1305_bytes(key: &[u8], data: &[u8]) -> MacResult {
     use poly1305::universal_hash::KeyInit;
 
-    let key_bytes = flatten_iodata(&key)?;
-    let data_bytes = flatten_iodata(&data)?;
+    let key: &[u8; 32] = key.try_into().map_err(|_| MacFailure::Badarg)?;
+    let mac = Poly1305::new(key.into());
+    Ok(mac.compute_unpadded(data).as_slice().to_vec())
+}
 
-    if key_bytes.len() != 32 {
-        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_otp_cmac_and_poly1305_vectors() {
+        let message = b"The quick brown fox jumps over the lazy dog";
+        let key16 = b"0123456789abcdef";
+        let key32 = b"0123456789abcdef0123456789abcdef";
+        let cases = [
+            (
+                "cmac",
+                "aes_128_cbc",
+                key16.as_slice(),
+                "38cef7fe48d6631669575482020db661",
+            ),
+            (
+                "cmac",
+                "aes_256_cbc",
+                key32.as_slice(),
+                "7685318dbe78cad7894155a5c9b298a5",
+            ),
+            (
+                "poly1305",
+                "undefined",
+                key32.as_slice(),
+                "db43e12c7422262b2b1a0d7802892735",
+            ),
+        ];
+        for (kind, subtype, key, expected) in cases {
+            let bytes = compute_mac(kind, subtype, key, message, &CancelToken::never()).unwrap();
+            let got: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(got, expected, "{kind}/{subtype}");
+        }
     }
 
-    let key_arr: &[u8; 32] = key_bytes.as_ref().try_into().unwrap();
-    let mac = Poly1305::new(key_arr.into());
-    // RFC 8439 Poly1305 marks every message block with a `1` bit *above* the
-    // block bytes: a full 16-byte block is processed as the 17-byte number
-    // `2^128 + block`, and a final partial block of `n` bytes as `2^(8n) +
-    // block`. That length-marking `1` bit is what `compute_unpadded` appends.
-    // OTP's `crypto:mac(poly1305, ...)` (EVP_MAC "POLY1305") implements exactly
-    // this.
-    //
-    // `UniversalHash::update_padded` only ZERO-pads the trailing partial block
-    // to 16 bytes -- it omits the `1` marker after the message bytes -- so it
-    // agrees with RFC 8439 only when the input length is a multiple of 16 and
-    // produces a WRONG MAC for any message with a partial final block (any
-    // non-block-aligned length). Use `compute_unpadded`, the standard
-    // standalone-Poly1305 path. The ChaCha20-Poly1305 AEAD path is unaffected:
-    // it runs through the `chacha20poly1305` crate, not this code.
-    let result = mac.compute_unpadded(&data_bytes);
-    Ok(Term::binary(result.as_slice().to_vec()))
+    #[test]
+    fn pinned_otp_hmac_sha256_vector() {
+        let bytes = compute_mac(
+            "hmac",
+            "sha256",
+            b"testkey",
+            b"hello world",
+            &CancelToken::never(),
+        )
+        .unwrap();
+        let got: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            got,
+            "15c20fd44861395effc1d2ea3190fb7e56717be406e3de0b080443853e17c877"
+        );
+    }
+
+    #[test]
+    fn direct_worker_threshold_and_digest_errors() {
+        assert_eq!(DIRECT_TEXT_MAX, 20_000);
+        assert!(matches!(
+            hmac_bytes("sha1", b"k", b"d"),
+            Err(MacFailure::Badarg)
+        ));
+        assert!(matches!(
+            hmac_bytes("shake128", b"k", b"d"),
+            Err(MacFailure::Error)
+        ));
+        assert!(hmac_bytes("sha", b"k", b"d").is_ok());
+    }
 }

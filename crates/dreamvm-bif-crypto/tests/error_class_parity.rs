@@ -9,10 +9,6 @@
 //! Probed live against OTP 29.0.5 (mise-pinned):
 //!   `crypto:hash(unknown_foo, <<>>)` => `error:{badarg,{"hash.c",111},"Bad digest type"}`
 //!   `crypto:hash(sha1, <<>>)` => `error:{badarg,{"hash.c",111},"Bad digest type"}`
-//!   `crypto:mac(unknown_type, sha256, K, D)` => `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}`
-//!   `crypto:mac(hmac, unknown_algo, K, D)` => `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`
-//!   `crypto:mac(hmac, sha1, K, D)` => `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`
-//!   `crypto:mac(hmac, shake128, K, D)` => `error:{error,{"mac.c",405},"Couldn't get mac"}`
 //!
 //! OTP's error reason is a 3-tuple `{badarg, FileName, Reason}` in most cases.
 //! DREAM raises the bare atom `badarg` -- this is still caught by code doing
@@ -22,9 +18,7 @@
 //! not `notsup`.
 //!
 //! OTP source references:
-//!   `lib/crypto/c_src/hash.c:111` (hash algo lookup),
-//!   `lib/crypto/c_src/mac.c:251`  (mac type lookup),
-//!   `lib/crypto/c_src/mac.c:281`  (hmac digest lookup).
+//!   `lib/crypto/c_src/hash.c:111` (hash algo lookup).
 
 use dreamvm_bif_crypto::BifTable;
 use dreamvm_error::NativeOutcome;
@@ -109,141 +103,5 @@ fn hash_xof_unknown_algo_raises_badarg_not_notsup() {
         error_reason(&result),
         "badarg",
         "hash_xof(blake3, <<>>, 256) must raise badarg (OTP 29.0.5 parity), not notsup"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// crypto:mac/4 -- unknown mac type should be badarg, not notsup
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(unknown_type, sha256, Key, Data)` must raise `error:badarg`.
-///
-/// OTP 29.0.5: `error:{badarg,{"mac.c",251},"Unknown mac algorithm"}`.
-/// The mac_nif MAC-type lookup raises badarg on unrecognised atoms.
-#[test]
-fn mac_unknown_type_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).expect("mac/4");
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("unknown_type"),
-            atom_term("sha256"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "mac(unknown_type, ...) must raise badarg (OTP 29.0.5 parity), not notsup"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// crypto:mac(hmac, ...) -- unknown hash algorithm should be badarg, not notsup
-// ---------------------------------------------------------------------------
-
-/// `crypto:mac(hmac, unknown_algo, Key, Data)` must raise `error:badarg`.
-///
-/// OTP 29.0.5: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
-#[test]
-fn mac_hmac_unknown_hash_algo_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).expect("mac/4");
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("blake3"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "mac(hmac, blake3, ...) must raise badarg (OTP 29.0.5 parity), not notsup"
-    );
-}
-
-/// `crypto:mac(hmac, sha1, Key, Data)` must raise `error:badarg`.
-///
-/// `sha1` is not a valid HMAC hash type in OTP 29.0.5. The canonical SHA-1
-/// atom is `sha`.
-/// OTP 29.0.5: `error:{badarg,{"mac.c",281},"Bad digest algorithm for HMAC"}`.
-#[test]
-fn mac_hmac_sha1_raises_badarg() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).expect("mac/4");
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("sha1"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_eq!(
-        error_reason(&result),
-        "badarg",
-        "mac(hmac, sha1, ...) must raise badarg (sha1 is not a valid HMAC hash type in OTP 29.0.5)"
-    );
-}
-
-/// `crypto:mac(hmac, shake128, Key, Data)` must raise `error:badarg`.
-///
-/// SHAKE XOF algorithms are not valid HMAC hash types. OTP 29.0.5 raises
-/// `error:{error,{"mac.c",405},"Couldn't get mac"}` -- the reason is the
-/// tuple `{error, ...}` (an OpenSSL error propagated through the NIF). DREAM
-/// canonicalises this to `badarg`, which is the appropriate class for "not a
-/// valid algorithm argument" -- closer to OTP than `notsup`.
-///
-/// The key compat invariant: `catch error:notsup` must NOT catch this case,
-/// since OTP does not raise `notsup` here.
-#[test]
-fn mac_hmac_shake128_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).expect("mac/4");
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("shake128"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    // OTP raises a {error, ...} tuple reason (OpenSSL path); DREAM raises badarg
-    // (the appropriate class for an invalid algorithm argument). Both are NOT
-    // notsup -- the critical invariant is that notsup is wrong here.
-    assert_ne!(
-        error_reason(&result),
-        "notsup",
-        "mac(hmac, shake128, ...) must NOT raise notsup (OTP 29.0.5 does not raise notsup here)"
-    );
-}
-
-/// `crypto:mac(hmac, shake256, Key, Data)` must raise `error:badarg`.
-///
-/// Same rationale as shake128.
-#[test]
-fn mac_hmac_shake256_raises_badarg_not_notsup() {
-    let bif_table = BifTable::new();
-    let bif_ref = bif_table.lookup("crypto", "mac", 4).expect("mac/4");
-    let result = bif_table.dispatch(
-        bif_ref,
-        &[
-            atom_term("hmac"),
-            atom_term("shake256"),
-            Term::binary(b"key".to_vec()),
-            Term::binary(b"data".to_vec()),
-        ],
-    );
-    assert_ne!(
-        error_reason(&result),
-        "notsup",
-        "mac(hmac, shake256, ...) must NOT raise notsup (OTP 29.0.5 does not raise notsup here)"
     );
 }

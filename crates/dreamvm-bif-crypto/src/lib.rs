@@ -100,6 +100,7 @@ mod hash_equals;
 mod info;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod info_fips;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod mac;
 mod mldsa;
 mod mlkem;
@@ -154,6 +155,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         supports::bif_rsa_opts_algorithms_0_selected_shim as *const (),
         mod_exp_selected::bif_mod_exp_nif_4_selected_shim as *const (),
         pbkdf2::bif_pbkdf2_hmac_nif_5_selected_shim as *const (),
+        mac::bif_mac_nif_4_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }
