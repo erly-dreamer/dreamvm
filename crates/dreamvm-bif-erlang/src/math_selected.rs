@@ -69,53 +69,218 @@ fn binary<'call>(
     )
 }
 
-macro_rules! unary_math {
-    ($rust_name:ident, $otp_name:literal, $operation:expr) => {
-        #[doc = concat!("Selected `math:", $otp_name, "/1` NIF.")]
-        #[dreamvm_bif_macro::bif(module = "math", name = $otp_name, arity = 1, cost = 1)]
-        pub fn $rust_name<'call>(
-            call: &mut NativeCall<'call>,
-            args: BifArgs<'call>,
-        ) -> NativeOutcome<'call> {
-            unary(call, args, $operation)
-        }
-    };
+/// Selected `math:sin/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "sin", arity = 1, cost = 1)]
+pub fn bif_math_sin_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::sin)
 }
 
-macro_rules! binary_math {
-    ($rust_name:ident, $otp_name:literal, $operation:expr) => {
-        #[doc = concat!("Selected `math:", $otp_name, "/2` NIF.")]
-        #[dreamvm_bif_macro::bif(module = "math", name = $otp_name, arity = 2, cost = 1)]
-        pub fn $rust_name<'call>(
-            call: &mut NativeCall<'call>,
-            args: BifArgs<'call>,
-        ) -> NativeOutcome<'call> {
-            binary(call, args, $operation)
-        }
-    };
+/// Selected `math:cos/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "cos", arity = 1, cost = 1)]
+pub fn bif_math_cos_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::cos)
 }
 
-unary_math!(bif_math_sin_selected, "sin", f64::sin);
-unary_math!(bif_math_cos_selected, "cos", f64::cos);
-unary_math!(bif_math_tan_selected, "tan", f64::tan);
-unary_math!(bif_math_asin_selected, "asin", f64::asin);
-unary_math!(bif_math_acos_selected, "acos", f64::acos);
-unary_math!(bif_math_atan_selected, "atan", f64::atan);
-binary_math!(bif_math_atan2_selected, "atan2", f64::atan2);
-unary_math!(bif_math_sinh_selected, "sinh", f64::sinh);
-unary_math!(bif_math_cosh_selected, "cosh", f64::cosh);
-unary_math!(bif_math_tanh_selected, "tanh", f64::tanh);
-unary_math!(bif_math_asinh_selected, "asinh", f64::asinh);
-unary_math!(bif_math_acosh_selected, "acosh", f64::acosh);
-unary_math!(bif_math_atanh_selected, "atanh", f64::atanh);
-unary_math!(bif_math_exp_selected, "exp", f64::exp);
-unary_math!(bif_math_log_selected, "log", f64::ln);
-unary_math!(bif_math_log2_selected, "log2", f64::log2);
-unary_math!(bif_math_log10_selected, "log10", f64::log10);
-binary_math!(bif_math_pow_selected, "pow", f64::powf);
-unary_math!(bif_math_sqrt_selected, "sqrt", f64::sqrt);
-unary_math!(bif_math_erf_selected, "erf", crate::math_libm_ffi::erf);
-unary_math!(bif_math_erfc_selected, "erfc", crate::math_libm_ffi::erfc);
-unary_math!(bif_math_ceil_selected, "ceil", f64::ceil);
-unary_math!(bif_math_floor_selected, "floor", f64::floor);
-binary_math!(bif_math_fmod_selected, "fmod", |left, right| left % right);
+/// Selected `math:tan/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "tan", arity = 1, cost = 1)]
+pub fn bif_math_tan_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::tan)
+}
+
+/// Selected `math:asin/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "asin", arity = 1, cost = 1)]
+pub fn bif_math_asin_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::asin)
+}
+
+/// Selected `math:acos/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "acos", arity = 1, cost = 1)]
+pub fn bif_math_acos_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::acos)
+}
+
+/// Selected `math:atan/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "atan", arity = 1, cost = 1)]
+pub fn bif_math_atan_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::atan)
+}
+
+/// Selected `math:sinh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "sinh", arity = 1, cost = 1)]
+pub fn bif_math_sinh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::sinh)
+}
+
+/// Selected `math:cosh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "cosh", arity = 1, cost = 1)]
+pub fn bif_math_cosh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::cosh)
+}
+
+/// Selected `math:tanh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "tanh", arity = 1, cost = 1)]
+pub fn bif_math_tanh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::tanh)
+}
+
+/// Selected `math:asinh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "asinh", arity = 1, cost = 1)]
+pub fn bif_math_asinh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::asinh)
+}
+
+/// Selected `math:acosh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "acosh", arity = 1, cost = 1)]
+pub fn bif_math_acosh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::acosh)
+}
+
+/// Selected `math:atanh/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "atanh", arity = 1, cost = 1)]
+pub fn bif_math_atanh_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::atanh)
+}
+
+/// Selected `math:exp/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "exp", arity = 1, cost = 1)]
+pub fn bif_math_exp_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::exp)
+}
+
+/// Selected `math:log/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "log", arity = 1, cost = 1)]
+pub fn bif_math_log_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::ln)
+}
+
+/// Selected `math:log2/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "log2", arity = 1, cost = 1)]
+pub fn bif_math_log2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::log2)
+}
+
+/// Selected `math:log10/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "log10", arity = 1, cost = 1)]
+pub fn bif_math_log10_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::log10)
+}
+
+/// Selected `math:sqrt/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "sqrt", arity = 1, cost = 1)]
+pub fn bif_math_sqrt_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::sqrt)
+}
+
+/// Selected `math:erf/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "erf", arity = 1, cost = 1)]
+pub fn bif_math_erf_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, crate::math_libm_ffi::erf)
+}
+
+/// Selected `math:erfc/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "erfc", arity = 1, cost = 1)]
+pub fn bif_math_erfc_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, crate::math_libm_ffi::erfc)
+}
+
+/// Selected `math:ceil/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "ceil", arity = 1, cost = 1)]
+pub fn bif_math_ceil_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::ceil)
+}
+
+/// Selected `math:floor/1` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "floor", arity = 1, cost = 1)]
+pub fn bif_math_floor_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    unary(call, args, f64::floor)
+}
+
+/// Selected `math:atan2/2` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "atan2", arity = 2, cost = 1)]
+pub fn bif_math_atan2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    binary(call, args, f64::atan2)
+}
+
+/// Selected `math:pow/2` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "pow", arity = 2, cost = 1)]
+pub fn bif_math_pow_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    binary(call, args, f64::powf)
+}
+
+/// Selected `math:fmod/2` NIF.
+#[dreamvm_bif_macro::bif(module = "math", name = "fmod", arity = 2, cost = 1)]
+pub fn bif_math_fmod_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    binary(call, args, |left, right| left % right)
+}
