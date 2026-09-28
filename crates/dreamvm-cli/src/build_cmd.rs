@@ -1508,9 +1508,12 @@ fn generate_and_build(
             return Err(EXIT_BUILD_FAILED);
         }
     };
+    // The C1 product runs bundled bytecode through the selected interpreter.
+    // Materialize an empty catalog so no legacy owning-term native entry or
+    // fallback can be linked for an application module in this era.
     if let Err(error) = materialize_static_application_artifacts(
         crate_dir.path(),
-        &application_bundle.applications,
+        &[],
         effective_manifest.runtime.profile,
         &runtime_archives,
         &target,
