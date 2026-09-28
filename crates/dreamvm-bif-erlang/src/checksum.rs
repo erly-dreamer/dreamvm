@@ -24,90 +24,11 @@
 //! implementations. DREAM uses `crc32fast` for CRC32 and implements Adler-32
 //! directly (matching zlib's algorithm exactly).
 
-use std::sync::OnceLock;
-
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::extra_reductions::charge_extra_reductions;
-use dreamvm_error::{Exception, NativeOutcome, YieldingBifContinuation, YieldingBifStep};
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
-    YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
-    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::ReprOwned;
-use dreamvm_term::{ReprView, Term};
-use erly_symbols::Atom;
-
-// ---------------------------------------------------------------------------
-// Atom caches
-// ---------------------------------------------------------------------------
-
-fn atom_badarg() -> &'static Atom {
-    static ATOM: OnceLock<Atom> = OnceLock::new();
-    ATOM.get_or_init(|| Atom::from_utf8(b"badarg").expect("badarg is valid ASCII"))
-}
-
-fn badarg() -> Exception {
-    Exception::error(Term::atom(atom_badarg().clone()))
-}
-
-// ---------------------------------------------------------------------------
-// iodata flattening (same logic as bif-crypto; copied here to avoid dep)
-// ---------------------------------------------------------------------------
-
-fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
-    let mut out = Vec::new();
-    append_iodata(term, &mut out)?;
-    Ok(out)
-}
-
-fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match term.view() {
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
-        }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
-        _ => Err(badarg()),
-    }
-}
-
-fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    let mut cursor = list;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                append_iolist_elem(head, out)?;
-                cursor = tail;
-            }
-            ReprView::Binary(v) => {
-                out.extend_from_slice(v);
-                return Ok(());
-            }
-            _ => return Err(badarg()),
-        }
-    }
-}
-
-fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match elem.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => {
-            out.push(n as u8);
-            Ok(())
-        }
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
-        }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
-        _ => Err(badarg()),
-    }
-}
 
 // ---------------------------------------------------------------------------
 // MD5 context encoding
@@ -412,17 +333,6 @@ impl Md5Context {
 /// Returns the 16-byte MD5 digest of iodata.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5", arity = 1, cost = 10)]
-pub fn bif_md5_1(data: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&data)?;
-    let ctx = Md5Context::new();
-    let ctx = ctx.update(&bytes);
-    let digest = ctx.finalize();
-    Ok(Term::binary(digest.to_vec()))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "md5",
@@ -449,14 +359,6 @@ pub fn bif_md5_1_selected<'call>(
 /// Returns an opaque binary holding the initial MD5 context state.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_init_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
-pub fn bif_md5_init_0() -> Result<Term, Exception> {
-    let ctx = Md5Context::new();
-    Ok(Term::binary(ctx.to_bytes()))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_init", arity = 0, cost = 3)]
 pub fn bif_md5_init_0_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -474,21 +376,7 @@ pub fn bif_md5_init_0_selected<'call>(
 /// Feed data into a streaming MD5 context. Returns a new context binary.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_update_2`.
-/// Raises `error:badarg` if Context is not the expected 96-byte binary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_update", arity = 2, cost = 10)]
-pub fn bif_md5_update_2(context: Term, data: Term) -> Result<Term, Exception> {
-    let ctx_bytes: &[u8] = match context.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(badarg()),
-    };
-    let ctx = Md5Context::from_bytes(ctx_bytes).ok_or_else(badarg)?;
-    let data_bytes = flatten_iodata(&data)?;
-    let new_ctx = ctx.update(&data_bytes);
-    Ok(Term::binary(new_ctx.to_bytes()))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
+/// Raises `error:badarg` if Context is not the host-sized OTP state binary.
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "md5_update",
@@ -523,20 +411,7 @@ pub fn bif_md5_update_2_selected<'call>(
 /// Finalize a streaming MD5 and return the 16-byte digest.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:md5_final_1`.
-/// Raises `error:badarg` if Context is not the expected 96-byte binary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
-pub fn bif_md5_final_1(context: Term) -> Result<Term, Exception> {
-    let ctx_bytes: &[u8] = match context.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(badarg()),
-    };
-    let ctx = Md5Context::from_bytes(ctx_bytes).ok_or_else(badarg)?;
-    let digest = ctx.finalize();
-    Ok(Term::binary(digest.to_vec()))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
+/// Raises `error:badarg` if Context is not the host-sized OTP state binary.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "md5_final", arity = 1, cost = 8)]
 pub fn bif_md5_final_1_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -553,7 +428,6 @@ pub fn bif_md5_final_1_selected<'call>(
     selected_md5_return_binary(call, args, context.finalize().to_vec())
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_md5_context(args: BifArgs<'_>, index: usize) -> Result<Md5Context, ExceptionSpec> {
     match args.with_term_ref(index, |value| {
         value.with_binary_bytes(Md5Context::from_bytes)
@@ -565,7 +439,6 @@ fn selected_md5_context(args: BifArgs<'_>, index: usize) -> Result<Md5Context, E
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_md5_return_binary<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
@@ -593,20 +466,7 @@ fn selected_md5_return_binary<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_1`.
 /// Backend: `crc32fast` crate (identical algorithm to zlib's CRC32).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "crc32",
-    arity = 1,
-    cost = 10,
-    charge_owner = "continuation"
-)]
-pub fn bif_crc32_1(data: Term) -> Result<NativeOutcome, Exception> {
-    Ok(start_crc32(crc32fast::Hasher::new(), data, 0))
-}
-
 /// Selected lexical `erlang:crc32/1` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "crc32",
@@ -627,25 +487,7 @@ pub fn bif_crc32_1_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:crc32_2`.
 /// Raises `error:badarg` if PrevCRC is not a non-negative integer fitting u32.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "crc32",
-    arity = 2,
-    cost = 10,
-    charge_owner = "continuation"
-)]
-pub fn bif_crc32_2(prev_crc: Term, data: Term) -> Result<NativeOutcome, Exception> {
-    let prev = term_to_u32(&prev_crc)?;
-    Ok(start_crc32(
-        crc32fast::Hasher::new_with_initial(prev),
-        data,
-        1,
-    ))
-}
-
 /// Selected lexical `erlang:crc32/2` admission.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "crc32",
@@ -688,153 +530,10 @@ const CRC32_REDUCTIONS_PER_SLICE: usize = 4_000;
 const CRC32_BYTES_PER_SLICE: usize = CRC32_BYTES_PER_REDUCTION * CRC32_REDUCTIONS_PER_SLICE;
 const CRC32_LIST_STAGING_BYTES: usize = 1_024;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn start_crc32(hasher: crc32fast::Hasher, data: Term, _data_argument: usize) -> NativeOutcome {
-    let mut continuation = Box::new(Crc32Continuation {
-        hasher,
-        work: vec![data],
-        binary: None,
-    });
-    match continuation.resume() {
-        YieldingBifStep::Yielded { reductions } => {
-            charge_extra_reductions(reductions);
-            NativeOutcome::Yielding(continuation)
-        }
-        YieldingBifStep::Complete { result, reductions } => {
-            charge_extra_reductions(reductions);
-            match result {
-                Ok(value) => NativeOutcome::Return(value),
-                Err(exception) => NativeOutcome::Except(exception),
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct Crc32BinaryCursor {
-    term: Term,
-    offset: usize,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct Crc32Continuation {
-    hasher: crc32fast::Hasher,
-    work: Vec<Term>,
-    binary: Option<Crc32BinaryCursor>,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Crc32Continuation {
-    fn reductions_for(bytes: usize) -> u32 {
-        (bytes / CRC32_BYTES_PER_REDUCTION)
-            .try_into()
-            .expect("one CRC32 slice is bounded to 4,000 reductions")
-    }
-
-    fn complete(&self, processed: usize) -> YieldingBifStep {
-        YieldingBifStep::Complete {
-            result: Ok(Term::int(self.hasher.clone().finalize() as i64)),
-            reductions: Self::reductions_for(processed),
-        }
-    }
-
-    fn badarg(processed: usize) -> YieldingBifStep {
-        YieldingBifStep::Complete {
-            result: Err(Exception::badarg_no_interner()),
-            reductions: Self::reductions_for(processed),
-        }
-    }
-
-    fn flush_staged(&mut self, staged: &[u8; CRC32_LIST_STAGING_BYTES], staged_len: &mut usize) {
-        if *staged_len != 0 {
-            self.hasher.update(&staged[..*staged_len]);
-            *staged_len = 0;
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl YieldingBifContinuation for Crc32Continuation {
-    fn resume(&mut self) -> YieldingBifStep {
-        let mut processed = 0usize;
-        let mut staged = [0u8; CRC32_LIST_STAGING_BYTES];
-        let mut staged_len = 0usize;
-        loop {
-            if self.binary.is_none() && self.work.is_empty() {
-                self.flush_staged(&staged, &mut staged_len);
-                return self.complete(processed);
-            }
-            if processed == CRC32_BYTES_PER_SLICE {
-                self.flush_staged(&staged, &mut staged_len);
-                return YieldingBifStep::Yielded {
-                    reductions: Self::reductions_for(processed),
-                };
-            }
-
-            if let Some(mut cursor) = self.binary.take() {
-                // A list byte run must reach the hasher before the following
-                // binary segment. Keeping the staging buffer local means every
-                // yield also leaves a fully committed CRC state.
-                self.flush_staged(&staged, &mut staged_len);
-                let ReprView::Binary(bytes) = cursor.term.view() else {
-                    return Self::badarg(processed);
-                };
-                let available = bytes.len().saturating_sub(cursor.offset);
-                let take = available.min(CRC32_BYTES_PER_SLICE - processed);
-                self.hasher
-                    .update(&bytes[cursor.offset..cursor.offset + take]);
-                cursor.offset += take;
-                processed += take;
-                if cursor.offset < bytes.len() {
-                    self.binary = Some(cursor);
-                }
-                continue;
-            }
-
-            let term = self.work.pop().expect("nonempty checked above");
-            if matches!(term.view(), ReprView::Binary(_)) {
-                self.binary = Some(Crc32BinaryCursor { term, offset: 0 });
-                continue;
-            }
-            match term.into_repr_owned() {
-                ReprOwned::Nil => {}
-                ReprOwned::Cons(head, tail) => {
-                    self.work.push(tail);
-                    self.work.push(head);
-                }
-                ReprOwned::Int(byte) if (0..=255).contains(&byte) => {
-                    staged[staged_len] = byte as u8;
-                    staged_len += 1;
-                    processed += 1;
-                    if staged_len == staged.len() {
-                        self.flush_staged(&staged, &mut staged_len);
-                    }
-                }
-                _ => return Self::badarg(processed),
-            }
-        }
-    }
-
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-        Box::new(
-            self.binary
-                .iter_mut()
-                .map(|cursor| &mut cursor.term)
-                .chain(self.work.iter_mut()),
-        )
-    }
-
-    fn term_root_count(&self) -> usize {
-        usize::from(self.binary.is_some()) + self.work.len()
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_crc32(hasher: crc32fast::Hasher, data_argument: usize) -> YieldingBifStart {
     start_checksum(SelectedChecksum::Crc32(hasher), data_argument)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn start_checksum(checksum: SelectedChecksum, data_argument: usize) -> YieldingBifStart {
     YieldingBifStart::new(ChecksumSeed {
         checksum,
@@ -842,7 +541,6 @@ fn start_checksum(checksum: SelectedChecksum, data_argument: usize) -> YieldingB
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 enum SelectedChecksum {
     Crc32(crc32fast::Hasher),
@@ -851,7 +549,6 @@ enum SelectedChecksum {
     Md5Context(Md5Context),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl SelectedChecksum {
     fn update(&mut self, bytes: &[u8]) {
         match self {
@@ -897,13 +594,11 @@ impl SelectedChecksum {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ChecksumSeed {
     checksum: SelectedChecksum,
     data_argument: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ChecksumSeed {
     fn root_seed_count(&self) -> usize {
         1
@@ -927,7 +622,10 @@ impl YieldingBifSeed for ChecksumSeed {
         let mut work = Vec::new();
         work.try_reserve_exact(1)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
-        work.push(*data);
+        work.push(ChecksumWork::Root {
+            root: *data,
+            nested_head: false,
+        });
         Ok(Box::new(ChecksumContinuation {
             checksum: self.checksum,
             work,
@@ -936,21 +634,29 @@ impl YieldingBifSeed for ChecksumSeed {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ChecksumBinaryCursor {
     root: YieldingRootId,
     len: usize,
     offset: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
+/// The source root's list role matters for MD5's observable state binary.
+/// OTP calls its checksum callback at each nested-list boundary, while a flat
+/// run of byte heads is passed as one chunk.
+enum ChecksumWork {
+    Root {
+        root: YieldingRootId,
+        nested_head: bool,
+    },
+    Flush,
+}
+
 struct ChecksumContinuation {
     checksum: SelectedChecksum,
-    work: Vec<YieldingRootId>,
+    work: Vec<ChecksumWork>,
     binary: Option<ChecksumBinaryCursor>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ChecksumContinuation {
     fn reductions_for(&self, bytes: usize) -> u32 {
         self.checksum.charge_for(bytes)
@@ -998,7 +704,6 @@ impl ChecksumContinuation {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for ChecksumContinuation {
     fn resume(
         &mut self,
@@ -1041,7 +746,19 @@ impl YieldingBifContinuation for ChecksumContinuation {
                 continue;
             }
 
-            let root = self.work.pop().expect("nonempty checked above");
+            // The next list cell may expand into its tail, head, and one
+            // nested-list boundary. Keep its source root in the stack if
+            // scratch allocation fails.
+            self.work
+                .try_reserve(3)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let (root, nested_head) = match self.work.pop().expect("nonempty checked above") {
+                ChecksumWork::Root { root, nested_head } => (root, nested_head),
+                ChecksumWork::Flush => {
+                    self.flush_staged(&staged, &mut staged_len);
+                    continue;
+                }
+            };
             if let Some(len) = context.binary_len(root)? {
                 self.binary = Some(ChecksumBinaryCursor {
                     root,
@@ -1051,13 +768,27 @@ impl YieldingBifContinuation for ChecksumContinuation {
                 continue;
             }
             match context.pop_list_root(root)? {
-                YieldingListCell::Nil => context.release_root(root)?,
+                YieldingListCell::Nil => {
+                    if nested_head {
+                        self.flush_staged(&staged, &mut staged_len);
+                    }
+                    context.release_root(root)?;
+                }
                 YieldingListCell::Cons { head } => {
-                    self.work
-                        .try_reserve(2)
-                        .map_err(|_| YieldingResumeFailure::Allocation)?;
-                    self.work.push(root);
-                    self.work.push(head);
+                    if nested_head {
+                        self.flush_staged(&staged, &mut staged_len);
+                    }
+                    if nested_head {
+                        self.work.push(ChecksumWork::Flush);
+                    }
+                    self.work.push(ChecksumWork::Root {
+                        root,
+                        nested_head: false,
+                    });
+                    self.work.push(ChecksumWork::Root {
+                        root: head,
+                        nested_head: true,
+                    });
                 }
                 YieldingListCell::Improper => {
                     let Some(byte) = context.small_integer(root)? else {
@@ -1095,16 +826,6 @@ impl YieldingBifContinuation for ChecksumContinuation {
 /// whose zero-length semantics diverge from zlib (it returns CRC1 unchanged
 /// where zlib returns `CRC1 ^ CRC2`; OTP 29.0.5 gives `172` for
 /// `crc32_combine(100, 200, 0)`, which is `100 bxor 200`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
-pub fn bif_crc32_combine_3(crc1: Term, crc2: Term, len2: Term) -> Result<Term, Exception> {
-    let c1 = term_to_u32(&crc1)?;
-    let c2 = term_to_u32(&crc2)?;
-    let len = term_to_u32(&len2)?;
-    Ok(Term::int(crc32_combine(c1, c2, len as u64) as i64))
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_u32_argument(args: BifArgs<'_>, index: usize) -> Result<u32, ExceptionSpec> {
     let value = match args.with_term_ref(index, |value| value.integer_sign_magnitude()) {
         Ok(Ok(value)) => value,
@@ -1124,7 +845,6 @@ fn selected_u32_argument(args: BifArgs<'_>, index: usize) -> Result<u32, Excepti
 }
 
 /// Selected `erlang:crc32_combine/3` shares zlib's zero-length GF(2) rule.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "crc32_combine", arity = 3, cost = 5)]
 pub fn bif_crc32_combine_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1252,31 +972,8 @@ fn crc32_combine(crc1: u32, crc2: u32, len2: u64) -> u32 {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_1`.
 /// Initial value from zlib: `adler32(0, NULL, 0)` returns 1.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 1, cost = 10)]
-pub fn bif_adler32_1(data: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&data)?;
-    let result = adler32_update(1u32, &bytes);
-    Ok(Term::int(result as i64))
-}
-
-/// `erlang:adler32(PrevAdler, IoData) -> integer()`
-///
-/// Continue Adler-32 from a previous value.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_chksum.c:adler32_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32", arity = 2, cost = 10)]
-pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
-    let prev = term_to_u32(&prev_adler)?;
-    let bytes = flatten_iodata(&data)?;
-    let result = adler32_update(prev, &bytes);
-    Ok(Term::int(result as i64))
-}
-
 /// Selected Adler-32 admission uses the same rooted, reduction-bounded
 /// iodata traversal as CRC32. OTP's `do_chksum` drives both BIF families.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "adler32",
@@ -1296,7 +993,6 @@ pub fn bif_adler32_1_selected<'call>(
 
 /// Selected continuation form validates OTP's unsigned 32-bit seed before
 /// retaining the iodata root.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "adler32",
@@ -1353,21 +1049,7 @@ pub fn bif_adler32_2_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `adler32_combine_3`.
 /// Formula from zlib `adler32.c` `adler32_combine_`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
-pub fn bif_adler32_combine_3(adler1: Term, adler2: Term, len2: Term) -> Result<Term, Exception> {
-    let a1 = term_to_u32(&adler1)?;
-    let a2 = term_to_u32(&adler2)?;
-    let len = term_to_u32(&len2)?;
-    if len == 0 {
-        return Ok(Term::int(a1 as i64));
-    }
-    let result = adler32_combine(a1, a2, len as u64);
-    Ok(Term::int(result as i64))
-}
-
 /// Selected `erlang:adler32_combine/3` preserves OTP's zero-length shortcut.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
 pub fn bif_adler32_combine_3_selected<'call>(
     call: &mut NativeCall<'call>,
@@ -1491,354 +1173,17 @@ fn adler32_combine(adler1: u32, adler2: u32, len2: u64) -> u32 {
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c`, which spells the bound
 /// `if (!term_to_Uint(BIF_ARG_N, &u) || ((u >> 16) >> 16) != 0)
 /// BIF_ERROR(BIF_P, BADARG);` at every one of those argument positions.
-fn term_to_u32(t: &Term) -> Result<u32, Exception> {
-    match t.view() {
-        ReprView::Int(n) if n >= 0 && n <= u32::MAX as i64 => Ok(n as u32),
-        _ => Err(badarg()),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Sanity check: verify DREAM's MD5 matches md-5 crate
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use dreamvm_term::ReprOwned;
-    use dreamvm_term::Term;
-
-    fn returned(outcome: NativeOutcome) -> Term {
-        match outcome {
-            NativeOutcome::Return(term) => term,
-            NativeOutcome::Except(exception) => panic!("unexpected exception: {exception:?}"),
-            NativeOutcome::Yielding(_) => panic!("small checksum unexpectedly yielded"),
-            _ => panic!("unexpected non-CPU checksum outcome"),
-        }
-    }
-
-    #[test]
-    fn md5_abc_matches_rfc1321_testvector() {
-        // RFC 1321 test vector: MD5("abc") = 900150983cd24fb0d6963f7d28e17f72
-        let data = Term::binary(b"abc".to_vec());
-        let result = bif_md5_1_inner(data).expect("md5(abc)");
-        let ReprOwned::Binary(bytes) = result.into_repr_owned() else {
-            panic!("expected binary");
-        };
-        assert_eq!(
-            *bytes,
-            vec![
-                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
-                0x7f, 0x72
-            ]
-        );
-    }
-
-    #[test]
-    fn streaming_md5_equals_oneshot() {
-        let data = b"hello world";
-        let oneshot = bif_md5_1_inner(Term::binary(data.to_vec())).unwrap();
-
-        let ctx = bif_md5_init_0_inner().unwrap();
-        let ctx = bif_md5_update_2_inner(ctx, Term::binary(data.to_vec())).unwrap();
-        let final_digest = bif_md5_final_1_inner(ctx).unwrap();
-
-        let ReprOwned::Binary(os) = oneshot.into_repr_owned() else {
-            panic!("expected binary")
-        };
-        let ReprOwned::Binary(fd) = final_digest.into_repr_owned() else {
-            panic!("expected binary")
-        };
-        assert_eq!(os, fd);
-    }
-
-    #[test]
-    fn crc32_abc_known_value() {
-        // OTP: erlang:crc32(<<"abc">>) = 891568578
-        let data = Term::binary(b"abc".to_vec());
-        let result = returned(bif_crc32_1_inner(data).unwrap());
-        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
-        match result.into_repr_owned() {
-            ReprOwned::Int(n) => assert_eq!(n, 891568578),
-            other => panic!("expected Int, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn adler32_abc_known_value() {
-        // OTP: erlang:adler32(<<"abc">>) = 38600999
-        let data = Term::binary(b"abc".to_vec());
-        let result = bif_adler32_1_inner(data).unwrap();
-        match result.into_repr_owned() {
-            ReprOwned::Int(n) => assert_eq!(n, 38600999),
-            other => panic!("expected Int, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn streaming_md5_multi_update() {
-        // Split "hello world" across two updates; should equal oneshot.
-        let oneshot = bif_md5_1_inner(Term::binary(b"hello world".to_vec())).unwrap();
-
-        let ctx = bif_md5_init_0_inner().unwrap();
-        let ctx = bif_md5_update_2_inner(ctx, Term::binary(b"hello ".to_vec())).unwrap();
-        let ctx = bif_md5_update_2_inner(ctx, Term::binary(b"world".to_vec())).unwrap();
-        let final_digest = bif_md5_final_1_inner(ctx).unwrap();
-
-        let ReprOwned::Binary(os) = oneshot.into_repr_owned() else {
-            panic!("expected binary")
-        };
-        let ReprOwned::Binary(fd) = final_digest.into_repr_owned() else {
-            panic!("expected binary")
-        };
-        assert_eq!(os, fd);
-    }
-
-    // -- crc32_combine: matches zlib/OTP for every len2, including 0 ----------
-
-    #[test]
-    fn crc32_combine_zero_len_is_xor() {
-        // OTP (29.0.5): crc32_combine(crc1, crc2, 0) == crc1 ^ crc2.
-        // crc32("hello")=907060870, crc32("world")=980881731, combine(_,_,0)=208123845.
-        let c1 = 907060870u32;
-        let c2 = 980881731u32;
-        assert_eq!(crc32_combine(c1, c2, 0), 208123845);
-        assert_eq!(crc32_combine(c1, c2, 0), c1 ^ c2);
-    }
-
-    #[test]
-    fn crc32_combine_matches_concatenation() {
-        // OTP golden: A="The quick brown fox", B=" jumps over the lazy dog".
-        // crc32(A)=3074782430, crc32_combine(crc32(A),crc32(B),len B)=1095738169.
-        let crc_a = 3074782430u32;
-        let crc_b = returned(
-            bif_crc32_1_inner(Term::binary(b" jumps over the lazy dog".to_vec())).unwrap(),
-        )
-        .into_repr_owned();
-        let _ = dreamvm_error::extra_reductions::take_extra_reductions();
-        let ReprOwned::Int(crc_b) = crc_b else {
-            panic!("expected Int")
-        };
-        assert_eq!(crc32_combine(crc_a, crc_b as u32, 24), 1095738169);
-    }
-
-    #[test]
-    fn crc32_combine_large_len_exercises_full_table() {
-        // OTP golden: len2=70000 (> any single zlib batch, multiple x2nmodp bits).
-        // crc32(A)=3074782430, crc32(70000 'x')=3311487016, combine=3727335414.
-        assert_eq!(crc32_combine(3074782430, 3311487016, 70000), 3727335414);
-    }
-
-    // -- adler32_combine: faithful zlib transcription ------------------------
-
-    #[test]
-    fn adler32_combine_matches_concatenation() {
-        // OTP golden: adler32(<<"abc">>)=38600999, adler32(<<"def">>)=39780656,
-        // adler32_combine(...,3)=136184406=adler32("abcdef").
-        let a1 = 38600999u32;
-        let a2 = bif_adler32_1_inner(Term::binary(b"def".to_vec()))
-            .unwrap()
-            .into_repr_owned();
-        let ReprOwned::Int(a2) = a2 else {
-            panic!("expected Int")
-        };
-        assert_eq!(adler32_combine(a1, a2 as u32, 3), 136184406);
-    }
-
-    #[test]
-    fn adler32_combine_large_len_exercises_rem_reduction() {
-        // OTP golden: len2=70000 (> ADLER32_BASE 65521, exercises the rem mod).
-        // adler32(A)=1160644372, adler32(70000 'x')=740832257, combine=1040661268.
-        assert_eq!(adler32_combine(1160644372, 740832257, 70000), 1040661268);
-    }
-
-    fn crc_continuation(bytes: usize) -> Crc32Continuation {
-        Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![Term::binary(vec![b'x'; bytes])],
-            binary: None,
-        }
-    }
-
-    #[test]
-    fn crc32_slice_boundary_matches_otp_bytes_per_turn() {
-        for (bytes, expected_reductions) in [(39_999, 3_999), (40_000, 4_000)] {
-            let mut continuation = crc_continuation(bytes);
-            let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-                panic!("{bytes} bytes must complete in one OTP-sized slice");
-            };
-            assert_eq!(reductions, expected_reductions);
-            assert_eq!(
-                result.unwrap(),
-                Term::int(crc32fast::hash(&vec![b'x'; bytes]) as i64)
-            );
-        }
-
-        let mut continuation = crc_continuation(40_001);
-        assert!(matches!(
-            continuation.resume(),
-            YieldingBifStep::Yielded { reductions: 4_000 }
-        ));
-        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-            panic!("the final byte must complete on the second slice");
-        };
-        assert_eq!(reductions, 0, "OTP floors bytes/10 within each slice");
-        assert_eq!(
-            result.unwrap(),
-            Term::int(crc32fast::hash(&vec![b'x'; 40_001]) as i64)
-        );
-    }
-
-    #[test]
-    fn crc32_retains_every_term_root_across_a_slice() {
-        let tail = Term::cons(Term::int(7), Term::nil());
-        let data = Term::cons(Term::binary(vec![b'x'; 40_001]), tail);
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![data],
-            binary: None,
-        };
-
-        assert!(matches!(
-            continuation.resume(),
-            YieldingBifStep::Yielded { reductions: 4_000 }
-        ));
-        assert_eq!(continuation.term_root_count(), 2);
-        assert_eq!(
-            continuation.term_roots_mut().count(),
-            continuation.term_root_count()
-        );
-    }
-
-    #[test]
-    fn crc32_binary_cursor_retains_the_original_binary_allocation() {
-        let binary = Term::binary(vec![b'x'; 40_001]);
-        let original = binary.as_binary().expect("test input is binary").as_ptr();
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![binary],
-            binary: None,
-        };
-
-        assert!(matches!(
-            continuation.resume(),
-            YieldingBifStep::Yielded { reductions: 4_000 }
-        ));
-        let retained = continuation
-            .binary
-            .as_ref()
-            .expect("partial binary remains in the cursor")
-            .term
-            .as_binary()
-            .expect("cursor retains a binary")
-            .as_ptr();
-        assert_eq!(
-            retained, original,
-            "a bounded slice must retain the input binary rather than copy it"
-        );
-    }
-
-    #[test]
-    fn crc32_resume_consumes_rewritten_cursor_and_pending_work_roots() {
-        let pending = Term::cons(Term::int(7), Term::nil());
-        let data = Term::cons(Term::binary(vec![b'x'; 40_001]), pending);
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![data],
-            binary: None,
-        };
-
-        assert!(matches!(
-            continuation.resume(),
-            YieldingBifStep::Yielded { reductions: 4_000 }
-        ));
-        assert_eq!(continuation.term_root_count(), 2);
-
-        // Model the generic copying-GC contract: it rewrites every exposed
-        // slot in place. Change both dynamic root classes so the resumed
-        // checksum proves it reads the rewritten cursor and pending work,
-        // rather than stale copies retained elsewhere.
-        let mut rewritten_cursor = vec![b'x'; 40_000];
-        rewritten_cursor.push(b'a');
-        let replacements = [
-            Term::binary(rewritten_cursor),
-            Term::binary(vec![b'b', b'c']),
-        ];
-        for (root, replacement) in continuation.term_roots_mut().zip(replacements) {
-            *root = replacement;
-        }
-
-        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-            panic!("rewritten final cursor and pending binary must complete");
-        };
-        assert_eq!(reductions, 0);
-        let mut expected = vec![b'x'; 40_000];
-        expected.extend_from_slice(b"abc");
-        assert_eq!(
-            result.unwrap(),
-            Term::int(crc32fast::hash(&expected) as i64)
-        );
-    }
-
-    #[test]
-    fn crc32_reports_malformed_remainder_only_when_its_slice_reaches_it() {
-        let invalid_tail = Term::cons(
-            Term::atom(Atom::from_utf8(b"bad").expect("test atom")),
-            Term::nil(),
-        );
-        let data = Term::cons(Term::binary(vec![b'x'; 40_000]), invalid_tail);
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![data],
-            binary: None,
-        };
-
-        assert!(matches!(
-            continuation.resume(),
-            YieldingBifStep::Yielded { reductions: 4_000 }
-        ));
-        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-            panic!("malformed tail must fail in the next slice");
-        };
-        assert_eq!(reductions, 0);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn crc32_preserves_mixed_list_and_binary_order_while_staging_bytes() {
-        let elements = [
-            Term::int(1),
-            Term::int(2),
-            Term::binary(vec![3, 4]),
-            Term::int(5),
-        ];
-        let data = elements
-            .into_iter()
-            .rev()
-            .fold(Term::nil(), |tail, head| Term::cons(head, tail));
-        let mut continuation = Crc32Continuation {
-            hasher: crc32fast::Hasher::new(),
-            work: vec![data],
-            binary: None,
-        };
-
-        let YieldingBifStep::Complete { result, reductions } = continuation.resume() else {
-            panic!("small mixed iodata must complete without yielding");
-        };
-        assert_eq!(reductions, 0);
-        assert_eq!(
-            result.unwrap(),
-            Term::int(crc32fast::hash(&[1, 2, 3, 4, 5]) as i64)
-        );
-    }
-}
-
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
-mod selected_crc32_tests {
+#[cfg(test)]
+mod selected_checksum_tests {
     use core::num::NonZeroU64;
 
     use super::{
-        CRC32_BYTES_PER_SLICE, ChecksumBinaryCursor, ChecksumContinuation, SelectedChecksum,
+        CRC32_BYTES_PER_SLICE, ChecksumBinaryCursor, ChecksumContinuation, ChecksumWork,
+        SelectedChecksum,
     };
     use dreamvm_error::{
         YieldingBifContinuation, YieldingBifStep, YieldingBinaryWindowVisitor, YieldingBuildTarget,
@@ -2003,7 +1348,10 @@ mod selected_crc32_tests {
         };
         let mut continuation = ChecksumContinuation {
             checksum: SelectedChecksum::Crc32(crc32fast::Hasher::new()),
-            work: vec![root()],
+            work: vec![ChecksumWork::Root {
+                root: root(),
+                nested_head: false,
+            }],
             binary: None,
         };
 
@@ -2050,7 +1398,10 @@ mod selected_crc32_tests {
         };
         let mut continuation = ChecksumContinuation {
             checksum: SelectedChecksum::Adler(1),
-            work: vec![root()],
+            work: vec![ChecksumWork::Root {
+                root: root(),
+                nested_head: false,
+            }],
             binary: None,
         };
 
@@ -2131,7 +1482,10 @@ mod selected_crc32_tests {
         };
         let mut continuation = ChecksumContinuation {
             checksum: SelectedChecksum::Md5Context(super::Md5Context::new()),
-            work: vec![root()],
+            work: vec![ChecksumWork::Root {
+                root: root(),
+                nested_head: false,
+            }],
             binary: None,
         };
 

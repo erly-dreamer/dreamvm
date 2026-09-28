@@ -1288,10 +1288,9 @@ temporary byte vector. A malformed tail is reported only when traversal reaches 
 including after an earlier slice has yielded. The source keeps the existing
 explicit descriptor baseline of 10 while the continuation owns byte-work
 charges; whether that baseline should change is a separate policy review.
-Direct tests pin the 39,999/40,000/40,001-byte boundary, root rewriting,
-binary retention, staging order, and late `badarg`. The real fixture compares
-flat, nested, seeded, late-error, and one-scheduler sibling-progress
-observations against pinned C BEAM.
+Direct selected tests pin the binary slice boundary and retained cursor. The
+real fixture compares flat, nested, seeded, late-error, and one-scheduler
+sibling-progress observations against pinned C BEAM.
 The selected continuation keeps its traversal stack as opaque root IDs, stages
 only host bytes, and classifies an improper byte tail through the resident
 small-integer projection.
@@ -1299,14 +1298,19 @@ Selected `erlang:adler32/1,2` uses this same rooted iodata traversal and
 10-byte reduction budget, as OTP's `do_chksum` does for both algorithms. Its
 state is the scalar Adler accumulator; the continuation validates a `/2`
 seed as an unsigned 32-bit integer before retaining the data root. The old
-owning-term callbacks are confined to the inverse profile.
+owning-term callbacks are removed.
 Selected `erlang:md5/1`, `md5_update/2`, and `md5_final/1` share the rooted
 iodata traversal and return destination-owned binaries. The MD5 walker admits
 four bytes per remaining reduction, up to a 64-byte-aligned slice, and charges
 the processed byte count as OTP's `erl_bif_chksum.c` does. `md5_init/0` and
 `md5_update/2` expose OTP's native-endian `erts_md5_state` field layout through
 a safe byte codec. The typed parser validates the public context binary before
-hashing or finalization; the inverse callbacks are not selected providers.
+hashing or finalization. Nested list boundaries flush byte runs before entering
+and after leaving the nested list, matching OTP's separate MD5 update calls;
+this matters because the unused bytes of the returned state binary are
+observable. The checksum module imports no owning `Term` or raw
+exception type. Its old iodata flattener, CRC continuation, and direct callback
+tests are removed.
 
 `erlang:length/1` follows OTP's `erts_trapping_length_1` and the `i_length`
 opcode pair. It retains the same three values OTP keeps live across a slice
@@ -1393,8 +1397,9 @@ The most useful focused suites are:
   retained roots, direct results, and argument validation; the real-bytecode
   reduction-cost suite covers sibling progress, tail return, and late
   `badarg`;
-- `checksum::tests` for CRC32 slice, root-rewrite, retained-binary,
-  mixed-iodata, and late-error invariants; `dreamvm/tests/bif_reduction_cost.rs`
+- `checksum::selected_checksum_tests` for CRC32 and Adler slice boundaries,
+  retained binary cursors, MD5 state layout, and resumed MD5 updates;
+  `dreamvm/tests/bif_reduction_cost.rs`
   runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
