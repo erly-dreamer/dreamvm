@@ -7,16 +7,14 @@ license.workspace = true
 description = "Tagged BEAM terms and VM-level identity types for DREAM"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 # Caller-thread counters for term storage, ownership, and graph-copy work.
 # Normal builds contain neither the counter storage nor recording calls.
 test-observability = []
 # Compile-time boundary for the selected non-owning term and heap kernel. On
 # 64-bit targets it provides the private ExecutionWord, FragmentStorageWord,
 # storage-coordinate, object-header-v1, Fragment, persistent-map, and B5
-# RegionSet authorities used by the selected ProcessHeap and converted runtime
-# holders. The default composition retains the legacy representation until the
-# complete C1 authority switch deletes it.
+# RegionSet authorities used by ProcessHeap and converted runtime holders.
 term-heap-kernel-migration = ["dep:triomphe"]
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
