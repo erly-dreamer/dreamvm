@@ -716,7 +716,9 @@ Rejected terminal construction drops the accepted descriptor and retires the
 select admission before another caller advances. A second queued request from
 the same process raises OTP's `{invalid, state}` error. A hard host accept
 error aborts queued followers with that reason; a call without a process or
-select reference fails before it can install an unwakeable wait.
+select reference fails before it can install an unwakeable wait. The accepted
+descriptor inherits the listener's OTP receive and control buffer sizes,
+receive-use count, debug flag, and wrap-notice flag before publication.
 The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
 and build IPv4, IPv6, or local sockaddr maps under the destination owner.
 The selected `nif_bind/2` projects the already encoded sockaddr map into a

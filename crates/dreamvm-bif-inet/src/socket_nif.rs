@@ -7915,6 +7915,20 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
                 .filter(|pid| pid.local_parts(&registry.identity_domain).is_some())
                 .cloned();
             let identity = SockIdentity::of(&slot);
+            // `essio_accept_accepted` copies these OTP-level receive/control
+            // settings from the listener. Meta and select-read remain at the
+            // new descriptor's defaults in the pinned implementation.
+            let inherited = {
+                let otp = slot.otp.lock().expect("socket otp options poisoned");
+                (
+                    otp.rbufsz,
+                    otp.rnum,
+                    otp.rctrlsz,
+                    otp.wctrlsz,
+                    otp.iow,
+                    otp.debug,
+                )
+            };
             let accepted = Arc::new(Slot::new(
                 SocketRegistryEntry::new(reference.clone(), Arc::clone(&inbox), use_registry),
                 identity.domain,
@@ -7923,6 +7937,17 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
                 accepted_owner,
                 make_stream_state(stream),
             ));
+            {
+                let mut otp = accepted.otp.lock().expect("socket otp options poisoned");
+                (
+                    otp.rbufsz,
+                    otp.rnum,
+                    otp.rctrlsz,
+                    otp.wctrlsz,
+                    otp.iow,
+                    otp.debug,
+                ) = inherited;
+            }
             let returned = reference.clone();
             let outcome = call.return_built(args, &[], move |builder| {
                 let ok = builder.atom(Atom::known("ok"))?;
