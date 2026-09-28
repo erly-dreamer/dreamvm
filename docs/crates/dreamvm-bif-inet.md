@@ -208,7 +208,9 @@ paths share typed kernel, soft, active, and timeout setters; SCTP option
 values use the selected SCTP socket helper. Some descriptor-specific options
 still need typed effects before this route is complete. The selected UDP path
 also applies multicast TTL, loopback, interface, and IPv4 or IPv6 membership
-settings through the live descriptor.
+settings through the live descriptor. The driver propagates host errors only
+for its selected option names; receive-control delivery bits change only
+after a successful host write.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,

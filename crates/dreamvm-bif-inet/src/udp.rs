@@ -5474,9 +5474,24 @@ pub(crate) fn apply_selected_udp_setopt(
             .map_err(|_| atom_einval());
         }
         crate::tcp::SelectedInetSetOpt::Kernel(kernel, soft) => {
-            kernel
-                .apply(&*inner.sock_handle)
-                .map_err(|_| atom_einval())?;
+            let applied = kernel.apply(&*inner.sock_handle);
+            if applied.is_err() && kernel.propagates_setopt_error() {
+                return Err(atom_einval());
+            }
+            if applied.is_ok() {
+                match kernel {
+                    crate::tcp::ConnectKernelOpt::RecvTos(enabled) => {
+                        inner.set_receive_control(RECV_CONTROL_TOS, *enabled);
+                    }
+                    crate::tcp::ConnectKernelOpt::RecvTclass(enabled) => {
+                        inner.set_receive_control(RECV_CONTROL_TCLASS, *enabled);
+                    }
+                    crate::tcp::ConnectKernelOpt::RecvTtl(enabled) => {
+                        inner.set_receive_control(RECV_CONTROL_TTL, *enabled);
+                    }
+                    _ => {}
+                }
+            }
             if let Some(soft) = soft {
                 socket
                     .with_value(|state| {

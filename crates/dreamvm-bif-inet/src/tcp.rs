@@ -841,6 +841,23 @@ enum ConnectKernelOptName {
 }
 
 impl ConnectKernelOpt {
+    /// `inet_drv.c::inet_set_opts` starts each option with `propagate = 0`
+    /// and opts into a returned driver error only for these cases.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn propagates_setopt_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Priority(_)
+                | Self::Tos(_)
+                | Self::Tclass(_)
+                | Self::Ttl(_)
+                | Self::RecvTos(_)
+                | Self::RecvTclass(_)
+                | Self::RecvTtl(_)
+                | Self::Ipv6Only(_)
+        )
+    }
+
     fn name(&self) -> Option<ConnectKernelOptName> {
         Some(match self {
             Self::NoDelay(_) => ConnectKernelOptName::NoDelay,
@@ -6605,7 +6622,10 @@ fn selected_tcp_setopt_apply(
                 let fd = socket
                     .with_value(|state| state.clone_inner().socket_fd.clone())
                     .map_err(|_| atom_einval())?;
-                kernel.apply(fd.as_ref()).map_err(|_| atom_einval())?;
+                let applied = kernel.apply(fd.as_ref());
+                if applied.is_err() && kernel.propagates_setopt_error() {
+                    return Err(atom_einval());
+                }
                 if let Some(soft) = soft {
                     socket
                         .with_value(|state| {
@@ -6619,7 +6639,10 @@ fn selected_tcp_setopt_apply(
                     .with_value(|state| state.clone_inner())
                     .map_err(|_| atom_einval())?;
                 let fd = cell.kind().ok_or(atom_einval())?;
-                kernel.apply(&fd).map_err(|_| atom_einval())?;
+                let applied = kernel.apply(&fd);
+                if applied.is_err() && kernel.propagates_setopt_error() {
+                    return Err(atom_einval());
+                }
                 if let Some(soft) = soft {
                     listener
                         .with_value(|state| {
