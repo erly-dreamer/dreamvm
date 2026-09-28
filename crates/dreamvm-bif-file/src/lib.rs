@@ -145,6 +145,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_read_file_selected_shim as *const (),
         selected::erl_prim_loader_read_file_selected_shim as *const (),
         selected::erl_prim_loader_get_file_selected_shim as *const (),
+        selected::erl_prim_loader_read_file_info_selected_shim as *const (),
         selected::prim_file_read_file_info1_selected_shim as *const (),
         selected::prim_file_read_link_info1_selected_shim as *const (),
         selected::prim_file_read_file_info2_selected_shim as *const (),

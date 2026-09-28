@@ -130,6 +130,17 @@ filesystem errors. Pinned OTP `erl_prim_loader.erl` implements those in
 `efile_get_file_from_port3/3` and `check_file_result/3`; the old callback also
 bypassed them. This file producer does not own the loader path table or logger.
 
+The host-file branch of `erl_prim_loader:read_file_info/1` now uses the same
+rooted path collector and dirty-I/O terminal as selected private metadata.
+It builds `{ok, #file_info{}}` with local timestamps or the bare atom `error`.
+The owning-term callback and static row are gone. Pinned OTP
+`erl_prim_loader.erl` routes this request through `prim_read_file_info/3` and
+`check_file_result/3`; the existing real BEAM application bundle probe covers
+the loader's success and missing-file result. The interpreter still answers
+primary and embedded archive paths before selecting the host BIF. Its direct
+host fallback also needs the `check_file_result/3` logger side effect for
+uncommon filesystem errors.
+
 Selected `prim_file:read_file_info/{1,2}` and `read_link_info/{1,2}` retain
 the path as a process root and build `{ok, #file_info{}}` or `{error, Posix}`
 from the dirty-I/O terminal. The `/1` forms use local-time `stat` or `lstat`.

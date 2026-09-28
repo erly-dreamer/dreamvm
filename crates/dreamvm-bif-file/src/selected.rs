@@ -421,6 +421,7 @@ enum OnePathKind {
     ReadFile,
     LoaderReadFile,
     LoaderGetFile,
+    LoaderReadFileInfo,
     ReadFileInfo,
     ReadLinkInfo,
 }
@@ -481,7 +482,9 @@ impl YieldingBifContinuation for OnePathContinuation {
             PathCollection::Invalid => {
                 let reply = if matches!(
                     self.kind,
-                    OnePathKind::LoaderReadFile | OnePathKind::LoaderGetFile
+                    OnePathKind::LoaderReadFile
+                        | OnePathKind::LoaderGetFile
+                        | OnePathKind::LoaderReadFileInfo
                 ) {
                     crate::reply::selected_error_atom()
                 } else {
@@ -568,6 +571,15 @@ impl YieldingBifContinuation for OnePathContinuation {
                             Err(error) => crate::reply::selected_error_posix(error),
                         }
                     }
+                    OnePathKind::LoaderReadFileInfo => {
+                        match erly_file_host_core::fs_ops::read_file_info(
+                            &path,
+                            erly_file::FileTimeFormat::Local,
+                        ) {
+                            Ok(info) => crate::reply::selected_ok_file_info(info),
+                            Err(_) => crate::reply::selected_error_atom(),
+                        }
+                    }
                     OnePathKind::ReadLinkInfo => {
                         match erly_file_host_core::fs_ops::read_link_info(
                             &path,
@@ -584,7 +596,9 @@ impl YieldingBifContinuation for OnePathContinuation {
             move || {
                 let reply = if matches!(
                     kind,
-                    OnePathKind::LoaderReadFile | OnePathKind::LoaderGetFile
+                    OnePathKind::LoaderReadFile
+                        | OnePathKind::LoaderGetFile
+                        | OnePathKind::LoaderReadFileInfo
                 ) {
                     crate::reply::selected_error_atom()
                 } else {
@@ -1807,6 +1821,21 @@ pub fn erl_prim_loader_get_file_selected<'call>(
     _: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     start_one_path(OnePathKind::LoaderGetFile)
+}
+
+/// Stat one host file for the loader, collapsing failures to bare `error`.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "read_file_info",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn erl_prim_loader_read_file_info_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_one_path(OnePathKind::LoaderReadFileInfo)
 }
 
 /// Stat one path using OTP's default local-time metadata format.

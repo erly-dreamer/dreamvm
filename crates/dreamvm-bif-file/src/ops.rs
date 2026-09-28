@@ -27,7 +27,7 @@ use crate::path::extract_path;
 use crate::reply::{
     InvalidName, VirtualFileInfo, error_atom, error_named_reason, error_posix,
     list_dir_invalid_name, ok_atom, ok_binary, ok_dir_names, ok_dir_names_with_warning,
-    ok_file_info, ok_virtual_file_info,
+    ok_virtual_file_info,
 };
 
 fn atom_term(name: &str) -> Term {
@@ -264,39 +264,6 @@ pub fn bif_erl_prim_loader_list_dir_1(dirname: Term) -> Result<NativeOutcome, Ex
                     crate::reply::selected_ok_dir_names(names, InvalidName::Skip)
                 }
                 BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
-            },
-        )
-    }
-}
-
-/// `erl_prim_loader:read_file_info(Filename) -> {ok, FileInfo} | error`.
-#[dreamvm_bif_macro::bif(
-    module = "erl_prim_loader",
-    name = "read_file_info",
-    arity = 1,
-    cost = 5
-)]
-pub fn bif_erl_prim_loader_read_file_info_1(filename: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&filename) else {
-        return Ok(NativeOutcome::Return(error_atom()));
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_file_info(&path, FileTimeFormat::Local),
-            |result| match result {
-                Ok(info) => ok_file_info(info),
-                Err(_) => error_atom(),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |_token| fs_ops::read_file_info(&path, FileTimeFormat::Local),
-            |result| match result {
-                Ok(info) => crate::reply::selected_ok_file_info(info),
-                Err(_) => crate::reply::selected_error_atom(),
             },
         )
     }
