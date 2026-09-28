@@ -7,9 +7,8 @@ license.workspace = true
 description = "Differential testing, fixture loading, and assertions for DREAM"
 
 [features]
-# Preserve the standalone harness's historical production-arena default while
-# letting feature-matrix consumers disable it explicitly.
-default = ["runtime", "unsafe-arena"]
+# Exercise the ordinary selected runtime when the harness owns a VM.
+default = ["runtime", "term-heap-kernel-migration"]
 # VM-driving fixture and assertion support. Leaf crates that need only the
 # term-notation parser and oracle schema disable default features so their
 # selected feature graph does not pull the default runtime back in.

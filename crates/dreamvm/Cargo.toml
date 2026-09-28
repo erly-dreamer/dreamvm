@@ -7,16 +7,12 @@ license.workspace = true
 description = "Low-level embeddable BEAM-compatible virtual machine for DREAM"
 
 [features]
-# The Cheney arena collector is enabled by default. See ADR 0009 and
-# `docs/crates/dreamvm-gc.md` for its ownership and verification contracts.
-#
-# The feature-off path stays buildable as the safe snapshot reference collector.
-default = ["unsafe-arena"]
+default = ["term-heap-kernel-migration"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the arena collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
-# Temporary V0 non-owning term-kernel vertical. The runtime forwards the one
-# build-wide selection to the scheduler and its process/heap stack.
+# The selected C1 term authority is forwarded through the scheduler and its
+# process/heap stack.
 term-heap-kernel-migration = [
     "dreamvm-bif-asn1/term-heap-kernel-migration",
     "dreamvm-bif-crypto/term-heap-kernel-migration",

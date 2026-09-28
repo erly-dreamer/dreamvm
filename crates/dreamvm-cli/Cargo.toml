@@ -203,12 +203,12 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 # OPT-IN for compile-heavy workflows; enabling both is a compile_error.
 # Opt OUT of jemalloc with `--no-default-features --features
 # unsafe-arena,embedded-otp,embedded-elixir,unsafe-jit` (system allocator).
-default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "embedded-source", "unsafe-jit", "alloc-jemalloc"]
+default = ["term-heap-kernel-migration", "embedded-otp", "embedded-elixir", "embedded-source", "alloc-jemalloc"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
-# Maintainer-only composition of the temporary V0 non-owning term-kernel
-# vertical. It must be selected with `--no-default-features`; the default arena
-# and generated-native execution features are intentionally incompatible.
+# The selected C1 heap, word, and root authority is the ordinary interpreter
+# composition. Generated native entry remains closed until its later authority
+# cutover.
 term-heap-kernel-migration = [
     "dep:dreamvm-bif-pg",
     "dreamvm/term-heap-kernel-migration",
