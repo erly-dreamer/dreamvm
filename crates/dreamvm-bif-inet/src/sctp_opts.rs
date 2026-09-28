@@ -17,11 +17,262 @@
 //! `{error, einval}` so the gap is loud rather than a plausible wrong number.
 //! The crate scope document records the boundary.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
 use crate::sctp_sys as sys;
 
+/// Source-free SCTP socket option prepared under one lexical process borrow.
+/// The kernel write receives no process term or owner coordinate.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedOpenOption {
+    Int(i32, i32),
+    InitMsg(sys::InitMsg),
+    Events(sys::EventSubscribe),
+    RtoInfo(sys::RtoInfo),
+    AssocParams(sys::AssocParams),
+    Adaptation(sys::SetAdaptation),
+    DefaultSend(sys::SndRcvInfo),
+    DelayedAck(sys::AssocValue),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_projection<T>(
+    value: Result<T, dreamvm_term::RegionSetTermProjectionRejection>,
+) -> Result<T, dreamvm_bif_traits::ExceptionSpec> {
+    value.map_err(|error| match error {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            dreamvm_bif_traits::ExceptionSpec::SystemLimit
+        }
+        _ => dreamvm_bif_traits::ExceptionSpec::RustPanic,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_record_field<T>(
+    record: dreamvm_bif_traits::TermRef<'_>,
+    index: usize,
+    read: impl for<'field> FnOnce(
+        dreamvm_bif_traits::TermRef<'field>,
+    ) -> Result<T, dreamvm_bif_traits::ExceptionSpec>,
+) -> Result<T, dreamvm_bif_traits::ExceptionSpec> {
+    selected_projection(record.with_tuple_element(index, read))?
+        .ok_or(dreamvm_bif_traits::ExceptionSpec::Badarg)?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_record(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    tag: &str,
+    arity: usize,
+) -> Result<(), dreamvm_bif_traits::ExceptionSpec> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    if selected_projection(value.tuple_arity())? != Some(arity) {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let name = selected_record_field(value, 0, |field| selected_projection(field.as_atom()))?;
+    if name.as_ref().is_some_and(|name| name.as_str() == tag) {
+        Ok(())
+    } else {
+        Err(ExceptionSpec::Badarg)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_integer(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    undefined: bool,
+) -> Result<i64, dreamvm_bif_traits::ExceptionSpec> {
+    if let Some(number) = value.as_small() {
+        return Ok(number);
+    }
+    if undefined
+        && selected_projection(value.as_atom())?
+            .as_ref()
+            .is_some_and(|name| name.as_str() == "undefined")
+    {
+        return Ok(0);
+    }
+    Err(dreamvm_bif_traits::ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_unsigned(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<u64, dreamvm_bif_traits::ExceptionSpec> {
+    u64::try_from(selected_integer(value, true)?)
+        .map_err(|_| dreamvm_bif_traits::ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bool(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<bool, dreamvm_bif_traits::ExceptionSpec> {
+    match selected_projection(value.as_atom())?
+        .as_ref()
+        .map(|name| name.as_str())
+    {
+        Some("true") => Ok(true),
+        Some("false" | "undefined") => Ok(false),
+        _ => Err(dreamvm_bif_traits::ExceptionSpec::Badarg),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_u16_field(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    index: usize,
+) -> Result<u16, dreamvm_bif_traits::ExceptionSpec> {
+    u16::try_from(selected_record_field(value, index, selected_unsigned)?)
+        .map_err(|_| dreamvm_bif_traits::ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_u32_field(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    index: usize,
+) -> Result<u32, dreamvm_bif_traits::ExceptionSpec> {
+    u32::try_from(selected_record_field(value, index, selected_unsigned)?)
+        .map_err(|_| dreamvm_bif_traits::ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_assoc_field(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    index: usize,
+) -> Result<i32, dreamvm_bif_traits::ExceptionSpec> {
+    i32::try_from(selected_record_field(value, index, |field| {
+        selected_integer(field, true)
+    })?)
+    .map_err(|_| dreamvm_bif_traits::ExceptionSpec::Badarg)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_bool_field(
+    value: dreamvm_bif_traits::TermRef<'_>,
+    index: usize,
+) -> Result<u8, dreamvm_bif_traits::ExceptionSpec> {
+    Ok(u8::from(selected_record_field(
+        value,
+        index,
+        selected_bool,
+    )?))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_open_option(
+    name: &str,
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<SelectedOpenOption, dreamvm_bif_traits::ExceptionSpec> {
+    use dreamvm_bif_traits::ExceptionSpec;
+    let option = match name {
+        "sctp_nodelay" | "sctp_disable_fragments" | "sctp_i_want_mapped_v4_addr" => {
+            let code = match name {
+                "sctp_nodelay" => sys::SCTP_NODELAY,
+                "sctp_disable_fragments" => sys::SCTP_DISABLE_FRAGMENTS,
+                _ => sys::SCTP_I_WANT_MAPPED_V4_ADDR,
+            };
+            SelectedOpenOption::Int(code, i32::from(selected_bool(value)?))
+        }
+        "sctp_autoclose" | "sctp_maxseg" => {
+            let code = if name == "sctp_autoclose" {
+                sys::SCTP_AUTOCLOSE
+            } else {
+                sys::SCTP_MAXSEG
+            };
+            SelectedOpenOption::Int(
+                code,
+                i32::try_from(selected_unsigned(value)?).map_err(|_| ExceptionSpec::Badarg)?,
+            )
+        }
+        "sctp_initmsg" => {
+            selected_record(value, "sctp_initmsg", 5)?;
+            SelectedOpenOption::InitMsg(sys::InitMsg {
+                num_ostreams: selected_u16_field(value, 1)?,
+                max_instreams: selected_u16_field(value, 2)?,
+                max_attempts: selected_u16_field(value, 3)?,
+                max_init_timeo: selected_u16_field(value, 4)?,
+            })
+        }
+        "sctp_events" => {
+            selected_record(value, "sctp_event_subscribe", 10)?;
+            SelectedOpenOption::Events(sys::EventSubscribe {
+                data_io: selected_bool_field(value, 1)?,
+                association: selected_bool_field(value, 2)?,
+                address: selected_bool_field(value, 3)?,
+                send_failure: selected_bool_field(value, 4)?,
+                peer_error: selected_bool_field(value, 5)?,
+                shutdown: selected_bool_field(value, 6)?,
+                partial_delivery: selected_bool_field(value, 7)?,
+                adaptation_layer: selected_bool_field(value, 8)?,
+            })
+        }
+        "sctp_rtoinfo" => {
+            selected_record(value, "sctp_rtoinfo", 5)?;
+            SelectedOpenOption::RtoInfo(sys::RtoInfo {
+                assoc_id: selected_assoc_field(value, 1)?,
+                initial: selected_u32_field(value, 2)?,
+                max: selected_u32_field(value, 3)?,
+                min: selected_u32_field(value, 4)?,
+            })
+        }
+        "sctp_associnfo" => {
+            selected_record(value, "sctp_assocparams", 7)?;
+            SelectedOpenOption::AssocParams(sys::AssocParams {
+                assoc_id: selected_assoc_field(value, 1)?,
+                asocmaxrxt: selected_u16_field(value, 2)?,
+                number_peer_destinations: selected_u16_field(value, 3)?,
+                peer_rwnd: selected_u32_field(value, 4)?,
+                local_rwnd: selected_u32_field(value, 5)?,
+                cookie_life: selected_u32_field(value, 6)?,
+            })
+        }
+        "sctp_adaptation_layer" => {
+            selected_record(value, "sctp_setadaptation", 2)?;
+            SelectedOpenOption::Adaptation(sys::SetAdaptation {
+                adaptation_ind: selected_u32_field(value, 1)?.to_be(),
+            })
+        }
+        "sctp_default_send_param" => {
+            SelectedOpenOption::DefaultSend(crate::sctp::selected_sndrcvinfo(value)?)
+        }
+        "sctp_delayed_ack_time" => {
+            selected_record(value, "sctp_assoc_value", 3)?;
+            SelectedOpenOption::DelayedAck(sys::AssocValue {
+                assoc_id: selected_assoc_field(value, 1)?,
+                assoc_value: selected_u32_field(value, 2)?,
+            })
+        }
+        _ => return Err(ExceptionSpec::Badarg),
+    };
+    Ok(option)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn apply_selected_open_option(
+    socket: &socket2::Socket,
+    option: &SelectedOpenOption,
+) -> std::io::Result<()> {
+    match option {
+        SelectedOpenOption::Int(name, value) => sys::set_int(socket, *name, *value),
+        SelectedOpenOption::InitMsg(value) => sys::set_opt(socket, sys::SCTP_INITMSG, value),
+        SelectedOpenOption::Events(value) => sys::set_opt(socket, sys::SCTP_EVENTS, value),
+        SelectedOpenOption::RtoInfo(value) => sys::set_opt(socket, sys::SCTP_RTOINFO, value),
+        SelectedOpenOption::AssocParams(value) => sys::set_opt(socket, sys::SCTP_ASSOCINFO, value),
+        SelectedOpenOption::Adaptation(value) => {
+            sys::set_opt(socket, sys::SCTP_ADAPTATION_LAYER, value)
+        }
+        SelectedOpenOption::DefaultSend(value) => {
+            sys::set_opt(socket, sys::SCTP_DEFAULT_SEND_PARAM, value)
+        }
+        SelectedOpenOption::DelayedAck(value) => {
+            sys::set_opt(socket, sys::SCTP_DELAYED_ACK_TIME, value)
+        }
+    }
+}
+
 /// The outcome of writing one `sctp_*` option.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum SetOutcome {
     /// Written to the kernel.
     Applied,
@@ -34,6 +285,7 @@ pub(crate) enum SetOutcome {
 }
 
 /// The outcome of reading one `sctp_*` option.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) enum GetOutcome {
     /// The `{Name, Value}` pair to place in the reply.
     Value(Term),
@@ -45,15 +297,18 @@ pub(crate) enum GetOutcome {
     Failed,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("static atom is valid UTF-8"))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bool_atom(value: bool) -> Term {
     atom(if value { "true" } else { "false" })
 }
 
 /// The `sctp_*` names whose kernel structure embeds a packed `sockaddr_storage`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 const ADDRESS_BEARING: &[&str] = &[
     "sctp_primary_addr",
     "sctp_set_peer_primary_addr",
@@ -67,6 +322,7 @@ const ADDRESS_BEARING: &[&str] = &[
 /// OTP: `prim_inet:type_opt_1/1` pairs each field with `[Type, Default]`; a
 /// record built with `#rec{}` leaves unset fields `undefined`, and the encoder
 /// substitutes that default.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn field_u64(term: &Term) -> Option<u64> {
     match term.view() {
         ReprView::Int(n) if n >= 0 => Some(n as u64),
@@ -76,6 +332,7 @@ fn field_u64(term: &Term) -> Option<u64> {
 }
 
 /// Read a boolean record field, treating `undefined` as `false`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn field_bool(term: &Term) -> Option<bool> {
     match term.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -88,6 +345,7 @@ fn field_bool(term: &Term) -> Option<bool> {
 }
 
 /// Read an association id, treating `undefined` as the endpoint default (`0`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn field_assoc(term: &Term) -> Option<i32> {
     match term.view() {
         ReprView::Int(n) => i32::try_from(n).ok(),
@@ -97,6 +355,7 @@ fn field_assoc(term: &Term) -> Option<i32> {
 }
 
 /// Destructure a record term of the given name and arity (name plus fields).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn record(term: &Term, name: &str, arity: usize) -> Option<Vec<Term>> {
     let ReprView::Tuple(elems) = term.view() else {
         return None;
@@ -115,6 +374,7 @@ fn record(term: &Term, name: &str, arity: usize) -> Option<Vec<Term>> {
 // ---------------------------------------------------------------------------
 
 /// Apply one `{sctp_..., Value}` option to a live descriptor.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn apply_setopt(socket: &socket2::Socket, opt: &Term) -> SetOutcome {
     let ReprView::Tuple(elems) = opt.view() else {
         return SetOutcome::Invalid;
@@ -173,8 +433,10 @@ pub(crate) fn apply_setopt(socket: &socket2::Socket, opt: &Term) -> SetOutcome {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 type SetResult = Result<std::io::Result<()>, SetOutcome>;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn set_flag(socket: &socket2::Socket, name: i32, value: &Term) -> SetResult {
     match field_bool(value) {
         Some(flag) => Ok(sys::set_int(socket, name, i32::from(flag))),
@@ -182,6 +444,7 @@ fn set_flag(socket: &socket2::Socket, name: i32, value: &Term) -> SetResult {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn set_uint(socket: &socket2::Socket, name: i32, value: &Term) -> SetResult {
     match field_u64(value).and_then(|v| i32::try_from(v).ok()) {
         Some(v) => Ok(sys::set_int(socket, name, v)),
@@ -189,6 +452,7 @@ fn set_uint(socket: &socket2::Socket, name: i32, value: &Term) -> SetResult {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn initmsg_from_term(term: &Term) -> Option<sys::InitMsg> {
     let f = record(term, "sctp_initmsg", 5)?;
     Some(sys::InitMsg {
@@ -199,6 +463,7 @@ fn initmsg_from_term(term: &Term) -> Option<sys::InitMsg> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn events_from_term(term: &Term) -> Option<sys::EventSubscribe> {
     let f = record(term, "sctp_event_subscribe", 10)?;
     // The tenth field is `authentication_event`, which the Linux kernel does
@@ -215,6 +480,7 @@ fn events_from_term(term: &Term) -> Option<sys::EventSubscribe> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn rtoinfo_from_term(term: &Term) -> Option<sys::RtoInfo> {
     let f = record(term, "sctp_rtoinfo", 5)?;
     Some(sys::RtoInfo {
@@ -225,6 +491,7 @@ fn rtoinfo_from_term(term: &Term) -> Option<sys::RtoInfo> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn assocparams_from_term(term: &Term) -> Option<sys::AssocParams> {
     let f = record(term, "sctp_assocparams", 7)?;
     Some(sys::AssocParams {
@@ -237,6 +504,7 @@ fn assocparams_from_term(term: &Term) -> Option<sys::AssocParams> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn adaptation_from_term(term: &Term) -> Option<sys::SetAdaptation> {
     let f = record(term, "sctp_setadaptation", 2)?;
     Some(sys::SetAdaptation {
@@ -245,6 +513,7 @@ fn adaptation_from_term(term: &Term) -> Option<sys::SetAdaptation> {
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn assoc_value_from_term(term: &Term) -> Option<sys::AssocValue> {
     let f = record(term, "sctp_assoc_value", 3)?;
     Some(sys::AssocValue {
@@ -262,6 +531,7 @@ fn assoc_value_from_term(term: &Term) -> Option<sys::AssocValue> {
 /// `entry` is either the bare option name or the `{Name, Request}` pair the
 /// association-scoped options need, where `Request` is a record whose
 /// `assoc_id` selects the association.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn read_getopt(socket: &socket2::Socket, entry: &Term) -> GetOutcome {
     let (name, request) = match entry.view() {
         ReprView::Atom(a) => (a.atom().as_str().to_string(), None),
@@ -406,6 +676,7 @@ pub(crate) fn read_getopt(socket: &socket2::Socket, entry: &Term) -> GetOutcome 
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn flag_pair(
     socket: &socket2::Socket,
     name: i32,
@@ -417,6 +688,7 @@ fn flag_pair(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn uint_pair(
     socket: &socket2::Socket,
     name: i32,
