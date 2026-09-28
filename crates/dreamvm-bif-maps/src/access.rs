@@ -1,13 +1,16 @@
 //! Access and update BIFs: `get/2`, `get/3`, `find/2`, `put/3`, `update/3`,
 //! `remove/2`, `take/2`, `without/2`, `with/2`.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use crate::helpers::map_remove_persistent;
 use crate::helpers::{
     as_map, badarg, badkey, badmap, list_to_vec, make_map_from_unsorted, make_map_sorted, map_get,
-    map_put_persistent, map_remove, map_remove_persistent, map_repr, map_repr_get,
-    map_update_persistent,
+    map_put_persistent, map_remove, map_repr, map_repr_get, map_update_persistent,
 };
 
 // ---------------------------------------------------------------------------
@@ -123,12 +126,27 @@ pub fn maps_update(key: Term, value: Term, map: Term) -> Result<Term, Exception>
 /// idempotent: the map is returned unchanged.
 ///
 /// Persistent O(log n) removal; the source map is unchanged.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "maps", name = "remove", arity = 2, cost = 2)]
 pub fn maps_remove(key: Term, map: Term) -> Result<Term, Exception> {
     if !map.is_map() {
         return Err(badmap(map));
     }
     Ok(map_remove_persistent(&map, &key))
+}
+
+/// Inventory row for the selected resident `maps:remove/2` transaction.
+///
+/// The interpreter preempts this row. Reaching the body means the key and map
+/// lost their resident owner before the point-delete terminal could run.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "maps", name = "remove", arity = 2, cost = 2)]
+pub fn maps_remove_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(ExceptionSpec::RustPanic)
+        .expect("an unconsumed remove/2 row retains its exception terminal")
 }
 
 // ---------------------------------------------------------------------------

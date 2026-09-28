@@ -109,6 +109,7 @@ pub use higher_order::{
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
+        access::maps_remove_selected_shim as *const (),
         iteration::maps_keys_selected_shim as *const (),
         iteration::maps_values_selected_shim as *const (),
     ];
