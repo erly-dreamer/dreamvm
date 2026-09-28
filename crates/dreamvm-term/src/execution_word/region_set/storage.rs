@@ -24260,6 +24260,25 @@ impl RegionSetOwner {
             return Err(RegionSetMapUpdatePointRejection::RouteChanged);
         }
 
+        // The retained route owns one immutable HAMT version for this stopped
+        // point transaction. Resolve its selected origin pair once; both the
+        // no-op check and binary lease proof must inspect those same tokens.
+        let overlay_selected = match receipt.route {
+            PreparedMapUpdatePointRoute::Overlay { candidate }
+            | PreparedMapUpdatePointRoute::OverlayRemove { candidate } => {
+                let selected = overlay_route
+                    .candidate(candidate)
+                    .map_err(|rejection| {
+                        map_map_update_point_persistent_rejection(map_overlay_query_rejection(
+                            rejection,
+                        ))
+                    })?
+                    .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?;
+                Some((*selected.key(), *selected.value()))
+            }
+            _ => None,
+        };
+
         if let PreparedMapUpdatePointRoute::Base { candidate, .. } = receipt.route {
             let current_value = base_route
                 .candidate_value(candidate)
@@ -24269,22 +24288,16 @@ impl RegionSetOwner {
             }
         }
 
-        if let PreparedMapUpdatePointRoute::Overlay { candidate } = receipt.route {
-            let current_value = overlay_route
-                .candidate(candidate)
-                .map_err(|rejection| {
-                    map_map_update_point_persistent_rejection(map_overlay_query_rejection(
-                        rejection,
-                    ))
-                })?
-                .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?
-                .value();
+        if let PreparedMapUpdatePointRoute::Overlay { .. } = receipt.route {
+            let current_value = overlay_selected
+                .expect("an overlay route retains its selected origin pair")
+                .1;
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_map_update_point_relocation_rejection)?;
             let qualified = source
                 .qualify_resident_map_origin(
                     descriptor,
-                    *current_value,
+                    current_value,
                     ResidentMapOriginRole::Value,
                     RelocationWordLocation::Root(receipt.current_map_role),
                 )
@@ -24327,20 +24340,14 @@ impl RegionSetOwner {
                             .as_inline()
                             .is_some()
                 }
-                PreparedMapUpdatePointRoute::Overlay { candidate }
-                | PreparedMapUpdatePointRoute::OverlayRemove { candidate } => {
-                    let selected = overlay_route
-                        .candidate(candidate)
-                        .map_err(|rejection| {
-                            map_map_update_point_persistent_rejection(map_overlay_query_rejection(
-                                rejection,
-                            ))
-                        })?
-                        .ok_or(RegionSetMapUpdatePointRejection::RouteChanged)?;
+                PreparedMapUpdatePointRoute::Overlay { .. }
+                | PreparedMapUpdatePointRoute::OverlayRemove { .. } => {
+                    let (old_key_token, old_value_token) = overlay_selected
+                        .expect("an overlay route retains its selected origin pair");
                     let old_key = source
                         .qualify_resident_map_origin(
                             descriptor,
-                            *selected.key(),
+                            old_key_token,
                             ResidentMapOriginRole::Key,
                             RelocationWordLocation::Root(receipt.current_map_role),
                         )
@@ -24348,7 +24355,7 @@ impl RegionSetOwner {
                     let old_value = source
                         .qualify_resident_map_origin(
                             descriptor,
-                            *selected.value(),
+                            old_value_token,
                             ResidentMapOriginRole::Value,
                             RelocationWordLocation::Root(receipt.current_map_role),
                         )

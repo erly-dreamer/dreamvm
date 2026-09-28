@@ -3985,7 +3985,10 @@ impl<K, V> OtpHamtQueryRoute<K, V> {
         self,
         candidate: usize,
     ) -> Result<OtpHamtSelectedQuery<K, V>, OtpHamtError<core::convert::Infallible>> {
-        if self.candidate(candidate)?.is_none() {
+        // This route owns an immutable HAMT version. Selection is only an
+        // ordinal bound; each value read and each prepared mutation performs
+        // its own exact probe before observing or changing that version.
+        if candidate >= self.candidate_count {
             return Err(OtpHamtError::Invariant(
                 "selected point-query candidate is absent",
             ));

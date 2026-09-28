@@ -901,6 +901,10 @@ origin records in reserved coallocated tail space, then publishes their slots
 and complete root after fallible checks. Targeted source projection avoids a
 full cold-directory walk on each point, and the process holder's exact
 binary-vheap baseline is valid because this route changes no binary lease.
+The stopped point transaction resolves a selected overlay origin pair once
+for its no-op and binary-lease proofs. The immutable HAMT route does not need
+to be probed again merely to select its bounded ordinal; the prepared
+replacement or removal still revalidates the exact candidate before commit.
 Exhausted reserve or a non-immediate point uses complete-owner relocation.
 Published list-cell projection also validates its source and both children
 against their exact owner loci in one borrowed B5 view. It updates neither
