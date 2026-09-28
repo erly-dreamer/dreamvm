@@ -540,6 +540,7 @@ fn selected_datetime_result<'call>(
 /// interpretation is taken -- the same default OTP uses (`bif.c` comment:
 /// "fall back to is_dst = false on ambiguity"). Raises `badarg` on a
 /// structurally invalid datetime tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "localtime_to_universaltime",
@@ -559,6 +560,7 @@ pub fn bif_erlang_localtime_to_universaltime_1(local_dt: Term) -> Result<Term, E
 ///
 /// DREAM uses the hint to select `earliest` vs `latest` in the ambiguous-time
 /// window, which matches OTP's `bif.c` `ERTS_WALL_CLOCK_IS_DST_ON/OFF` check.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "localtime_to_universaltime",
@@ -583,6 +585,83 @@ pub fn bif_erlang_localtime_to_universaltime_2(
     local_to_utc_tuple(&local_dt, hint)
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "localtime_to_universaltime",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erlang_localtime_to_universaltime_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_localtime_to_universaltime(call, args, DstHint::Unknown)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "localtime_to_universaltime",
+    arity = 2,
+    cost = 1
+)]
+pub fn bif_erlang_localtime_to_universaltime_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let hint = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => match atom.as_str() {
+            "true" => DstHint::On,
+            "false" => DstHint::Off,
+            "undefined" => DstHint::Unknown,
+            _ => return selected_calendar_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Ok(None)) => return selected_calendar_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    selected_localtime_to_universaltime(call, args, hint)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_localtime_to_universaltime<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    hint: DstHint,
+) -> NativeOutcome<'call> {
+    let fields = match args.with_term_ref(0, selected_datetime_fields) {
+        Ok(Ok(Some(fields))) => fields,
+        Ok(Ok(None)) => return selected_calendar_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_calendar_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    let Some(seconds) = local_to_utc_seconds(fields, hint) else {
+        return selected_calendar_exception(call, ExceptionSpec::Badarg);
+    };
+    selected_datetime_result(call, args, posix_to_utc_fields(seconds))
+}
+
 /// DST disambiguation hint for the `localtime_to_universaltime/2` BIF.
 enum DstHint {
     On,
@@ -592,19 +671,25 @@ enum DstHint {
 
 /// Convert a local `{{Y,M,D},{H,Mi,S}}` term to a UTC `{{Y,M,D},{H,Mi,S}}` term.
 fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception> {
-    let (y, mo, d, h, mi, s) =
-        extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
+    let fields = extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
+    let utc_secs = local_to_utc_seconds(fields, hint).ok_or_else(Exception::badarg_no_interner)?;
+    Ok(posix_to_utc_tuple(utc_secs))
+}
+
+fn local_to_utc_seconds(
+    (y, mo, d, h, mi, s): (i64, u32, u32, u32, u32, u32),
+    hint: DstHint,
+) -> Option<i64> {
     // OTP `erl_time_sup.c` `local_to_univ`: IN_RANGE(BASEYEAR=1902, year,
     // INT_MAX-1). The 1902 floor is the earliest year OTP guarantees mktime
     // handles on all platforms; it is stricter than the 1600 floor that
     // `universaltime_to_posixtime` (pure arithmetic) uses.
     if !(1902..=i64::from(i32::MAX - 1)).contains(&y) {
-        return Err(Exception::badarg_no_interner());
+        return None;
     }
 
-    let naive = chrono::NaiveDate::from_ymd_opt(y as i32, mo, d)
-        .and_then(|nd| nd.and_hms_opt(h, mi, s))
-        .ok_or_else(Exception::badarg_no_interner)?;
+    let naive =
+        chrono::NaiveDate::from_ymd_opt(y as i32, mo, d).and_then(|nd| nd.and_hms_opt(h, mi, s))?;
 
     // OTP `local_to_univ` forces the interpretation via `mktime(tm_isdst)`:
     // `true` treats the wall clock as DST (summer-time offset), `false` as
@@ -629,7 +714,7 @@ fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception>
         }
     };
 
-    Ok(posix_to_utc_tuple(utc_secs))
+    Some(utc_secs)
 }
 
 /// UTC seconds for `naive` interpreted in `chrono::Local`, taking the OS's
@@ -825,6 +910,11 @@ fn selected_calendar_triplet(
 ///
 /// Shared helper -- inverse of `universaltime_to_posixtime`.
 fn posix_to_utc_tuple(secs: i64) -> Term {
+    let [y, m, d, h, mi, s] = posix_to_utc_fields(secs);
+    datetime_tuple(y, m, d, h, mi, s)
+}
+
+fn posix_to_utc_fields(secs: i64) -> [i64; 6] {
     use crate::stdlib::days_to_civil_pub as dtc;
     let days = secs.div_euclid(86_400);
     let sod = secs.rem_euclid(86_400);
@@ -832,7 +922,7 @@ fn posix_to_utc_tuple(secs: i64) -> Term {
     let h = sod / 3_600;
     let mi = (sod % 3_600) / 60;
     let s = sod % 60;
-    datetime_tuple(y, m as i64, d as i64, h, mi, s)
+    [y, m as i64, d as i64, h, mi, s]
 }
 
 // ---------------------------------------------------------------------------

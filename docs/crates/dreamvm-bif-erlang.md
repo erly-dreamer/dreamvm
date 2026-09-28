@@ -272,6 +272,9 @@ unmodified wall-clock sample.
 Selected `erlang:universaltime_to_posixtime/1` reads the nested calendar
 tuple through lexical child views, validates its fields, and installs only
 the resulting seconds in the destination region.
+Selected `erlang:localtime_to_universaltime/1,2` reads the same lexical
+calendar fields, applies the existing timezone and DST conversion, and builds
+the UTC calendar directly in the selected result destination.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return
