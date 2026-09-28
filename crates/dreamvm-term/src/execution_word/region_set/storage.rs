@@ -22848,11 +22848,10 @@ impl RegionSetOwner {
         update_generation: u64,
         source_role: usize,
     ) -> Result<PreparedMapUpdateSemanticPlanReceipt, PreparedMapUpdateSemanticPlanRejection> {
-        let identity = self
-            .root_scan_identity(lease)
+        self.root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
-        self.shallow_validate_root_word(&identity, source)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
+        // The targeted descriptor projection validates the exact boxed root
+        // against this published owner without rebuilding its cold directory.
         let descriptor = self
             .map_update_hamt_descriptor(source)
             .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
@@ -22874,6 +22873,11 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        // HAMT point updates revisit this classification for each insertion.
+        // Their exact boxed root is validated by the targeted projection.
+        if self.map_update_hamt_descriptor(source).is_some() {
+            return Ok(PreparedMapUpdateSourceKind::Hamt);
+        }
         self.shallow_validate_root_word(&identity, source)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
         let class = self
@@ -27981,14 +27985,13 @@ impl RegionSetOwner {
         update_generation: u64,
         source_role: usize,
     ) -> Result<&'receipt Arc<PersistentSemanticPlan>, PersistentMapRejection> {
-        let identity = self
-            .root_scan_identity(lease)
+        self.root_scan_identity(lease)
             .map_err(|_| PersistentMapRejection::SemanticPlanSourceChanged)?;
         if update_generation != receipt.update_generation || source_role != receipt.source_role {
             return Err(PersistentMapRejection::SemanticPlanRoleMismatch);
         }
-        self.shallow_validate_root_word(&identity, source)
-            .map_err(|_| PersistentMapRejection::SemanticPlanSourceChanged)?;
+        // The receipt is bound to this exact descriptor's plan and store, and
+        // the targeted projection validates the source root in the live owner.
         let descriptor = self
             .map_update_hamt_descriptor(source)
             .ok_or(PersistentMapRejection::SemanticPlanSourceChanged)?;

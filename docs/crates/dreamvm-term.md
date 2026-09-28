@@ -887,6 +887,12 @@ resident operands and any admitted Hybrid descendants in one process-owned
 holder while the shared bounded semantic schedule merges the immutable base
 and current overlay. Collection rewrites those roots and refreshes the
 schedule's publication-relative bindings without replaying completed work.
+For an immediate-only changed Hybrid point, the owner stages the result and
+origin records in reserved coallocated tail space, then publishes their slots
+and complete root after fallible checks. Targeted source projection avoids a
+full cold-directory walk on each point, and the process holder's exact
+binary-vheap baseline is valid because this route changes no binary lease.
+Exhausted reserve or a non-immediate point uses complete-owner relocation.
 Under `PersistentMapScope`, detached keys, values, schedules, and cursors
 contain only portable immediate roots, sealed Fragment roots, opaque direct
 nested Store roots, routing hashes, or stable positions. They never contain an
