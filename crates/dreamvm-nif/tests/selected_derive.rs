@@ -1,6 +1,6 @@
 //! External-crate coverage for the selected derive boundary.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "derive"))]
+#![cfg(feature = "derive")]
 
 #[test]
 fn selected_derives_choose_the_dependency_owned_backend() {

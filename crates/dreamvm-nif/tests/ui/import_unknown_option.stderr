@@ -1,5 +1,0 @@
-error: unknown `#[import]` option; expected `inline` (apply on the calling BEAM process) or no option (isolated evaluation)
- --> tests/ui/import_unknown_option.rs:6:14
-  |
-6 |     #[import(cached)]
-  |              ^^^^^^

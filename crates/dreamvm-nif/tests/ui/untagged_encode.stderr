@@ -1,5 +1,0 @@
-error: `#[term(untagged)]` supports decoding only because its output shape would be ambiguous. Remove `Encode` from the derive list, or use a tagged enum when values also need to be encoded.
- --> tests/ui/untagged_encode.rs:7:6
-  |
-7 | enum Inbound {
-  |      ^^^^^^^

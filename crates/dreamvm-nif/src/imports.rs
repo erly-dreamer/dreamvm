@@ -2,18 +2,18 @@
 //!
 //! `#[beam_module]` turns body-less Rust declarations into typed calls to BEAM
 //! module/function/arity targets. Plain imports generate blocking and async
-//! isolated calls. Inline imports run on the calling BEAM process. Every
+//! isolated calls. Every
 //! wrapper returns `Result<T, ImportError>` because the boundary can fail even
 //! when the target's success value is otherwise infallible.
 //!
 //! This module is the runtime the generated code lands on:
 //!
-//! - [`BeamImportRegistration`]: the compile-time `{M, F, A, inline}` record
+//! - [`BeamImportRegistration`]: the compile-time target record
 //!   each import emits as a `static` and submits to an [`inventory`] set, so the
 //!   whole registered import surface is walkable at boot without a global mutex
 //!   or an init call.
-//! - [`BlockingImportHost`], [`AsyncImportHost`], [`FiberImportHost`], and
-//!   [`InlineImportHost`] are the execution-specific seams used by generated
+//! - [`BlockingImportHost`], [`AsyncImportHost`], and [`FiberImportHost`] are
+//!   the execution-specific seams used by generated
 //!   wrappers. Applications pass a public host such as `Node`, `Fiber`, or
 //!   `EnvImportHost`; they do not implement these term-level traits.
 //! - [`NativeImportState`]: one VM's boot/reload diagnostics and strict-mode
@@ -25,10 +25,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::__private::Term;
 use crate::{BeamException, ConvError, ExceptionClass, OwnedTerm};
-#[cfg(feature = "term-heap-kernel-migration")]
 use crate::{
     Decode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession,
     SelectedDecodeProgress, SelectedEncodeRecipe, SelectedEncodeSource, SelectedNodeId,
@@ -55,16 +52,6 @@ pub enum ImportError {
     /// The imported MFA raised. Class, reason, and stacktrace are preserved as
     /// BEAM values rather than flattened into a diagnostic string.
     Raised(BeamException),
-    /// An `#[import(inline)]` callee tried to suspend while running on the
-    /// caller's stack. Remove `inline` so it runs on an isolated process.
-    InlineSuspended {
-        /// Target module.
-        module: String,
-        /// Target function.
-        function: String,
-        /// Target arity.
-        arity: u32,
-    },
     /// The caller-supplied timeout elapsed before a reply arrived.
     Timeout,
     /// The selected process context belongs to a runtime without a BEAM
@@ -96,15 +83,6 @@ impl std::fmt::Display for ImportError {
                 arity,
             } => write!(f, "undef: {module}:{function}/{arity} is not exported"),
             Self::Raised(exception) => write!(f, "import raised {exception}"),
-            Self::InlineSuspended {
-                module,
-                function,
-                arity,
-            } => write!(
-                f,
-                "inline_apply_suspended: {module}:{function}/{arity} suspended on \
-                 the caller's stack (demote it off `inline`)"
-            ),
             Self::Timeout => f.write_str("import timed out"),
             Self::Unavailable => f.write_str(
                 "import requires a BEAM-enabled runtime; this build selected \
@@ -183,18 +161,7 @@ pub fn registered_imports() -> impl Iterator<Item = &'static BeamImportRegistrat
 /// typed wrapper with a `Node`; it does not implement this trait.
 #[doc(hidden)]
 pub trait BlockingImportHost {
-    /// Run the MFA on a crash-isolated helper and block for its result,
-    /// bounded by `timeout`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn invoke_import(
-        &self,
-        reg: &BeamImportRegistration,
-        args: &[Term],
-        timeout: Duration,
-    ) -> Result<Term, ImportError>;
-
     /// Run one selected isolated import from Send-safe typed sources.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn invoke_import(
         &self,
         reg: &BeamImportRegistration,
@@ -206,17 +173,7 @@ pub trait BlockingImportHost {
 /// The asynchronous, isolated-eval seam used by generated `*_async` wrappers.
 #[doc(hidden)]
 pub trait AsyncImportHost {
-    /// Run the MFA on a crash-isolated helper, bounded by `timeout`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn invoke_import_async(
-        &self,
-        reg: &'static BeamImportRegistration,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> impl Future<Output = Result<OwnedTerm, ImportError>> + Send + '_;
-
     /// Run one selected isolated import from Send-safe typed sources.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn invoke_import_async(
         &self,
         reg: &'static BeamImportRegistration,
@@ -229,17 +186,7 @@ pub trait AsyncImportHost {
 /// wrappers.
 #[doc(hidden)]
 pub trait FiberImportHost {
-    /// Run the MFA on a crash-isolated helper while parking this fiber.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn invoke_import_fiber(
-        &mut self,
-        reg: &BeamImportRegistration,
-        args: Vec<OwnedTerm>,
-        timeout: Duration,
-    ) -> Result<OwnedTerm, ImportError>;
-
     /// Run one selected isolated import from destination-owned recipes.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn invoke_import_fiber(
         &mut self,
         reg: &BeamImportRegistration,
@@ -248,36 +195,8 @@ pub trait FiberImportHost {
     ) -> Result<OwnedTerm, ImportError>;
 }
 
-/// The in-scheduler apply seam used only by `#[import(inline)]` wrappers.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub trait InlineImportHost {
-    /// Run the MFA on the calling BEAM process's stack and reductions.
-    fn invoke_import_inline(
-        &self,
-        reg: &BeamImportRegistration,
-        args: &[Term],
-    ) -> Result<Term, ImportError>;
-}
-
-/// Invoke a blocking import and decode its result. Generated-code seam.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn invoke_and_decode<T: crate::Decode, H: BlockingImportHost>(
-    host: &H,
-    reg: &BeamImportRegistration,
-    args: &[Term],
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import(reg, args, timeout)?;
-    crate::TermRef::new(&outcome)
-        .decode::<T>()
-        .map_err(ImportError::Decode)
-}
-
 /// Invoke a selected blocking import and decode its exact owned result.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
 pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
     host: &H,
     reg: &BeamImportRegistration,
@@ -288,22 +207,8 @@ pub fn invoke_and_decode<T: Decode, H: BlockingImportHost>(
     decode_owned(outcome)
 }
 
-/// Invoke an asynchronous import and decode its result. Generated-code seam.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub async fn invoke_and_decode_async<T: crate::Decode, H: AsyncImportHost>(
-    host: &H,
-    reg: &'static BeamImportRegistration,
-    args: Vec<OwnedTerm>,
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import_async(reg, args, timeout).await?;
-    outcome.decode::<T>().map_err(ImportError::Decode)
-}
-
 /// Invoke a selected asynchronous import and decode its exact owned result.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
 pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
     host: &H,
     reg: &'static BeamImportRegistration,
@@ -314,23 +219,8 @@ pub async fn invoke_and_decode_async<T: Decode, H: AsyncImportHost>(
     decode_owned(outcome)
 }
 
-/// Invoke an import from a scheduler fiber and decode its result.
-/// Generated-code seam.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn invoke_and_decode_fiber<T: crate::Decode, H: FiberImportHost>(
-    host: &mut H,
-    reg: &BeamImportRegistration,
-    args: Vec<OwnedTerm>,
-    timeout: Duration,
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import_fiber(reg, args, timeout)?;
-    outcome.decode::<T>().map_err(ImportError::Decode)
-}
-
 /// Invoke a selected fiber import and decode its exact owned result.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
 pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
     host: &mut H,
     reg: &BeamImportRegistration,
@@ -341,21 +231,6 @@ pub fn invoke_and_decode_fiber<T: Decode, H: FiberImportHost>(
     decode_owned(outcome)
 }
 
-/// Invoke an inline import and decode its result. Generated-code seam.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn invoke_inline_and_decode<T: crate::Decode, H: InlineImportHost>(
-    host: &H,
-    reg: &BeamImportRegistration,
-    args: &[Term],
-) -> Result<T, ImportError> {
-    let outcome = host.invoke_import_inline(reg, args)?;
-    crate::TermRef::new(&outcome)
-        .decode::<T>()
-        .map_err(ImportError::Decode)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -401,77 +276,8 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> Result<T, ImportError> {
     }
 }
 
-/// Classify a raised isolated import.
-///
-/// An `error:undef` whose first stack frame names the registered target is a
-/// stale import. An `undef` raised deeper in the callee remains the callee's
-/// exception. Node and fiber hosts share this classifier so their generated
-/// wrappers cannot disagree.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
-    if undef_names_target(&exception, reg) {
-        ImportError::Undef {
-            module: reg.module.to_string(),
-            function: reg.function.to_string(),
-            arity: reg.arity,
-        }
-    } else {
-        ImportError::Raised(exception)
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn undef_names_target(exception: &BeamException, reg: &BeamImportRegistration) -> bool {
-    use dreamvm_term::ReprView;
-
-    if exception.class != ExceptionClass::Error
-        || !matches!(exception.reason.borrow().raw().view(), ReprView::Atom(a)
-            if a.atom().as_str() == "undef")
-    {
-        return false;
-    }
-    let ReprView::Cons(head, _tail) = exception.stacktrace.borrow().raw().view() else {
-        return false;
-    };
-    let ReprView::Tuple(entry) = head.view() else {
-        return false;
-    };
-    entry.len() >= 3
-        && matches!(entry[0].view(), ReprView::Atom(m) if m.atom().as_str() == reg.module)
-        && matches!(entry[1].view(), ReprView::Atom(f) if f.atom().as_str() == reg.function)
-        && frame_arity_matches(&entry[2], reg.arity)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn frame_arity_matches(term: &Term, expected: u32) -> bool {
-    use dreamvm_term::ReprView;
-
-    if term.as_int() == Some(i64::from(expected)) {
-        return true;
-    }
-
-    let mut len = 0_u32;
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return len == expected,
-            ReprView::Cons(_, tail) => {
-                let Some(next) = len.checked_add(1) else {
-                    return false;
-                };
-                len = next;
-                cur = tail;
-            }
-            _ => return false,
-        }
-    }
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedIsUndef(bool);
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Decode for SelectedIsUndef {
     type State = Option<bool>;
 
@@ -500,14 +306,12 @@ impl Decode for SelectedIsUndef {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedFirstFrame {
     module: Option<erly_symbols::Atom>,
     function: Option<erly_symbols::Atom>,
     arity: Option<u32>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Decode for SelectedFirstFrame {
     type State = Option<Self>;
 
@@ -567,7 +371,6 @@ impl Decode for SelectedFirstFrame {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -> Option<u32> {
     if let Some(SelectedNodeKind::Small(value)) = document.kind(root) {
         return u32::try_from(*value).ok();
@@ -586,7 +389,6 @@ fn selected_frame_arity(document: &SelectedTermDocument, root: SelectedNodeId) -
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn decode_selected_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>) {
     let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
@@ -613,7 +415,6 @@ fn decode_selected_shape<T: Decode>(source: OwnedTerm) -> (OwnedTerm, Option<T>)
 
 /// Classify one selected raised import while preserving both exact owners.
 #[doc(hidden)]
-#[cfg(feature = "term-heap-kernel-migration")]
 pub fn raised_import_error(exception: BeamException, reg: &BeamImportRegistration) -> ImportError {
     let BeamException {
         class,
@@ -934,26 +735,6 @@ mod tests {
         vec![&RULES_POLICY, &RULES_SPEED, &ARITH_ADD]
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn atom(name: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).expect("valid test atom"))
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn undef_exception(module: &str, function: &str, args_or_arity: Term) -> BeamException {
-        let frame = Term::tuple(vec![
-            atom(module),
-            atom(function),
-            args_or_arity,
-            Term::nil(),
-        ]);
-        BeamException {
-            class: ExceptionClass::Error,
-            reason: OwnedTerm::from_raw(&atom("undef")),
-            stacktrace: OwnedTerm::from_raw(&Term::cons(frame, Term::nil())),
-        }
-    }
-
     // Re-implement the validator loop over an explicit set (the real one walks
     // `inventory`, which cannot be populated deterministically in a unit test).
     fn validate(
@@ -977,29 +758,6 @@ mod tests {
         assert!(!report.should_fail_boot());
         assert!(report.missing.is_empty());
         assert!(report.deferred.is_empty());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn raised_undef_must_name_the_registered_arity() {
-        assert!(matches!(
-            raised_import_error(undef_exception("arith", "add", Term::int(2)), &ARITH_ADD),
-            ImportError::Undef { .. }
-        ));
-        assert!(matches!(
-            raised_import_error(undef_exception("arith", "add", Term::int(1)), &ARITH_ADD),
-            ImportError::Raised(_)
-        ));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn raised_undef_accepts_an_argument_list_of_the_registered_arity() {
-        let args = Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil()));
-        assert!(matches!(
-            raised_import_error(undef_exception("arith", "add", args), &ARITH_ADD),
-            ImportError::Undef { .. }
-        ));
     }
 
     #[test]

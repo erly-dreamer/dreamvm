@@ -1,5 +1,0 @@
-error: `Vec<u8>` has BEAM list semantics, not binary semantics; use `Bytes` for binary data, or add `#[term(byte_list)]` if the list shape is intentional
- --> tests/ui/vec_u8_decode_requires_byte_list.rs:5:5
-  |
-5 |     payload: Option<Vec<u8>>,
-  |     ^^^^^^^^^^^^^^^^^^^^^^^^

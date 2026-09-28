@@ -1,6 +1,6 @@
 //! Selected generated-import ownership and `Send` contract.
 
-#![cfg(all(feature = "term-heap-kernel-migration", feature = "derive"))]
+#![cfg(feature = "derive")]
 
 use std::future::Future;
 use std::time::Duration;

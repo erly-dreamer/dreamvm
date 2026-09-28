@@ -1,5 +1,0 @@
-error: unknown `#[term(...)]` option; expected one of: `tuple`, `tag = "..."`, `untagged`, `rename = "..."`, `default`, `byte_list`
- --> tests/ui/term_unknown_option.rs:6:8
-  |
-6 | #[term(recrod)]
-  |        ^^^^^^

@@ -1,5 +1,0 @@
-error: duplicate `name` option
- --> tests/ui/resource_duplicate_name.rs:3:28
-  |
-3 | #[resource(name = "first", name = "second")]
-  |                            ^^^^
