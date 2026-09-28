@@ -7,7 +7,7 @@ license.workspace = true
 description = "Native file and primitive loader operations for DREAM"
 
 [features]
-default = []
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-bif-inet/term-heap-kernel-migration",
     "dreamvm-bif-traits/term-heap-kernel-migration",

@@ -41,10 +41,10 @@ remain in the runtime layer.
 
 ## Native surface
 
-In the default composition, `BIF_REGISTRY` in `src/dispatch.rs` carries the
-stateless entries. In the selected term-boundary composition, each converted
-body publishes its canonical `BifRegistration` through macro inventory and
-the legacy shim registry is absent. The selected feature is forwarded through
+The ordinary crate build uses the selected term boundary. Each native body
+publishes its canonical `BifRegistration` through macro inventory, and the
+legacy shim registry is absent. The inverse-only `BIF_REGISTRY` remains for
+the transition build. The selected feature is forwarded through
 inet, BIF traits, errors, resources, and terms so the provider stack cannot
 mix execution-word callbacks with default lower authorities.
 `prim_file:list_dir/1` has one canonical lexical ProcessBIF registration in
