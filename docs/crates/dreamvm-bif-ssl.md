@@ -171,10 +171,18 @@ the VM-owned registry, and build the reply in the caller's destination. A
 non-resource argument falls through to the pinned `ssl.beam` clauses, including
 ordinary `#sslsocket{}` values; native listener results follow the matching
 `ssl.erl` clauses. The inverse-gated owning-term callbacks for these queries
-are not selected. Other selected TLS callbacks still use old owning-term BIF
-signatures. The selected SSL crate remains a structural dependency gap until
-each remaining live callback crosses a complete lexical input, owner, and
-terminal boundary.
+are not selected. The selected module retains one VM-owned TLS registry, its
+verifier cache, resource lookup, and owner-exit terminal, together with the
+selected capability and metadata providers. Pinned OTP `ssl.beam` handles
+native-table misses. The first missing native socket boundary exercised by the
+existing TLS differentials is `ssl:listen/2`, which must capture options,
+prepare a listener off-slot, and publish the resource in one destination-owned
+terminal before the corresponding accept path can be enabled. Connect,
+handshake, send, receive, close, and control operations still need complete
+selected producers and consumers. This module split is a recoverable
+structural checkpoint, not TLS acceptance parity. The old direct `sni_fun`
+integration helper and raw pending-connect active arm remain in the
+inverse-only socket implementation until their selected producers exist.
 
 ## TLS configuration
 

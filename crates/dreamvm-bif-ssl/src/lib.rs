@@ -95,6 +95,10 @@ mod pq_kx;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod query_selected;
 mod resource;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+mod tls;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[path = "tls_selected.rs"]
 mod tls;
 mod verify_fun;
 
@@ -107,6 +111,7 @@ pub use ho_dispatch::SslHoBifTable;
 pub use resource::{SniFunState, TlsListenerCell, TlsListenerShared};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::resume_ssl_filter_cipher_suites;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::tls_listener_accept_sni;
 pub use tls::{TlsRegistry, clear_current_tls_registry, set_current_tls_registry};
 // Test seam for `{verify_fun, {F, InitState}}`: run the callback through the
@@ -119,5 +124,6 @@ pub use verify_fun::drive_bare_verify_fun_over_chain;
 // Close TLS sockets and listeners when their owner exits.
 pub use tls::close_owned_sockets_for_owner;
 // Apply a connect-time `{active, _}` option after the async trap resumes.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use tls::arm_pending_connect_active;
 // Process-aware functions register through the shared inventory in `tls.rs`.

@@ -47,7 +47,9 @@ use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use dreamvm_term::{Pid, Term};
+use dreamvm_term::Pid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::Term;
 use erly_etf::Term as EtfTerm;
 use rustls::ServerConfig;
 use tokio::io::{ReadHalf, WriteHalf};
@@ -1482,6 +1484,7 @@ impl TlsSocketState {
 ///
 /// The `{mode, list}` payload shape for active-mode delivery and passive
 /// `recv` -- mirrors `dreamvm_bif_inet::resource::bytes_to_charlist`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     let mut list = Term::nil();
     for &b in bytes.iter().rev() {

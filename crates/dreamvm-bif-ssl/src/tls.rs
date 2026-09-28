@@ -4965,12 +4965,6 @@ fn versioned_client_builder(
     }
 }
 
-/// Wrap a server-cert verifier so OTP's `{depth, N}` path-length limit is
-/// enforced. See `DepthLimitedVerifier`.
-fn depth_limited(inner: SharedServerVerifier, depth: usize) -> SharedServerVerifier {
-    Arc::new(DepthLimitedVerifier { inner, depth })
-}
-
 /// Build a `rustls::ClientConfig`.
 ///
 /// When `opts.client_cert` is `Some`, the config uses

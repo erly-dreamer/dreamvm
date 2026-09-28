@@ -475,6 +475,12 @@ impl rustls::client::danger::ServerCertVerifier for DepthLimitedVerifier {
     }
 }
 
+/// Wrap a server-cert verifier so OTP's `{depth, N}` path-length limit is
+/// enforced. The cache and the inverse TLS connector share this helper.
+fn depth_limited(inner: SharedServerVerifier, depth: usize) -> SharedServerVerifier {
+    Arc::new(DepthLimitedVerifier { inner, depth })
+}
+
 /// A `ServerCertVerifier` that enforces OTP's OCSP-stapling requirement: when
 /// the client configured `{stapling, staple}` (or a map), the server MUST return
 /// a stapled OCSP response.  OTP hard-fails certificate validation with
