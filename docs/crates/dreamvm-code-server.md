@@ -385,6 +385,12 @@ opens of unchanged content reuse one file, and replacement content gets a new
 file so existing open handles keep their original bytes. Generated ASCII leaf
 names avoid virtual-path character and length restrictions on Windows.
 
+The selected loader candidate transaction clones the code path at admission
+and reads virtual files from that fixed state on its worker. Primary escript
+bytes are shared across clones, as embedded and `.ez` archives already are.
+`read_loader_virtual_file` covers all three virtual sources without probing
+the host filesystem in the interpreter.
+
 Every entry inflated from an embedded runtime, primary escript, or `.ez`
 archive is bounded by `MAX_ARCHIVE_ENTRY_BYTES` (128 MiB). DREAM checks both
 the size declared in ZIP metadata and the bytes actually produced by the

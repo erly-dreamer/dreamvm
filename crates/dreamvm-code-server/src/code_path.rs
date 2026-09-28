@@ -400,7 +400,7 @@ pub struct CodePath {
     /// `fst` is the absolute path to the escript file (used to recognise
     /// virtual code-path entries that start with this prefix).
     /// `snd` is the raw ZIP bytes read from the file.
-    primary_archive: Option<(PathBuf, Vec<u8>)>,
+    primary_archive: Option<(PathBuf, Arc<[u8]>)>,
     /// Immutable ZIP-backed trees, in registration order. OTP, Elixir, and
     /// assembled applications use disjoint virtual roots and share this one
     /// resolver path.
@@ -717,7 +717,7 @@ impl CodePath {
     /// Mirrors OTP's `erl_prim_loader:prim_set_primary_archive/5`, which stores
     /// the open `PrimZip` handle keyed by the archive file path.
     pub fn set_primary_archive(&mut self, archive_path: PathBuf, bytes: Vec<u8>) {
-        self.primary_archive = Some((archive_path, bytes));
+        self.primary_archive = Some((archive_path, Arc::from(bytes)));
     }
 
     /// Clear the primary archive (undo a previous `set_primary_archive`).
@@ -820,6 +820,23 @@ impl CodePath {
             return None;
         }
         read_entry_from_zip(bytes, entry)
+    }
+
+    /// Read one virtual loader filename from this immutable code-path state.
+    ///
+    /// A caller can clone the code path at admission and invoke this method on
+    /// a blocking worker. The clone shares archive bytes, while the selected
+    /// ordered path and archive registrations remain fixed for that request.
+    #[must_use]
+    pub fn read_loader_virtual_file(&self, path: &Path) -> Option<Vec<u8>> {
+        self.read_file_from_primary_archive(path)
+            .or_else(|| self.embedded_read_file(path))
+            .or_else(|| {
+                let (archive, entry) = ez_archive::archive_split(path)?;
+                (!entry.is_empty())
+                    .then(|| ez_archive::read_entry(&self.archives, &archive, &entry))
+                    .flatten()
+            })
     }
 
     /// The current code path as an ordered slice (front = highest precedence).
