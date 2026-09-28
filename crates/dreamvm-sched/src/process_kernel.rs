@@ -27145,6 +27145,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let is_socket_invalid = matches!(
                             spec,
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
+                                | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
                         );
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
@@ -27161,6 +27162,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                             dreamvm_bif_traits::ExceptionSpec::ErrorName(name) => (name, 0, false),
                             dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
+                                ("invalid", 0, false)
+                            }
+                            dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow => {
                                 ("invalid", 0, false)
                             }
                             dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
@@ -27223,6 +27227,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     ])?;
                                     let message = selected_static_charlist(builder, message)?;
                                     builder.tuple(&[tag, details, message])?
+                                } else if spec
+                                    == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                {
+                                    let role = case_role
+                                        .expect("invalid How terminal pins its lexical value");
+                                    let how = builder.atom(erly_symbols::Atom::known("how"))?;
+                                    let value = selected_existing_build_root(builder, roots, role)?;
+                                    let detail = builder.tuple(&[how, value])?;
+                                    builder.tuple(&[tag, detail])?
                                 } else if is_socket_invalid {
                                     let state = builder.atom(erly_symbols::Atom::known("state"))?;
                                     builder.tuple(&[tag, state])?
@@ -27268,7 +27281,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let owner_nil = heap_scope.nil();
                         let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                         let mut roles = [owner_nil; 5];
-                        let role_count = if is_exit || is_crypto_nif { 4 } else { 5 };
+                        let role_count = if is_exit || is_crypto_nif || is_socket_invalid {
+                            4
+                        } else {
+                            5
+                        };
                         if heap_scope
                             .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                             .is_err()
@@ -28516,6 +28533,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let is_socket_invalid = matches!(
                                 spec,
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState
+                                    | dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
                             );
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
@@ -28536,6 +28554,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     (name, 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::SocketInvalidState => {
+                                    ("invalid", 0, false)
+                                }
+                                dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow => {
                                     ("invalid", 0, false)
                                 }
                                 dreamvm_bif_traits::ExceptionSpec::CryptoNifError { kind, .. } => {
@@ -28605,6 +28626,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         ])?;
                                         let message = selected_static_charlist(builder, message)?;
                                         builder.tuple(&[tag, details, message])?
+                                    } else if spec
+                                        == dreamvm_bif_traits::ExceptionSpec::SocketInvalidHow
+                                    {
+                                        let role = case_role
+                                            .expect("invalid How terminal pins its lexical value");
+                                        let how = builder.atom(erly_symbols::Atom::known("how"))?;
+                                        let value = selected_existing_build_root(builder, roots, role)?;
+                                        let detail = builder.tuple(&[how, value])?;
+                                        builder.tuple(&[tag, detail])?
                                     } else if is_socket_invalid {
                                         let state =
                                             builder.atom(erly_symbols::Atom::known("state"))?;
@@ -28658,7 +28688,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let owner_nil = heap_scope.nil();
                             let mut installed = [owner_nil; RESIDENT_EXCEPTION_TERM_CAPACITY];
                             let mut roles = [owner_nil; 5];
-                            let role_count = if is_exit || is_crypto_nif { 4 } else { 5 };
+                            let role_count = if is_exit || is_crypto_nif || is_socket_invalid {
+                                4
+                            } else {
+                                5
+                            };
                             if heap_scope
                                 .unpack_built_tuple_into_slice(built, &mut roles[..role_count])
                                 .is_err()
