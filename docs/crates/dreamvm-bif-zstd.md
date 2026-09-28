@@ -25,12 +25,10 @@ the `-nifs` leaves and letting OTP's own bytecode drive them is both simpler and
 strictly more faithful: one-shot, streaming, dictionary, parameters, and frame
 introspection all work through one mechanism.
 
-The default crate is the `crypto`/`dreamvm-bif-crypto` shape (a `BIF_REGISTRY`
-extended into the merged table by `dreamvm::build_bif_table`, plus inventory).
-The selected term-kernel composition registers the same complete leaf set
-lexically. Each selected body starts a process-owned yielding continuation,
-so no `Term`, execution word, or prepared build plan crosses the provider
-boundary.
+The crate registers its complete leaf set through the selected BIF inventory.
+Each body starts a process-owned yielding continuation, so no owning `Term`,
+execution word, or prepared build plan crosses the provider boundary. The raw
+registry and callback family have been deleted.
 
 ## Surface (complete; no `notsup` gaps)
 
@@ -128,24 +126,17 @@ observable a user sees. `dreamvm-test/tests/zstd_diff.rs` (through real
 - Cross-impl: DREAM frames decompress under OTP 29 `erl` (and vice versa),
   including streamed frames; and DREAM <-> the standard `zstd` CLI (v1.5.x).
 
-Every one of those tests needs a live OTP install and skips without it, so the
-committed oracle at `tests/oracles/zstd_oracle.toml` carries the same evidence
-offline. `cargo xtask gen-zstd-oracle` authors it by driving the pinned OTP's
-own `zstd` module, and `tests/oracle.rs` replays it through the registered NIF
-default surface (`BIF_REGISTRY` lookups with the argument shapes `zstd.erl`
-uses), so
-the assertions run on every `cargo nextest run` with no toolchain present:
+Those tests need a live OTP install. The committed oracle at
+`tests/oracles/zstd_oracle.toml` preserves pinned OTP answers for regeneration
+and review. `cargo xtask gen-zstd-oracle` authors it by driving OTP's own
+`zstd` module. Its entries describe:
 
-- `kind = "frame"` (8 entries): DREAM's decompress loop, driven as `zstd.erl`'s
-  `codec_loop/3` drives it, recovers the plaintext from OTP's frame, and
-  `get_frame_header_nif` reads the same seven header fields OTP read out of it.
-  One entry is large enough to force the `{continue, Rem, Out}` arm, and the
-  test asserts the loop took more than one step.
-- `kind = "parameter"` (12 entries): compress and decompress defaults, reads
-  after a set, the boolean read-back quirk, and both
+- `kind = "frame"`: OTP frames, plaintext, and frame-header fields, including
+  a frame that requires a continuing codec step.
+- `kind = "parameter"`: compress and decompress defaults, reads after a set,
+  the boolean read-back quirk, and both
   `{badarg, {invalid_key | invalid_value, _}}` shapes.
-- `kind = "dict"` (3 entries): `getDictId_fromDict_nif` against
-  `zstd:get_dict_id/1`.
+- `kind = "dict"`: dictionary IDs from OTP's `zstd:get_dict_id/1`.
 
 `verify_zstd_oracle` is wired into `gen-all-oracles` in verify-only mode, so a
 pinned-OTP bump surfaces as oracle drift rather than silence. There is no

@@ -36,13 +36,10 @@
 
 use std::collections::HashMap;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_nif::resource;
 use dreamvm_resources::Resource;
 use dreamvm_term::Pid;
 use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict, DParameter, Strategy, zstd_sys};
 
-#[cfg(feature = "term-heap-kernel-migration")]
 macro_rules! selected_nif_resource {
     ($resource:ty, $name:literal) => {
         impl dreamvm_resources::NifResource for $resource {
@@ -128,8 +125,8 @@ fn check(code: zstd_safe::SafeResult) -> Result<usize, ZstdError> {
 }
 
 /// A parameter value decoded from the Erlang term the beam passes to
-/// `set_*_parameter_nif`. Kept representation-agnostic so `lib.rs` does the
-/// `Term` decode and this module owns the libzstd mapping.
+/// `set_*_parameter_nif`. The selected provider projects lexical arguments
+/// into this representation before the backend maps them to libzstd.
 pub(crate) enum ParamValue {
     Int(i64),
     Bool(bool),
@@ -296,10 +293,6 @@ fn decode_value(kind: &CKind, value: &ParamValue) -> Result<i32, ParamError> {
 /// A streaming compression context (`ZSTD_CCtx`), the resource behind OTP's
 /// `{compress, Ref}`. Created by `init_compress_nif`, driven by
 /// `compress_stream_nif`, and reset/closed by the matching NIFs.
-#[cfg_attr(
-    not(feature = "term-heap-kernel-migration"),
-    resource(name = "zstd_compress_context")
-)]
 pub(crate) struct CompressCtx {
     cctx: CCtx<'static>,
     /// The process that created the context (`enif_self` in `init_compress_nif`).
@@ -316,7 +309,6 @@ pub(crate) struct CompressCtx {
     pinned_dict: Option<Resource<CompressDict>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 selected_nif_resource!(CompressCtx, "zstd_compress_context");
 
 impl CompressCtx {
@@ -416,10 +408,6 @@ impl CompressCtx {
 
 /// A streaming decompression context (`ZSTD_DCtx`), the resource behind OTP's
 /// `{decompress, Ref}`.
-#[cfg_attr(
-    not(feature = "term-heap-kernel-migration"),
-    resource(name = "zstd_decompress_context")
-)]
 pub(crate) struct DecompressCtx {
     dctx: DCtx<'static>,
     owner: Option<Pid>,
@@ -429,7 +417,6 @@ pub(crate) struct DecompressCtx {
     pinned_dict: Option<Resource<DecompressDict>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 selected_nif_resource!(DecompressCtx, "zstd_decompress_context");
 
 impl DecompressCtx {
@@ -568,28 +555,18 @@ fn run_codec(
 
 /// A prepared compression dictionary (`ZSTD_CDict`), the resource behind OTP's
 /// `{cdict, Ref}`.
-#[cfg_attr(
-    not(feature = "term-heap-kernel-migration"),
-    resource(name = "zstd_compress_dict")
-)]
 pub(crate) struct CompressDict {
     cdict: CDict<'static>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 selected_nif_resource!(CompressDict, "zstd_compress_dict");
 
 /// A prepared decompression dictionary (`ZSTD_DDict`), the resource behind OTP's
 /// `{ddict, Ref}`.
-#[cfg_attr(
-    not(feature = "term-heap-kernel-migration"),
-    resource(name = "zstd_decompress_dict")
-)]
 pub(crate) struct DecompressDict {
     ddict: DDict<'static>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 selected_nif_resource!(DecompressDict, "zstd_decompress_dict");
 
 /// Build a `CDict` at `level` (`create_cdict_nif`). `None` on the (rare) null

@@ -7,6 +7,7 @@ license.workspace = true
 description = "Native implementation of OTP zstd NIF primitives for DREAM"
 
 [features]
+default = ["term-heap-kernel-migration"]
 term-heap-kernel-migration = [
     "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-resources/term-heap-kernel-migration",
@@ -18,7 +19,6 @@ dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 dreamvm-resources = { path = "../dreamvm-resources" }
-dreamvm-nif = { path = "../dreamvm-nif" }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tokio = { workspace = true }
@@ -29,14 +29,10 @@ num-traits = { workspace = true }
 # ADR 0021 necessary-FFI carve-out (same posture as dreamvm-bif-crypto's `ring`).
 zstd = { workspace = true }
 
-[dev-dependencies]
-serde = { workspace = true, features = ["derive"] }
-toml = { workspace = true }
-
 # The workspace default is `unsafe_code = "forbid"`. This crate needs one small
-# audited FFI block -- `ZSTD_getFrameHeader`, which `zstd_safe` does not wrap --
+# audited FFI block for `ZSTD_getFrameHeader`, which `zstd_safe` does not wrap,
 # for `zstd:get_frame_header/1` (ADR 0021 necessary-FFI, module-isolated to
-# `backend.rs`, NOT perf-unsafe / ADR 0009). `forbid` cannot be locally
+# `backend.rs`, outside perf-unsafe / ADR 0009). `forbid` cannot be locally
 # overridden, so (mirroring `dreamvm-bif-erlang`) inline the workspace lint set
 # with `unsafe_code = "deny"` and open it for the single function with
 # `#[allow(unsafe_code)]`. Keep in sync with `[workspace.lints.rust]`.
