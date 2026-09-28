@@ -28876,7 +28876,10 @@ impl RegionSetOwner {
             | DecodedExecutionWord::Nil => {}
             DecodedExecutionWord::NonValue => return Err(RegionSetTermRefRejection::NonValue),
             DecodedExecutionWord::Direct(reference) => {
-                let source = LiveB5Source::open(self)
+                // The owner was validated at publication. A borrowed child
+                // needs its exact direct coordinate, not a fresh traversal
+                // of every unrelated cold descriptor in the same B5.
+                let source = LiveB5Source::open_region_set_detach(self)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
                 source
@@ -28885,7 +28888,7 @@ impl RegionSetOwner {
                     .map_err(RegionSetTermRefRejection::Root)?;
             }
             DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open(self)
+                let source = LiveB5Source::open_region_set_detach(self)
                     .map_err(map_root_storage_rejection)
                     .map_err(RegionSetTermRefRejection::Root)?;
                 source

@@ -984,6 +984,9 @@ topology. It leaves `Arc` headers, allocator headers, and RSS typed unavailable.
 For a published owner, shallow root admission checks the current marker and
 only the referenced direct coordinate or cold slot. Relocation and collection
 still reconstruct the complete descriptor directory before moving the owner.
+Borrowed owner-term projection applies the same exact-locus check to each
+selected child; it does not reopen unrelated cold slots during a list walk or
+another repeated read of the published owner.
 
 The current closed root universe also admits validated Binary and BitBinary
 windows. Its bit-only semantic view exposes kind, significant length, and
