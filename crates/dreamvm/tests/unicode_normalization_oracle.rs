@@ -730,19 +730,23 @@ fn drive_iter(vm: &Vm, func: &str, s: Term) -> Vec<Vec<i64>> {
     let mut clusters = Vec::new();
     let mut s = dreamvm_etf::dream_to_etf(&s).expect("fixture input projects to ETF");
     loop {
-        let r = selected_value::into_etf(
+        let mut r = selected_value::into_etf(
             selected_value::run_etf(vm, "unicode_util", func, &[s.clone()])
                 .unwrap_or_else(|e| panic!("unicode_util:{func} raised: {e:?}")),
         );
-        match r {
+        match &mut r {
             EtfTerm::Nil => return clusters,
-            EtfTerm::List { mut elements, tail } if !elements.is_empty() => {
+            EtfTerm::List { elements, tail } if !elements.is_empty() => {
                 let elem = elements.remove(0);
                 clusters.push(flatten_cps(&elem));
+                let tail = std::mem::replace(tail, Box::new(EtfTerm::Nil));
                 s = if elements.is_empty() {
                     *tail
                 } else {
-                    EtfTerm::List { elements, tail }
+                    EtfTerm::List {
+                        elements: std::mem::take(elements),
+                        tail,
+                    }
                 };
             }
             EtfTerm::Tuple(e) if e.len() == 2 => {
