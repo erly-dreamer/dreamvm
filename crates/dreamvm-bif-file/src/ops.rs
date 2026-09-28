@@ -1153,21 +1153,6 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:delete/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:delete(Path) -> ok | {error, Posix}`.
-///
-/// OTP reference: `prim_file:delete/1`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "delete", arity = 1, cost = 5)]
-pub fn bif_prim_file_delete_1(path: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(p) = extract_path(&path) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::delete(&p))
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:rename/2
 // ---------------------------------------------------------------------------
 
@@ -1180,36 +1165,6 @@ pub fn bif_prim_file_rename_2(src: Term, dst: Term) -> Result<NativeOutcome, Exc
         return Ok(NativeOutcome::Return(error_named_reason("badarg")));
     };
     trap_posix_unit(move || fs_ops::rename(&from, &to))
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_dir/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:make_dir(Path) -> ok | {error, Posix}`.
-///
-/// Single-level mkdir (not recursive). OTP reference: `prim_file:make_dir/1`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "make_dir", arity = 1, cost = 5)]
-pub fn bif_prim_file_make_dir_1(path: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(p) = extract_path(&path) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::make_dir(&p))
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:del_dir/1
-// ---------------------------------------------------------------------------
-
-/// `prim_file:del_dir(Path) -> ok | {error, Posix}`.
-///
-/// Remove an empty directory. OTP reference: `prim_file:del_dir/1`.
-#[dreamvm_bif_macro::bif(module = "prim_file", name = "del_dir", arity = 1, cost = 5)]
-pub fn bif_prim_file_del_dir_1(path: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(p) = extract_path(&path) else {
-        return Ok(NativeOutcome::Return(error_named_reason("badarg")));
-    };
-    trap_posix_unit(move || fs_ops::del_dir(&p))
 }
 
 // ---------------------------------------------------------------------------

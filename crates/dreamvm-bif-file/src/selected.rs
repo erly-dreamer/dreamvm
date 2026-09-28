@@ -75,6 +75,7 @@ enum PathCollection {
 enum PathPolicy {
     Existing,
     SetCwd(crate::NativeNameEncoding),
+    Mutation(crate::NativeNameEncoding),
 }
 
 enum PathPhase {
@@ -109,6 +110,16 @@ impl PathCollector {
             bytes: Vec::new(),
             phase: PathPhase::Classify,
             policy: PathPolicy::SetCwd(encoding),
+            binary: false,
+        }
+    }
+
+    fn for_mutation(root: YieldingRootId, encoding: crate::NativeNameEncoding) -> Self {
+        Self {
+            root,
+            bytes: Vec::new(),
+            phase: PathPhase::Classify,
+            policy: PathPolicy::Mutation(encoding),
             binary: false,
         }
     }
@@ -161,7 +172,7 @@ impl PathCollector {
                         continue;
                     }
                     if let Some(atom) = context.atom_identity(self.root)? {
-                        if matches!(self.policy, PathPolicy::SetCwd(_)) {
+                        if matches!(self.policy, PathPolicy::SetCwd(_) | PathPolicy::Mutation(_)) {
                             context.release_root(self.root)?;
                             self.phase = PathPhase::Done;
                             return Ok(PathCollection::Invalid);
@@ -225,6 +236,7 @@ impl PathCollector {
                                 if matches!(
                                     self.policy,
                                     PathPolicy::SetCwd(crate::NativeNameEncoding::Latin1)
+                                        | PathPolicy::Mutation(crate::NativeNameEncoding::Latin1)
                                 ) {
                                     let Ok(byte) = u8::try_from(character as u32) else {
                                         context.release_root(self.root)?;
@@ -352,6 +364,93 @@ impl YieldingBifContinuation for SetCwdContinuation {
                     ),
                 };
                 FileTrapTerminal::Return(reply)
+            },
+            file_resume_recipe,
+            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+        ) {
+            Ok(future) => Ok(YieldingBifStep::Trap {
+                future,
+                reductions: 1,
+            }),
+            Err(BlockingSubmitError::Saturated | BlockingSubmitError::Closed) => {
+                context.raise_system_limit()?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathMutationKind {
+    Delete,
+    MakeDir,
+    DelDir,
+}
+
+struct PathMutationSeed {
+    kind: PathMutationKind,
+    encoding: crate::NativeNameEncoding,
+}
+
+impl YieldingBifSeed for PathMutationSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [path] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PathMutationContinuation {
+            kind: self.kind,
+            path: PathCollector::for_mutation(*path, self.encoding),
+        }))
+    }
+}
+
+struct PathMutationContinuation {
+    kind: PathMutationKind,
+    path: PathCollector,
+}
+
+impl YieldingBifContinuation for PathMutationContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let path = match self.path.resume(context)? {
+            PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+            PathCollection::Invalid => {
+                return finish_reply(context, FileReply::error_named("badarg"));
+            }
+            PathCollection::Untranslatable => {
+                return Err(YieldingResumeFailure::BackendInvariant);
+            }
+            PathCollection::Complete(path) => path,
+        };
+        let kind = self.kind;
+        match trap_blocking_resume_future_with(
+            move |_token| {
+                let result = match kind {
+                    PathMutationKind::Delete => erly_file_host_core::fs_ops::delete(&path),
+                    PathMutationKind::MakeDir => erly_file_host_core::fs_ops::make_dir(&path),
+                    PathMutationKind::DelDir => erly_file_host_core::fs_ops::del_dir(&path),
+                };
+                FileTrapTerminal::Return(match result {
+                    Ok(()) => FileReply::ok(),
+                    Err(error) => crate::reply::selected_error_posix(error),
+                })
             },
             file_resume_recipe,
             || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
@@ -1123,6 +1222,58 @@ pub fn prim_file_set_cwd_selected<'call>(
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(SetCwdSeed {
         encoding: crate::encoding::resolve_native_name_encoding(),
     }))
+}
+
+fn start_path_mutation<'call>(kind: PathMutationKind) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PathMutationSeed {
+        kind,
+        encoding: crate::encoding::resolve_native_name_encoding(),
+    }))
+}
+
+/// Delete one path after the rooted filename projection completes.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "delete",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_delete_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_mutation(PathMutationKind::Delete)
+}
+
+/// Create one directory without recursively creating parents.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "make_dir",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_make_dir_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_mutation(PathMutationKind::MakeDir)
+}
+
+/// Remove one empty directory through the shared POSIX host adapter.
+#[dreamvm_bif_macro::bif(
+    module = "prim_file",
+    name = "del_dir",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation"
+)]
+pub fn prim_file_del_dir_selected<'call>(
+    _: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    start_path_mutation(PathMutationKind::DelDir)
 }
 
 /// Unix rejects every C-int drive index after OTP's `enif_get_int` check.

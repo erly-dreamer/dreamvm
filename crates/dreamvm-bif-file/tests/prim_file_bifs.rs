@@ -703,9 +703,6 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
     assert_eq!(call_list_dir(bad()), want);
 
     for (module, function, arity, args) in [
-        ("prim_file", "delete", 1, vec![bad()]),
-        ("prim_file", "make_dir", 1, vec![bad()]),
-        ("prim_file", "del_dir", 1, vec![bad()]),
         ("prim_file", "read_link", 1, vec![bad()]),
         ("prim_file", "read_link_all", 1, vec![bad()]),
         ("prim_file", "read_link_info", 1, vec![bad()]),
@@ -1574,37 +1571,6 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
 }
 
 // ---------------------------------------------------------------------------
-// prim_file:delete/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_delete_removes_file() {
-    let dir = TempDir::new().unwrap();
-    let path = write_fixture(&dir, "to_delete.txt", b"x");
-
-    let bif = lookup("prim_file", "delete", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        path.to_str().unwrap().as_bytes(),
-    )]));
-
-    assert_eq!(reply, atom_term("ok"));
-    assert!(!path.exists());
-}
-
-#[test]
-fn prim_file_delete_missing_is_enoent() {
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("ghost.txt");
-
-    let bif = lookup("prim_file", "delete", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        missing.to_str().unwrap().as_bytes(),
-    )]));
-
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-// ---------------------------------------------------------------------------
 // prim_file:rename/2
 // ---------------------------------------------------------------------------
 
@@ -1639,72 +1605,6 @@ fn prim_file_rename_missing_source_is_enoent() {
     ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:make_dir/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_make_dir_creates_directory() {
-    let dir = TempDir::new().unwrap();
-    let new_dir = dir.path().join("new_subdir");
-
-    let bif = lookup("prim_file", "make_dir", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        new_dir.to_str().unwrap().as_bytes(),
-    )]));
-
-    assert_eq!(reply, atom_term("ok"));
-    assert!(new_dir.is_dir());
-}
-
-#[test]
-fn prim_file_make_dir_existing_is_eexist() {
-    let dir = TempDir::new().unwrap();
-
-    let bif = lookup("prim_file", "make_dir", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        dir.path().to_str().unwrap().as_bytes(),
-    )]));
-
-    // POSIX EEXIST: directory already exists.
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
-}
-
-// ---------------------------------------------------------------------------
-// prim_file:del_dir/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn prim_file_del_dir_removes_empty_directory() {
-    let dir = TempDir::new().unwrap();
-    let sub = dir.path().join("empty_sub");
-    fs::create_dir(&sub).unwrap();
-
-    let bif = lookup("prim_file", "del_dir", 1);
-    let reply = expect_term((bif.func)(&[binary_term(sub.to_str().unwrap().as_bytes())]));
-
-    assert_eq!(reply, atom_term("ok"));
-    assert!(!sub.exists());
-}
-
-#[test]
-fn prim_file_del_dir_nonempty_is_eexist() {
-    let dir = TempDir::new().unwrap();
-    // The TempDir itself is non-empty (we can add a file to be explicit).
-    write_fixture(&dir, "occupant.txt", b"x");
-
-    let bif = lookup("prim_file", "del_dir", 1);
-    let reply = expect_term((bif.func)(&[binary_term(
-        dir.path().to_str().unwrap().as_bytes(),
-    )]));
-
-    // OTP `efile_del_dir` remaps the raw `rmdir(2)` ENOTEMPTY to EEXIST:
-    // `file:del_dir/1` over a non-empty directory returns `{error, eexist}`,
-    // never `enotempty` (verified vs OTP 29.0.5; `unix_prim_file.c:efile_del_dir`
-    // `if(saved_errno == ENOTEMPTY) saved_errno = EEXIST;`).
-    assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
 }
 
 // ---------------------------------------------------------------------------
@@ -2593,9 +2493,6 @@ fn prim_file_path_bifs_reject_an_embedded_nul_byte() {
             ("prim_file", "read_file", 1),
             ("prim_file", "read_file_info", 1),
             ("prim_file", "read_link_info", 1),
-            ("prim_file", "del_dir", 1),
-            ("prim_file", "delete", 1),
-            ("prim_file", "make_dir", 1),
         ] {
             let bif = lookup(module, function, arity);
             let reply = expect_term((bif.func)(std::slice::from_ref(&name)));

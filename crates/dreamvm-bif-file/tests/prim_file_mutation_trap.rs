@@ -99,14 +99,6 @@ fn registered_path_mutations_and_file_info_writes_trap() {
     let _entered = runtime.enter();
     let dir = TempDir::new().expect("temporary directory");
 
-    let delete_path = dir.path().join("delete.txt");
-    std::fs::write(&delete_path, b"delete").expect("write delete fixture");
-    expect_ok(call_attributed(
-        lookup("delete", 1),
-        &[path_term(&delete_path)],
-    ));
-    assert!(!delete_path.exists());
-
     let rename_from = dir.path().join("rename-from.txt");
     let rename_to = dir.path().join("rename-to.txt");
     std::fs::write(&rename_from, b"rename").expect("write rename fixture");
@@ -119,18 +111,6 @@ fn registered_path_mutations_and_file_info_writes_trap() {
         std::fs::read(&rename_to).expect("read renamed fixture"),
         b"rename"
     );
-
-    let child_dir = dir.path().join("child");
-    expect_ok(call_attributed(
-        lookup("make_dir", 1),
-        &[path_term(&child_dir)],
-    ));
-    assert!(child_dir.is_dir());
-    expect_ok(call_attributed(
-        lookup("del_dir", 1),
-        &[path_term(&child_dir)],
-    ));
-    assert!(!child_dir.exists());
 
     let hard_link = dir.path().join("hard-link.txt");
     expect_ok(call_attributed(
@@ -178,10 +158,7 @@ fn mutation_terms_are_fully_validated_before_worker_admission() {
     let invalid_path = Term::tuple(vec![atom("not"), atom("a_path")]);
 
     for (function, args) in [
-        ("delete", vec![invalid_path.clone()]),
         ("rename", vec![invalid_path.clone(), invalid_path.clone()]),
-        ("make_dir", vec![invalid_path.clone()]),
-        ("del_dir", vec![invalid_path.clone()]),
         (
             "make_link",
             vec![invalid_path.clone(), invalid_path.clone()],

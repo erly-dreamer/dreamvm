@@ -69,6 +69,12 @@ charlist encodes one byte per code point and rejects code points above 255.
 Only the validated host path enters the blocking worker. The caller receives
 bare `ok` or the exact POSIX error through the destination-owned file reply.
 The former owning-term `set_cwd/1` callback and static registry row are gone.
+`prim_file:delete/1`, `make_dir/1`, and `del_dir/1` share a selected rooted
+one-path continuation. It applies `encode_path/1` validation without
+`set_cwd/1`'s extra translatability precheck, sends only the validated path to
+the blocking worker, and builds bare `ok` or the POSIX error in the caller.
+The host adapter retains OTP's directory removal error mapping. Their old
+owning-term callbacks and static rows are gone.
 
 The Unix-only private `prim_file:get_device_cwd_nif/1` has a selected lexical
 registration. It classifies the entire resident integer without copying a
