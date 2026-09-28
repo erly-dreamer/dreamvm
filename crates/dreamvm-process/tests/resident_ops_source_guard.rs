@@ -80,44 +80,6 @@ fn resident_ops_has_no_raw_storage_escape_surface() {
 }
 
 #[test]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn migration_upper_term_producer_boundary_is_explicit() {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let residents = read(manifest.join("src/resident_ops.rs"));
-    let owner = read(manifest.join("src/resident_owner.rs"));
-
-    assert!(residents.contains("an explicit paired scheduler conversion boundary"));
-    assert!(owner.contains("an explicit upper\n//! conversion boundary"));
-    for required in [
-        "fn deliver_send(",
-        "fn route_local_delivery(",
-        "fn send_msg_token_prio(",
-        "fn deliver_external_user(",
-        "fn route_or_deliver_introspect_reply(",
-        "fn take_monitor_tag(",
-        "fn insert_monitor_tag_of(",
-    ] {
-        assert!(
-            owner.contains(required),
-            "the paired ResidentOwner conversion boundary changed: {required}"
-        );
-    }
-    for required in [
-        "pub fn send(&mut self, target: &Pid, msg: Term)",
-        "pub fn deliver_external(&mut self, target: &Pid, msg: Term)",
-        "pub fn io_option(&self, pid: &Pid, key: &AtomIndex) -> Option<Term>",
-        "pub fn queue_process_dictionary_write(&mut self, pid: &Pid, key: Term, value: Term)",
-        "pub fn seq_trace_token(&self, pid: &Pid) -> Option<SeqTraceToken>",
-        "pub fn trace_message_enqueued(&mut self, target: &Pid, message: &Term)",
-    ] {
-        assert!(
-            residents.contains(required),
-            "the paired ResidentOps conversion boundary changed: {required}"
-        );
-    }
-}
-
-#[test]
 #[cfg(feature = "term-heap-kernel-migration")]
 fn migration_resident_inbox_terminal_is_one_mandatory_straight_line() {
     let root = workspace_root();

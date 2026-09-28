@@ -8,12 +8,11 @@ later select and introduce a heap-or-attached schema after its independent
 tracing, quiescence, cleanup, retirement, reuse, and density gates. A valid
 BEAM graph cannot be rejected at a migrated or durable process boundary.
 
-The migration feature currently contains the bounded process-owned holder and
-publication protocols described below. It has not yet joined every upper
-scheduler publisher or removed every legacy `ResidentOwner`, `OffHeapTerm`, and
-owning-`Term` route. The complete Slice 5b target still requires those producer
-and consumer cutovers; the saved process-local types are not a second runtime
-authority or a claim that the atomic cut is finished.
+The process layer now retains resident words and owned transfer recipes for
+mailbox, signal, and lifecycle publication. The old owning-term Inbox producer,
+collector hook, monitor-tag map, and callback receive-trace surface have been
+removed. Upper scheduler publication still has to join the same exact process
+term scope and complete root inventory before the C1 cut is accepted.
 
 ## Purpose
 
@@ -200,18 +199,18 @@ visible half starts:
   caller cannot publish the lifecycle record while dropping or substituting
   its heap.
 
-A legacy `Process` owns:
+A `Process` owns:
 
 - its canonical pid and lifecycle status;
-- its current process heap, including young and old `Vec<Term>` storage, the
-  current cons regions and binary-vheap policy, and its unified inbox;
+- its unified inbox; the seated `ProcessHeap` is owned beside the lifecycle
+  record by the physical resident owner;
 - process flags, priority, group leader, and reduction total;
 - native mailbox-await, trap, fiber, and deferred mailbox construction state;
 - receive-timer metadata;
 - lazily allocated state for links, monitors, suspension, tracing, process
   dictionary operations, and other uncommon features.
 
-In the selected configuration, the seated heap is not a `Process` field.
+The seated heap is not a `Process` field.
 `ProcessAdmission` carries `Process` and `ProcessHeap` through private
 publication, and the physical resident owner keeps them as one disjoint
 cohort. This lets one active slice lend the exact current heap without giving
@@ -659,19 +658,16 @@ and message roots needed by garbage collection. Sequence-trace intent travels
 with each message entry; there is no parallel token queue whose indices can
 drift from the messages it describes.
 
-`Inbox::visit_roots_mut` is the only mutable root seam for inbox storage. It
-exhaustively destructures the inbox and every entry. The legacy configuration
-visits each on-heap `Term` payload and token label and classifies independent
-fragments in the same traversal. The selected configuration visits every
-resident message, live token label, and term-bearing signal as a typed
-`ExecutionWord` role. Its immutable counts and later mutable traversal must
-match exactly. Both return a sealed inbox authority rather than exposing a
-field or root slice.
+`Inbox::visit_roots_mut` is the mutable root seam for inbox storage. It
+exhaustively destructures the inbox and every entry, visiting each resident
+message, live token label, and term-bearing signal as a typed `ExecutionWord`
+role. Its immutable counts and later mutable traversal must match exactly.
+The traversal returns a sealed inbox authority instead of exposing a field or
+root slice.
 
-Legacy `Process::split_gc_roots` also exposes the heap and classified process
-fields under one owner split. The selected configuration instead uses the
-opaque per-category process census described below. These are compile-time
-owner-shape tripwires rather than runtime lane scans.
+The process uses the opaque per-category process census described below. Its
+exhaustive classification is a compile-time owner-shape tripwire rather than a
+runtime lane scan.
 
 `ProcessState` mints its detached-state, outbound-distribution, and timer
 authorities only after exhaustively destructuring its own fields. The timer
@@ -683,18 +679,14 @@ mint collection authority. Neither owner repeats `ProcessState`'s field
 pattern. These are compile-time owner-shape tripwires rather than runtime lane
 scans.
 
-Terms crossing a process-ownership or scheduler boundary must be detached from
-the sender's movable heap. Legacy `OffHeapTerm`, `StagedEntry`, and staged
-sequence-token forms carry that ownership transition. The selected mailbox
-uses the exact-current coupled cohort below. Neither form may place a value
-that still borrows the sender heap into another process's inbox.
+Terms crossing a process-ownership or scheduler boundary use an exact-current
+coupled cohort or a purpose-specific owned recipe. No value that still borrows
+the sender heap may enter another process's inbox.
 
 Spawn intents are another ownership boundary: the parent constructs their
 arguments or error payload, but the child consumes them after the parent may
-have collected. Legacy payloads use `OffHeapTerm`; selected payloads use the
-purpose-specific `OwnedTerm` or `OwnedTermCohort` variants already admitted by
-`SpawnIntent`. Callers must use those typed constructors rather than retain a
-raw parent-owned value.
+have collected. The purpose-specific `OwnedTerm` and `OwnedTermCohort`
+variants admitted by `SpawnIntent` retain those values until child publication.
 
 ### Selected term-boundary migration
 

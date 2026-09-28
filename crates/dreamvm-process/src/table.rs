@@ -5974,7 +5974,6 @@ fn cleanup_prepared_selected_owner_exit_metadata(
                 process.remove_incoming_monitor(reference);
             });
         }
-        owner.take_monitor_tag(pid, reference);
         if target
             .process_pid()
             .is_some_and(|target| target.local_parts(&owner.state().identity_domain).is_some())
@@ -14811,7 +14810,7 @@ pub fn remove_process_halted(
             drop(rare.introspect_reply_waiters.drain());
         }
     });
-    let (monitors_out, monitors_in, suspended_by) = owner.with_resident_mut(pid, |proc| {
+    let (monitors_out, suspended_by) = owner.with_resident_mut(pid, |proc| {
         proc.transition_to_exiting(ExitStatusReason { is_normal: true });
         // The monitor/link cluster lives behind the lazy rare box. A
         // process with no monitors (common) has `rare_opt() == None` and
@@ -14823,18 +14822,10 @@ pub fn remove_process_halted(
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect()
             });
-        // Collect monitors_in with their observers (we will NOT push DOWN
-        // signals). The observer owns the ref's custom DOWN tag.
-        let monitors_in: Vec<(DreamRef, Pid)> = proc.rare_opt().map_or(Vec::new(), |r| {
-            r.monitors_in
-                .iter()
-                .map(|(monitor_ref, observer)| (monitor_ref.clone(), observer.clone()))
-                .collect()
-        });
         let suspended_by: Vec<Pid> = proc
             .rare_opt()
             .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
-        (monitors_out, monitors_in, suspended_by)
+        (monitors_out, suspended_by)
     })?;
 
     // Symmetric cleanup of monitors_out (dying process WAS the watcher):
@@ -14846,8 +14837,6 @@ pub fn remove_process_halted(
                 target_proc.remove_incoming_monitor(ref_id);
             });
         }
-        // The halting process was the observer, so it owns this tag.
-        owner.take_monitor_tag(&exact_pid, ref_id);
     }
 
     // Symmetric cleanup of suspend monitors (target half only, same as
@@ -14866,14 +14855,6 @@ pub fn remove_process_halted(
                 r.suspending.remove(&exact_pid);
             }
         });
-    }
-
-    // Drop the dying process's own monitors_out entries from the
-    // custom-tag registry (same as exit_process does for monitors_out).
-    // The monitors_in refs are now dead (no DOWN will fire); drop any
-    // custom tags associated with them too.
-    for (ref_id, observer_pid) in &monitors_in {
-        owner.take_monitor_tag(observer_pid, ref_id);
     }
 
     // Drain alias_table entries owned by the halting process (same reason

@@ -99,7 +99,6 @@ fn containment_releases_metadata_and_publishes_peer_retirement() {
         "owner.commit_prepared_fiber_apply_cancels(fiber_apply_cancel)",
         "inbound_dist_name_monitors",
         "process.remove_incoming_monitor(reference)",
-        "owner.take_monitor_tag(pid, reference)",
         "cancel_pending_dist_monitor(pid, &target, reference)",
         "commit_selected_owner_exit_suspend_release(owner, pid, release)",
         "state.dist_port_suspends.get_mut(&port)",
