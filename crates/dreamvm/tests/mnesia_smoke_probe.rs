@@ -109,7 +109,7 @@ fn drive_entry(
     sched: &mut Scheduler,
     entry: &dreamvm_term::Pid,
     max_slots: usize,
-) -> dreamvm_term::Term {
+) -> dreamvm_term::OwnedTerm {
     let mut last_results: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut parked_ms = 0u32;
     for slot in 0..max_slots {
@@ -300,9 +300,8 @@ run() ->
     // 2M confirms any future drain would be starvation, not a scheduler bug.
     let result = drive_entry(&mut sched, &entry, 2_000_000);
 
-    use dreamvm_term::ReprView;
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
+    match result.as_portable_atom() {
+        Some(atom) if atom.as_str() == "pass" => {
             eprintln!("[mnesia_smoke_probe] ALL STEPS PASSED -- full green smoke");
         }
         other => panic!(

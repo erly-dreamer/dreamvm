@@ -1,30 +1,19 @@
-//! Hot-swap correctness for cross-module native calls.
+//! Hot-swap correctness for cross-module BEAM calls.
 //!
 //! BEAM-compat (`docs/stewardship/beam-compatibility.md`): OTP hot code loading
 //! guarantees the NEXT call to a module after `code:load_binary/3` runs the NEW
-//! code. The JIT can lower a cross-module `CallExt` or `CallExtOnly` to a native
-//! call whose machine code contains the callee's compiled entry. The epoch
-//! guard and `sync_epoch` cache clear ensure that the next call after a reload
-//! resolves the current callee rather than retaining that old entry.
+//! code. Cross-module `CallExt` and `CallExtOnly` must resolve the current
+//! callee after a reload rather than retaining the old entry.
 //!
 //! The scenario (real `.beam`, ADR 0008 fixture discipline, OTP 29.0.5):
 //!
-//!   1. `b_target:val/0` returns 1; a driver warms it past the JIT hotness
-//!      threshold so it compiles + caches as an ext_callable leaf.
+//!   1. `b_target:val/0` returns 1; a driver calls it repeatedly.
 //!   2. `a_caller:tail/0` (`-> b_target:val()`) and `a_caller:nontail/0`
-//!      (`-> b_target:val() + 0`) are warmed so they compile as NATIVE
-//!      cross-module callers of `b_target:val/0`.
+//!      (`-> b_target:val() + 0`) call `b_target:val/0` from another module.
 //!   3. `code:load_binary/3` installs a NEW `b_target` whose `val/0` returns 2.
 //!   4. The next `a_caller:tail/0` and `a_caller:nontail/0` MUST return 2 (the
-//!      new code) -- a stale native call to the old `b_target:val/0` returning 1
+//!      new code) -- a stale call to the old `b_target:val/0` returning 1
 //!      is the BEAM-compat violation this closes.
-//!
-//! Runs in two configurations:
-//!   * default (interpreter only): the interpreter always resolves the freshly
-//!     spliced `module_table`, so the reload is observed -- a baseline that the
-//!     scenario is sound.
-//!   * `--features unsafe-jit`: the real Cranelift hook native-lowers the
-//!     cross-module calls; this is the configuration the guard protects.
 //!
 //! Skips gracefully when the pinned OTP toolchain is absent.
 
@@ -34,9 +23,9 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_sched::{RunResult, Scheduler, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 fn unique_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
@@ -72,11 +61,13 @@ fn lower_beam(_sched: &Scheduler, beam: &Path) -> DreamModule {
 
 /// Drive `reload_driver:run(NewBin)` to completion and return its exit value: the
 /// `{{TailBefore, NontailBefore}, {TailAfter, NontailAfter}}` pair straddling a
-/// `b_target` hot reload, where the reads are cross-module native `CallExt`s.
-fn run_scenario(driver_dir: &Path, a_dir: &Path, b_v1_dir: &Path, new_b_bin: Vec<u8>) -> Term {
-    #[cfg(feature = "unsafe-jit")]
-    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
-
+/// `b_target` hot reload, where the reads are cross-module `CallExt`s.
+fn run_scenario(
+    driver_dir: &Path,
+    a_dir: &Path,
+    b_v1_dir: &Path,
+    new_b_bin: Vec<u8>,
+) -> dreamvm_term::OwnedTerm {
     let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     // `a_caller` and `b_target` v1 autoload from the code path on first call.
     sched.code_path_mut().add_pathz(b_v1_dir.to_path_buf());
@@ -89,14 +80,10 @@ fn run_scenario(driver_dir: &Path, a_dir: &Path, b_v1_dir: &Path, new_b_bin: Vec
         .expect("portable test driver activates");
 
     let run = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        driver,
-        EntryPoint {
-            function: run,
-            args: vec![Term::binary(new_b_bin)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run, &[EtfTerm::Binary(new_b_bin)])
+        .expect("portable replacement BEAM entry argument");
+    let entry = sched.spawn_activated_module(driver, entry_point, SpawnOpts::default());
 
     let mut idle_parks = 0;
     for _ in 0..2_000_000 {
@@ -116,16 +103,17 @@ fn run_scenario(driver_dir: &Path, a_dir: &Path, b_v1_dir: &Path, new_b_bin: Vec
     panic!("reload driver did not reach a terminal state")
 }
 
-fn as_int(term: &Term) -> Option<i64> {
-    match term.view() {
-        ReprView::Int(n) => Some(n),
+fn as_int(term: &EtfTerm) -> Option<i64> {
+    match term {
+        EtfTerm::SmallInteger(n) => Some(i64::from(*n)),
+        EtfTerm::Integer(n) => Some(i64::from(*n)),
         _ => None,
     }
 }
 
-fn as_triple(term: &Term) -> (i64, i64, i64) {
-    match term.view() {
-        ReprView::Tuple(es) if es.len() == 3 => (
+fn as_triple(term: &EtfTerm) -> (i64, i64, i64) {
+    match term {
+        EtfTerm::Tuple(es) if es.len() == 3 => (
             as_int(&es[0]).expect("first is an int"),
             as_int(&es[1]).expect("second is an int"),
             as_int(&es[2]).expect("third is an int"),
@@ -135,13 +123,13 @@ fn as_triple(term: &Term) -> (i64, i64, i64) {
 }
 
 #[test]
-fn jit_cross_module_callext_reloads_to_new_callee() {
+fn cross_module_callext_reloads_to_new_callee() {
     let erlc = match OtpInstallation::discover()
         .and_then(|installation| installation.executable("erlc"))
     {
         Ok(erlc) => erlc,
         Err(error) => {
-            eprintln!("SKIP jit_cross_module_callext_reloads_to_new_callee: {error}");
+            eprintln!("SKIP cross_module_callext_reloads_to_new_callee: {error}");
             return;
         }
     };
@@ -170,7 +158,7 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
     // (`CallExt`, whose result feeds `+ 0`) into `b_target:val/0`, plus a mixed
     // head: `mixed/0` combines a cross-module `CallExt` (`b_target:val()`)
     // with a LOCAL same-module tail call (`local_inc/1`) in ONE body. The mixed
-    // head native-lowers BOTH legs and stays hot-swap-correct: after the reload it
+    // head exercises BOTH legs and stays hot-swap-correct: after the reload it
     // must return `local_inc(2) = 3`, not the stale `local_inc(1) = 2`.
     compile(
         &erlc,
@@ -184,11 +172,9 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
          local_inc(X) -> X + 1.\n",
     );
 
-    // The driver: warm the callee (so it caches as an ext_callable leaf), then
-    // warm both callers (so they compile as native cross-module callers of it via
-    // the ExtCallerDeferred retry -- the caller stays eligible until the callee is
-    // cached), snapshot Before, hot-reload `b_target` from the v2 bytes, snapshot
-    // After. The reads straddling the reload assert the cache contract.
+    // The driver repeatedly calls both modules, snapshots Before, hot-reloads
+    // `b_target` from the v2 bytes, then snapshots After. The reads straddling
+    // the reload assert the exact current-code resolution contract.
     let driver_src = "-module(reload_driver).\n\
         -export([run/1]).\n\
         run(NewBin) ->\n\
@@ -207,9 +193,11 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
     compile(&erlc, &driver_dir, "reload_driver", driver_src);
 
     let result = run_scenario(&driver_dir, &a_dir, &b_v1_dir, new_b_bin);
+    let result =
+        dreamvm_etf::owned_to_etf(result).expect("reload result has a portable ETF projection");
 
-    match result.view() {
-        ReprView::Tuple(es) if es.len() == 2 => {
+    match &result {
+        EtfTerm::Tuple(es) if es.len() == 2 => {
             let (tail_before, nontail_before, mixed_before) = as_triple(&es[0]);
             let (tail_after, nontail_after, mixed_after) = as_triple(&es[1]);
             assert_eq!(
@@ -223,24 +211,12 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
                 (2, 2, 3),
                 "AFTER code:load_binary, a_caller's cross-module calls MUST return 2 \
                  (the new b_target) and the MIXED head must return local_inc(2) = 3 -- \
-                 a stale native CallExt to the old code (returning 1, or mixed 2) is a \
+                 a stale CallExt to the old code (returning 1, or mixed 2) is a \
                  BEAM-compat violation"
             );
         }
         other => panic!("expected a {{Before, After}} 2-tuple, got {other:?}"),
     }
-
-    // Under unsafe-jit the callers MUST have actually native-lowered their
-    // cross-module calls (otherwise this only tests the interpreter path and the
-    // reload correctness it asserts is vacuous for the JIT). The isolated codegen
-    // test pins the guard; this pins that the path activates end-to-end in a real
-    // scheduler run.
-    #[cfg(feature = "unsafe-jit")]
-    assert!(
-        dreamvm_jit_cranelift::ext_caller_lowerings() > 0,
-        "the cross-module CallExt native path never activated -- the reload \
-         assertion above would only be exercising the interpreter"
-    );
 
     let _ = std::fs::remove_dir_all(&a_dir);
     let _ = std::fs::remove_dir_all(&b_v1_dir);

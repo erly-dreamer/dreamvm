@@ -1,10 +1,9 @@
-//! Old and current module generations must not share a JIT body.
+//! Old and current module generations retain their exact code owners.
 //!
 //! The committed fixtures declare the same module and `version/0` MFA but
 //! return different constants. Processes spawned before a reload retain the
 //! old module, while processes spawned afterward run current code. Both sets
-//! first execute after the reload, under one code-load epoch, and cross the JIT
-//! hotness threshold. This is the exact collision an MFA-only cache key caused.
+//! first execute after the reload under one code-load epoch.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,7 +11,6 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
 
 fn lower_fixture(_scheduler: &Scheduler, name: &str) -> DreamModule {
     let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
@@ -21,21 +19,13 @@ fn lower_fixture(_scheduler: &Scheduler, name: &str) -> DreamModule {
         .unwrap_or_else(|error| panic!("lower {name}: {error}"))
 }
 
-fn int_value(term: &Term) -> i64 {
-    match term.view() {
-        ReprView::Int(value) => value,
-        other => panic!("expected integer result, got {other:?}"),
-    }
+fn int_value(term: &dreamvm_term::OwnedTerm) -> i64 {
+    term.as_portable_small()
+        .unwrap_or_else(|| panic!("expected integer result, got {term:?}"))
 }
 
 #[test]
-fn old_and_current_processes_use_their_exact_native_generation() {
-    #[cfg(feature = "unsafe-jit")]
-    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
-
-    #[cfg(feature = "unsafe-jit")]
-    let insertions_before = dreamvm_jit_cranelift::jit_cache_insertions();
-
+fn old_and_current_processes_use_their_exact_generation() {
     let mut scheduler = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table());
     let old = lower_fixture(&scheduler, "delete_reload_target");
     let current = lower_fixture(&scheduler, "delete_reload_target_v2");
@@ -102,14 +92,5 @@ fn old_and_current_processes_use_their_exact_native_generation() {
             RunResult::ResidentActionWait(_) => scheduler.park_for_io_public(10),
             RunResult::Yielded(_) | RunResult::Waiting(_) | RunResult::ProcessCapacityWait(_) => {}
         }
-    }
-
-    #[cfg(feature = "unsafe-jit")]
-    {
-        let insertions_after = dreamvm_jit_cranelift::jit_cache_insertions();
-        assert!(
-            insertions_after >= insertions_before + 2,
-            "both old and current version/0 bodies must have entered the exact-generation JIT cache; before={insertions_before}, after={insertions_after}",
-        );
     }
 }
