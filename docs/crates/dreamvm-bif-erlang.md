@@ -834,6 +834,14 @@ mutate that store without changing Rust's process environment. A VM created
 from the host snapshots native `OsString` keys and values once; an embedder may
 instead supply an empty or explicit environment.
 
+Selected `os:getenv/1` reads that store through a lexical stateless BIF. It
+accepts nested proper character lists as names, including `[]`, and raises
+`badarg` for a binary, improper list, invalid Unicode scalar, NUL, or `=`.
+A missing key returns `false`; a present value returns a charlist. On Unix,
+native values that are not UTF-8 become a list of their bytes, matching the
+existing OTP conversion contract. The selected callback builds the result in
+the destination and retains no resident argument or result owner.
+
 Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes
 without using process-global `set_var` in a multi-VM host.

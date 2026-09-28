@@ -24,8 +24,8 @@ use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
-    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermRefListItem,
-    TermRefListVisit, TermRef,
+    NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermRef, TermRefListItem,
+    TermRefListVisit, TermRefWalkControl, TermRefWalkEdge, TermRefWalkEvent, TermRefWalkVisit,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -8238,6 +8238,7 @@ fn native_string_to_charlist(s: &std::ffi::OsStr) -> Term {
 /// which DREAM provides natively here. Phase 3's kernel autoload sweep
 /// drives this path during `init:get_argument` resolution and the
 /// `:logger` startup, so without it kernel never marks `running`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
 pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
     let name = term_to_env_name(&var_name)?;
@@ -8245,6 +8246,145 @@ pub fn bif_os_getenv_1(var_name: Term) -> Result<Term, Exception> {
         Some(val) => Ok(native_string_to_charlist(&val)),
         None => Ok(atom_false()),
     }
+}
+
+/// Selected `os:getenv/1` reads the same VM environment as the legacy BIF.
+/// OTP's native filename conversion accepts nested proper character lists,
+/// including the empty list, and rejects binary names, NUL, and `=`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
+pub fn bif_os_getenv_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let mut name = String::new();
+    let mut rejected = None;
+    let walk = args.with_term_ref(0, |root| {
+        root.walk_selected(|event| {
+            let TermRefWalkEvent::Enter { edge, value } = event else {
+                return TermRefWalkControl::Skip;
+            };
+            if value.is_nil() {
+                return TermRefWalkControl::Skip;
+            }
+            if let Some(codepoint) = value.as_small() {
+                if !matches!(edge, TermRefWalkEdge::ListHead) {
+                    rejected = Some(ExceptionSpec::Badarg);
+                    return TermRefWalkControl::Stop;
+                }
+                let character = u32::try_from(codepoint).ok().and_then(char::from_u32);
+                let Some(character) = character else {
+                    rejected = Some(ExceptionSpec::Badarg);
+                    return TermRefWalkControl::Stop;
+                };
+                if matches!(character, '\0' | '=') {
+                    rejected = Some(ExceptionSpec::Badarg);
+                    return TermRefWalkControl::Stop;
+                }
+                if name.try_reserve(character.len_utf8()).is_err() {
+                    rejected = Some(ExceptionSpec::SystemLimit);
+                    return TermRefWalkControl::Stop;
+                }
+                name.push(character);
+                return TermRefWalkControl::Skip;
+            }
+            match value.class() {
+                Ok(LexicalTermClass::ListCell) => TermRefWalkControl::ListCell,
+                Ok(_) => {
+                    rejected = Some(ExceptionSpec::Badarg);
+                    TermRefWalkControl::Stop
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    rejected = Some(ExceptionSpec::SystemLimit);
+                    TermRefWalkControl::Stop
+                }
+                Err(_) => {
+                    rejected = Some(ExceptionSpec::RustPanic);
+                    TermRefWalkControl::Stop
+                }
+            }
+        })
+    });
+    let visited = match walk {
+        Ok(Ok(visited)) => visited,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_os_getenv_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_os_getenv_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    if let Some(exception) = rejected {
+        return selected_os_getenv_exception(call, exception);
+    }
+    if !matches!(visited, TermRefWalkVisit::Complete { .. }) {
+        return selected_os_getenv_exception(call, ExceptionSpec::Badarg);
+    }
+
+    let Some(value) = current_environment().get(std::ffi::OsStr::new(&name)) else {
+        return match call.return_atom(args, erly_symbols::Atom::known("false")) {
+            Ok(outcome) => outcome,
+            Err(failure) => selected_os_getenv_install_failure(call, failure),
+        };
+    };
+    let result = call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = value.as_os_str().as_bytes();
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                for character in text.chars().rev() {
+                    let character = builder.small(i64::from(u32::from(character)))?;
+                    list = builder.cons(character, list)?;
+                }
+            } else {
+                for byte in bytes.iter().rev() {
+                    let byte = builder.small(i64::from(*byte))?;
+                    list = builder.cons(byte, list)?;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        for character in value.to_string_lossy().chars().rev() {
+            let character = builder.small(i64::from(u32::from(character)))?;
+            list = builder.cons(character, list)?;
+        }
+        builder.select(list)
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_os_getenv_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_os_getenv_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_os_getenv_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_os_getenv_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected getenv terminal leaves the exception terminal available")
 }
 
 /// `os:getenv/2` -- look up `VarName` returning the host value as a
