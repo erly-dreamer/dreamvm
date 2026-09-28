@@ -98,7 +98,10 @@ struct SlotReductionAccounting {
 
 impl SlotReductionAccounting {
     fn open(&mut self) {
-        debug_assert!(!self.open, "a scheduler slot opens reduction accounting once");
+        debug_assert!(
+            !self.open,
+            "a scheduler slot opens reduction accounting once"
+        );
         self.open = true;
     }
 
@@ -973,6 +976,641 @@ impl BeamSlotDriver<'_> {
             .expect("active BEAM terminal prevalidation must match its exact lease");
         if let Some(incident) = first_incident {
             active.retain_active_terminal_contained_incident(incident);
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[inline(never)]
+fn settle_running_pending_send<'scope>(
+    active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
+    task: &mut Task<LatencyPolicy>,
+    mut heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    slot: &mut BeamSlotDriver<'_>,
+    pending: crate::task::PendingResidentSend,
+) -> PendingResidentMaterializationAttempt {
+    match active_kernel.settle_running_selected_send(
+        task,
+        &mut heap_scope,
+        &mut slot.io.port_table,
+        pending,
+    ) {
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::BeamContinue,
+        )
+        | crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
+        ) => PendingResidentMaterializationAttempt::Installed,
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::BeamYield,
+        ) => PendingResidentMaterializationAttempt::BeamYield,
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
+        ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::RustHostComplete,
+        ) => unreachable!("a running Task terminal cannot complete a RustHost send"),
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::RustlerNifComplete,
+        ) => PendingResidentMaterializationAttempt::RustlerNifComplete,
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::NifInitContinue(request),
+        ) => PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::NifInit(
+            request,
+        )),
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::InetControl(pending),
+        ) => PendingResidentMaterializationAttempt::Retry(
+            PendingResidentMaterialization::InetControl(*pending),
+        ),
+        crate::process_kernel::RunningResidentSendSettlement::Installed(
+            crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
+        ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
+        crate::process_kernel::RunningResidentSendSettlement::Retry(pending) => {
+            PendingResidentMaterializationAttempt::Retry(PendingResidentMaterialization::Send(
+                pending,
+            ))
+        }
+        crate::process_kernel::RunningResidentSendSettlement::Fatal(failure) => {
+            PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(failure))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[inline(never)]
+fn settle_running_non_send_materialization<'scope>(
+    active_kernel: &mut crate::process_kernel::ActiveBeamKernelResidentScope<'scope>,
+    task: &mut Task<LatencyPolicy>,
+    mut heap_scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
+    slot: &mut BeamSlotDriver<'_>,
+    pending: PendingResidentMaterialization,
+) -> PendingResidentMaterializationAttempt {
+    match pending {
+        PendingResidentMaterialization::Operand(request) => {
+            match active_kernel.install_running_operand_materialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Operand(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::OperandMaterializationFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::ListDeconstruction(request) => {
+            match active_kernel.install_running_list_deconstruction(task, &mut heap_scope, request)
+            {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::ListDeconstruction(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::ListDeconstructionFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::TupleElement(request) => {
+            match active_kernel.install_running_tuple_element_projection(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::TupleElement(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::TupleElementProjectionFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::UpdateRecord(request) => {
+            match active_kernel.install_running_update_record_materialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::UpdateRecord(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::UpdateRecordMaterializationFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::PersistentTerm(request) => {
+            match active_kernel.install_running_persistent_term_settlement(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::PersistentTerm(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::PersistentTermSettlementFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::Ets(request) => {
+            match active_kernel.install_running_ets_settlement(task, &mut heap_scope, request) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Ets(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::EtsSettlementFailed(
+                        failure,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::NifInit(request) => {
+            match active_kernel.settle_running_resident_nif_init(
+                task,
+                &mut heap_scope,
+                &slot.env.code_server,
+                request,
+            ) {
+                crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                crate::process_kernel::RunningResidentNifInitSettlement::Retry {
+                    request,
+                    allocation_retry: _,
+                } => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::NifInit(request),
+                ),
+                crate::process_kernel::RunningResidentNifInitSettlement::Send(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Send(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentNifInitSettlement::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::ResidentNifInitSettlementFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::SelectVal(request) => {
+            match active_kernel.install_running_select_val_materialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::SelectVal(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::SelectValMaterializationFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::PutRecord(request) => {
+            match active_kernel.install_running_put_record_materialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::PutRecord(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::PutRecordMaterializationFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::ModuleInfo(request) => {
+            match active_kernel.install_running_module_info_materialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::ModuleInfo(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::ModuleInfoMaterializationFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::TracePatternSource(request) => {
+            match active_kernel.install_running_selected_trace_pattern_source(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::TracePatternSource(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::SelectedTracePatternSourceFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::CallTrace(request) => {
+            match active_kernel.publish_running_selected_call_trace(task, request) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::CallTrace(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::SelectedCallTraceEmissionFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberEval(pending) => {
+            match active_kernel.prepare_running_selected_fiber_eval(task, &mut heap_scope, pending)
+            {
+                crate::process_kernel::RunningResidentFiberEvalSettlement::Ready(request) => {
+                    PendingResidentMaterializationAttempt::FiberEval(request)
+                }
+                crate::process_kernel::RunningResidentFiberEvalSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberEval(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberEvalSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberResolver(pending) => {
+            match active_kernel.prepare_running_selected_fiber_resolver(
+                task,
+                &mut heap_scope,
+                pending,
+            ) {
+                crate::process_kernel::RunningResidentFiberResolverSettlement::Ready(request) => {
+                    PendingResidentMaterializationAttempt::FiberResolver(request)
+                }
+                crate::process_kernel::RunningResidentFiberResolverSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberResolver(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberResolverSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberExit(pending) => {
+            match active_kernel.settle_running_selected_fiber_exit(task, &mut heap_scope, pending) {
+                crate::process_kernel::RunningResidentFiberExitSettlement::Ready(deliver) => {
+                    PendingResidentMaterializationAttempt::FiberDeliver(deliver)
+                }
+                crate::process_kernel::RunningResidentFiberExitSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberExit(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberExitSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Publication,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberTimerArm(pending) => {
+            match active_kernel.prepare_running_selected_fiber_timer(task, &mut heap_scope, pending)
+            {
+                crate::process_kernel::RunningResidentFiberTimerSettlement::Ready(deliver) => {
+                    PendingResidentMaterializationAttempt::FiberDeliver(deliver)
+                }
+                crate::process_kernel::RunningResidentFiberTimerSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberTimerArm(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberTimerSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberGenCall(pending) => {
+            match active_kernel.prepare_running_selected_fiber_gen_call(
+                task,
+                &mut heap_scope,
+                pending,
+            ) {
+                crate::process_kernel::RunningResidentFiberGenCallSettlement::Send(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Send(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberGenCallSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberGenCall(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberGenCallSettlement::Failed(deliver) => {
+                    PendingResidentMaterializationAttempt::FiberDeliver(deliver)
+                }
+                crate::process_kernel::RunningResidentFiberGenCallSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::FiberMultiCall(pending) => {
+            match active_kernel.prepare_running_selected_fiber_multi_call(
+                task,
+                &mut heap_scope,
+                pending,
+                dreamvm_timer::now_ms(),
+            ) {
+                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Send(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Send(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::FiberMultiCall(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Ready(outcome) => {
+                    PendingResidentMaterializationAttempt::NativeFiber(outcome)
+                }
+                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::MailboxAwaitStart(pending) => {
+            match active_kernel.prepare_running_selected_mailbox_await_start(pending) {
+                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Send(
+                    pending,
+                ) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::Send(pending),
+                ),
+                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Retry(
+                    pending,
+                ) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::MailboxAwaitStart(pending),
+                ),
+                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Fatal => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        dreamvm_interp::SelectedSendFailure::Detach,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::Send(_) => {
+            unreachable!("selected send materialization uses its own small frame")
+        }
+        PendingResidentMaterialization::InetControl(pending) => {
+            match active_kernel.drive_running_selected_inet_control(task, &mut heap_scope, pending)
+            {
+                crate::process_kernel::RunningResidentInetControlSettlement::Send(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::Send(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentInetControlSettlement::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::InetControl(pending),
+                    )
+                }
+                crate::process_kernel::RunningResidentInetControlSettlement::SignalFirst(
+                    pending,
+                ) => PendingResidentMaterializationAttempt::InetSignalFirst(pending),
+                crate::process_kernel::RunningResidentInetControlSettlement::Wait => {
+                    PendingResidentMaterializationAttempt::InetWaitInstalled
+                }
+                crate::process_kernel::RunningResidentInetControlSettlement::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(InterpError::SelectedSendFailed(
+                        failure,
+                    ))
+                }
+            }
+        }
+        PendingResidentMaterialization::ReceiveRemoval(pending) => {
+            match active_kernel.settle_running_resident_receive_removal(
+                task,
+                &mut heap_scope,
+                pending,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    let _ = active_kernel.complete_receive_removal_service();
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::ReceiveRemoval(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    task.interp.abort_resident_receive_candidate();
+                    let _ = active_kernel.complete_receive_removal_service();
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::ResidentReceiveFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::ExceptionFrom(pending) => {
+            match active_kernel.settle_running_exception_from_sequence(pending) {
+                crate::process_kernel::RunningResidentExceptionFromSequenceSettlement::Complete(
+                    completed,
+                ) => PendingResidentMaterializationAttempt::ExceptionFrom(completed),
+                crate::process_kernel::RunningResidentExceptionFromSequenceSettlement::Retry(
+                    pending,
+                ) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::ExceptionFrom(pending),
+                ),
+            }
+        }
+        PendingResidentMaterialization::WritableConstruction(request) => {
+            match active_kernel.settle_running_writable_construction(task, &mut heap_scope, request)
+            {
+                crate::process_kernel::RunningWritableConstructionSettlement::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                crate::process_kernel::RunningWritableConstructionSettlement::RetryPhaseOne(
+                    request,
+                ) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::WritableConstruction(request),
+                ),
+                crate::process_kernel::RunningWritableConstructionSettlement::RetryException(
+                    request,
+                ) => PendingResidentMaterializationAttempt::Retry(
+                    PendingResidentMaterialization::WritableConstructionException(request),
+                ),
+                crate::process_kernel::RunningWritableConstructionSettlement::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(failure)
+                }
+            }
+        }
+        PendingResidentMaterialization::WritableConstructionException(request) => {
+            match active_kernel.install_running_writable_construction_exception(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                crate::process_kernel::RunningWritableConstructionException::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                crate::process_kernel::RunningWritableConstructionException::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::WritableConstructionException(request),
+                    )
+                }
+                crate::process_kernel::RunningWritableConstructionException::WritableFatal(
+                    failure,
+                ) => PendingResidentMaterializationAttempt::Fatal(
+                    InterpError::WritableConstructionSettlementFailed(failure),
+                ),
+                crate::process_kernel::RunningWritableConstructionException::ExceptionFatal(
+                    failure,
+                ) => PendingResidentMaterializationAttempt::Fatal(
+                    InterpError::ResidentExceptionMaterializationFailed(failure),
+                ),
+            }
+        }
+        PendingResidentMaterialization::WritableInitialization(request) => {
+            match active_kernel.install_running_writable_initialization(
+                task,
+                &mut heap_scope,
+                request,
+            ) {
+                crate::process_kernel::RunningWritableInitialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                crate::process_kernel::RunningWritableInitialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::WritableInitialization(request),
+                    )
+                }
+                crate::process_kernel::RunningWritableInitialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(failure)
+                }
+            }
+        }
+        PendingResidentMaterialization::StatelessBif(request) => {
+            match active_kernel.install_running_resident_stateless_bif(
+                task,
+                &mut heap_scope,
+                &slot.env.bifs.bif_table,
+                request,
+            ) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(request) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::StatelessBif(request),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+            }
+        }
+        PendingResidentMaterialization::DistSpawn(pending) => {
+            match active_kernel.install_running_selected_dist_spawn(task, &mut heap_scope, pending)
+            {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::DistSpawn(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+            }
         }
     }
 }
@@ -4505,687 +5143,25 @@ impl Scheduler {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 if let Some(pending) = task.pending_resident_materialization.take() {
                     let resume_start = slot_timing_on.then(std::time::Instant::now);
+                    // Keep the ordinary send terminal out of the large lexical
+                    // materialization frame. A local alias can synchronously
+                    // import a structured message into the current process.
                     let attempt = match pending {
-                        PendingResidentMaterialization::Operand(request) => {
-                            match active_kernel.install_running_operand_materialization(
+                        PendingResidentMaterialization::Send(pending) =>
+                            settle_running_pending_send(
+                                &mut active_kernel,
                                 task,
                                 &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::Operand(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::OperandMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::ListDeconstruction(request) => {
-                            match active_kernel.install_running_list_deconstruction(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::ListDeconstruction(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::ListDeconstructionFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::TupleElement(request) => {
-                            match active_kernel.install_running_tuple_element_projection(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::TupleElement(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::TupleElementProjectionFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::UpdateRecord(request) => {
-                            match active_kernel.install_running_update_record_materialization(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::UpdateRecord(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::UpdateRecordMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::PersistentTerm(request) => {
-                            match active_kernel.install_running_persistent_term_settlement(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::PersistentTerm(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::PersistentTermSettlementFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::Ets(request) => {
-                            match active_kernel.install_running_ets_settlement(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::Ets(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::EtsSettlementFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::NifInit(request) => {
-                            match active_kernel.settle_running_resident_nif_init(
-                                task,
-                                &mut heap_scope,
-                                &slot.env.code_server,
-                                request,
-                            ) {
-                                crate::process_kernel::RunningResidentNifInitSettlement::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                crate::process_kernel::RunningResidentNifInitSettlement::Retry {
-                                    request,
-                                    allocation_retry: _,
-                                } => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::NifInit(request),
-                                ),
-                                crate::process_kernel::RunningResidentNifInitSettlement::Send(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::Send(pending),
-                                ),
-                                crate::process_kernel::RunningResidentNifInitSettlement::Fatal(
-                                    failure,
-                                ) => PendingResidentMaterializationAttempt::Fatal(
-                                    InterpError::ResidentNifInitSettlementFailed(failure),
-                                ),
-                            }
-                        }
-                        PendingResidentMaterialization::SelectVal(request) => {
-                            match active_kernel.install_running_select_val_materialization(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::SelectVal(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectValMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::PutRecord(request) => {
-                            match active_kernel.install_running_put_record_materialization(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::PutRecord(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::PutRecordMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::ModuleInfo(request) => {
-                            match active_kernel.install_running_module_info_materialization(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::ModuleInfo(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::ModuleInfoMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::TracePatternSource(request) => {
-                            match active_kernel.install_running_selected_trace_pattern_source(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::TracePatternSource(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedTracePatternSourceFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::CallTrace(request) => {
-                            match active_kernel
-                                .publish_running_selected_call_trace(task, request)
-                            {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::CallTrace(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedCallTraceEmissionFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberEval(pending) => {
-                            match active_kernel.prepare_running_selected_fiber_eval(
-                                task,
-                                &mut heap_scope,
+                                &mut slot,
                                 pending,
-                            ) {
-                                crate::process_kernel::RunningResidentFiberEvalSettlement::Ready(
-                                    request,
-                                ) => PendingResidentMaterializationAttempt::FiberEval(request),
-                                crate::process_kernel::RunningResidentFiberEvalSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberEval(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberEvalSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberResolver(pending) => {
-                            match active_kernel.prepare_running_selected_fiber_resolver(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentFiberResolverSettlement::Ready(
-                                    request,
-                                ) => PendingResidentMaterializationAttempt::FiberResolver(request),
-                                crate::process_kernel::RunningResidentFiberResolverSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberResolver(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberResolverSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberExit(pending) => {
-                            match active_kernel.settle_running_selected_fiber_exit(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentFiberExitSettlement::Ready(
-                                    deliver,
-                                ) => PendingResidentMaterializationAttempt::FiberDeliver(deliver),
-                                crate::process_kernel::RunningResidentFiberExitSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberExit(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberExitSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Publication,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberTimerArm(pending) => {
-                            match active_kernel.prepare_running_selected_fiber_timer(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentFiberTimerSettlement::Ready(
-                                    deliver,
-                                ) => PendingResidentMaterializationAttempt::FiberDeliver(deliver),
-                                crate::process_kernel::RunningResidentFiberTimerSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberTimerArm(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberTimerSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberGenCall(pending) => {
-                            match active_kernel.prepare_running_selected_fiber_gen_call(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Send(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::Send(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberGenCall(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Failed(
-                                    deliver,
-                                ) => PendingResidentMaterializationAttempt::FiberDeliver(deliver),
-                                crate::process_kernel::RunningResidentFiberGenCallSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::FiberMultiCall(pending) => {
-                            match active_kernel.prepare_running_selected_fiber_multi_call(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                                dreamvm_timer::now_ms(),
-                            ) {
-                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Send(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::Send(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::FiberMultiCall(pending),
-                                ),
-                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Ready(
-                                    outcome,
-                                ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
-                                crate::process_kernel::RunningResidentFiberMultiCallSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::MailboxAwaitStart(pending) => {
-                            match active_kernel
-                                .prepare_running_selected_mailbox_await_start(pending)
-                            {
-                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Send(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::Send(pending),
-                                ),
-                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::MailboxAwaitStart(pending),
-                                ),
-                                crate::process_kernel::RunningResidentMailboxAwaitStartSettlement::Fatal => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(
-                                            dreamvm_interp::SelectedSendFailure::Detach,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::Send(pending) => {
-                            match active_kernel.settle_running_selected_send(
-                                task,
-                                &mut heap_scope,
-                                &mut slot.io.port_table,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::BeamContinue,
-                                )
-                                | crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::RuntimeDebuggerContinue,
-                                ) => PendingResidentMaterializationAttempt::Installed,
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::BeamYield,
-                                ) => PendingResidentMaterializationAttempt::BeamYield,
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::NativeFiber(outcome),
-                                ) => PendingResidentMaterializationAttempt::NativeFiber(outcome),
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::RustHostComplete,
-                                ) => unreachable!(
-                                    "a running Task terminal cannot complete a RustHost send"
-                                ),
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::RustlerNifComplete,
-                                ) => PendingResidentMaterializationAttempt::RustlerNifComplete,
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::NifInitContinue(
-                                        request,
-                                    ),
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::NifInit(request),
-                                ),
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::InetControl(
-                                        pending,
-                                    ),
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::InetControl(*pending),
-                                ),
-                                crate::process_kernel::RunningResidentSendSettlement::Installed(
-                                    crate::task::PendingResidentSendOutcome::MailboxAwaitStarted,
-                                ) => PendingResidentMaterializationAttempt::MailboxAwaitStarted,
-                                crate::process_kernel::RunningResidentSendSettlement::Retry(
-                                    pending,
-                                ) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::Send(pending),
-                                    )
-                                }
-                                crate::process_kernel::RunningResidentSendSettlement::Fatal(
-                                    failure,
-                                ) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::SelectedSendFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::InetControl(pending) => {
-                            match active_kernel.drive_running_selected_inet_control(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                crate::process_kernel::RunningResidentInetControlSettlement::Send(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::Send(pending),
-                                ),
-                                crate::process_kernel::RunningResidentInetControlSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::InetControl(pending),
-                                ),
-                                crate::process_kernel::RunningResidentInetControlSettlement::SignalFirst(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::InetSignalFirst(pending),
-                                crate::process_kernel::RunningResidentInetControlSettlement::Wait => {
-                                    PendingResidentMaterializationAttempt::InetWaitInstalled
-                                }
-                                crate::process_kernel::RunningResidentInetControlSettlement::Fatal(
-                                    failure,
-                                ) => PendingResidentMaterializationAttempt::Fatal(
-                                    InterpError::SelectedSendFailed(failure),
-                                ),
-                            }
-                        }
-                        PendingResidentMaterialization::ReceiveRemoval(pending) => {
-                            match active_kernel.settle_running_resident_receive_removal(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    let _ = active_kernel.complete_receive_removal_service();
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(pending) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::ReceiveRemoval(pending),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    task.interp.abort_resident_receive_candidate();
-                                    let _ = active_kernel.complete_receive_removal_service();
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::ResidentReceiveFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::ExceptionFrom(pending) => {
-                            match active_kernel
-                                .settle_running_exception_from_sequence(pending)
-                            {
-                                crate::process_kernel::RunningResidentExceptionFromSequenceSettlement::Complete(
-                                    completed,
-                                ) => PendingResidentMaterializationAttempt::ExceptionFrom(
-                                    completed,
-                                ),
-                                crate::process_kernel::RunningResidentExceptionFromSequenceSettlement::Retry(
-                                    pending,
-                                ) => PendingResidentMaterializationAttempt::Retry(
-                                    PendingResidentMaterialization::ExceptionFrom(pending),
-                                ),
-                            }
-                        }
-                        PendingResidentMaterialization::WritableConstruction(request) => {
-                            match active_kernel.settle_running_writable_construction(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                crate::process_kernel::RunningWritableConstructionSettlement::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                crate::process_kernel::RunningWritableConstructionSettlement::RetryPhaseOne(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::WritableConstruction(
-                                            request,
-                                        ),
-                                    )
-                                }
-                                crate::process_kernel::RunningWritableConstructionSettlement::RetryException(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::WritableConstructionException(
-                                            request,
-                                        ),
-                                    )
-                                }
-                                crate::process_kernel::RunningWritableConstructionSettlement::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(failure)
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::WritableConstructionException(request) => {
-                            match active_kernel
-                                .install_running_writable_construction_exception(
-                                    task,
-                                    &mut heap_scope,
-                                    request,
-                                )
-                            {
-                                crate::process_kernel::RunningWritableConstructionException::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                crate::process_kernel::RunningWritableConstructionException::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::WritableConstructionException(
-                                            request,
-                                        ),
-                                    )
-                                }
-                                crate::process_kernel::RunningWritableConstructionException::WritableFatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::WritableConstructionSettlementFailed(failure),
-                                    )
-                                }
-                                crate::process_kernel::RunningWritableConstructionException::ExceptionFatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::ResidentExceptionMaterializationFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::WritableInitialization(request) => {
-                            match active_kernel.install_running_writable_initialization(
-                                task,
-                                &mut heap_scope,
-                                request,
-                            ) {
-                                crate::process_kernel::RunningWritableInitialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                crate::process_kernel::RunningWritableInitialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::WritableInitialization(
-                                            request,
-                                        ),
-                                    )
-                                }
-                                crate::process_kernel::RunningWritableInitialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(failure)
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::StatelessBif(request) => {
-                            match active_kernel.install_running_resident_stateless_bif(
-                                task,
-                                &mut heap_scope,
-                                &slot.env.bifs.bif_table,
-                                request,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(request) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::StatelessBif(request),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::StatelessBifDispatchFailed(failure),
-                                    )
-                                }
-                            }
-                        }
-                        PendingResidentMaterialization::DistSpawn(pending) => {
-                            match active_kernel.install_running_selected_dist_spawn(
-                                task,
-                                &mut heap_scope,
-                                pending,
-                            ) {
-                                RunningResidentMaterialization::Installed => {
-                                    PendingResidentMaterializationAttempt::Installed
-                                }
-                                RunningResidentMaterialization::Retry(pending) => {
-                                    PendingResidentMaterializationAttempt::Retry(
-                                        PendingResidentMaterialization::DistSpawn(pending),
-                                    )
-                                }
-                                RunningResidentMaterialization::Fatal(failure) => {
-                                    PendingResidentMaterializationAttempt::Fatal(
-                                        InterpError::StatelessBifDispatchFailed(failure),
-                                    )
-                                }
-                            }
-                        }
+                            ),
+                        pending => settle_running_non_send_materialization(
+                            &mut active_kernel,
+                            task,
+                            &mut heap_scope,
+                            &mut slot,
+                            pending,
+                        ),
                     };
                     if let Some(elapsed) = resume_start.map(|start| start.elapsed()) {
                         operand_materialization_elapsed += elapsed;
@@ -11756,10 +11732,7 @@ mod slot_reduction_accounting_tests {
             accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37),
             Some(37)
         );
-        assert_eq!(
-            accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37),
-            None
-        );
+        assert_eq!(accounting.take_spent(LatencyPolicy::SLOT_BUDGET - 37), None);
     }
 
     #[test]

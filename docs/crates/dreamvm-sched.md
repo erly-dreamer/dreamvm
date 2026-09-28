@@ -2263,9 +2263,13 @@ inactive aliases, remote references, tuple ports, and invalid targets preserve
 OTP's distinct drop, distribution, port, trace, and `badarg` laws. Invalid
 options and an unconnected `[noconnect]` return stop before trace, token, or
 distribution publication. Priority survives local pid, registered name, or
-eligible alias settlement and the corresponding remote target families. The
-default composition retains the legacy staging path and its explicit
-pre-effect divergences.
+eligible alias settlement and the corresponding remote target families.
+
+The selected slot drives pending sends in a separate call frame from other
+resident materialization. A local alias can publish a structured message and
+fold its arrival into the running process in the same slot; separating these
+frames leaves room for the rooted fragment import on bounded thread stacks.
+The split preserves the same pending holder, retry, and publication order.
 
 Selected inbound distribution uses the same destination terminal. The
 scheduler withdraws exactly one durable distribution-inbox head, resolves a
