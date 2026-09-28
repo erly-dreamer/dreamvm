@@ -39,7 +39,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use dreamvm_ir::DreamModule;
 use dreamvm_loader::LoadedModuleInfo;
-use dreamvm_term::{FunClosure, VmIdentityDomain};
+use dreamvm_term::VmIdentityDomain;
 use erly_symbols::Atom;
 use thiserror::Error;
 
@@ -3565,21 +3565,12 @@ impl CodeServer {
         })
     }
 
-    /// Resolve and admit one local closure against this server's exact slots.
-    ///
-    /// Current is checked first by the closure's logical ErlFunEntry identity.
-    /// Old is considered only when a distinct current generation does not own
-    /// that identity. Raw module owners do not enter this authority seam.
-    #[doc(hidden)]
-    pub fn admit_local_fun(&self, closure: &FunClosure) -> CallableGenerationAdmission {
-        self.admit_local_fun_identity(closure.module.atom(), closure.new_uniq.as_deref())
-    }
-
     /// Resolve and admit one rootless local-fun identity.
     ///
     /// Selected execution projects these two scalar fields from its resident
     /// fun descriptor without constructing the legacy owning fun value. The
-    /// generation law is identical to [`Self::admit_local_fun`].
+    /// current generation is checked first; old is considered only when a
+    /// distinct current generation does not own the logical fun identity.
     #[doc(hidden)]
     pub fn admit_local_fun_identity(
         &self,

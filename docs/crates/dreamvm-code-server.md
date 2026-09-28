@@ -172,10 +172,12 @@ snapshot. Entries carry the VM-qualified function atom and arity selected from
 that generation's `nif_start` function heads. Reflection therefore follows the
 retained current or old generation rather than a mutable global registry.
 
-Local-fun admission compares the closure's logical ErlFunEntry identity with
-current first. An identical-byte reload is therefore current even when old has
-the same logical identity. Old is consulted only when a distinct current does
-not own the fun. External fun admission always selects current. A successful
+Local-fun admission receives the selected resident descriptor's module atom
+and optional 16-byte identity digest. It compares that logical ErlFunEntry
+identity with current first. An identical-byte reload is therefore current
+even when old has the same logical identity. Old is consulted only when a
+distinct current does not own the fun. No owning `FunClosure` crosses into the
+registry. External fun admission always selects current. A successful
 admission moves one non-cloneable `CallableGenerationLease` into the
 interpreter's private structural execution owner. The lease exposes only a
 borrowed module projection and no record or registry owner.
