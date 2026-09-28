@@ -94,6 +94,11 @@ update. The scope copies the exact root words, asks the RegionSet owner for a
 source-free removal receipt, and publishes rewritten roots and binary virtual
 heap totals only after the owner commits. A missing key commits a no-op and
 retains the original map root.
+Resident map snapshot key and value results use an admitted complete inventory
+to cons one existing item onto the accumulating list. Vacant B5 young capacity
+publishes without moving roots; exhausted capacity grows the sole owner and
+rewrites every admitted slot before returning an opaque built result. The
+scope preserves binary-vheap usage because this step adds no binary lease.
 The resident map-query collection category carries its ordinary roots,
 semantic roots, and separate result slot. Postcollection refresh receives the
 first two ranges while the result slot remains in the rewritten root inventory.

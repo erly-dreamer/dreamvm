@@ -29,6 +29,12 @@ with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
 
+The selected yielding map snapshot keeps each prepared resident key or value
+root in the complete running inventory while the heap appends its result cons.
+On B5 growth the same inventory rewrites every holder and refreshes the
+snapshot's semantic roots before the opaque result enters the continuation.
+Association snapshots retain the tuple-building transaction.
+
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of
 ProcessState, ResidentStore, host ingress, native attachments, the nonresident
 file-device service, timers, resource-owner capabilities, and VM-scoped reply

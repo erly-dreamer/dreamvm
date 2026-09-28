@@ -4318,6 +4318,71 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Cons one already-rooted resident map snapshot item onto its accumulator.
+    ///
+    /// The complete running inventory stays admitted through in-place append
+    /// or geometric B5 growth. Only a committed result may fill the caller's
+    /// unpublished snapshot holder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_resident_map_snapshot_cons<'roots, InventoryError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        item_root_ordinal: usize,
+        accumulator_root_ordinal: usize,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        build: impl for<'scan> FnOnce(
+            &mut ProcessRegionRootAdmission<'scan>,
+        ) -> Result<(Rootset<'roots>, ProcessRegionPostCollection<'roots>), InventoryError>,
+    ) -> Result<ProcessBuiltTerm, ProcessRegionResidentMapSnapshotFailure<InventoryError>> {
+        let identity = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(ProcessRegionResidentMapSnapshotFailure::TermDomain)?;
+        let mut admission = ProcessRegionRootAdmission {
+            owner: &mut self.heap.region_set,
+            identity,
+            _thread_bound: core::marker::PhantomData,
+        };
+        let (mut roots, post_rewrite) =
+            build(&mut admission).map_err(ProcessRegionResidentMapSnapshotFailure::Inventory)?;
+        drop(admission);
+        let mut root_words = Vec::new();
+        root_words.try_reserve_exact(roots.len()).map_err(|_| {
+            ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure
+        })?;
+        root_words.extend(roots.iter().copied());
+        if root_words.capacity() != roots.len() {
+            return Err(ProcessRegionResidentMapSnapshotFailure::RootScratchAllocationFailure);
+        }
+        let base = self.heap.region_set_binary_vheap_base();
+        let commit = self
+            .heap
+            .region_set
+            .install_resident_map_snapshot_cons(
+                lease,
+                root_words.into_boxed_slice(),
+                item_root_ordinal,
+                accumulator_root_ordinal,
+                base,
+            )
+            .map_err(ProcessRegionResidentMapSnapshotFailure::Build)?;
+        if let Some(rewritten) = &commit.rewritten_existing_roots {
+            for (slot, word) in roots.slots_mut().zip(rewritten.iter().copied()) {
+                **slot = word;
+            }
+            post_rewrite.run(&self.heap.region_set, lease, Some(capability), rewritten);
+        }
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(ProcessBuiltTerm {
+            word: commit.exported_root,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
     /// Install the current GetMapElements value as one opaque cohort.
     ///
     /// The lexical selection, complete holder inventory, transient resident
@@ -5602,6 +5667,17 @@ pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
     RootScratchAllocationFailure,
     /// The purpose-bound RegionSet transaction rejected before publication.
     Install(RegionSetPersistentMapPairFailure<ResolveError>),
+}
+
+/// Failure before a resident map snapshot cons becomes publishable.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessRegionResidentMapSnapshotFailure<InventoryError> {
+    TermDomain(TermDomainClockRejection),
+    Inventory(InventoryError),
+    RootScratchAllocationFailure,
+    Build(RegionSetTermBuildRejection),
 }
 
 /// Failure before one dynamic map-semantic root joins its holder inventory.

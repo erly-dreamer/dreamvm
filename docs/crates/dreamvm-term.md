@@ -941,6 +941,12 @@ root-rewriting transaction remains the fallback for imported elements, pair
 tuples, and exhausted direct capacity. Snapshot replacement grows young
 capacity geometrically so an ordinary map walk does not relocate the complete
 heap for each inline element.
+Resident key and value entries use the same direct cons boundary with the
+item and accumulator still rooted in the caller's complete inventory. If the
+young tail is full, stopped geometric growth rewrites that inventory once
+before appending. Failure before growth publication leaves the old owner and
+roots intact; the cons becomes visible only after both words and start marks
+are complete.
 
 The 64-bit layouts are 24 bytes for `PortableImmediate`, 32 bytes for the
 Fragment capability, 40 bytes for `PersistentRoot`, 88 bytes for a direct-root
