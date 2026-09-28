@@ -3866,63 +3866,8 @@ impl Scheduler {
             | CrossSchedSignal::MonitorDown { .. }
             | CrossSchedSignal::PortMonitorDown(..)
             | CrossSchedSignal::Exit { .. }
-            | CrossSchedSignal::GroupLeader { .. }
-            | CrossSchedSignal::SystemTask { .. } => {
+            | CrossSchedSignal::GroupLeader { .. } => {
                 unreachable!("selected deliveries settle before the control switch")
-            }
-
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            CrossSchedSignal::SystemTask {
-                target,
-                requester,
-                request_id,
-                task,
-            } => {
-                let Some(key) = self.local_pid_key(&target) else {
-                    return;
-                };
-                let kind = match task {
-                    dreamvm_resources::CrossSchedSystemTask::GarbageCollect { major } => {
-                        SystemTaskKind::GarbageCollect {
-                            mode: if major {
-                                dreamvm_process::GcRequest::Major
-                            } else {
-                                dreamvm_process::GcRequest::Minor
-                            },
-                        }
-                    }
-                    dreamvm_resources::CrossSchedSystemTask::CheckProcessCode { module } => {
-                        SystemTaskKind::CheckProcessCode { module }
-                    }
-                };
-                // Residency is tested before the write rather than through
-                // it, because the dead-target arm below still needs the
-                // request this signal carries.
-                if self.kernel.resident_pid(&key).is_some() {
-                    self.kernel.with_resident_mut(&key, |proc| {
-                        proc.push_signal(Signal::SystemTask {
-                            request_id: request_id.into_term(),
-                            requester,
-                            kind,
-                        });
-                    });
-                    self.kernel.queue_wakeup(target);
-                } else {
-                    let tag = match kind {
-                        SystemTaskKind::GarbageCollect { .. } => "garbage_collect",
-                        SystemTaskKind::CheckProcessCode { .. } => "check_process_code",
-                    };
-                    let reply = Term::tuple(vec![
-                        Term::atom(
-                            erly_symbols::Atom::from_utf8(tag.as_bytes()).expect("static atom"),
-                        ),
-                        request_id.into_term(),
-                        Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("static atom")),
-                    ]);
-                    let _ = self.kernel.with_resident_ops(|residents| {
-                        residents.deliver_send(&key, &Term::pid(requester), &reply, true)
-                    });
-                }
             }
 
             // The wakeup half of ADR-0022 decoupled delivery. Entries were staged
