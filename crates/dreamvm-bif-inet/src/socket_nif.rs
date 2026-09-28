@@ -1093,9 +1093,9 @@ struct OtpLevel {
     /// `descP->iow`. Stored and reported; DREAM sends no inform-on-wrap
     /// counter messages.
     iow: bool,
-    /// `descP->selectRead`. Stored and reported; DREAM's select protocol is
-    /// driven by the caller's own handle rather than by a descriptor-wide
-    /// toggle.
+    /// `descP->selectRead`. A completed selected stream receive with a handle
+    /// keeps that reader current, arms the next read select, and returns
+    /// `{select_read, Data}` instead of `{ok, Data}`.
     select_read: bool,
     /// `descP->meta.ref`. An arbitrary term only the controlling process may
     /// write; `None` reports OTP's initial `undefined`.
@@ -9275,6 +9275,30 @@ pub fn bif_ps_nif_setopt_5_selected<'call>(
     if option == 1003 {
         return selected_set_controller(call, args, &registry, key, &slot);
     }
+    if option == 1011 {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        if matches!(&*state, SockState::Closed) {
+            return selected_open_result(call, args, "error", "closed");
+        }
+        let value = match selected_socket_atom_arg(args, 3) {
+            Ok(Some(value)) if value.as_str() == "true" => true,
+            Ok(Some(value)) if value.as_str() == "false" => false,
+            Ok(_) => return selected_open_result(call, args, "invalid", "value"),
+            Err(exception) => return selected_socket_raise(call, exception),
+        };
+        let outcome = call
+            .return_atom(args, Atom::known("ok"))
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
+        if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+            slot.otp
+                .lock()
+                .expect("socket otp options poisoned")
+                .select_read = value;
+        }
+        return outcome;
+    }
     if option != 1004 {
         return selected_open_result(call, args, "invalid", "socket_option");
     }
@@ -9347,6 +9371,29 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
     };
     if level.as_ref().is_none_or(|level| level.as_str() != "otp") {
         return selected_socket_raise(call, ExceptionSpec::Badarg);
+    }
+    if option == 1011 {
+        let select_read = {
+            let state = slot.state.lock().expect("socket slot poisoned");
+            if matches!(&*state, SockState::Closed) {
+                return selected_open_result(call, args, "error", "closed");
+            }
+            slot.otp
+                .lock()
+                .expect("socket otp options poisoned")
+                .select_read
+        };
+        return call
+            .return_built(args, &[], move |builder| {
+                let ok = builder.atom(Atom::known("ok"))?;
+                let value =
+                    builder.atom(Atom::known(if select_read { "true" } else { "false" }))?;
+                let result = builder.tuple(&[ok, value])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_socket_raise(call, selected_socket_install_failure(failure))
+            });
     }
     if option != 1004 {
         return selected_open_result(call, args, "invalid", "socket_option");
@@ -10103,13 +10150,31 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
         .lock()
         .expect("socket counters poisoned")
         .read_tries += 1;
-    let attempt = try_read_now(&rd, length, zero_plan, flags, buffers);
+    // OTP's read mutex serializes the selectRead option with a completed
+    // receive. Hold the descriptor-local option lock through this nonblocking
+    // syscall so the completion observes one exact option value.
+    let (attempt, select_read) = {
+        let otp = slot.otp.lock().expect("socket otp options poisoned");
+        (
+            try_read_now(&rd, length, zero_plan, flags, buffers),
+            otp.select_read,
+        )
+    };
     match attempt {
         ReadNow::Data(bytes) => {
             slot.counters
                 .lock()
                 .expect("socket counters poisoned")
                 .read_success(bytes.len());
+            if select_read && let Some(registration) = admission.as_ref() {
+                let outcome = selected_recv_bytes_result(call, args, "select_read", bytes);
+                if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                    arm_selected_recv_ready(&slot, Arc::clone(registration));
+                } else {
+                    complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
+                }
+                return outcome;
+            }
             if admission.is_some() {
                 complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
             }

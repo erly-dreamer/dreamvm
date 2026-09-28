@@ -721,6 +721,11 @@ accepts OTP's bare size, `default`, or `{Reads, Size}` form and commits only
 after its return terminal installs; the getter builds the bare or paired
 value under the caller's destination owner. An accepted socket reads the
 listener's copied setting through the same getter.
+The same private leaves store and read `{otp,select_read}` as OTP's boolean
+option 1011. A completed stream receive with a select handle keeps that
+reader at the head of the receive FIFO, returns `{select_read, Data}` through
+the loaded `socket.erl` wrapper, and arms its next readiness notification.
+The poll-only `zero` handle continues to return ordinary `{ok, Data}`.
 The selected private `nif_accept/2` attempts one nonblocking accept from that
 listener. A would-block result retains the caller's select reference in the
 bounded listener FIFO and arms a non-consuming readiness notification. A

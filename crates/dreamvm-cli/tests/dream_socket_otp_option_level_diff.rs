@@ -47,6 +47,7 @@ main(_) ->
     p("debug", fun debug/0),
     p("iow", fun iow/0),
     p("select_read", fun select_read/0),
+    p("select_read_delivery", fun select_read_delivery/0),
     p("meta", fun meta/0),
     p("meta_survives_bind", fun meta_survives_bind/0),
     p("rcvbuf_default", fun rcvbuf_default/0),
@@ -140,6 +141,37 @@ select_read() ->
     D = socket:setopt(S, {otp, select_read}, yes),
     socket:close(S),
     {A, B, C, D}.
+
+%% A completed handled receive keeps the reader's select active. A poll-only
+%% receive after the next readiness notification must not arm another one.
+select_read_delivery() ->
+    {A, C} = tcp_pair(),
+    ok = socket:setopt(A, {otp, select_read}, true),
+    Handle = make_ref(),
+    ok = socket:send(C, <<"a">>),
+    First = recv_select_read(A, Handle),
+    ok = socket:send(C, <<"b">>),
+    Woke = receive
+        {'$socket', A, select, Handle} -> true
+    after 2000 -> false
+    end,
+    Next = socket:recv(A, 1, [], 0),
+    _ = socket:cancel(A, {select_info, recv, Handle}),
+    socket:close(C), socket:close(A),
+    {First, Woke, Next}.
+
+recv_select_read(Socket, Handle) ->
+    case socket:recv(Socket, 1, [], Handle) of
+        {select, {select_info, recv, Handle}} ->
+            receive
+                {'$socket', Socket, select, Handle} ->
+                    recv_select_read(Socket, Handle)
+            after 2000 -> timeout
+            end;
+        {select_read, {{select_info, recv, Handle}, Data}} ->
+            {select_read, Data};
+        Other -> Other
+    end.
 
 meta() ->
     S = open(),
@@ -456,7 +488,7 @@ fn dream_socket_otp_option_level_matches_otp() {
     let dream = run_dream_escript(&otp_root, &script, &[]);
     let otp_lines = result_lines(&otp);
     let dream_lines = result_lines(&dream);
-    assert_eq!(otp_lines.len(), 32, "OTP probe did not complete:\n{otp}");
+    assert_eq!(otp_lines.len(), 33, "OTP probe did not complete:\n{otp}");
     assert_result_lines_match(
         &dream_lines,
         &otp_lines,
