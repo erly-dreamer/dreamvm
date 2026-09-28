@@ -8,7 +8,7 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 
 [features]
 default = ["beam", "term-heap-kernel-migration"]
-native-processes = ["dep:dreamvm-gc"]
+native-processes = ["dep:dreamvm-gc", "term-heap-kernel-migration"]
 beam = [
     "native-processes",
     "dep:core_affinity",
@@ -36,6 +36,14 @@ beam = [
     "dep:erly-etf",
     "dep:erly-io-lib",
     "dreamvm-rust-process/beam",
+    "dreamvm-bif-erlang/term-heap-kernel-migration",
+    "dreamvm-code-server/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
+    "dreamvm-bif-ssl/term-heap-kernel-migration",
+    "dreamvm-interp/term-heap-kernel-migration",
+    "dreamvm-bif-lists/term-heap-kernel-migration",
+    "dreamvm-test-harness/term-heap-kernel-migration",
+    "rustler/term-heap-kernel-migration",
 ]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
 # plus the process-crate stage hook so the retained stage, status, wake, and
@@ -69,26 +77,16 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-interp/unsafe-arena",
 ]
-# Select the temporary interpreter-only term-kernel vertical for the complete
-# scheduler-owned process stack. This is one compile-time selection, never a
-# per-process mode.
+# Select the one process-term authority for both native-only and BEAM process
+# homes. BEAM-only providers are forwarded by `beam` above.
 term-heap-kernel-migration = [
-    "beam",
-    "dreamvm-bif-erlang/term-heap-kernel-migration",
-    "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-etf/term-heap-kernel-migration",
-    "dreamvm-bif-ssl/term-heap-kernel-migration",
     "dreamvm-fiber/term-heap-kernel-migration",
     "dreamvm-gc/term-heap-kernel-migration",
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
-    "dreamvm-interp/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
-    "dreamvm-bif-lists/term-heap-kernel-migration",
-    "dreamvm-test-harness/term-heap-kernel-migration",
     "dreamvm-timer/term-heap-kernel-migration",
-    "rustler/term-heap-kernel-migration",
 ]
 # Compile the unsafe-JIT interpreter integration. Inline native continuation is
 # conservatively disabled because the former type-erased scheduler probe could

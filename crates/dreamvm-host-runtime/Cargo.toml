@@ -11,6 +11,7 @@ default = ["beam", "term-heap-kernel-migration"]
 native-processes = [
     "dreamvm-rust-process/native-processes",
     "dreamvm-sched/native-processes",
+    "term-heap-kernel-migration",
 ]
 beam = [
     "native-processes",
@@ -29,17 +30,16 @@ beam = [
     "dep:tempfile",
     "dreamvm-rust-process/beam",
     "dreamvm-sched/beam",
-]
-term-heap-kernel-migration = [
-    "beam",
     "dreamvm/term-heap-kernel-migration",
     "dreamvm-bif-os-mon/term-heap-kernel-migration",
-    "dreamvm-bif-traits/term-heap-kernel-migration",
     "dreamvm-code-server/term-heap-kernel-migration",
-    "dreamvm-etf/term-heap-kernel-migration",
     "dreamvm-ets/term-heap-kernel-migration",
-    "dreamvm-fiber/term-heap-kernel-migration",
     "dreamvm-logging/term-heap-kernel-migration",
+]
+term-heap-kernel-migration = [
+    "dreamvm-bif-traits/term-heap-kernel-migration",
+    "dreamvm-etf/term-heap-kernel-migration",
+    "dreamvm-fiber/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
     "dreamvm-nif/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",

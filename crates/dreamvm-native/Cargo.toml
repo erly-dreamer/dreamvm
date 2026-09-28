@@ -10,6 +10,7 @@ description = "DREAM's Rust SDK for terms, messaging, native processes, supervis
 default = ["beam", "term-heap-kernel-migration"]
 native-processes = [
     "dreamvm-host-runtime/native-processes",
+    "term-heap-kernel-migration",
 ]
 beam = [
     "native-processes",
@@ -17,11 +18,10 @@ beam = [
     "dep:dreamvm-code-server",
     "dep:dreamvm-node",
     "dreamvm-host-runtime/beam",
+    "dreamvm-node/term-heap-kernel-migration",
 ]
 term-heap-kernel-migration = [
-    "beam",
     "dreamvm-host-runtime/term-heap-kernel-migration",
-    "dreamvm-node/term-heap-kernel-migration",
 ]
 
 [dependencies]
