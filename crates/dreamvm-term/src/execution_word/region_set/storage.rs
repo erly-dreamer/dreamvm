@@ -1900,7 +1900,7 @@ enum PreparedRegionSetMapUpdatePoint {
         result_word: ExecutionWord,
         result_root_ordinal: usize,
         new_cold_len: usize,
-        binary_vheap: B5BinaryVHeapScan,
+        binary_vheap_words: (usize, usize),
     },
     Changed {
         candidate: RegionSetOwner,
@@ -23325,6 +23325,7 @@ impl RegionSetOwner {
             existing_roots,
             receipt,
             None,
+            None,
             &RelocationFaultSelector::default(),
         )
     }
@@ -23345,6 +23346,31 @@ impl RegionSetOwner {
             existing_roots,
             receipt,
             promotion,
+            None,
+            &RelocationFaultSelector::default(),
+        )
+    }
+
+    /// Install one point using the process holder's exact current binary-vheap
+    /// totals. The immediate-only append route proves that it cannot add or
+    /// remove a binary lease; every other route performs the full B5 census.
+    #[doc(hidden)]
+    pub fn install_prepared_map_update_point_with_binary_baseline(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        existing_roots: Box<[ExecutionWord]>,
+        receipt: PreparedMapUpdatePointReceipt,
+        promotion: Option<PreparedMapUpdateFlatPromotion>,
+        baseline: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
+        self.install_prepared_map_update_point_with_faults(
+            lease,
+            update_generation,
+            existing_roots,
+            receipt,
+            promotion,
+            Some(baseline),
             &RelocationFaultSelector::default(),
         )
     }
@@ -23363,6 +23389,7 @@ impl RegionSetOwner {
             update_generation,
             existing_roots,
             receipt,
+            None,
             None,
             &RelocationFaultSelector::selected(fault),
         )
@@ -23384,6 +23411,7 @@ impl RegionSetOwner {
             existing_roots,
             receipt,
             Some(promotion),
+            None,
             &RelocationFaultSelector::selected(fault),
         )
     }
@@ -23395,6 +23423,7 @@ impl RegionSetOwner {
         existing_roots: Box<[ExecutionWord]>,
         mut receipt: PreparedMapUpdatePointReceipt,
         promotion: Option<PreparedMapUpdateFlatPromotion>,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
     ) -> Result<RegionSetMapUpdatePointCommit, RegionSetMapUpdatePointFailure> {
         if let Err(promotion) = receipt.bind_flat_promotion(promotion) {
@@ -23412,18 +23441,22 @@ impl RegionSetOwner {
                 rejection: RegionSetMapUpdatePointRejection::SourceChanged,
             });
         }
-        let prepared =
-            match self.prepare_map_update_point_candidate(lease, &existing_roots, &receipt, faults)
-            {
-                Ok(prepared) => prepared,
-                Err(rejection) => {
-                    return Err(RegionSetMapUpdatePointFailure {
-                        receipt,
-                        existing_roots,
-                        rejection,
-                    });
-                }
-            };
+        let prepared = match self.prepare_map_update_point_candidate(
+            lease,
+            &existing_roots,
+            &receipt,
+            baseline,
+            faults,
+        ) {
+            Ok(prepared) => prepared,
+            Err(rejection) => {
+                return Err(RegionSetMapUpdatePointFailure {
+                    receipt,
+                    existing_roots,
+                    rejection,
+                });
+            }
+        };
         match prepared {
             PreparedRegionSetMapUpdatePoint::NoOp => Ok(RegionSetMapUpdatePointCommit::NoOp {
                 rewritten_existing_roots: existing_roots,
@@ -23437,7 +23470,7 @@ impl RegionSetOwner {
                 result_word,
                 result_root_ordinal,
                 new_cold_len,
-                binary_vheap,
+                binary_vheap_words,
             } => {
                 let mut rewritten_roots = existing_roots;
                 self.commit_map_update_point_append(
@@ -23451,8 +23484,8 @@ impl RegionSetOwner {
                 Ok(RegionSetMapUpdatePointCommit::Changed {
                     rewritten_existing_roots: rewritten_roots,
                     result_root_ordinal,
-                    replacement_young_binary_words: binary_vheap.young_words,
-                    replacement_old_binary_words: binary_vheap.old_words,
+                    replacement_young_binary_words: binary_vheap_words.0,
+                    replacement_old_binary_words: binary_vheap_words.1,
                     retirement_incident: false,
                 })
             }
@@ -23549,6 +23582,7 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         existing_roots: &[ExecutionWord],
         receipt: &PreparedMapUpdatePointReceipt,
+        baseline: Option<RegionSetFragmentInstallVHeapBase>,
         faults: &RelocationFaultSelector,
     ) -> Result<PreparedRegionSetMapUpdatePoint, RegionSetMapUpdatePointRejection> {
         let current_map = existing_roots
@@ -23947,9 +23981,14 @@ impl RegionSetOwner {
                     )
                     .map_err(|_| RegionSetMapUpdatePointRejection::OwnerStorage)?;
                 }
-                let binary_vheap = self
-                    .scan_binary_vheap(existing_roots)
-                    .map_err(map_map_update_point_relocation_rejection)?;
+                let binary_vheap_words = if let Some(baseline) = baseline {
+                    (baseline.young_binary_words, baseline.old_binary_words)
+                } else {
+                    let scan = self
+                        .scan_binary_vheap(existing_roots)
+                        .map_err(map_map_update_point_relocation_rejection)?;
+                    (scan.young_words, scan.old_words)
+                };
                 faults
                     .check(RelocationFaultPoint::BeforeCandidateValidation)
                     .map_err(map_map_update_point_relocation_rejection)?;
@@ -23998,7 +24037,7 @@ impl RegionSetOwner {
                     result_word,
                     result_root_ordinal: receipt.current_map_role,
                     new_cold_len,
-                    binary_vheap,
+                    binary_vheap_words,
                 });
             }
         }
