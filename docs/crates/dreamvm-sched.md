@@ -285,21 +285,15 @@ member, while the absent source path deliberately reports the atom
 `preloaded`. Ordinary kernel and stdlib modules outside the ERTS cohort remain
 lazy and become resident only through normal code loading.
 
-The two nonresident boundaries, the file-device bridge and the NIF resource
-callback environment, name an owner rather than a table. Each genuinely needs
-both halves (spawn defaults, VM identity, the atom table, registered names and
-the export lookup are resident-independent state, while seating a mailbox,
-observing liveness and delivering a message are resident work), so each carries
-the pair as one value: its owner's `ResidentOps` binding, made once by the
-driving kernel with no current resident, because neither boundary drives a
-slice. Seating a runtime mailbox is the owner's own transaction rather than the
-caller's, since the process record is built from state the caller cannot reach.
-The Store joins the armed private reservation to a runtime candidate and
-publishes the pid only once the slot is installed. A resource destructor's
-send is likewise the owner's, and it
-is deliberately distinct from a process-bound NIF send: OTP runs destructors in
-a no-process environment, so there is no caller-liveness question and no sender
-trace, while target admission is unchanged.
+The file-device bridge and the NIF resource callback environment both enter
+through the owning `ProcessKernel`, without a current resident. The kernel
+provides VM identity, atoms, registered names, liveness, and message delivery
+through callback-scoped capabilities. It seats a runtime mailbox as its own
+transaction: the Store joins the armed private reservation to a candidate and
+publishes the pid only after the slot is installed. A resource destructor sends
+an immutable source-free document with no caller or sender trace, matching its
+no-process OTP context. The kernel still admits the target through the ordinary
+resident route.
 
 Reading resident-independent state names `ProcessState` rather than the
 resident owner it is reached through. The standalone `ProcessTable` composes

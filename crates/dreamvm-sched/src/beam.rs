@@ -143,63 +143,24 @@ const NATIVE_RESOURCE_FINALIZER_BATCH: usize = 64;
 
 /// The NIF resource callback environment, which names an owner not a table.
 ///
-/// A resource destructor genuinely needs both halves of its owner: identity,
-/// the atom table, registered names and the export lookup are
-/// resident-independent state, while liveness and delivery are resident work.
-/// It carries the pair as one value -- the owner's own [`ResidentOps`]
-/// binding -- so the environment never names the storage behind either half
-/// and needs no change when the resident store becomes that storage.
-///
-/// Finalizers run at a scheduler boundary with no resident of its own, so the
-/// binding comes from [`ProcessKernel::with_resident_ops`] rather than from a
-/// run slice.
+/// Finalizers run at a scheduler boundary without a calling resident. The
+/// process kernel lends identity, atom, liveness, and selected delivery
+/// capabilities through this callback-scoped environment.
 struct SchedulerResourceCallbackEnv<'a, 'scope> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    residents: &'a mut ResidentOps<'scope>,
-    #[cfg(feature = "term-heap-kernel-migration")]
     kernel: &'a mut ProcessKernel,
-    #[cfg(feature = "term-heap-kernel-migration")]
     _scope: std::marker::PhantomData<&'scope mut ()>,
 }
 
-impl dreamvm_bif_traits::NifReferenceMint for SchedulerResourceCallbackEnv<'_, '_> {
+impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_, '_> {
     fn make_ref(&mut self) -> dreamvm_term::Ref {
         let counter = dreamvm_term::next_ref_counter();
         let words = dreamvm_term::ref_counter_words(counter);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         identity_domain
             .mint_ref(words)
             .expect("fresh resource callback ref has valid words")
     }
-}
 
-impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv<'_, '_> {
-    fn decode_nif_external_term(&mut self, data: &[u8], safe: bool) -> Option<(Term, usize)> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let (atom_table, export_lookup, identity_domain) = (
-            self.residents.atom_table(),
-            self.residents.export_lookup().map(Arc::as_ref),
-            self.residents.identity_domain(),
-        );
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let (atom_table, export_lookup, identity_domain) = (
-            self.kernel.state().atom_table(),
-            self.kernel.state().export_lookup().map(Arc::as_ref),
-            self.kernel.state().identity_domain(),
-        );
-        dreamvm_bif_erlang::decode_nif_external_term(
-            data,
-            safe,
-            atom_table,
-            export_lookup,
-            identity_domain,
-        )
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn decode_nif_external_term_selected(
         &mut self,
         data: &[u8],
@@ -216,62 +177,46 @@ impl dreamvm_bif_traits::NifExternalTermDecoder for SchedulerResourceCallbackEnv
             self.kernel.state().identity_domain(),
         )
     }
-}
-
-impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv<'_, '_> {
     fn local_node(&self) -> erly_symbols::Atom {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         identity_domain.wire_identity().atom().clone()
     }
 
     fn local_pid_domain(&mut self) -> dreamvm_bif_traits::LocalPidDomain {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         dreamvm_bif_traits::LocalPidDomain::from_vm_domain(identity_domain.clone())
     }
 
     fn resource_identity_domain(&mut self) -> dreamvm_term::VmIdentityDomain {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         identity_domain.clone()
     }
 
-    fn intern_atom(&mut self, name: &str) -> Result<Term, dreamvm_error::Exception> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom_table = self.residents.atom_table();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let atom_table = self.kernel.state().atom_table();
-        atom_table
+    fn intern_atom_utf8(
+        &mut self,
+        name: &str,
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.kernel
+            .state()
+            .atom_table()
             .intern(name)
-            .map(Term::atom_indexed)
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map(|atom| atom.atom().clone())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn intern_atom_latin1(
         &mut self,
         bytes: &[u8],
-    ) -> Result<erly_symbols::Atom, dreamvm_error::Exception> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom_table = self.residents.atom_table();
-        #[cfg(feature = "term-heap-kernel-migration")]
-        let atom_table = self.kernel.state().atom_table();
-        atom_table
+    ) -> Result<erly_symbols::Atom, dreamvm_bif_traits::NifResourceAtomAdmissionFailure> {
+        self.kernel
+            .state()
+            .atom_table()
             .intern_latin1(bytes)
             .map(|atom| atom.atom().clone())
-            .map_err(|_| dreamvm_error::Exception::system_limit_no_interner())
+            .map_err(|_| dreamvm_bif_traits::NifResourceAtomAdmissionFailure::SystemLimit)
     }
 
     fn existing_atom_latin1(&mut self, bytes: &[u8]) -> Option<erly_symbols::Atom> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom_table = self.residents.atom_table();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let atom_table = self.kernel.state().atom_table();
         atom_table
             .existing_latin1(bytes)
@@ -279,38 +224,23 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
     }
 
     fn canonical_local_pid(&mut self, pid: &dreamvm_term::Pid) -> Option<dreamvm_term::Pid> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         pid.local_parts(identity_domain)?;
         Some(pid.clone())
     }
 
     fn is_process_alive(&mut self, pid: &dreamvm_term::Pid) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let identity_domain = self.residents.identity_domain();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let identity_domain = self.kernel.state().identity_domain();
         if pid.local_parts(identity_domain).is_none() {
             return false;
         }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let alive = self.residents.is_alive_observed(pid);
-        #[cfg(feature = "term-heap-kernel-migration")]
         let alive = self.kernel.resident_is_alive_observed(pid);
         alive
     }
 
     fn whereis(&mut self, name: &erly_symbols::Atom) -> Option<dreamvm_term::Pid> {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let atom_table = self.residents.atom_table();
-        #[cfg(feature = "term-heap-kernel-migration")]
         let atom_table = self.kernel.state().atom_table();
         let name = atom_table.existing(name.as_str())?;
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        let registered = self.residents.whereis_name(&name);
-        #[cfg(feature = "term-heap-kernel-migration")]
         let registered = self.kernel.state().whereis_name(&name);
         match registered {
             Some(RegName::Pid(pid)) => Some(pid),
@@ -318,21 +248,6 @@ impl dreamvm_bif_traits::NifResourceCallbackEnv for SchedulerResourceCallbackEnv
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn nif_send(&mut self, target: &dreamvm_term::Pid, msg: Term) -> bool {
-        let Some(prepared) = self.residents.prepare_nif_callback_send(target) else {
-            return false;
-        };
-        self.residents.commit_nif_send(prepared, &msg);
-        true
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    fn nif_send(&mut self, _target: &dreamvm_term::Pid, _msg: Term) -> bool {
-        false
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn nif_send_selected(
         &mut self,
         target: &dreamvm_term::Pid,
@@ -2910,21 +2825,11 @@ impl Scheduler {
 
     fn drain_native_resource_finalizers(&mut self) -> usize {
         let domain = Arc::clone(&self.native_resource_domain);
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.kernel.with_resident_ops(|residents| {
-                let mut callback_env = SchedulerResourceCallbackEnv { residents };
-                domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
-            })
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let mut callback_env = SchedulerResourceCallbackEnv {
-                kernel: &mut self.kernel,
-                _scope: std::marker::PhantomData,
-            };
-            domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
-        }
+        let mut callback_env = SchedulerResourceCallbackEnv {
+            kernel: &mut self.kernel,
+            _scope: std::marker::PhantomData,
+        };
+        domain.drain_finalizers(&mut callback_env, NATIVE_RESOURCE_FINALIZER_BATCH)
     }
 
     /// This scheduler's one-based identity.
@@ -4581,7 +4486,11 @@ impl Scheduler {
     pub fn test_selected_nodeup_rust_host_retry_observation(
         &self,
         target: &DreamPid,
-    ) -> (Option<(erly_symbols::NodeName, Option<DreamPid>)>, usize, bool) {
+    ) -> (
+        Option<(erly_symbols::NodeName, Option<DreamPid>)>,
+        usize,
+        bool,
+    ) {
         let pending = self
             .io
             .pending_selected_nodeup
