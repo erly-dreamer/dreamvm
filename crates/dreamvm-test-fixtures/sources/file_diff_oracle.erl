@@ -53,6 +53,8 @@ run(Sandbox) ->
     File = filename:join(Sandbox, "hello.txt"),
     [
         {read_file, file:read_file(File)},
+        {read_file_atom, file:read_file(list_to_atom(File))},
+        {prim_read_file_atom, prim_file:read_file(list_to_atom(File))},
         {read_file_info_local, info_projection(File, local)},
         {read_file_info_universal, info_projection(File, universal)},
         {read_file_info_posix, info_projection(File, posix)},

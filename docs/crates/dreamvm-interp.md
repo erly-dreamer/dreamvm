@@ -409,6 +409,11 @@ therefore park through the ordinary BIF trap handoff. The `erl_prim_loader`
 bridge does the same for host metadata and cwd requests while archive-backed
 metadata remains an in-memory result.
 
+For `file:read_file/1`, an atom filename continues into OTP `file.beam`, whose
+`file_name/1` expands the atom before `prim_file` sees it. The private selected
+`prim_file:read_file/1` entry rejects a bare atom, as the pinned NIF does.
+The real-BEAM file differential covers both routes.
+
 The native `file:consult/1` bridge follows the same contract. A host-backed
 whole-file read keeps its dirty-I/O trap, then parses the returned bytes with a
 cloned handle to the VM atom table when the trap resumes. Embedded consults
