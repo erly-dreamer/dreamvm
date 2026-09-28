@@ -11000,9 +11000,6 @@ pub fn bif_erts_internal_list_to_integer_selected<'call>(
     ))
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
-const INTERNAL_INTEGER_CELLS_PER_SLICE: usize = 4_096;
-
 /// OTP 29 `big.c::digits_per_small_lookup` on its 64-bit word build.
 #[cfg(feature = "term-heap-kernel-migration")]
 const OTP_DIGITS_PER_SMALL: [u8; 35] = [
@@ -11149,8 +11146,7 @@ impl YieldingBifContinuation for SelectedInternalListToInteger {
 
         let base = self.base.ok_or(YieldingResumeFailure::BackendInvariant)?;
         let threshold = OTP_DIGITS_PER_SMALL[(base - 2) as usize];
-        let mut consumed = 0;
-        while consumed < INTERNAL_INTEGER_CELLS_PER_SLICE {
+        loop {
             // `big.c` returns the unconsumed cons as Rest on a non-digit.
             // Retain it before the cursor advances so no owning list adapter
             // or reconstruction can change its identity or improper tail.
@@ -11176,7 +11172,6 @@ impl YieldingBifContinuation for SelectedInternalListToInteger {
             };
             let character = context.small_integer(head)?;
             context.release_root(head)?;
-            consumed += 1;
             match self.phase {
                 InternalIntegerPhase::LeadingZeros if character == Some(i64::from(b'0')) => {
                     self.saw_zero = true;
@@ -11212,7 +11207,6 @@ impl YieldingBifContinuation for SelectedInternalListToInteger {
                 }
             }
         }
-        Ok(YieldingBifStep::Yielded { reductions: 0 })
     }
 }
 

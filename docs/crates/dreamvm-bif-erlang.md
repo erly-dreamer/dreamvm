@@ -1172,10 +1172,14 @@ resident list cursor and base root. It implements OTP's private reply protocol:
 `{Small, Rest}`, `big`, `no_integer`, `not_a_list`, or `badarg`. The real
 `erlang:list_to_integer/2` Erlang wrapper consumes those replies, so its own
 `error_info` and large-integer fallback remain authoritative. The resident
-continuation scans leading zeroes in bounded slices and retains a list root
-before advancing past a candidate digit, preserving the exact unconsumed tail
-in `{Small, Rest}` without rebuilding it. It uses OTP's 64-bit
+continuation scans leading zeroes to a terminal in one invocation and retains
+one list root before advancing past a candidate digit, preserving the exact
+unconsumed tail in `{Small, Rest}` without rebuilding it. It uses OTP's 64-bit
 `digits_per_small` table from `erts/emulator/beam/big.c`.
+The BIF descriptor charges the same one baseline reduction as OTP's
+`call_bif` path, and the continuation adds none. OTP's C zero-skip loop does
+not trap, so this provider does not introduce a sibling interleaving point on
+a long valid leading-zero input.
 
 ## Verification
 
