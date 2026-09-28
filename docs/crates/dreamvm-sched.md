@@ -37,6 +37,11 @@ For representation-order key output, a prevalidated scalar tail root retires
 in the same postcommit publication as the cons and cursor checkpoint. Other
 resident keys remain rooted through the snapshot.
 Association snapshots retain the tuple-building transaction.
+For a scalar representation-key prefix, the scheduler admits one complete
+inventory for up to 64 cons writes and publishes the returned accumulator and
+cursor together. If the first key requires a resident child, it uses the
+existing one-entry path; later non-scalar entries remain untouched by a
+committed scalar prefix.
 
 The BEAM `Scheduler` contains `ProcessKernel` as the common owner of
 ProcessState, ResidentStore, host ingress, native attachments, the nonresident

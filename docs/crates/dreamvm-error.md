@@ -158,10 +158,14 @@ execution-word visitor. It operates through one nonescaping
 `YieldingResumeContext`, which provides purpose-bound projection, comparison,
 retention, release, build, return, and raise operations without revealing a
 resident word. Its bounded scalar projections expose only whole-byte binary
-lengths and windows or small integers. A binary window is lent through an
-HRTB callback. The object-safe destination must invoke that callback exactly
-once when it reports success and not at all when it reports absence; the
-context rejects every contradictory result as `BackendInvariant`. The paired
+lengths and windows or small integers. The map snapshot batch request reports
+the exact committed association count through the same destination. A backend
+without batch support delegates to its one-entry terminal.
+
+A binary window is lent through an HRTB callback. The object-safe destination
+must invoke that callback exactly once when it reports success and not at all
+when it reports absence; the context rejects every contradictory result as
+`BackendInvariant`. The paired
 form applies the same law to two windows and permits both roots to name the
 same resident value.
 ETF continuations use additional typed projections on that same context. They

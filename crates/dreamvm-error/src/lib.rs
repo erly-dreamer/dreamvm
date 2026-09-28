@@ -2979,6 +2979,16 @@ pub enum YieldingMapSnapshotStep {
     },
 }
 
+/// A bounded map snapshot publication with its exact association charge.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YieldingMapSnapshotBatchStep {
+    Pending { reductions: usize },
+    End,
+    Advanced { associations: usize, has_more: bool },
+}
+
 /// Destination of one prepared yielding-BIF term build.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
@@ -3336,6 +3346,31 @@ pub trait YieldingResumeDestination {
         snapshot: YieldingMapSnapshotId,
         accumulator: YieldingRootId,
     ) -> Result<YieldingMapSnapshotStep, YieldingResumeFailure>;
+
+    /// Publish at most `limit` associations. A destination without a scalar
+    /// batch route retains the exact one-association terminal.
+    fn install_map_snapshot_batch(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+        limit: usize,
+    ) -> Result<YieldingMapSnapshotBatchStep, YieldingResumeFailure> {
+        if limit == 0 || limit > 64 {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(match self.install_map_snapshot_step(snapshot, accumulator)? {
+            YieldingMapSnapshotStep::Pending { reductions } => {
+                YieldingMapSnapshotBatchStep::Pending { reductions }
+            }
+            YieldingMapSnapshotStep::End => YieldingMapSnapshotBatchStep::End,
+            YieldingMapSnapshotStep::Advanced { has_more } => {
+                YieldingMapSnapshotBatchStep::Advanced {
+                    associations: 1,
+                    has_more,
+                }
+            }
+        })
+    }
 
     /// Transfer one retained map root into a dynamically opened snapshot.
     fn open_map_snapshot(
@@ -3962,6 +3997,19 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.require_active()?;
         self.destination
             .install_map_snapshot_step(snapshot, accumulator)
+    }
+
+    /// Advance a bounded scalar prefix or the destination's ordinary single
+    /// entry path, preserving the exact committed association count.
+    pub fn advance_map_snapshot_batch(
+        &mut self,
+        snapshot: YieldingMapSnapshotId,
+        accumulator: YieldingRootId,
+        limit: usize,
+    ) -> Result<YieldingMapSnapshotBatchStep, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .install_map_snapshot_batch(snapshot, accumulator, limit)
     }
 
     /// Transfer one retained map root into a dynamically opened snapshot.

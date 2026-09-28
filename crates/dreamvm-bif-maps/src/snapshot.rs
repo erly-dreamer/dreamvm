@@ -7,8 +7,8 @@
 use dreamvm_error::{
     NativeOutcome, YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
     YieldingMapSnapshotDirection, YieldingMapSnapshotId, YieldingMapSnapshotRole,
-    YieldingMapSnapshotSeed, YieldingMapSnapshotStep, YieldingResumeContext, YieldingResumeFailure,
-    YieldingRootId, YieldingRootSeed,
+    YieldingMapSnapshotBatchStep, YieldingMapSnapshotSeed, YieldingResumeContext,
+    YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
 
 const REDUCTIONS_PER_ASSOCIATION: u32 = 4;
@@ -78,24 +78,35 @@ impl YieldingBifContinuation for MapSnapshotContinuation {
         &mut self,
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
-        for completed in 0..ASSOCIATIONS_PER_SLICE {
-            match context.advance_map_snapshot(self.snapshot, self.accumulator)? {
-                YieldingMapSnapshotStep::Pending { reductions } => {
+        let mut completed = 0;
+        while completed < ASSOCIATIONS_PER_SLICE {
+            let limit = (ASSOCIATIONS_PER_SLICE - completed).min(64);
+            match context.advance_map_snapshot_batch(self.snapshot, self.accumulator, limit)? {
+                YieldingMapSnapshotBatchStep::Pending { reductions } => {
                     return Ok(YieldingBifStep::Yielded {
-                        reductions: u32::try_from(reductions.max(1)).unwrap_or(u32::MAX),
+                        reductions: reductions_for(completed).saturating_add(
+                            u32::try_from(reductions.max(1)).unwrap_or(u32::MAX),
+                        ),
                     });
                 }
-                YieldingMapSnapshotStep::End => {
+                YieldingMapSnapshotBatchStep::End => {
                     context.return_root(self.accumulator)?;
                     return Ok(YieldingBifStep::Complete {
                         reductions: reductions_for(completed),
                     });
                 }
-                YieldingMapSnapshotStep::Advanced { has_more } => {
+                YieldingMapSnapshotBatchStep::Advanced {
+                    associations,
+                    has_more,
+                } => {
+                    if associations == 0 || associations > limit {
+                        return Err(YieldingResumeFailure::BackendInvariant);
+                    }
+                    completed += associations;
                     if !has_more {
                         context.return_root(self.accumulator)?;
                         return Ok(YieldingBifStep::Complete {
-                            reductions: reductions_for(completed + 1),
+                            reductions: reductions_for(completed),
                         });
                     }
                 }
@@ -118,7 +129,8 @@ mod tests {
     use std::num::NonZeroU64;
 
     use dreamvm_error::{
-        YieldingBuildTarget, YieldingEquality, YieldingListCell, YieldingResumeDestination,
+        YieldingBuildTarget, YieldingEquality, YieldingListCell, YieldingMapSnapshotStep,
+        YieldingResumeDestination,
     };
 
     use super::*;
@@ -366,10 +378,10 @@ mod tests {
             let mut destination = SnapshotDestination::new(1);
             destination.pending_once = Some(7);
             let mut context = YieldingResumeContext::new(&mut destination);
-            assert_eq!(
+            assert!(matches!(
                 continuation.resume(&mut context).unwrap(),
                 YieldingBifStep::Yielded { reductions: 7 }
-            );
+            ));
             assert_eq!(
                 context.into_terminal(),
                 dreamvm_error::YieldingResumeTerminal::Active
@@ -378,10 +390,10 @@ mod tests {
             assert_eq!(destination.returned, None);
 
             let mut context = YieldingResumeContext::new(&mut destination);
-            assert_eq!(
+            assert!(matches!(
                 continuation.resume(&mut context).unwrap(),
                 YieldingBifStep::Complete { reductions: 4 }
-            );
+            ));
             assert_eq!(destination.visited, 1);
             assert_eq!(destination.returned, Some(root(1)));
             assert_eq!(destination.calls, vec![(snapshot(0), root(1)); 2]);

@@ -1827,7 +1827,6 @@ fn selected_maps_snapshot_continuations_retain_only_opaque_roots_and_scalars() {
         "accumulator: YieldingRootId",
         "YieldingMapSnapshotSeed::new(",
         "YieldingMapSnapshotDirection::Reverse",
-        "context.advance_map_snapshot(self.snapshot, self.accumulator)?",
         "context.return_root(self.accumulator)?",
     ] {
         assert!(

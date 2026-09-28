@@ -32611,6 +32611,108 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
     }
 
+    fn install_map_snapshot_batch(
+        &mut self,
+        snapshot: dreamvm_error::YieldingMapSnapshotId,
+        accumulator: dreamvm_error::YieldingRootId,
+        limit: usize,
+    ) -> Result<dreamvm_error::YieldingMapSnapshotBatchStep, dreamvm_error::YieldingResumeFailure>
+    {
+        if limit == 0 || limit > 64 {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        if let Some(mut prepared) = self
+            .task
+            .interp
+            .prepare_resident_yielding_map_snapshot_batch(snapshot, accumulator, limit)?
+        {
+            let local = self.task.interp.resident_yielding_root_category_ordinals(&[
+                prepared.map_root(),
+                prepared.accumulator_root(),
+            ])?;
+            let (x_extent, y_extent) = self.task.interp.suspended_execution_root_extents();
+            let root_plan = RootCountPlan::running(
+                self.resident.process(),
+                &self.task.interp,
+                x_extent,
+                y_extent,
+            );
+            let map_ordinal = root_plan
+                .yielding_bif_complete_ordinal(local[0])
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+            let accumulator_ordinal = root_plan
+                .yielding_bif_complete_ordinal(local[1])
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?;
+            let authority = self
+                .task
+                .interp
+                .current_dispatch_literal_semantic_authority()
+                .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+            let owner_batch = prepared.take_owner_batch();
+            let committed = authority
+                .consume(|capability| {
+                    self.resident.with_running_root_inventory(
+                        self.task,
+                        x_extent,
+                        y_extent,
+                        root_plan,
+                        |term_lease, inventory| {
+                            let mut retained_zero_roots = None;
+                            let built = self.heap_scope.install_scalar_overlay_snapshot_batch(
+                                term_lease,
+                                map_ordinal,
+                                accumulator_ordinal,
+                                owner_batch,
+                                &capability,
+                                |admission| {
+                                    let inventory = inventory.admit(admission)?;
+                                    let (roots, zero_roots, refresh) =
+                                        inventory.into_process_region_collection_parts();
+                                    retained_zero_roots = Some(zero_roots);
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        (roots, refresh),
+                                    )
+                                },
+                            );
+                            drop(retained_zero_roots);
+                            built
+                        },
+                    )
+                })
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::RootInventory)?
+                .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+            if let Some((built, associations, has_more)) = committed {
+                self.task
+                    .interp
+                    .resident_yielding_map_snapshot_batch_result_partition(prepared, associations)
+                    .publish(built);
+                if !has_more {
+                    self.task
+                        .interp
+                        .retire_resident_yielding_map_snapshot(snapshot);
+                }
+                return Ok(dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
+                    associations,
+                    has_more,
+                });
+            }
+        }
+        Ok(match self.install_map_snapshot_step(snapshot, accumulator)? {
+            dreamvm_error::YieldingMapSnapshotStep::Pending { reductions } => {
+                dreamvm_error::YieldingMapSnapshotBatchStep::Pending { reductions }
+            }
+            dreamvm_error::YieldingMapSnapshotStep::End => {
+                dreamvm_error::YieldingMapSnapshotBatchStep::End
+            }
+            dreamvm_error::YieldingMapSnapshotStep::Advanced { has_more } => {
+                dreamvm_error::YieldingMapSnapshotBatchStep::Advanced {
+                    associations: 1,
+                    has_more,
+                }
+            }
+        })
+    }
+
     fn install_map_snapshot_step(
         &mut self,
         snapshot: dreamvm_error::YieldingMapSnapshotId,

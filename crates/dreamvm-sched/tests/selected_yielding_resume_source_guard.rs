@@ -154,7 +154,6 @@ fn selected_map_snapshots_retain_source_free_progress_across_collection() {
     let kernel = include_str!("../src/process_kernel.rs");
     let inventory = include_str!("../src/root_inventory.rs");
     let gc = include_str!("../../dreamvm-gc/src/heap.rs");
-    let maps = include_str!("../../dreamvm-bif-maps/src/snapshot.rs");
     let install = section(
         kernel,
         "fn install_map_snapshot_step(",
@@ -207,7 +206,6 @@ fn selected_map_snapshots_retain_source_free_progress_across_collection() {
     assert!(gc.contains("snapshot.snapshot_generation"));
     assert!(gc.contains("core::slice::from_ref(&source)"));
     assert!(gc.contains("refresh_map_update_candidate_semantics_after_collection"));
-    assert!(maps.contains("YieldingMapSnapshotStep::Pending { reductions }"));
 }
 
 #[test]

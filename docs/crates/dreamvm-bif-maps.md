@@ -102,7 +102,10 @@ because it is a distinct process-authority pole, not a stateless compatibility
 adapter. `keys/1` and `values/1` use lexical `NativeCall`/`BifArgs` bodies to
 classify the live map and start the selected snapshot continuation. The
 continuation retains the exact map root and builds the result in bounded
-slices. Point mutation needs a selected BIF admission into the resident map
+slices. A scalar overlay-key prefix can publish up to 64 associations per
+owner admission; the continuation charges four reductions per committed
+association and leaves the first non-scalar entry for the ordinary step.
+Point mutation needs a selected BIF admission into the resident map
 transaction; an owning `Term` body is not a fallback. The selected `remove/2`
 row and the selected `put/3` and `update/3` rows are invariant-only
 registrations that the interpreter preempts with the resident point
