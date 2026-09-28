@@ -1,5 +1,7 @@
-//! `crypto:strong_rand_bytes/1`, `crypto:strong_rand_range/1`,
-//! and `crypto:rand_uniform/2`: cryptographically secure random integers.
+//! Shared CSPRNG and the retained random-range callbacks.
+//!
+//! The selected private `strong_rand_bytes_nif/1` leaf lives in
+//! `rand_bytes_selected`; OTP's `crypto.beam` owns the public wrapper.
 //!
 //! ## OTP semantics: `strong_rand_bytes/1`
 //!
@@ -133,50 +135,6 @@ fn rand_below(bound: &BigUint) -> Result<BigUint, Exception> {
             return Ok(candidate);
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// BIF: strong_rand_bytes/1
-// ---------------------------------------------------------------------------
-
-/// `crypto:strong_rand_bytes(N) -> binary()`
-///
-/// Returns a binary of N random bytes sourced from the OS CSPRNG.
-///
-/// OTP source: `lib/crypto/src/crypto.erl:strong_rand_bytes/1`
-/// C NIF:      `lib/crypto/c_src/rand.c:strong_rand_bytes_nif`
-///
-/// # Errors
-///
-/// Raises `error:badarg` unless N is an integer in `0..=INT_MAX`.
-#[dreamvm_bif_macro::bif(module = "crypto", name = "strong_rand_bytes", arity = 1, cost = 10)]
-pub fn bif_strong_rand_bytes_1(n: Term) -> Result<Term, Exception> {
-    let len = match n.view() {
-        ReprView::Int(i) if (0..=i32::MAX as i64).contains(&i) => i as usize,
-        _ => {
-            let atom = atom_badarg().clone();
-            let crypto = Term::atom(Atom::from_utf8(b"crypto").expect("static atom"));
-            let function =
-                Term::atom(Atom::from_utf8(b"strong_rand_bytes_nif").expect("static atom"));
-            return Err(Exception::error(Term::atom(atom)).with_synthetic_top_frame(
-                crypto,
-                function,
-                Term::cons(n.clone(), Term::nil()),
-            ));
-        }
-    };
-
-    let rng = system_random();
-    let mut buf = vec![0u8; len];
-    rng.fill(&mut buf).map_err(|_| {
-        // ring::error::Unspecified -- OS entropy source failed. OTP raises
-        // error:low_entropy (not badarg) for this path.
-        // OTP source: lib/crypto/src/crypto.erl:2031-2032.
-        let atom = atom_low_entropy().clone();
-        Exception::error(Term::atom(atom))
-    })?;
-
-    Ok(Term::binary(buf))
 }
 
 // ---------------------------------------------------------------------------
@@ -381,31 +339,6 @@ fn decode_mpint(b: &[u8]) -> Result<num_bigint::BigInt, Exception> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---------------------------------------------------------------------------
-    // strong_rand_bytes
-    // ---------------------------------------------------------------------------
-
-    #[test]
-    fn strong_rand_bytes_returns_correct_length() {
-        for n in [0usize, 1, 16, 32, 64, 256] {
-            let result = bif_strong_rand_bytes_1_inner(Term::int(n as i64)).expect("ok");
-            match result.view() {
-                ReprView::Binary(b) => assert_eq!(b.len(), n, "len {n}"),
-                _ => panic!("expected binary for n={n}"),
-            }
-        }
-    }
-
-    #[test]
-    fn strong_rand_bytes_negative_n_raises_badarg() {
-        assert!(bif_strong_rand_bytes_1_inner(Term::int(-1)).is_err());
-    }
-
-    #[test]
-    fn strong_rand_bytes_rejects_above_int_max_before_allocation() {
-        assert!(bif_strong_rand_bytes_1_inner(Term::int(i32::MAX as i64 + 1)).is_err());
-    }
 
     // ---------------------------------------------------------------------------
     // strong_rand_range

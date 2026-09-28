@@ -115,6 +115,8 @@ mod pbkdf2;
 mod pki;
 mod pubkey;
 mod rand;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod rand_bytes_selected;
 mod srp;
 mod streaming;
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -140,6 +142,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         hash_equals::bif_hash_equals_nif_2_selected_shim as *const (),
         exor::bif_do_exor_2_selected_shim as *const (),
         info_fips::bif_info_fips_0_selected_shim as *const (),
+        rand_bytes_selected::bif_strong_rand_bytes_nif_1_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

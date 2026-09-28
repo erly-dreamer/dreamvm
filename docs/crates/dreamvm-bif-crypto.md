@@ -24,13 +24,19 @@ the four streaming-hash leaves behind `crypto.beam`'s local
 for local NIF interception; the public streaming MFAs remain BEAM wrappers.
 
 The selected composition registers those private streaming leaves through
-lexical macro inventory. It also registers `hash_equals_nif/2` and
-`do_exor/2`, which OTP's ordinary `crypto.beam` wrappers invoke. The selected
-hash comparison accepts only whole binaries, raises `badarg` for a size
-mismatch, and compares every byte before returning its boolean result. The
-selected XOR leaf receives flattened, bounded chunks from OTP's `exor/2`
-wrapper, checks equal lengths, and returns their bytewise XOR. Retired raw
-public callbacks do not shadow the OTP wrappers.
+lexical macro inventory. It also registers `hash_equals_nif/2`,
+`do_exor/2`, and `strong_rand_bytes_nif/1`, which OTP's ordinary `crypto.beam`
+wrappers invoke. The selected hash comparison accepts only whole binaries,
+raises `badarg` for a size mismatch, and compares every byte before returning
+its boolean result. The selected XOR leaf receives flattened, bounded chunks
+from OTP's `exor/2` wrapper, checks equal lengths, and returns their bytewise
+XOR. Retired raw public callbacks do not shadow the OTP wrappers.
+
+The selected random-byte leaf accepts unsigned byte counts through `INT_MAX`,
+as OTP's `rand.c` does. It returns `false` if allocation or the entropy source
+fails, letting `crypto.beam:strong_rand_bytes/1` raise `low_entropy`. Invalid
+counts raise `badarg` from the private leaf. Existing real BEAM crypto probes
+exercise the public wrapper and result length.
 
 OTP also implements `crypto:bytes_to_integer/1` entirely in BEAM through
 `bin_to_int/1`. No native callback is registered for it; this preserves OTP's
@@ -361,7 +367,8 @@ curves retain the provider's distinct generate/compute errors. Public-key
 sign/verify and RSA crypt directions preserve `pkey.c` algorithm/digest
 reasons, while `supports/1` and OTP's `bytes_to_integer/1` preserve their
 wrapper `function_clause`. `strong_rand_bytes/1` rejects values above
-`INT_MAX` before allocation, as OTP's native leaf does.
+`INT_MAX` before allocation, as OTP's native leaf does. The OTP wrapper owns
+the `low_entropy` translation when the native leaf returns `false`.
 
 ## Safety and runtime behavior
 

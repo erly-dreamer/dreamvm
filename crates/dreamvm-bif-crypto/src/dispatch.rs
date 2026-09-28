@@ -41,9 +41,7 @@ use crate::pubkey::{
     bif_public_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim,
     bif_verify_5_shim, bif_verify_6_shim,
 };
-use crate::rand::{
-    bif_rand_uniform_2_shim, bif_strong_rand_bytes_1_shim, bif_strong_rand_range_1_shim,
-};
+use crate::rand::{bif_rand_uniform_2_shim, bif_strong_rand_range_1_shim};
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
 };
@@ -81,7 +79,7 @@ const CRYPTO_HASH_FINAL_COST: u32 = 8;
 /// Baseline cost for `hash_final_xof` (XOF finalize, output length variable).
 const CRYPTO_HASH_FINAL_XOF_COST: u32 = 10;
 
-/// Baseline cost for `strong_rand_bytes`. OS syscall-backed; higher cost.
+/// Baseline cost for the retained random-range callbacks.
 const CRYPTO_RAND_COST: u32 = 15;
 
 /// Baseline cost for `supports/0` and `supports/1`. Discovery; cheap.
@@ -204,13 +202,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_MAC_COST,
         func: bif_mac_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "strong_rand_bytes",
-        arity: 1,
-        cost: CRYPTO_RAND_COST,
-        func: bif_strong_rand_bytes_1_shim,
     },
     // crypto:strong_rand_range/1 -- uniform random in [0, N).
     // New in OTP 29 as the recommended replacement for rand_uniform/2.
