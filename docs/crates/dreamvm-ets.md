@@ -62,6 +62,11 @@ through one row or key event per step. A matching value leaves the table as
 an independently owned term. The scheduler must drive the cursor to a
 terminal result before interpreting a missing key.
 
+The application-master wildcard scan retains the same immutable publication
+and read-access decision. It matches `{{application_master, _}, Pid}` through
+owned role projections, then yields one typed PID at a time. It visits every
+row without imposing a table-size cap or building a process result list.
+
 Each VM owns one `EtsRegistry`. The scheduler environment shares that registry
 behind an `RwLock`:
 

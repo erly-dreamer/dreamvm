@@ -34,9 +34,11 @@ or expose its direct accessor. `ResidentEtsRegistry` is the selected table
 directory. Application status and kernel shutdown environment point reads use
 a bounded immutable snapshot of the resident `ac_tab`, comparing exact atom
 tuple keys and returning independently owned values. Synthetic logger and
-`ac_tab` publication, application-master wildcard scans, and crashdump helpers
-still require resident table boundaries before their old term-based paths can
-be removed.
+`ac_tab` publication and crashdump helpers still require resident table
+boundaries before their old term-based paths can be removed. The direct
+shutdown fallback scans application-master rows through the resident table
+owner and checks typed PIDs against the VM-wide live-pid set; observation
+failure keeps shutdown pending.
 
 Selected crypto private-NIF errors use one scheduler-owned exception
 transaction for stateless pkey calls and yielding hash calls. It retains the

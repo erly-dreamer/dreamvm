@@ -120,7 +120,10 @@ use dreamvm_config::BootMode;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_ets::EtsRegistry;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_ets::{ResidentAcTabHostKey, ResidentAcTabHostQueryStep};
+use dreamvm_ets::{
+    ResidentAcTabApplicationMastersStep, ResidentAcTabHostKey, ResidentAcTabHostQueryRejection,
+    ResidentAcTabHostQueryStep,
+};
 use dreamvm_ir::DreamModule;
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
 use dreamvm_port::PortTable;
@@ -5725,7 +5728,13 @@ impl Scheduler {
             return true;
         }
 
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let application_masters = self.running_application_masters();
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let application_masters = match self.running_application_masters() {
+            Ok(masters) => masters,
+            Err(_) => return true,
+        };
         let exit_watch = self
             .kernel
             .with_resident_ops(|residents| residents.resident_exit_watch());
@@ -5733,6 +5742,7 @@ impl Scheduler {
     }
 
     /// Snapshot application master pids from OTP's live `ac_tab`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     fn running_application_masters(&self) -> Vec<dreamvm_term::Pid> {
         let atoms = &self.env.atom_table;
         let Ok(application_master) = atoms.intern("application_master") else {
@@ -5777,6 +5787,35 @@ impl Scheduler {
             rows = tail;
         }
         masters
+    }
+
+    /// Snapshot every matching application-master PID from the resident
+    /// `ac_tab` publication without building a process term or imposing a
+    /// table-size cap. A failed observation keeps shutdown pending.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn running_application_masters(
+        &self,
+    ) -> Result<Vec<dreamvm_term::Pid>, ResidentAcTabHostQueryRejection> {
+        let Some(mut query) = self
+            .env
+            .resident_ets_registry
+            .begin_ac_tab_application_masters(&self.runtime_helper_pid)?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut masters = Vec::new();
+        loop {
+            match query.advance()? {
+                ResidentAcTabApplicationMastersStep::Pending => {}
+                ResidentAcTabApplicationMastersStep::Master(pid) => {
+                    masters
+                        .try_reserve(1)
+                        .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+                    masters.push(pid);
+                }
+                ResidentAcTabApplicationMastersStep::End => return Ok(masters),
+            }
+        }
     }
 
     /// Initialize the OTP `logger` ETS named table with a default primary

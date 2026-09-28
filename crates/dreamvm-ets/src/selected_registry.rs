@@ -488,6 +488,232 @@ impl ResidentAcTabHostQuery {
     }
 }
 
+/// One immutable traversal of OTP application-master rows in `ac_tab`.
+///
+/// The key's application field is a wildcard. Neither the key nor an
+/// unmatched row is copied into a process heap.
+#[must_use = "an ac_tab master scan must advance or retire"]
+pub struct ResidentAcTabApplicationMasters {
+    rows: ResidentEtsBinaryInfoSource,
+    current: Option<(OwnedTermVisitCursor, ResidentAcTabPidObserver)>,
+    terminal: bool,
+}
+
+/// One bounded step in an application-master scan.
+pub enum ResidentAcTabApplicationMastersStep {
+    /// More immutable rows or value projection work remains.
+    Pending,
+    /// One row matched `{{application_master, _}, Pid}`.
+    Master(Pid),
+    /// Every row in the frozen table publication was examined.
+    End,
+}
+
+#[derive(Default)]
+struct ResidentAcTabPidObserver {
+    observed: bool,
+    pid: Option<Pid>,
+}
+
+impl OwnedTermBoundedVisitor for ResidentAcTabPidObserver {
+    type Error = core::convert::Infallible;
+
+    fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
+        self.observed = true;
+        if let OwnedTermBoundedVisitEvent::Pid(pid) = event {
+            self.pid = Some(pid);
+        }
+        Ok(())
+    }
+}
+
+impl ResidentAcTabApplicationMasters {
+    /// Examine one row or one semantic value event from the frozen table.
+    pub fn advance(
+        &mut self,
+    ) -> Result<ResidentAcTabApplicationMastersStep, ResidentAcTabHostQueryRejection> {
+        if self.terminal {
+            return Err(ResidentAcTabHostQueryRejection::Terminal);
+        }
+        if let Some((value, observer)) = self.current.as_mut() {
+            let progress = match value.resume(observer, 1) {
+                Ok(progress) => progress,
+                Err(failure) => match failure.rejection {
+                    OwnedTermVisitCursorRejection::Resource
+                    | OwnedTermVisitCursorRejection::PrivateTerm => {
+                        self.current = None;
+                        return Ok(ResidentAcTabApplicationMastersStep::Pending);
+                    }
+                    OwnedTermVisitCursorRejection::Storage => {
+                        return Err(ResidentAcTabHostQueryRejection::Allocation);
+                    }
+                    OwnedTermVisitCursorRejection::Visitor(never) => match never {},
+                    _ => return Err(ResidentAcTabHostQueryRejection::Projection),
+                },
+            };
+            if observer.observed {
+                let pid = observer.pid.take();
+                self.current = None;
+                return Ok(match pid {
+                    Some(pid) => ResidentAcTabApplicationMastersStep::Master(pid),
+                    None => ResidentAcTabApplicationMastersStep::Pending,
+                });
+            }
+            if let OwnedTermVisitCursorProgress::NeedCapacity { required, .. } = progress {
+                value
+                    .reserve_work_capacity(required)
+                    .map_err(|error| match error {
+                        OwnedTermVisitCursorCapacityRejection::Storage => {
+                            ResidentAcTabHostQueryRejection::Allocation
+                        }
+                        _ => ResidentAcTabHostQueryRejection::Projection,
+                    })?;
+            } else if matches!(progress, OwnedTermVisitCursorProgress::Ready { .. }) {
+                return Err(ResidentAcTabHostQueryRejection::Projection);
+            }
+            return Ok(ResidentAcTabApplicationMastersStep::Pending);
+        }
+
+        let object = match &mut self.rows {
+            ResidentEtsBinaryInfoSource::Hash(rows) => match rows.next() {
+                Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
+                Ok(ResidentEtsHashSnapshotStep::End) => None,
+                Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                    return Err(ResidentAcTabHostQueryRejection::Allocation);
+                }
+                Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+            },
+            ResidentEtsBinaryInfoSource::Ordered(rows) => {
+                rows.next().map_err(|error| match error {
+                    crate::ResidentEtsOrderedRejection::Allocation => {
+                        ResidentAcTabHostQueryRejection::Allocation
+                    }
+                    _ => ResidentAcTabHostQueryRejection::Projection,
+                })?
+            }
+        };
+        let Some(object) = object else {
+            self.terminal = true;
+            return Ok(ResidentAcTabApplicationMastersStep::End);
+        };
+
+        let root = OwnedTermRolePath::root();
+        let third = root
+            .tuple_field(2)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        match object.clone().select_same_backing_roles(Box::new([third])) {
+            Err(failure)
+                if failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath => {}
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                return Err(ResidentAcTabHostQueryRejection::Allocation);
+            }
+            Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+            Ok(_) => return Ok(ResidentAcTabApplicationMastersStep::Pending),
+        }
+        let key_path = root
+            .tuple_field(0)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        let key = match object
+            .clone()
+            .select_same_backing_roles(Box::new([key_path]))
+        {
+            Ok(parts) => parts.into_roles().pop(),
+            Err(failure)
+                if failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath =>
+            {
+                return Ok(ResidentAcTabApplicationMastersStep::Pending);
+            }
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                return Err(ResidentAcTabHostQueryRejection::Allocation);
+            }
+            Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+        }
+        .ok_or(ResidentAcTabHostQueryRejection::Projection)?;
+        let key_third = root
+            .tuple_field(2)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        match key.clone().select_same_backing_roles(Box::new([key_third])) {
+            Err(failure)
+                if failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath => {}
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                return Err(ResidentAcTabHostQueryRejection::Allocation);
+            }
+            Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+            Ok(_) => return Ok(ResidentAcTabApplicationMastersStep::Pending),
+        }
+        let first = root
+            .tuple_field(0)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        let second = root
+            .tuple_field(1)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        // The application field is a wildcard. Projecting one tuple field
+        // proves its presence without traversing its value.
+        match key.clone().select_same_backing_roles(Box::new([second])) {
+            Ok(_) => {}
+            Err(failure)
+                if failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath =>
+            {
+                return Ok(ResidentAcTabApplicationMastersStep::Pending);
+            }
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                return Err(ResidentAcTabHostQueryRejection::Allocation);
+            }
+            Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+        }
+        let first = key
+            .select_same_backing_roles(Box::new([first]))
+            .map_err(|failure| match failure.rejection {
+                dreamvm_term::OwnedTermRoleSelectionRejection::Storage => {
+                    ResidentAcTabHostQueryRejection::Allocation
+                }
+                _ => ResidentAcTabHostQueryRejection::Projection,
+            })?
+            .into_roles()
+            .pop()
+            .ok_or(ResidentAcTabHostQueryRejection::Projection)?;
+        if first.as_portable_atom() != Some(&Atom::known("application_master")) {
+            return Ok(ResidentAcTabApplicationMastersStep::Pending);
+        }
+        let value_path = root
+            .tuple_field(1)
+            .map_err(|_| ResidentAcTabHostQueryRejection::Allocation)?;
+        let value = match object.select_same_backing_roles(Box::new([value_path])) {
+            Ok(parts) => parts.into_roles().pop(),
+            Err(failure)
+                if failure.rejection
+                    == dreamvm_term::OwnedTermRoleSelectionRejection::InvalidPath =>
+            {
+                return Ok(ResidentAcTabApplicationMastersStep::Pending);
+            }
+            Err(failure)
+                if failure.rejection == dreamvm_term::OwnedTermRoleSelectionRejection::Storage =>
+            {
+                return Err(ResidentAcTabHostQueryRejection::Allocation);
+            }
+            Err(_) => return Err(ResidentAcTabHostQueryRejection::Projection),
+        }
+        .ok_or(ResidentAcTabHostQueryRejection::Projection)?;
+        self.current = Some((
+            OwnedTermVisitCursor::new_for_diagnostic_observation(value),
+            ResidentAcTabPidObserver::default(),
+        ));
+        Ok(ResidentAcTabApplicationMastersStep::Pending)
+    }
+}
+
 /// One work-bounded, version-bound observation of table-owned binary leases.
 #[must_use = "an ETS binary-info cursor must be advanced or retired"]
 pub struct ResidentEtsBinaryInfoCursor {
@@ -1480,6 +1706,54 @@ impl ResidentEtsRegistry {
         }))
     }
 
+    /// Begin one immutable wildcard scan of application-master PIDs.
+    ///
+    /// OTP's `application_controller` retains rows shaped
+    /// `{{application_master, App}, Pid}` in its named public `ac_tab`. This
+    /// scan accepts every valid table size and advances under a fixed local
+    /// work bound rather than constructing a `match_object/2` result list.
+    pub fn begin_ac_tab_application_masters(
+        &self,
+        reader: &Pid,
+    ) -> Result<Option<ResidentAcTabApplicationMasters>, ResidentAcTabHostQueryRejection> {
+        let table = match self.resolve_name(&Atom::known("ac_tab")) {
+            ResidentEtsTableLookup::Live(table) => table,
+            ResidentEtsTableLookup::Missing => return Ok(None),
+            _ => return Err(ResidentAcTabHostQueryRejection::Projection),
+        };
+        if table.access() == AccessMode::Private && table.owner() != *reader {
+            return Err(ResidentAcTabHostQueryRejection::AccessDenied);
+        }
+        let rows = match &table.storage {
+            ResidentEtsTableStorage::Hash(store) => {
+                ResidentEtsBinaryInfoSource::Hash(store.snapshot().begin_objects(false).map_err(
+                    |error| match error {
+                        dreamvm_term::ResidentEtsSetStoreRejection::Allocation => {
+                            ResidentAcTabHostQueryRejection::Allocation
+                        }
+                        _ => ResidentAcTabHostQueryRejection::Projection,
+                    },
+                )?)
+            }
+            ResidentEtsTableStorage::Ordered(store) => ResidentEtsBinaryInfoSource::Ordered(
+                store
+                    .snapshot()
+                    .begin_objects(false)
+                    .map_err(|error| match error {
+                        crate::ResidentEtsOrderedRejection::Allocation => {
+                            ResidentAcTabHostQueryRejection::Allocation
+                        }
+                        _ => ResidentAcTabHostQueryRejection::Projection,
+                    })?,
+            ),
+        };
+        Ok(Some(ResidentAcTabApplicationMasters {
+            rows,
+            current: None,
+            terminal: false,
+        }))
+    }
+
     /// Classify a reference and optional resident magic payload.
     #[must_use]
     pub fn classify_tid(
@@ -1818,6 +2092,98 @@ mod tests {
         registry
             .commit_delete(receipt)
             .map_err(|failure| failure.into_parts().1)
+    }
+
+    #[test]
+    fn ac_tab_master_scan_keeps_compound_application_wildcard() {
+        use dreamvm_term::{
+            PreparedTermBuildPlan, RegionSetFragmentInstallVHeapBase, RegionSetOwner,
+            TermBuildRootMap, VmIdentityRuntimeOwner,
+        };
+
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm.clone());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = RegionSetOwner::new_empty(&lease).unwrap();
+        let atoms = dreamvm_atom_table::AtomTable::new(128);
+        let master = vm.mint_pid(7, 0).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+            let tag = builder.atom(atom("application_master"))?;
+            let app_tag = builder.atom(atom("compound_app"))?;
+            let app_number = builder.small(17)?;
+            let app = builder.tuple(&[app_tag, app_number])?;
+            let key = builder.tuple(&[tag, app])?;
+            let pid = builder.pid(master.clone())?;
+            let row = builder.tuple(&[key, pid])?;
+            builder.select_result(row)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom: Atom| atoms.intern(atom.as_str()),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let row = heap
+            .install_prepared_term_build(
+                &lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let object = heap
+            .detach_term(&lease, row.exported_root)
+            .unwrap()
+            .into_owned()
+            .unwrap();
+        let key = object
+            .clone()
+            .select_same_backing_roles(Box::new([OwnedTermRolePath::root()
+                .tuple_field(0)
+                .unwrap()]))
+            .unwrap()
+            .into_roles()
+            .pop()
+            .unwrap();
+        let registry = ResidentEtsRegistry::new(vm);
+        let table = create_table(
+            &registry,
+            atom("ac_tab"),
+            master.clone(),
+            ResidentEtsCreateOptions {
+                named_table: true,
+                access: AccessMode::Public,
+                ..ResidentEtsCreateOptions::default()
+            },
+        )
+        .unwrap();
+        let route = table.hash().unwrap().snapshot().query(7).unwrap();
+        let mutation = route
+            .prepare_missing_insert(key, vec![object], 0)
+            .unwrap_or_else(|_| panic!("the vacant hash route accepts the test row"));
+        table
+            .hash()
+            .unwrap()
+            .commit(mutation)
+            .unwrap_or_else(|_| panic!("the prepared hash insertion commits"));
+
+        let mut scan = registry
+            .begin_ac_tab_application_masters(&master)
+            .unwrap()
+            .unwrap();
+        let mut found = Vec::new();
+        for _ in 0..16 {
+            match scan.advance().unwrap() {
+                ResidentAcTabApplicationMastersStep::Pending => {}
+                ResidentAcTabApplicationMastersStep::Master(pid) => found.push(pid),
+                ResidentAcTabApplicationMastersStep::End => break,
+            }
+        }
+        assert_eq!(found, vec![master]);
+        assert!(matches!(
+            scan.advance(),
+            Err(ResidentAcTabHostQueryRejection::Terminal)
+        ));
     }
 
     #[test]
