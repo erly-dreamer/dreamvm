@@ -3,7 +3,7 @@
 //!
 //! # What it does
 //!
-//! Like `gen-exception-oracle` (and unlike the legacy spot-check it replaced),
+//! Like `gen-bif-oracle` (and unlike the legacy spot-check it replaced),
 //! this generator drives the pinned OTP over the *entire committed input set*
 //! and rewrites `crates/dreamvm-bif-crypto/tests/oracles/crypto_oracle.toml`
 //! from OTP's actual output -- the generator, not a human, authors every

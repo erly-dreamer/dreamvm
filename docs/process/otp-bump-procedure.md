@@ -108,7 +108,6 @@ The following crates have committed oracle artifacts:
 - `dreamvm-bif-asn1`: `asn1_ber_oracle.toml` (full regen, not spot-check)
 - `dreamvm-bif-pg`: `pg_oracle.toml`
 - `dreamvm-logging`: `logger_oracle.toml`
-- `dreamvm-error`: `exception_oracle.toml`
 - `dreamvm-bif-jiffy`: `jiffy_oracle.toml` (conditionally live)
 - `dreamvm-atom-table`: `atom_table_oracle.toml`
 - `dreamvm-port`: `port_oracle.toml`

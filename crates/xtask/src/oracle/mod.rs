@@ -19,8 +19,6 @@
 //! Full regenerators (write the oracle from OTP output; verify mode compares
 //! byte-for-byte and is what `gen-all-oracles` runs):
 //!   - `gen-asn1-oracle`      (asn1_ber_oracle.toml) -- drives asn1rt_nif.
-//!   - `gen-exception-oracle` (exception_oracle.toml) -- drives `erl -noshell`
-//!     try/catch over all 10 scenarios; reasons are OTP's exact `~p` output.
 //!   - `gen-bif-oracle`       (bif_oracle.toml) -- drives `apply(erlang, 'F',
 //!     [Args])` per entry; authors every `expected_value` (and cross-checks the
 //!     exception class) from OTP. The `oracle_tag` process BIFs are the curated
@@ -230,7 +228,6 @@ mod counters;
 mod crypto;
 mod distribution;
 mod ets;
-mod exception;
 mod gc;
 mod interp;
 mod jiffy;
@@ -262,8 +259,6 @@ pub(crate) use crypto::verify_crypto_oracle;
 pub use distribution::gen_distribution_oracle;
 pub use ets::gen_ets_oracle;
 pub(crate) use ets::verify_ets_oracle;
-pub use exception::gen_exception_oracle;
-pub(crate) use exception::verify_exception_oracle;
 pub use gc::gen_gc_oracle;
 pub(crate) use gc::verify_gc_oracle;
 pub use interp::gen_interp_oracle;

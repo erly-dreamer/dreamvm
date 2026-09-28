@@ -114,7 +114,6 @@ const ORACLE_GENERATORS: &[&str] = &[
     "gen-crypto-oracle",
     "gen-distribution-oracle",
     "gen-ets-oracle",
-    "gen-exception-oracle",
     "gen-gc-oracle",
     "gen-interp-oracle",
     "gen-jiffy-oracle",

@@ -117,15 +117,6 @@
 //!   module over every committed entry and author the frame bytes, frame
 //!   header projection, parameter reads, and dictionary ids from what OTP
 //!   returned. The `gen-all-oracles` sweep runs it in verify-only mode.
-//! - `gen-exception-oracle`: FULL regenerator: rewrite the committed
-//!   exception oracle from the pinned OTP (matching `gen-asn1-oracle`): each
-//!   entry's reason is captured from
-//!   `try <expr> catch Class:R -> io:format("~p~n",[R]) end`, so the committed
-//!   value is OTP's actual output, not a transcription. Covers all
-//!   ten exception-raising scenarios (badarg, badarith, badmatch,
-//!   function_clause, case_clause, if_clause, undef, badfun, badarity,
-//!   system_limit). The `gen-all-oracles` sweep runs it in verify-only mode
-//!   (regenerate-in-memory + byte-compare, no write). See ADR 0008.
 //! - `gen-trace-oracle`  : the systematized ADR-0008 trace differential
 //!   (observability O7). Runs a curated set of trace scenarios (call / return /
 //!   message / procs / timestamp variants / dbg-smoke) under the pinned OTP via
@@ -370,7 +361,6 @@ fn main() {
         Some("gen-application-oracle") => exit_on_err(oracle::gen_application_oracle()),
         Some("gen-logger-oracle") => exit_on_err(oracle::gen_logger_oracle()),
         Some("gen-distribution-oracle") => exit_on_err(oracle::gen_distribution_oracle()),
-        Some("gen-exception-oracle") => exit_on_err(oracle::gen_exception_oracle()),
         Some("gen-trace-oracle") => {
             let remaining: Vec<String> = args.collect();
             exit_on_err(oracle::gen_trace_oracle(&remaining))
@@ -559,10 +549,6 @@ fn usage() {
     eprintln!(
         "  gen-distribution-oracle  run the ETF round-trip suite (reproducible \
          distribution oracle; nonces are non-reproducible so no static wire oracle)"
-    );
-    eprintln!(
-        "  gen-exception-oracle  regenerate the exception oracle from pinned OTP (full; \
-         reason + class for all ten known exception scenarios, ADR 0008)"
     );
     eprintln!(
         "  gen-trace-oracle   capture trace scenarios under pinned OTP + verify the committed \

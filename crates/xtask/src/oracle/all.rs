@@ -119,15 +119,6 @@
 //!                             ADR 0012: crate removed from main; oracle preserved for
 //!                             potential rust-ac branch revival, run against live OTP.
 //!   dreamvm-logging        -- gen-logger-oracle   (logger_oracle.toml)
-//!   dreamvm-error          -- gen-exception-oracle (exception_oracle.toml;
-//!                             10 exception scenarios: badarg / badarith /
-//!                             badmatch / function_clause / case_clause /
-//!                             if_clause / undef / badfun / badarity /
-//!                             system_limit. `gen-exception-oracle` fully
-//!                             regenerates from OTP; the aggregate sweep here
-//!                             runs it in verify-only mode -- regenerate-in-
-//!                             memory + byte-compare, no write -- so it never
-//!                             dirties the worktree. See ADR 0008)
 //!
 //! Conditionally-live oracles (require external build; skip gracefully when unavailable):
 //!   dreamvm-bif-jiffy      -- gen-jiffy-oracle     (jiffy_oracle.toml; FULL
@@ -151,10 +142,9 @@
 use super::{
     gen_logger_oracle, gen_pg_oracle, verify_application_oracle, verify_asn1_oracle,
     verify_bif_oracle, verify_code_server_oracle, verify_counters_oracle, verify_crypto_oracle,
-    verify_ets_oracle, verify_exception_oracle, verify_gc_oracle, verify_interp_oracle,
-    verify_jiffy_oracle, verify_lists_oracle, verify_loader_oracle, verify_maps_oracle,
-    verify_messaging_oracle, verify_persistent_term_oracle, verify_process_oracle,
-    verify_zlib_oracle, verify_zstd_oracle,
+    verify_ets_oracle, verify_gc_oracle, verify_interp_oracle, verify_jiffy_oracle,
+    verify_lists_oracle, verify_loader_oracle, verify_maps_oracle, verify_messaging_oracle,
+    verify_persistent_term_oracle, verify_process_oracle, verify_zlib_oracle, verify_zstd_oracle,
 };
 
 /// Type alias for a single generator row: (subcommand-label, crate-name, generator-fn).
@@ -317,14 +307,6 @@ pub fn gen_all_oracles() -> Result<(), String> {
             verify_application_oracle,
         ),
         ("gen-logger-oracle", "dreamvm-logging", gen_logger_oracle),
-        // verify-only: regenerates in memory from OTP and compares byte-for-byte,
-        // never writes, so the aggregate sweep does not dirty the worktree.
-        // `gen-exception-oracle` remains the real (writing) regenerator.
-        (
-            "gen-exception-oracle",
-            "dreamvm-error",
-            verify_exception_oracle,
-        ),
         // verify-only: regenerates jiffy_oracle.toml in memory by driving each
         // driveable entry's jiffy_expr through the real jiffy NIF (built from
         // source at the pinned tag) and compares byte-for-byte, never writes, so

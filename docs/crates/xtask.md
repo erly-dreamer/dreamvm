@@ -173,7 +173,7 @@ Oracle generation + verification (ADR 0008):
     `curated = true` + `curated_reason` carve-out covers genuinely
     non-reproducible entries. Each pairs a writing `gen-*` path with a
     read-only `verify_*` path the aggregate sweep uses. The set:
-    `gen-asn1-oracle`, `gen-exception-oracle`, `gen-bif-oracle`,
+    `gen-asn1-oracle`, `gen-bif-oracle`,
     `gen-interp-oracle`, `gen-loader-oracle`, `gen-crypto-oracle`,
     `gen-lists-oracle`.
   - **Spot-checkers** drive `erl -noshell` (or `iex`) over a

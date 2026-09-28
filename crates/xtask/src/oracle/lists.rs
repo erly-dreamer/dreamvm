@@ -3,7 +3,7 @@
 //!
 //! # What it does
 //!
-//! Like `gen-bif-oracle` / `gen-exception-oracle` (and unlike the legacy
+//! Like `gen-bif-oracle` / `gen-interp-oracle` (and unlike the legacy
 //! spot-check probe), this command drives the pinned OTP over the *entire
 //! committed input set* and authors every reproducible entry's value from OTP's
 //! actual output -- the generator, not a human, owns each value. That satisfies
