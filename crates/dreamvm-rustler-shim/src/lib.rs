@@ -3070,10 +3070,17 @@ pub mod __private {
     impl NifReturnable for super::OwnedBinary {
         #[inline]
         fn into_returned<'call>(self, env: super::Env<'call>) -> NifReturned<'call> {
-            NifReturned::Term(super::Term::from_raw(
-                env,
-                super::RawTerm::binary(self.into_vec()),
-            ))
+            NifReturned::Term(match env.term_backend {
+                super::CallTermBackend::Legacy => {
+                    super::Term::from_raw(env, super::RawTerm::binary(self.into_vec()))
+                }
+                super::CallTermBackend::Selected => super::Term::from_selected(
+                    env,
+                    std::sync::Arc::new(super::SelectedCallTerm::Binary(std::sync::Arc::from(
+                        self.into_vec(),
+                    ))),
+                ),
+            })
         }
     }
 
@@ -3749,6 +3756,25 @@ mod tests {
         );
         assert!(process.contains("error"));
         assert!(process.contains("ready"));
+    }
+
+    #[test]
+    fn selected_vector_codec_and_list_cells_use_one_flat_document() {
+        let process = AdmissionProcess::new(0);
+        let returned = with_selected_term_call(&process, |env| {
+            let values = vec![7_i64, 8, 9];
+            let term = values.encode(env);
+            assert_eq!(term.list_length().expect("proper selected list"), 3);
+            assert_eq!(term.decode::<Vec<i64>>().expect("selected vector"), values);
+            let (head, tail) = term.list_get_cell().expect("first selected cell");
+            assert_eq!(head.decode::<i64>().expect("first head"), 7);
+            assert_eq!(tail.list_length().expect("remaining selected list"), 2);
+            term
+        });
+        assert_eq!(returned.kind_name(), "cons");
+        let (head, tail) = returned.cons_head_tail().expect("first list cell");
+        assert_eq!(head.integer_value(), Some(7.into()));
+        assert_eq!(tail.kind_name(), "cons");
     }
 
     #[test]

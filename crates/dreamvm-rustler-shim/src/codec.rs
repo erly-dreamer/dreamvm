@@ -555,6 +555,26 @@ where
     T: Encoder,
 {
     fn encode<'a>(&self, env: Env<'a>) -> Term<'a> {
+        if matches!(env.term_backend, crate::CallTermBackend::Selected) {
+            let heads = self
+                .iter()
+                .map(|value| {
+                    std::sync::Arc::clone(
+                        value
+                            .encode(env)
+                            .selected()
+                            .expect("a selected encoder must return a selected document"),
+                    )
+                })
+                .collect();
+            return root_selected(
+                env,
+                crate::SelectedCallTerm::flat_list(
+                    heads,
+                    std::sync::Arc::new(crate::SelectedCallTerm::Nil),
+                ),
+            );
+        }
         let mut list = RawTerm::nil();
         for value in self.iter().rev() {
             list = RawTerm::cons(value.encode(env).raw().clone(), list);
@@ -578,6 +598,10 @@ where
     T: Decoder<'a>,
 {
     fn decode(term: Term<'a>) -> NifResult<Self> {
+        if term.selected().is_some() {
+            let iter: crate::ListIterator<'a> = term.decode()?;
+            return iter.map(T::decode).collect();
+        }
         let env = term.get_env();
         let mut cursor = term.raw();
         if !matches!(cursor.view(), ReprView::Nil | ReprView::Cons(_, _)) {

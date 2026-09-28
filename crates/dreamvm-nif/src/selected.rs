@@ -324,6 +324,10 @@ impl Encode for Arc<dreamvm_bif_traits::NifCallTermDocument> {
 #[derive(Clone, Copy)]
 enum NifCallBuildSource<'a> {
     Call(&'a dreamvm_bif_traits::NifCallTermDocument),
+    FlatList(
+        &'a [Arc<dreamvm_bif_traits::NifCallTermDocument>],
+        &'a dreamvm_bif_traits::NifCallTermDocument,
+    ),
     Bounded(
         &'a dreamvm_bif_traits::NifLoadTermDocument,
         dreamvm_bif_traits::NifLoadTermNodeId,
@@ -331,6 +335,18 @@ enum NifCallBuildSource<'a> {
 }
 
 impl<'a> NifCallBuildSource<'a> {
+    fn normalize(self) -> Self {
+        match self {
+            Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list))
+                if list.remaining_heads().is_empty() =>
+            {
+                Self::Call(list.final_tail())
+            }
+            Self::FlatList([], tail) => Self::Call(tail),
+            _ => self,
+        }
+    }
+
     fn bounded(
         self,
     ) -> Option<(
@@ -356,6 +372,21 @@ impl<'a> NifCallBuildSource<'a> {
                 1 => Some(Self::Call(tail)),
                 _ => None,
             },
+            Self::Call(dreamvm_bif_traits::NifCallTermDocument::FlatList(list)) => {
+                Self::FlatList(list.remaining_heads(), list.final_tail()).child(index)
+            }
+            Self::FlatList(heads, tail) => {
+                if let Some((head, rest)) = heads.split_first() {
+                    match index {
+                        0 => Some(Self::Call(head)),
+                        1 if rest.is_empty() => Some(Self::Call(tail)),
+                        1 => Some(Self::FlatList(rest, tail)),
+                        _ => None,
+                    }
+                } else {
+                    Self::Call(tail).child(index)
+                }
+            }
             Self::Call(dreamvm_bif_traits::NifCallTermDocument::Map(pairs)) => {
                 let (key, value) = pairs.get(index / 2)?;
                 Some(Self::Call(if index.is_multiple_of(2) {
@@ -382,11 +413,19 @@ impl<'a> NifCallBuildSource<'a> {
                     return Some(fields.len());
                 }
                 dreamvm_bif_traits::NifCallTermDocument::Cons(_, _) => return Some(2),
+                dreamvm_bif_traits::NifCallTermDocument::FlatList(list) => {
+                    if !list.remaining_heads().is_empty() {
+                        return Some(2);
+                    }
+                }
                 dreamvm_bif_traits::NifCallTermDocument::Map(pairs) => {
                     return pairs.len().checked_mul(2);
                 }
                 _ => {}
             }
+        }
+        if matches!(self, Self::FlatList(heads, _) if !heads.is_empty()) {
+            return Some(2);
         }
         let (document, node) = self.bounded()?;
         match document.kind(node)? {
@@ -429,6 +468,7 @@ fn encode_nif_call_term<'build>(
     while let Some(step) = work.pop() {
         match step {
             NifCallBuildWork::Visit(source) => {
+                let source = source.normalize();
                 if let Some(child_count) = source.child_count() {
                     work.try_reserve(child_count.saturating_add(1))
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -465,11 +505,15 @@ fn encode_nif_call_term<'build>(
                         CallDocument::Nil => context.nil()?,
                         CallDocument::Tuple(_)
                         | CallDocument::Cons(_, _)
+                        | CallDocument::FlatList(_)
                         | CallDocument::Map(_)
                         | CallDocument::Bounded { .. } => {
                             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                         }
                     },
+                    NifCallBuildSource::FlatList(_, _) => {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
                     NifCallBuildSource::Bounded(document, node) => {
                         match document
                             .kind(node)
@@ -530,7 +574,12 @@ fn encode_nif_call_term<'build>(
                 let children: Vec<_> = built.drain(start..).collect();
                 let value = if matches!(source, NifCallBuildSource::Call(CallDocument::Tuple(_))) {
                     context.tuple(&children)?
-                } else if matches!(source, NifCallBuildSource::Call(CallDocument::Cons(_, _))) {
+                } else if matches!(
+                    source,
+                    NifCallBuildSource::Call(CallDocument::Cons(_, _))
+                        | NifCallBuildSource::Call(CallDocument::FlatList(_))
+                        | NifCallBuildSource::FlatList(_, _)
+                ) {
                     if children.len() != 2 {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
                     }
@@ -3861,6 +3910,41 @@ mod tests {
         assert!(roundtrip.into_parts().0.is_empty());
         source.retire().expect("materialized source retires");
         drop(callback_document);
+        drop(fixture);
+    }
+
+    #[test]
+    fn flat_call_list_materializes_iteratively_with_exact_tail() {
+        const CELLS: usize = 8_192;
+        let heads = (0..CELLS)
+            .map(|index| Arc::new(NifCallTermDocument::Integer(index.into())))
+            .collect();
+        let document = Arc::new(NifCallTermDocument::flat_list(
+            heads,
+            Arc::new(NifCallTermDocument::Nil),
+        ));
+        let recipe = SelectedEncodeRecipe::try_from_owned(Arc::clone(&document))
+            .unwrap_or_else(|failure| panic!("flat list recipe: {:?}", failure.rejection));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty());
+        let (source, fixture) =
+            materialize_in_domain(plan, VmIdentityDomain::new(), Some(CELLS * 4));
+        let (_source, built) = project_document(OwnedTermDocumentSession::new(source));
+        let mut cursor = built.root();
+        for index in 0..CELLS {
+            assert!(matches!(
+                built.kind(cursor),
+                Some(NifLoadTermNodeKind::Cons)
+            ));
+            let head = built.child_at(cursor, 0).expect("head");
+            assert!(matches!(
+                built.kind(head),
+                Some(NifLoadTermNodeKind::Small(value)) if *value == index as i64
+            ));
+            cursor = built.child_at(cursor, 1).expect("tail");
+        }
+        assert!(matches!(built.kind(cursor), Some(NifLoadTermNodeKind::Nil)));
+        drop(document);
         drop(fixture);
     }
 

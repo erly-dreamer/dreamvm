@@ -605,6 +605,8 @@ pub enum NifCallTermDocument {
     Tuple(Vec<Arc<Self>>),
     /// One list cell with its exact head and tail.
     Cons(Arc<Self>, Arc<Self>),
+    /// A flat list spine with an exact final tail.
+    FlatList(NifCallFlatList),
     /// Map pairs; exact duplicates retain the last supplied value.
     Map(Vec<(Arc<Self>, Arc<Self>)>),
     /// Empty list.
@@ -618,11 +620,44 @@ pub enum NifCallTermDocument {
     },
 }
 
+/// One opaque flat list view; only document constructors choose its offset.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct NifCallFlatList {
+    heads: Arc<[Arc<NifCallTermDocument>]>,
+    offset: usize,
+    tail: Arc<NifCallTermDocument>,
+}
+
+impl NifCallFlatList {
+    /// Heads remaining in this view, in source order.
+    #[must_use]
+    pub fn remaining_heads(&self) -> &[Arc<NifCallTermDocument>] {
+        &self.heads[self.offset..]
+    }
+
+    /// Exact final tail after the remaining heads.
+    #[must_use]
+    pub fn final_tail(&self) -> &NifCallTermDocument {
+        &self.tail
+    }
+}
+
 impl NifCallTermDocument {
     /// Construct one list cell without projecting a process-owned term.
     #[must_use]
     pub fn cons(head: Arc<Self>, tail: Arc<Self>) -> Self {
         Self::Cons(head, tail)
+    }
+
+    /// Construct a list without a recursive allocation or drop chain.
+    #[must_use]
+    pub fn flat_list(heads: Vec<Arc<Self>>, tail: Arc<Self>) -> Self {
+        Self::FlatList(NifCallFlatList {
+            heads: Arc::from(heads),
+            offset: 0,
+            tail,
+        })
     }
 
     /// Construct a map without projecting a process-owned term.
@@ -655,6 +690,13 @@ impl NifCallTermDocument {
             Self::Reference(_) | Self::MagicReference { .. } => "reference",
             Self::Tuple(_) => "tuple",
             Self::Cons(_, _) => "cons",
+            Self::FlatList(list) => {
+                if !list.remaining_heads().is_empty() {
+                    "cons"
+                } else {
+                    list.tail.kind_name()
+                }
+            }
             Self::Map(_) => "map",
             Self::Nil => "nil",
             Self::Bounded { document, node } => document.kind_name(*node),
@@ -775,6 +817,23 @@ impl NifCallTermDocument {
     pub fn cons_head_tail(&self) -> Option<(Arc<Self>, Arc<Self>)> {
         match self {
             Self::Cons(head, tail) => Some((Arc::clone(head), Arc::clone(tail))),
+            Self::FlatList(list) => {
+                let Some(head) = list.heads.get(list.offset) else {
+                    return list.tail.cons_head_tail();
+                };
+                let head = Arc::clone(head);
+                let next = list.offset.checked_add(1)?;
+                let tail = if next == list.heads.len() {
+                    Arc::clone(&list.tail)
+                } else {
+                    Arc::new(Self::FlatList(NifCallFlatList {
+                        heads: Arc::clone(&list.heads),
+                        offset: next,
+                        tail: Arc::clone(&list.tail),
+                    }))
+                };
+                Some((head, tail))
+            }
             Self::Bounded { document, node }
                 if matches!(document.kind(*node)?, NifLoadTermNodeKind::Cons) =>
             {
@@ -823,6 +882,7 @@ impl NifCallTermDocument {
 #[derive(Clone, Copy)]
 enum NifCallSemanticRef<'a> {
     Call(&'a NifCallTermDocument),
+    FlatList(&'a [Arc<NifCallTermDocument>], &'a NifCallTermDocument),
     Bounded(&'a NifLoadTermDocument, NifLoadTermNodeId),
 }
 
@@ -899,12 +959,22 @@ impl<'a> NifCallSemanticRef<'a> {
                 }
                 NifCallTermDocument::Tuple(fields) => NifCallSemanticKind::Tuple(fields.len()),
                 NifCallTermDocument::Cons(_, _) => NifCallSemanticKind::Cons,
+                NifCallTermDocument::FlatList(list) => {
+                    Self::FlatList(list.remaining_heads(), list.final_tail()).kind()
+                }
                 NifCallTermDocument::Map(pairs) => NifCallSemanticKind::Map(pairs.len()),
                 NifCallTermDocument::Nil => NifCallSemanticKind::Nil,
                 NifCallTermDocument::Bounded { document, node } => {
                     Self::Bounded(document, *node).kind()
                 }
             },
+            Self::FlatList(heads, tail) => {
+                if heads.is_empty() {
+                    Self::Call(tail).kind()
+                } else {
+                    NifCallSemanticKind::Cons
+                }
+            }
             Self::Bounded(document, node) => match document
                 .kind(node)
                 .expect("a bounded callback node belongs to its validated document")
@@ -972,6 +1042,21 @@ impl<'a> NifCallSemanticRef<'a> {
                 1 => Some(Self::Call(tail)),
                 _ => None,
             },
+            Self::Call(NifCallTermDocument::FlatList(list)) => {
+                Self::FlatList(list.remaining_heads(), list.final_tail()).child(index)
+            }
+            Self::FlatList(heads, tail) => {
+                if let Some((head, rest)) = heads.split_first() {
+                    match index {
+                        0 => Some(Self::Call(head)),
+                        1 if rest.is_empty() => Some(Self::Call(tail)),
+                        1 => Some(Self::FlatList(rest, tail)),
+                        _ => None,
+                    }
+                } else {
+                    Self::Call(tail).child(index)
+                }
+            }
             Self::Call(NifCallTermDocument::Map(pairs)) => {
                 let (key, value) = pairs.get(index / 2)?;
                 Some(Self::Call(if index.is_multiple_of(2) {
@@ -2002,6 +2087,31 @@ mod call_document_tests {
             assert!(document.map_pair(2).is_none());
             assert!(document.cons_head_tail().is_none());
         }
+    }
+
+    #[test]
+    fn flat_list_shares_one_spine_and_matches_cons_semantics() {
+        let first = Arc::new(NifCallTermDocument::Integer(7_u8.into()));
+        let second = Arc::new(NifCallTermDocument::Integer(8_u8.into()));
+        let nil = Arc::new(NifCallTermDocument::Nil);
+        let flat = NifCallTermDocument::flat_list(
+            vec![Arc::clone(&first), Arc::clone(&second)],
+            Arc::clone(&nil),
+        );
+        let cons =
+            NifCallTermDocument::cons(first, Arc::new(NifCallTermDocument::cons(second, nil)));
+        assert_eq!(flat, cons);
+        assert_eq!(flat.cmp(&cons), core::cmp::Ordering::Equal);
+        assert_eq!(semantic_hash(&flat), semantic_hash(&cons));
+        let (head, tail) = flat.cons_head_tail().expect("first flat cell");
+        assert_eq!(head.integer_value(), Some(7_u8.into()));
+        let (head, tail) = tail.cons_head_tail().expect("second flat cell");
+        assert_eq!(head.integer_value(), Some(8_u8.into()));
+        assert_eq!(tail.kind_name(), "nil");
+        assert_eq!(
+            NifCallTermDocument::flat_list(Vec::new(), tail).kind_name(),
+            "nil"
+        );
     }
 
     #[test]

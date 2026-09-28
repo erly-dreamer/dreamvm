@@ -170,8 +170,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `in_env`, `TermType` inspection, and predicates are supported across those
   arenas. Safe list, tuple, map, binary, and iodata helpers are supported on the
   default legacy backend. The selected resource-callback profile supports
-  direct whole-binary inspection and typed tuple codecs, but not the raw list,
-  map, tuple-helper, or iodata families. The generic destination lifetime
+  direct whole-binary inspection, typed tuple and vector codecs, and list
+  iteration, length, and cell inspection. Other raw map, tuple-helper, and
+  iodata families remain unavailable. The generic destination lifetime
   matches Rustler 0.37.4 source used by reusable helpers. DREAM creates one
   environment per supported callback, so a distinct callback arena is rejected
   rather than rebound.
@@ -255,7 +256,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   `#[nif]` argument and return conversion consumes these traits directly, so a
   bespoke application codec works without return-type spelling heuristics.
   The selected resource-callback subset is the semantic-document profile named
-  above; a legacy-only composite codec fails before it can mix representations.
+  above. Vector encoding uses a flat shared list spine so large vectors do not
+  create a recursive document drop chain; a legacy-only codec fails before it
+  can mix representations.
 - Product-shape derives: `NifMap`, `NifTuple`, `NifRecord`, `NifStruct`, and
   `NifException`, re-exported from the `rustler` root as upstream does.
   Named/unit maps use atom keys; tuple and record derives also support tuple
@@ -283,7 +286,9 @@ Shipped (the common performance-NIF profile the ported NIFs use):
   get/make; exact map construction/get/size/put/remove/update; double-ended
   `MapIterator`; and binary/iodata conversion. These list, map, raw tuple,
   struct, and iodata helpers retain their full default-backend contract. They
-  are not part of the selected resource-callback semantic-document subset.
+  are only partly in the selected resource-callback semantic-document subset:
+  empty-list construction and list iteration, length, and cell inspection are
+  available, while prepend, reverse, raw map, tuple, and iodata helpers are not.
   Map constructors reject duplicate exact BEAM keys. A `HashMap<K, V>` decoder
   can still be lossy when distinct BEAM keys decode to the same custom Rust
   key; the last visited value wins, and map visitation order is not portable.

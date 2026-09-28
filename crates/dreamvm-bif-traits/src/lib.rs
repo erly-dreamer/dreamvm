@@ -13,8 +13,8 @@ mod cost;
 mod declaration;
 mod introspection;
 mod kernel;
-mod nif_load_term;
 mod nif_load_process;
+mod nif_load_term;
 mod nif_resource_callback;
 #[doc(hidden)]
 pub mod scheduler_thread;
@@ -28,16 +28,16 @@ pub use cost::{
 pub use declaration::BifDeclaration;
 pub use introspection::{MemoryStats, ProcessSummary};
 pub use kernel::{KernelMask, Sig};
-pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
+pub use nif_load_process::NifLoadProcessEnv;
 #[doc(hidden)]
 pub use nif_load_term::{
-    NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind, NifLoadTermDocument,
-    NifLoadTermDocumentCapacityFailure, NifLoadTermDocumentCapacityRequest,
+    NifCallFlatList, NifCallTermDocument, NifLoadBigIntSign, NifLoadFunHeader, NifLoadFunKind,
+    NifLoadTermDocument, NifLoadTermDocumentCapacityFailure, NifLoadTermDocumentCapacityRequest,
     NifLoadTermDocumentParts, NifLoadTermDocumentProgress, NifLoadTermDocumentRejection,
     NifLoadTermDocumentSession, NifLoadTermDocumentSessionRejection, NifLoadTermNode,
     NifLoadTermNodeId, NifLoadTermNodeKind, NifLoadTermRange,
 };
-pub use nif_load_process::NifLoadProcessEnv;
+pub use nif_resource_callback::{NifResourceAtomAdmissionFailure, NifResourceCallbackEnv};
 pub use selected::{
     BifArgAccessRejection, BifArgs, BifCostFn, BifCostModel, BifFn, BifRegistration, ExceptionSpec,
     LexicalMagicRef, LexicalNodeContainer, NativeBuild, NativeBuilt, NativeCall, NativeCallBackend,

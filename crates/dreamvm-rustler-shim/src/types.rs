@@ -124,8 +124,8 @@ pub struct Truthy(pub(crate) bool);
 ///
 /// Construct it by decoding a term or calling [`Term::into_list_iterator`].
 /// Like Rustler 0.37, reaching an improper tail panics at the NIF boundary.
-/// This raw-term iterator is unavailable in selected resource callbacks and
-/// panics when iteration attempts to inspect a selected document.
+/// Selected calls traverse the immutable call document and root each cell in
+/// the same arena; an improper tail retains Rustler's iterator panic.
 pub struct ListIterator<'a> {
     term: Term<'a>,
 }
@@ -142,6 +142,17 @@ impl<'a> Iterator for ListIterator<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let env = self.term.get_env();
+        if let Some(selected) = self.term.selected() {
+            if let Some((head, tail)) = selected.cons_head_tail() {
+                let head = Term::from_selected(env, head);
+                self.term = Term::from_selected(env, tail);
+                return Some(head);
+            }
+            if selected.kind_name() == "nil" {
+                return None;
+            }
+            panic!("list iterator found improper list");
+        }
         match self.term.raw().view() {
             ReprView::Cons(head, tail) => {
                 let head = Term::from_raw(env, head.clone());
@@ -293,13 +304,14 @@ impl<'a> Term<'a> {
 
     /// Construct the empty list in `env`.
     ///
-    /// # Panics
-    ///
-    /// Panics in a selected resource callback because this constructor requires
-    /// the legacy raw-term backend.
     #[inline]
     pub fn list_new_empty(env: Env<'a>) -> Term<'a> {
-        Term::from_raw(env, RawTerm::nil())
+        match env.term_backend {
+            crate::CallTermBackend::Legacy => Term::from_raw(env, RawTerm::nil()),
+            crate::CallTermBackend::Selected => {
+                Term::from_selected(env, std::sync::Arc::new(crate::SelectedCallTerm::Nil))
+            }
+        }
     }
 
     /// Iterate over this list's cells.
@@ -312,7 +324,7 @@ impl<'a> Term<'a> {
     ///
     /// # Panics
     ///
-    /// Panics when iteration attempts to inspect a selected callback document.
+    /// Panics on an improper tail, as Rustler's list iterator does.
     #[inline]
     pub fn into_list_iterator(self) -> NifResult<ListIterator<'a>> {
         ListIterator::new(self).ok_or(Error::BadArg)
@@ -327,11 +339,20 @@ impl<'a> Term<'a> {
     /// nil (an improper tail or a non-list term), or when the length would
     /// overflow `usize`.
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_length(self) -> NifResult<usize> {
+        if let Some(selected) = self.selected() {
+            let mut cursor = std::sync::Arc::clone(selected);
+            let mut length = 0_usize;
+            loop {
+                if cursor.kind_name() == "nil" {
+                    return Ok(length);
+                }
+                let (_, tail) = cursor.cons_head_tail().ok_or(Error::BadArg)?;
+                length = length.checked_add(1).ok_or(Error::BadArg)?;
+                cursor = tail;
+            }
+        }
         let mut cursor = self.raw();
         let mut length = 0_usize;
         loop {
@@ -353,11 +374,16 @@ impl<'a> Term<'a> {
     /// Returns `Error::BadArg` when this term is not a cons cell (nil or
     /// any non-list term).
     ///
-    /// # Panics
-    ///
-    /// Panics before inspecting a selected callback document.
     #[inline]
     pub fn list_get_cell(self) -> NifResult<(Term<'a>, Term<'a>)> {
+        if let Some(selected) = self.selected() {
+            let (head, tail) = selected.cons_head_tail().ok_or(Error::BadArg)?;
+            let env = self.get_env();
+            return Ok((
+                Term::from_selected(env, head),
+                Term::from_selected(env, tail),
+            ));
+        }
         match self.raw().view() {
             ReprView::Cons(head, tail) => {
                 let env = self.get_env();
