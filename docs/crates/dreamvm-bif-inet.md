@@ -741,7 +741,10 @@ binary and retries after the readiness notification.
 The private `nif_recv/4` path accepts OTP's select reference or poll-only
 `zero` marker, reads the connected stream without blocking, and builds its
 binary or partial/error terminal under the caller's destination owner. Its
-select wait uses the existing reader FIFO. Private `nif_cancel/3` removes an
+select wait uses the existing reader FIFO and a duplicate fd, so a waiting
+successor never holds the active reader's read-half mutex. A duplication or
+reactor registration failure sends a typed abort through the same select
+registration. Private `nif_cancel/3` removes an
 exact owner/reference registration for accept, connect, send, or recv and
 stops the readiness watcher; queue promotion and `select_sent` follow the
 socket's existing cancellation protocol.

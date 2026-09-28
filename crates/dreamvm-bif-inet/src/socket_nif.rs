@@ -2235,6 +2235,69 @@ fn arm_queued_recv_ready_ref(
     install_select_abort(&registration, task.abort_handle());
 }
 
+/// A selected reader waits on a duplicate descriptor rather than holding the
+/// stream read-half mutex. A FIFO successor can therefore observe readiness
+/// early without preventing the active reader's retry from calling `recv(2)`.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn arm_selected_recv_ready(slot: &Arc<Slot>, registration: Arc<SelectRegistration>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let socket_ref = slot.registry.socket_ref.clone();
+    let readiness_fd = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Stream(stream) => {
+                if let Some(control) = &stream.control {
+                    control.as_fd().try_clone_to_owned().map(Some)
+                } else {
+                    let write = stream
+                        .wr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(write) = write.as_ref() {
+                        write.as_fd().try_clone_to_owned().map(Some)
+                    } else {
+                        match stream.rd.try_lock() {
+                            Ok(read) => read.as_fd().try_clone_to_owned().map(Some),
+                            Err(_) => Err(io::ErrorKind::WouldBlock.into()),
+                        }
+                    }
+                }
+            }
+            SockState::Closed => Ok(None),
+            _ => Err(io::ErrorKind::NotConnected.into()),
+        }
+    };
+    let readiness_fd = match readiness_fd {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            queue_select_notification(&registration, socket_ref, select_closed());
+            return;
+        }
+        Err(error) => {
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
+        }
+    };
+    let readiness = match tokio::io::unix::AsyncFd::new(readiness_fd) {
+        Ok(readiness) => readiness,
+        Err(error) => {
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
+            return;
+        }
+    };
+    let registration_task = Arc::clone(&registration);
+    let task = runtime.spawn(async move {
+        let notification = match readiness.readable().await {
+            Ok(_guard) => SelectNotification::Select,
+            Err(error) => select_abort_reason(&error),
+        };
+        queue_select_notification(&registration_task, socket_ref, notification);
+    });
+    install_select_abort(&registration, task.abort_handle());
+}
+
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn arm_queued_send_ready(
     socket_ref: &Term,
@@ -9422,7 +9485,7 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
                             );
                         }
                     };
-                    arm_queued_recv_ready_ref(slot.registry.socket_ref.clone(), registration, rd);
+                    arm_selected_recv_ready(&slot, registration);
                     return outcome;
                 }
                 QueueAdmission::SystemLimit => {
@@ -9476,7 +9539,7 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
                     .read_waits += 1;
                 let outcome = selected_recv_partial(call, args, "select", bytes);
                 if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-                    arm_queued_recv_ready_ref(slot.registry.socket_ref.clone(), registration, rd);
+                    arm_selected_recv_ready(&slot, registration);
                 } else {
                     complete_operation(&slot.read_queue, &slot.pending_recv, owner.as_ref());
                 }
