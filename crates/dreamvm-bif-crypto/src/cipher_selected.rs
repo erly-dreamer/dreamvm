@@ -2363,7 +2363,7 @@ where
     use ghash::universal_hash::{KeyInit, UniversalHash};
 
     if iv.is_empty() {
-        return Err(aead_badarg(276, 2, "Bad IV length"));
+        return Err(aead_badarg(281, 2, "Bad IV length"));
     }
     let hash_key = block_encrypt(&[0u8; 16]);
     let hash_key = ghash::Key::from_slice(&hash_key);
@@ -2421,7 +2421,7 @@ where
     match tag {
         AeadTag::Length(length) => {
             if !(1..=16).contains(length) {
-                return Err(aead_error(327, "Can't get Tag"));
+                return Err(aead_error(332, "Can't get Tag"));
             }
             let ciphertext = gctr(first_counter, data);
             let auth = authenticate(&ciphertext);
@@ -2459,7 +2459,7 @@ where
 {
     use aes::cipher::generic_array::GenericArray;
     let cipher = C::new_from_slice(key)
-        .map_err(|_| aead_badarg(215, 0, "Unknown cipher or invalid key size"))?;
+        .map_err(|_| aead_badarg(218, 0, "Unknown cipher or invalid key size"))?;
     gcm_op_raw(
         move |block| {
             let mut block = GenericArray::clone_from_slice(block);
@@ -2487,19 +2487,19 @@ fn chacha20_poly1305_op(
     use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 
     let cipher = ChaCha20Poly1305::new_from_slice(key)
-        .map_err(|_| aead_badarg(215, 0, "Unknown cipher or invalid key size"))?;
+        .map_err(|_| aead_badarg(218, 0, "Unknown cipher or invalid key size"))?;
     if iv.len() != 12 {
-        return Err(aead_badarg(276, 2, "Bad IV length"));
+        return Err(aead_badarg(281, 2, "Bad IV length"));
     }
     let nonce = Nonce::from_slice(iv);
     match tag {
         AeadTag::Length(length) => {
             if !(1..=16).contains(length) {
-                return Err(aead_error(327, "Can't get Tag"));
+                return Err(aead_error(332, "Can't get Tag"));
             }
             let mut output = cipher
                 .encrypt(nonce, Payload { msg: data, aad })
-                .map_err(|_| aead_error(321, "Encrypt error"))?;
+                .map_err(|_| aead_error(326, "Encrypt error"))?;
             let full_tag = output.split_off(output.len() - 16);
             let tag = full_tag[..*length].to_vec();
             Ok(AeadOutput::Encrypted {
@@ -2516,7 +2516,7 @@ fn chacha20_poly1305_op(
             // the caller's prefix, as OpenSSL does for short tags.
             let mut plaintext = data.to_vec();
             let mut stream = chacha20::ChaCha20::new_from_slices(key, iv)
-                .map_err(|_| aead_badarg(215, 0, "Unknown cipher or invalid key size"))?;
+                .map_err(|_| aead_badarg(218, 0, "Unknown cipher or invalid key size"))?;
             stream.seek(64);
             stream.apply_keystream(&mut plaintext);
             let mut sealed = cipher
@@ -2527,7 +2527,7 @@ fn chacha20_poly1305_op(
                         aad,
                     },
                 )
-                .map_err(|_| aead_error(321, "Encrypt error"))?;
+                .map_err(|_| aead_error(326, "Encrypt error"))?;
             let full_tag = sealed.split_off(sealed.len() - 16);
             let mismatch = tag
                 .iter()
@@ -2559,7 +2559,7 @@ where
     // OTP supports nonce lengths 7..=13 (L in 2..=8).
     let n_len = nonce.len();
     if !(7..=13).contains(&n_len) {
-        return Err(aead_badarg(276, 2, "Bad IV length"));
+        return Err(aead_badarg(281, 2, "Bad IV length"));
     }
     let l: usize = 15 - n_len; // length field size in bytes
 
@@ -2570,7 +2570,7 @@ where
 
     // Validate tag_len: CCM requires even values 4, 6, 8, 10, 12, 14, 16.
     if !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
-        return Err(aead_badarg(281, 5, "Can't set tag"));
+        return Err(aead_badarg(286, 5, "Can't set tag"));
     }
 
     let msg_len = data.len();
@@ -2610,7 +2610,7 @@ where
     // Step 2: CBC-MAC over B_0 || [AAD encoding] || [plaintext, zero-padded].
     // -----------------------------------------------------------------------
     let cipher = C::new_from_slice(key)
-        .map_err(|_| aead_badarg(215, 0, "Unknown cipher or invalid key size"))?;
+        .map_err(|_| aead_badarg(218, 0, "Unknown cipher or invalid key size"))?;
 
     let mut mac = [0u8; 16];
 
@@ -2764,7 +2764,7 @@ fn aead_run(
     aad: &[u8],
     tag: &AeadTag,
 ) -> Result<AeadOutput, CipherFailure> {
-    let invalid = || aead_badarg(215, 0, "Unknown cipher or invalid key size");
+    let invalid = || aead_badarg(218, 0, "Unknown cipher or invalid key size");
     match name {
         "aes_128_gcm" if key.len() == 16 => gcm_op::<aes::Aes128>(key, iv, data, aad, tag),
         "aes_192_gcm" if key.len() == 24 => gcm_op::<aes::Aes192>(key, iv, data, aad, tag),
@@ -2791,17 +2791,27 @@ fn aead_run(
     }
 }
 
-fn aead_cipher_valid(name: &str, key_len: usize) -> Result<(), CipherFailure> {
+fn aead_cipher_valid(name: &str, key_len: usize, init: bool) -> Result<(), CipherFailure> {
+    let unknown_line = if init { 116 } else { 218 };
+    let non_aead_line = if init { 120 } else { 222 };
     match cipher_key_len_is_valid(name, key_len) {
         None | Some(false) => {
-            return Err(aead_badarg(215, 0, "Unknown cipher or invalid key size"));
+            return Err(aead_badarg(
+                unknown_line,
+                0,
+                "Unknown cipher or invalid key size",
+            ));
         }
         Some(true) => {}
     }
     match resolve_cipher(name, key_len) {
         Ok(CipherKind::Aead) => Ok(()),
-        Ok(_) => Err(aead_badarg(219, 0, "Not aead cipher")),
-        Err(_) => Err(aead_badarg(215, 0, "Unknown cipher or invalid key size")),
+        Ok(_) => Err(aead_badarg(non_aead_line, 0, "Not aead cipher")),
+        Err(_) => Err(aead_badarg(
+            unknown_line,
+            0,
+            "Unknown cipher or invalid key size",
+        )),
     }
 }
 
@@ -2926,47 +2936,47 @@ pub fn bif_aead_cipher_nif_7_selected<'call>(
         Ok(Some(flag)) => match flag.as_str() {
             "true" | "undefined" => true,
             "false" => false,
-            _ => return raise(call, aead_badarg(177, 6, "Bad enc flag")),
+            _ => return raise(call, aead_badarg(180, 6, "Bad enc flag")),
         },
-        Ok(None) => return raise(call, aead_badarg(177, 6, "Bad enc flag")),
+        Ok(None) => return raise(call, aead_badarg(180, 6, "Bad enc flag")),
         Err(failure) => return raise(call, failure),
     };
     let cipher = match read_atom(args, 0) {
         Ok(Some(cipher)) => cipher,
-        Ok(None) => return raise(call, aead_badarg(184, 0, "non-atom cipher type")),
+        Ok(None) => return raise(call, aead_badarg(187, 0, "non-atom cipher type")),
         Err(failure) => return raise(call, failure),
     };
     let key = match read_iodata(args, 1) {
         Ok(key) => key,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(186, 1, "non-binary key")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(189, 1, "non-binary key")),
         Err(failure) => return raise(call, failure),
     };
     let iv = match read_iodata(args, 2) {
         Ok(iv) => iv,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(188, 2, "non-binary iv")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(191, 2, "non-binary iv")),
         Err(failure) => return raise(call, failure),
     };
     let data = match read_iodata(args, 3) {
         Ok(data) => data,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(190, 3, "non-binary text")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(193, 3, "non-binary text")),
         Err(failure) => return raise(call, failure),
     };
     let aad = match read_iodata(args, 4) {
         Ok(aad) => aad,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(194, 4, "non-binary AAD")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(197, 4, "non-binary AAD")),
         Err(failure) => return raise(call, failure),
     };
     let tag = if encrypt {
         match read_unsigned(args, 5) {
             Ok(Some(length)) => AeadTag::Length(length as usize),
-            Ok(None) => return raise(call, aead_badarg(198, 5, "Bad Tag length")),
+            Ok(None) => return raise(call, aead_badarg(201, 5, "Bad Tag length")),
             Err(failure) => return raise(call, failure),
         }
     } else {
         match read_iodata(args, 5) {
             Ok(tag) => AeadTag::Bytes(tag),
             Err(CipherFailure::Badarg) => {
-                return raise(call, aead_badarg(202, 5, "non-binary Tag"));
+                return raise(call, aead_badarg(205, 5, "non-binary Tag"));
             }
             Err(failure) => return raise(call, failure),
         }
@@ -2979,9 +2989,9 @@ pub fn bif_aead_cipher_nif_7_selected<'call>(
         .into_iter()
         .any(|length| length > i32::MAX as usize)
     {
-        return raise(call, aead_badarg(212, 5, "binary too long"));
+        return raise(call, aead_badarg(215, 5, "binary too long"));
     }
-    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len()) {
+    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len(), false) {
         return raise(call, failure);
     }
     match aead_run(cipher.as_str(), &key, &iv, &data, &aad, &tag) {
@@ -3006,28 +3016,28 @@ pub fn bif_aead_cipher_init_nif_4_selected<'call>(
     let encrypt = match read_atom(args, 3) {
         Ok(Some(flag)) if flag.as_str() == "true" => true,
         Ok(Some(flag)) if flag.as_str() == "false" => false,
-        Ok(_) => return raise(call, aead_badarg(94, 3, "Bad enc flag")),
+        Ok(_) => return raise(call, aead_badarg(95, 3, "Bad enc flag")),
         Err(failure) => return raise(call, failure),
     };
     let cipher = match read_atom(args, 0) {
         Ok(Some(cipher)) => cipher,
-        Ok(None) => return raise(call, aead_badarg(101, 0, "non-atom cipher type")),
+        Ok(None) => return raise(call, aead_badarg(102, 0, "non-atom cipher type")),
         Err(failure) => return raise(call, failure),
     };
     let key = match read_binary(args, 1) {
         Ok(Some(key)) => key,
-        Ok(None) => return raise(call, aead_badarg(104, 1, "non-binary key")),
+        Ok(None) => return raise(call, aead_badarg(105, 1, "non-binary key")),
         Err(failure) => return raise(call, failure),
     };
     let tag_len = match read_unsigned(args, 2) {
         Ok(Some(length)) => length as usize,
-        Ok(None) => return raise(call, aead_badarg(108, 2, "Bad Tag length")),
+        Ok(None) => return raise(call, aead_badarg(109, 2, "Bad Tag length")),
         Err(failure) => return raise(call, failure),
     };
     if tag_len > i32::MAX as usize || key.len() > i32::MAX as usize {
-        return raise(call, aead_badarg(112, 1, "key or tag too long"));
+        return raise(call, aead_badarg(113, 1, "key or tag too long"));
     }
-    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len()) {
+    if let Err(failure) = aead_cipher_valid(cipher.as_str(), key.len(), true) {
         return raise(call, failure);
     }
     let resource = AeadStateResource::new(AeadState {
@@ -3061,39 +3071,39 @@ pub fn bif_aead_cipher_nif_4_selected<'call>(
 ) -> NativeOutcome<'call> {
     let resource = match read_resource(args, 0) {
         Ok(Some(resource)) => resource,
-        Ok(None) => return raise(call, aead_badarg(239, 0, "Bad State")),
+        Ok(None) => return raise(call, aead_badarg(244, 0, "Bad State")),
         Err(failure) => return raise(call, failure),
     };
     let Some(state) = aead_state_resource(&resource) else {
-        return raise(call, aead_badarg(239, 0, "Bad State"));
+        return raise(call, aead_badarg(244, 0, "Bad State"));
     };
     let guard = state
         .state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(state) = guard.as_ref() else {
-        return raise(call, aead_badarg(239, 0, "Bad State"));
+        return raise(call, aead_badarg(244, 0, "Bad State"));
     };
     let iv = match read_iodata(args, 1) {
         Ok(iv) => iv,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(244, 1, "non-binary iv")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(249, 1, "non-binary iv")),
         Err(failure) => return raise(call, failure),
     };
     let data = match read_iodata(args, 2) {
         Ok(data) => data,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(246, 2, "non-binary text")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(251, 2, "non-binary text")),
         Err(failure) => return raise(call, failure),
     };
     let aad = match read_iodata(args, 3) {
         Ok(aad) => aad,
-        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(251, 3, "non-binary AAD")),
+        Err(CipherFailure::Badarg) => return raise(call, aead_badarg(256, 3, "non-binary AAD")),
         Err(failure) => return raise(call, failure),
     };
     let (data, tag) = if state.encrypt {
         (data.as_slice(), AeadTag::Length(state.tag_len))
     } else {
         let Some(split) = data.len().checked_sub(state.tag_len) else {
-            return raise(call, aead_error(265, "Bad in data"));
+            return raise(call, aead_error(270, "Bad in data"));
         };
         (&data[..split], AeadTag::Bytes(data[split..].to_vec()))
     };
