@@ -39,6 +39,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::RwLock as StdRwLock;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::BifProcess;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
@@ -46,9 +47,11 @@ use dreamvm_bif_traits::{
 };
 #[cfg(test)]
 use dreamvm_error::ApplyFunExecution;
-use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome, SslFilterComponent};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_error::{ApplyFunContinuation, SslFilterComponent};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(test)]
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::{CancelToken, Resource};
@@ -1359,6 +1362,7 @@ fn ok_term() -> Term {
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn callback_requested_halt<P: BifProcess + ?Sized>(
     process: &P,
     ctx: &Option<&mut P::Ctx<'_>>,
@@ -1367,22 +1371,14 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn synchronous_apply_fun<P: BifProcess + ?Sized>(
     process: &mut P,
     fun: &Term,
     args: &[Term],
     ctx: Option<&mut P::Ctx<'_>>,
 ) -> Result<Term, Exception> {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        process.apply_fun(fun, args, ctx)
-    }
-
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        let _ = (process, fun, args, ctx);
-        unreachable!("selected SSL callbacks always return an ApplyFunCall continuation")
-    }
+    process.apply_fun(fun, args, ctx)
 }
 
 /// Build `{error, Atom}`.
@@ -6685,7 +6681,7 @@ pub fn bif_cipher_suites_3(
 ///
 /// Raises `error:function_clause` when the suite list or the filter proplist is
 /// not the shape `ssl:filter_cipher_suites/2` accepts.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 pub fn bif_filter_cipher_suites_2_inner(
     suites_term: Term,
     _filters_term: Term,
@@ -6757,6 +6753,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 /// proplist or a suite has an invalid shape, or a filter callback returns
 /// something other than `true` or `false`. Callback setup and execution
 /// propagate the exception raised by the supplied fun.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -6795,6 +6792,7 @@ pub fn ssl_filter_cipher_suites_2_ho<P: BifProcess + ?Sized>(
 /// or when a later suite has an invalid shape. Dispatching the next callback
 /// propagates any exception raised during callback setup or execution.
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn resume_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
@@ -6818,6 +6816,7 @@ pub fn resume_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn drive_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
     process: &mut P,
     ctx: &mut Option<&mut P::Ctx<'_>>,
@@ -6886,6 +6885,7 @@ fn drive_ssl_filter_cipher_suites<P: BifProcess + ?Sized>(
 }
 
 /// Filter key -> fun mapping extracted from a `[{Key, Fun}]` proplist.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct FilterFuns {
     key_exchange: Option<Term>,
     cipher: Option<Term>,
@@ -6901,6 +6901,7 @@ struct FilterFuns {
 /// `proplists:get_value` also ignores them.
 ///
 /// Returns `Err(badarg)` only if the outer term is not a proper list.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_filter_proplist(filters: &Term) -> Result<FilterFuns, Exception> {
     let mut result = FilterFuns {
         key_exchange: None,
@@ -6954,6 +6955,7 @@ fn parse_filter_proplist(filters: &Term) -> Result<FilterFuns, Exception> {
     Ok(result)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ordered_filter_funs(funs: FilterFuns) -> Vec<(SslFilterComponent, Term)> {
     [
         (SslFilterComponent::KeyExchange, funs.key_exchange),
@@ -6966,6 +6968,7 @@ fn ordered_filter_funs(funs: FilterFuns) -> Vec<(SslFilterComponent, Term)> {
     .collect()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn suite_filter_component(suite: &Term, component: SslFilterComponent) -> Result<Term, Exception> {
     let key = match component {
         SslFilterComponent::KeyExchange => "key_exchange",

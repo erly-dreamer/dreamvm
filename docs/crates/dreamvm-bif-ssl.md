@@ -151,9 +151,12 @@ no crate-specific registry wiring step.
 
 The selected stateless surface is collected from the canonical `#[bif]`
 inventory. Its obsolete `BifFn` shim table is absent in that composition. The
-distinct higher-order `SslHoBifTable` remains live in both heap modes because
-`ssl:filter_cipher_suites/2` must call user closures through the process-aware
-apply path.
+old higher-order `SslHoBifTable` is also absent in the selected composition.
+Pinned OTP `ssl.erl` exports `filter_cipher_suites/2` with its full closure
+logic. Selected interpreter dispatch already omits the raw higher-order
+fallback, so the BEAM body remains the producer and consumer for user filters.
+The raw table and its staged callback continuation remain only in the old
+inverse-gated composition until that compilation is retired.
 
 `ssl:clear_pem_cache/0` has a selected lexical terminal. DREAM reparses PEM
 files for every TLS configuration, so it returns `ok` without retaining or
@@ -163,11 +166,9 @@ in the destination process and validates the `default` argument lexically.
 builds the corresponding DTLS result in the destination process. Its selected
 guard follows OTP's first-element test, including unusual tuples that begin
 with `3`. Other selected TLS callbacks still use old owning-term BIF
-signatures. The live higher-order `filter_cipher_suites/2` entry and its
-interpreter continuation require a process-owned selected apply contract
-before their raw `Term` carrier can be removed. The selected SSL crate remains
-a structural dependency gap until those complete producer and consumer
-boundaries move together.
+signatures. The selected SSL crate remains a structural dependency gap until
+each remaining live callback crosses a complete lexical input, owner, and
+terminal boundary.
 
 ## TLS configuration
 

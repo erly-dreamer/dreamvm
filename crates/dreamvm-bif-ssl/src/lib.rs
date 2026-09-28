@@ -40,8 +40,8 @@
 //!   client resumption state.
 //! - [`set_current_tls_registry`] / [`clear_current_tls_registry`]: install or
 //!   clear the current scheduler thread's registry.
-//! - [`BIF_REGISTRY`] / [`BifTable`]: the synchronous `ssl:*` dispatch table
-//!   built at VM startup.
+//! - Canonical `#[bif]` inventory: the selected `ssl:*` lexical entry points
+//!   installed at VM startup.
 //! - [`close_owned_sockets_for_owner`]: releases TLS resources still owned by a
 //!   process when it exits.
 //!
@@ -89,6 +89,7 @@
 mod atoms;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 mod dispatch;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod ho_dispatch;
 mod pq_kx;
 mod resource;
@@ -97,12 +98,15 @@ mod verify_fun;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use ho_dispatch::SslHoBifTable;
 // Dynamic `{sni_fun, F}` accept surface. Exposed for the scheduler integration
 // and its end-to-end callback tests.
 pub use resource::{SniFunState, TlsListenerCell, TlsListenerShared};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use tls::resume_ssl_filter_cipher_suites;
+pub use tls::tls_listener_accept_sni;
 pub use tls::{TlsRegistry, clear_current_tls_registry, set_current_tls_registry};
-pub use tls::{resume_ssl_filter_cipher_suites, tls_listener_accept_sni};
 // Test seam for `{verify_fun, {F, InitState}}`: run the callback through the
 // same native-callback handle used by the rustls verifier.
 #[doc(hidden)]
