@@ -1132,6 +1132,7 @@ pub fn bif_adler32_2(prev_adler: Term, data: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_chksum.c` `adler32_combine_3`.
 /// Formula from zlib `adler32.c` `adler32_combine_`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
 pub fn bif_adler32_combine_3(adler1: Term, adler2: Term, len2: Term) -> Result<Term, Exception> {
     let a1 = term_to_u32(&adler1)?;
@@ -1142,6 +1143,44 @@ pub fn bif_adler32_combine_3(adler1: Term, adler2: Term, len2: Term) -> Result<T
     }
     let result = adler32_combine(a1, a2, len as u64);
     Ok(Term::int(result as i64))
+}
+
+/// Selected `erlang:adler32_combine/3` preserves OTP's zero-length shortcut.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "adler32_combine", arity = 3, cost = 5)]
+pub fn bif_adler32_combine_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let inputs = (|| {
+        Ok::<_, ExceptionSpec>((
+            selected_u32_argument(args, 0)?,
+            selected_u32_argument(args, 1)?,
+            selected_u32_argument(args, 2)?,
+        ))
+    })();
+    let (adler1, adler2, len2) = match inputs {
+        Ok(inputs) => inputs,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("invalid Adler-32 combine arguments leave the terminal available");
+        }
+    };
+    let result = if len2 == 0 {
+        adler1
+    } else {
+        adler32_combine(adler1, adler2, u64::from(len2))
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.small(i64::from(result))?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected Adler-32 combine build leaves the terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

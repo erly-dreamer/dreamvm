@@ -254,6 +254,12 @@ returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this
 stateless row, while guard lowering retains the interpreter's separate
 `IsNumber` test opcode.
 
+Selected `erlang:is_builtin/3` borrows canonical atoms and a small integer,
+then consults the pinned OTP C-BIF inventory. OTP's `bif.c::is_builtin_3`
+accepts negative small arities and returns `false`; a bignum or a non-atom
+module/function raises `badarg`. The lexical provider keeps that distinction
+without converting the operands to owning terms.
+
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return
 `true`; every other class, including OTP native records, returns `false`. The
@@ -514,9 +520,10 @@ OTP's file layout exactly:
   `adler32_combine/3` short-circuits `Len2 = 0` to `Adler1`, because zlib's
   `adler32_combine_` folds `(adler2 & 0xffff) - 1` in unconditionally and OTP
   carries an explicit C workaround for it; `crc32_combine/3` needs no such
-  shortcut. The selected `crc32_combine/3` leaf validates every argument as
-  an unsigned 32-bit integer and reuses the same GF(2) core, including zlib's
-  zero-length XOR result. `erlang:decode_packet/3` requires a whole-byte binary subject:
+  shortcut. The selected combine leaves validate every argument as an
+  unsigned 32-bit integer and reuse the source-free checksum cores, including
+  zlib's zero-length XOR result for CRC32 and OTP's Adler-32 shortcut.
+  `erlang:decode_packet/3` requires a whole-byte binary subject:
   OTP guards `is_bitstring/1` and then byte alignment, so both `[]` and a
   partial-byte bitstring are `badarg`. `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
@@ -597,6 +604,9 @@ OTP's file layout exactly:
   the returned owned reason directly into `{error, Reason}`.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
+- The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
+  after their `ok` return is installed. `advance/1` accepts the same
+  nonnegative small-integer milliseconds as the inverse veneer.
 - `native_errors` provides the internal EEP-54 `format_error/2` callback for
   application DREAM-native typed-boundary failures. It returns only the
   argument-position cause map, including its Rust parameter type and codec

@@ -43,6 +43,8 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 
@@ -565,13 +567,13 @@ fn posix_to_utc_tuple(secs: i64) -> Term {
 /// built-in function.
 ///
 /// Used by `erl_eval`, `dialyzer`, and OTP's own test suite to distinguish
-/// BIFs from user-module functions. Returns `true` for any MFA that DREAM
-/// registers in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY`.
+/// BIFs from user-module functions. Consults OTP's canonical C-BIF set.
 ///
-/// Raises `badarg` if `Module` or `Function` is not an atom, or `Arity` is
-/// not a non-negative integer. Raises `badarg` on any other input shape.
+/// Raises `badarg` unless `Module` and `Function` are atoms and `Arity` is a
+/// small integer. Negative small arities return `false`.
 ///
 /// OTP source: `bif.c` `is_builtin_3`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_builtin", arity = 3, cost = 1)]
 pub fn bif_erlang_is_builtin_3(
     module: Term,
@@ -614,6 +616,57 @@ pub fn bif_erlang_is_builtin_3(
             .intern(atom.as_str())
             .expect("intern"),
     ))
+}
+
+/// Selected `erlang:is_builtin/3` projects only immediate atom and small
+/// operands. OTP accepts negative small arities and returns `false` for them.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "is_builtin", arity = 3, cost = 1)]
+pub fn bif_erlang_is_builtin_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let inputs = (|| {
+        let module = match args.with_term_ref(0, |value| value.as_atom()) {
+            Ok(Ok(Some(atom))) => atom,
+            Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
+            Ok(Err(rejection)) => {
+                return Err(crate::arith::selected_projection_exception(rejection));
+            }
+            Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+        };
+        let function = match args.with_term_ref(1, |value| value.as_atom()) {
+            Ok(Ok(Some(atom))) => atom,
+            Ok(Ok(None)) => return Err(ExceptionSpec::Badarg),
+            Ok(Err(rejection)) => {
+                return Err(crate::arith::selected_projection_exception(rejection));
+            }
+            Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+        };
+        let arity = match args.with_term_ref(2, |value| value.as_small()) {
+            Ok(Some(arity)) => arity,
+            Ok(None) => return Err(ExceptionSpec::Badarg),
+            Err(rejection) => return Err(crate::arith::selected_access_exception(rejection)),
+        };
+        Ok::<_, ExceptionSpec>((module, function, arity))
+    })();
+    let (module, function, arity) = match inputs {
+        Ok(inputs) => inputs,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("invalid is_builtin arguments leave the terminal available");
+        }
+    };
+    let found = u32::try_from(arity).is_ok_and(|arity| {
+        crate::canonical_bifs::is_canonical_bif(module.as_str(), function.as_str(), arity)
+    });
+    match call.return_bool(args, found) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected is_builtin result leaves the terminal available"),
+    }
 }
 
 #[cfg(test)]
