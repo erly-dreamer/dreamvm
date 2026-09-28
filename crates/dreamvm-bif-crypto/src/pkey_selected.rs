@@ -250,15 +250,6 @@ fn read_mldsa_private(
     result.map_err(access_failure)?
 }
 
-fn require_empty_options(args: BifArgs<'_>, index: usize) -> Result<(), PkeyFailure> {
-    let result = args.with_term_ref(index, |root| match root.visit_list(1, |_| true) {
-        Ok(TermRefListVisit::Proper { elements: 0 }) => Ok(()),
-        Ok(_) => Err(PkeyFailure::Badarg),
-        Err(error) => Err(projection_failure(error)),
-    });
-    result.map_err(access_failure)?
-}
-
 fn digest_len(name: &str) -> Option<usize> {
     match name {
         "md4" | "md5" => Some(16),
@@ -657,7 +648,8 @@ fn read_options(
                         let dreamvm_bif_traits::TermNumber::Integer(value) = value else {
                             return Err(PkeyFailure::Badarg);
                         };
-                        let value = value.to_i64().ok_or(PkeyFailure::Badarg)?;
+                        // OTP reads this option with enif_get_int (C int).
+                        let value = value.to_i32().ok_or(PkeyFailure::Badarg)?;
                         if value < -2 {
                             return Err(PkeyFailure::Badarg);
                         }
@@ -762,6 +754,146 @@ fn rsa_verify_pss(
     }
 }
 
+fn hash_digest(name: &str, bytes: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
+    resolve_input(
+        "mldsa44",
+        name,
+        SignInput {
+            bytes: bytes.to_vec(),
+            prehashed: false,
+        },
+    )
+}
+
+fn mgf1(name: &str, seed: &[u8], wanted: usize) -> Result<Vec<u8>, PkeyFailure> {
+    let mut output = Vec::new();
+    output
+        .try_reserve(wanted)
+        .map_err(|_| PkeyFailure::Allocation)?;
+    let mut counter = 0_u32;
+    while output.len() < wanted {
+        let mut block = Vec::with_capacity(seed.len() + 4);
+        block.extend_from_slice(seed);
+        block.extend_from_slice(&counter.to_be_bytes());
+        output.extend_from_slice(&hash_digest(name, &block)?);
+        counter = counter.checked_add(1).ok_or(PkeyFailure::Badarg)?;
+    }
+    output.truncate(wanted);
+    Ok(output)
+}
+
+fn rsa_sign_pss_custom(
+    digest: &str,
+    mgf_digest: &str,
+    hashed: &[u8],
+    key: &rsa::RsaPrivateKey,
+    salt_len: usize,
+) -> Result<Vec<u8>, PkeyFailure> {
+    use rand::RngCore;
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+    let n = key.n();
+    let em_bits = n.bits() - 1;
+    let em_len = em_bits.div_ceil(8);
+    let h_len = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    if h_len
+        .checked_add(salt_len)
+        .and_then(|needed| needed.checked_add(2))
+        .is_none_or(|needed| needed > em_len)
+    {
+        return Err(PkeyFailure::Badarg);
+    }
+    let mut salt = vec![0; salt_len];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let mut m_prime = Vec::with_capacity(8 + hashed.len() + salt.len());
+    m_prime.extend_from_slice(&[0; 8]);
+    m_prime.extend_from_slice(hashed);
+    m_prime.extend_from_slice(&salt);
+    let h = hash_digest(digest, &m_prime)?;
+    let ps_len = em_len - salt_len - h_len - 2;
+    let mut db = vec![0; ps_len];
+    db.push(1);
+    db.extend_from_slice(&salt);
+    let mask = mgf1(mgf_digest, &h, db.len())?;
+    for (byte, mask) in db.iter_mut().zip(mask) {
+        *byte ^= mask;
+    }
+    let top_bits = (8 * em_len - em_bits) as u32;
+    if top_bits > 0 {
+        db[0] &= 0xff >> top_bits;
+    }
+    db.extend_from_slice(&h);
+    db.push(0xbc);
+    let value = rsa::BigUint::from_bytes_be(&db);
+    if &value >= n {
+        return Err(PkeyFailure::Badarg);
+    }
+    let signature = value.modpow(key.d(), n).to_bytes_be();
+    let mut output = vec![0; key.size()];
+    if signature.len() > output.len() {
+        return Err(PkeyFailure::Badarg);
+    }
+    let offset = output.len() - signature.len();
+    output[offset..].copy_from_slice(&signature);
+    Ok(output)
+}
+
+fn rsa_verify_pss_custom(
+    digest: &str,
+    mgf_digest: &str,
+    hashed: &[u8],
+    signature: &[u8],
+    key: &rsa::RsaPublicKey,
+    salt_len: Option<usize>,
+) -> Result<bool, PkeyFailure> {
+    use rsa::traits::PublicKeyParts;
+    let n = key.n();
+    let em_bits = n.bits() - 1;
+    let em_len = em_bits.div_ceil(8);
+    let h_len = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    if signature.len() != key.size() {
+        return Ok(false);
+    }
+    let value = rsa::BigUint::from_bytes_be(signature);
+    if &value >= n {
+        return Ok(false);
+    }
+    let encoded = value.modpow(key.e(), n).to_bytes_be();
+    if encoded.len() > em_len || em_len < h_len + 2 {
+        return Ok(false);
+    }
+    let mut em = vec![0; em_len];
+    em[em_len - encoded.len()..].copy_from_slice(&encoded);
+    if em[em_len - 1] != 0xbc {
+        return Ok(false);
+    }
+    let top_bits = (8 * em_len - em_bits) as u32;
+    if top_bits > 0 && em[0] & (0xff << (8 - top_bits)) != 0 {
+        return Ok(false);
+    }
+    let (masked_db, tail) = em.split_at(em_len - h_len - 1);
+    let h = &tail[..h_len];
+    let mask = mgf1(mgf_digest, h, masked_db.len())?;
+    let mut db: Vec<u8> = masked_db.iter().zip(mask).map(|(a, b)| a ^ b).collect();
+    if top_bits > 0 {
+        db[0] &= 0xff >> top_bits;
+    }
+    let Some(separator) = db.iter().position(|byte| *byte != 0) else {
+        return Ok(false);
+    };
+    if db[separator] != 1 {
+        return Ok(false);
+    }
+    let salt = &db[separator + 1..];
+    if salt_len.is_some_and(|wanted| wanted != salt.len()) {
+        return Ok(false);
+    }
+    let mut m_prime = Vec::with_capacity(8 + hashed.len() + salt.len());
+    m_prime.extend_from_slice(&[0; 8]);
+    m_prime.extend_from_slice(hashed);
+    m_prime.extend_from_slice(salt);
+    Ok(hash_digest(digest, &m_prime)? == h)
+}
+
 fn mldsa_failure(failure: crate::mldsa::MldsaFailure) -> PkeyFailure {
     match failure {
         crate::mldsa::MldsaFailure::InvalidKey => PkeyFailure::Badarg,
@@ -793,10 +925,14 @@ fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
                 RsaPadding::Pss {
                     salt_len: Some(salt_len),
                     mgf1_digest,
-                } if mgf1_digest.as_deref().is_none_or(|mgf| mgf == digest.as_str()) => {
-                    rsa_sign_pss(&digest, &input, key, salt_len)
+                } => match mgf1_digest {
+                    None => rsa_sign_pss(&digest, &input, key, salt_len),
+                    Some(mgf) if mgf == digest => rsa_sign_pss(&digest, &input, key, salt_len),
+                    Some(mgf) => rsa_sign_pss_custom(&digest, &mgf, &input, &key, salt_len),
+                },
+                RsaPadding::Pss { salt_len: None, .. } | RsaPadding::X931 => {
+                    Err(PkeyFailure::Notsup)
                 }
-                RsaPadding::Pss { .. } | RsaPadding::X931 => Err(PkeyFailure::Notsup),
             }
         }
         "ecdsa" => {
@@ -832,10 +968,32 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
                 RsaPadding::Pss {
                     salt_len: Some(salt_len),
                     mgf1_digest,
-                } if mgf1_digest.as_deref().is_none_or(|mgf| mgf == digest.as_str()) => {
-                    rsa_verify_pss(&digest, &input, &signature, key, salt_len)
-                }
-                RsaPadding::Pss { .. } | RsaPadding::X931 => Err(PkeyFailure::Notsup),
+                } => match mgf1_digest {
+                    None => rsa_verify_pss(&digest, &input, &signature, key, salt_len),
+                    Some(mgf) if mgf == digest => {
+                        rsa_verify_pss(&digest, &input, &signature, key, salt_len)
+                    }
+                    Some(mgf) => rsa_verify_pss_custom(
+                        &digest,
+                        &mgf,
+                        &input,
+                        &signature,
+                        &key,
+                        Some(salt_len),
+                    ),
+                },
+                RsaPadding::Pss {
+                    salt_len: None,
+                    mgf1_digest,
+                } => rsa_verify_pss_custom(
+                    &digest,
+                    mgf1_digest.as_deref().unwrap_or(&digest),
+                    &input,
+                    &signature,
+                    &key,
+                    None,
+                ),
+                RsaPadding::X931 => Err(PkeyFailure::Notsup),
             }
         }
         "ecdsa" => {
@@ -853,5 +1011,48 @@ fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
             let public = binary_at(args, 4)?;
             crate::mldsa::verify(variant, &input, &signature, &public).map_err(mldsa_failure)
         }
+    }
+}
+
+/// Ordinary private NIF called by OTP's `crypto:sign/5` BEAM wrapper.
+/// `pkey_sign_heavy_nif/5` belongs to the separate SLH-DSA path.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "pkey_sign_nif",
+    arity = 5,
+    cost = 100,
+    visibility = "private_nif"
+)]
+pub fn bif_pkey_sign_nif_5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match sign_leaf(args) {
+        Ok(signature) => match call.return_binary(args, signature) {
+            Ok(outcome) => outcome,
+            Err(error) => raise(call, build_failure(error)),
+        },
+        Err(failure) => raise(call, failure),
+    }
+}
+
+/// Ordinary private NIF called by OTP's `crypto:verify/6` BEAM wrapper.
+#[dreamvm_bif_macro::bif(
+    module = "crypto",
+    name = "pkey_verify_nif",
+    arity = 6,
+    cost = 80,
+    visibility = "private_nif"
+)]
+pub fn bif_pkey_verify_nif_6_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match verify_leaf(args) {
+        Ok(verified) => match call.return_bool(args, verified) {
+            Ok(outcome) => outcome,
+            Err(error) => raise(call, build_failure(error)),
+        },
+        Err(failure) => raise(call, failure),
     }
 }

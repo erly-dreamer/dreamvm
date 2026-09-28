@@ -21,8 +21,7 @@ use crate::cipher::{
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
-    bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim,
-    bif_verify_6_shim,
+    bif_public_encrypt_4_shim,
 };
 
 // ---------------------------------------------------------------------------
@@ -56,14 +55,6 @@ const CRYPTO_ONE_TIME_AEAD_COST: u32 = 30;
 
 /// Baseline for OTP-direct RSA encrypt/decrypt.
 const CRYPTO_RSA_CRYPT_COST: u32 = 100;
-
-/// Baseline for ordinary OTP-direct sign algorithms, including ML-DSA. OTP's
-/// separate heavy entry currently covers only SLH-DSA, which DREAM does not
-/// yet implement.
-const CRYPTO_SIGN_COST: u32 = 100;
-
-/// Baseline for OTP-direct public-key verification, including ML-DSA.
-const CRYPTO_VERIFY_COST: u32 = 80;
 
 // ---------------------------------------------------------------------------
 // public_key:* BIF costs
@@ -198,36 +189,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 4,
         cost: CRYPTO_RSA_CRYPT_COST,
         func: bif_public_decrypt_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "sign",
-        arity: 4,
-        cost: CRYPTO_SIGN_COST,
-        func: bif_sign_4_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "verify",
-        arity: 5,
-        cost: CRYPTO_VERIFY_COST,
-        func: bif_verify_5_shim,
-    },
-    // crypto:sign/5 + verify/6 -- RSA padding options (PKCS#1 v1.5 + PSS).
-    // OTP source: lib/crypto/src/crypto.erl:sign/5, verify/6.
-    BifEntry {
-        module: "crypto",
-        function: "sign",
-        arity: 5,
-        cost: CRYPTO_SIGN_COST,
-        func: bif_sign_5_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "verify",
-        arity: 6,
-        cost: CRYPTO_VERIFY_COST,
-        func: bif_verify_6_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-2: public_key:der_decode/2
