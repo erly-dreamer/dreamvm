@@ -614,6 +614,12 @@ copies only the name, and the immediate or resumed result is built under the
 destination process owner. The existing inet address differential covers its
 tuple, literal, and error cases.
 
+The selected `inet:gethostbyname_tm/3` entry projects the name and family
+lexically, keeps DNS results as host addresses across its trap, and builds
+the `hostent` record after destination admission. Its literal-address route
+uses OTP's relaxed IPv4 grammar and family-specific IPv6 grammar. The pinned
+resolver differential covers its literal hostent and timer entry.
+
 Unix-domain pathname addresses accept
 raw binary paths or proper chardata lists and endpoint queries return binary
 paths. Lists are capped at 255 top-level elements before native-name encoding,

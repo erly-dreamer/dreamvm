@@ -5817,29 +5817,236 @@ pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<NativeOutcome
 /// clause and falls through to `{error,einval}` (probed against OTP 29.0.5:
 /// `inet:gethostbyname_tm("127.0.0.1", any, infinity) => {error,einval}`). The
 /// `Timer` is dropped (literal/loopback are synchronous, the name path traps).
-#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname_tm", arity = 3, cost = 30)]
-pub fn bif_gethostbyname_tm_3(
-    hostname: Term,
-    family: Term,
-    _timer: Term,
-) -> Result<NativeOutcome, Exception> {
-    let want_v6 = match family.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "inet" => false,
-            "inet6" => true,
-            _ => {
-                return Ok(NativeOutcome::Return(error_tuple(
-                    Term::atom(atom_einval()),
-                )));
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedHostentReply {
+    Found {
+        name: String,
+        want_v6: bool,
+        addresses: Vec<IpAddr>,
+    },
+    Error(erly_symbols::Atom),
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedHostentResume(SelectedHostentReply);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedHostentResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match self.0 {
+            SelectedHostentReply::SystemLimit => {
+                context.raise_term(dreamvm_error::Class::Error, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })
             }
-        },
-        _ => {
-            return Ok(NativeOutcome::Return(error_tuple(
-                Term::atom(atom_einval()),
-            )));
+            reply => context.return_term(move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                match reply {
+                    SelectedHostentReply::Found {
+                        name,
+                        want_v6,
+                        addresses,
+                    } => build_hostent_result(Some(addresses), name, want_v6, builder),
+                    SelectedHostentReply::Error(reason) => {
+                        crate::selected_build::error_result(builder, reason)
+                    }
+                    SelectedHostentReply::SystemLimit => unreachable!("handled above"),
+                }
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostent_resume(reply: SelectedHostentReply) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedHostentResume(reply))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_gethostbyname_name(
+    value: dreamvm_bif_traits::TermRef<'_>,
+) -> Result<Option<String>, SelectedUdpOpenParseFailure> {
+    if let Some(atom) = selected_udp_projection(value.as_atom())? {
+        return Ok(Some(atom.as_str().to_owned()));
+    }
+    if let Some(bytes) = selected_udp_projection(value.as_binary_bytes())? {
+        return String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| SelectedUdpOpenParseFailure::Badarg);
+    }
+    match selected_udp_projection(value.class())? {
+        dreamvm_term::LexicalTermClass::ListCell | dreamvm_term::LexicalTermClass::Nil => {
+            String::from_utf8(selected_udp_bytes(value)?)
+                .map(Some)
+                .map_err(|_| SelectedUdpOpenParseFailure::Badarg)
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostent_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    reply: SelectedHostentReply,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match reply {
+        SelectedHostentReply::Error(reason) => selected_udp_error_terminal(call, args, reason),
+        SelectedHostentReply::SystemLimit => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+        SelectedHostentReply::Found { addresses, .. } if addresses.is_empty() => {
+            selected_udp_error_terminal(call, args, atom_nxdomain())
+        }
+        SelectedHostentReply::Found {
+            name,
+            want_v6,
+            addresses,
+        } => call
+            .return_built(args, &[], move |builder| {
+                let tag = builder.atom(erly_symbols::Atom::known("hostent"))?;
+                let mut name_list = builder.nil()?;
+                for character in name.chars().rev() {
+                    let head = builder.small(i64::from(u32::from(character)))?;
+                    name_list = builder.cons(head, name_list)?;
+                }
+                let aliases = builder.nil()?;
+                let family = builder.atom(erly_symbols::Atom::known(if want_v6 {
+                    "inet6"
+                } else {
+                    "inet"
+                }))?;
+                let length = builder.small(if want_v6 { 16 } else { 4 })?;
+                let mut address_list = builder.nil()?;
+                for address in addresses.into_iter().rev() {
+                    let mut fields = Vec::new();
+                    fields
+                        .try_reserve_exact(if address.is_ipv4() { 4 } else { 8 })
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    match address {
+                        IpAddr::V4(address) => {
+                            for octet in address.octets() {
+                                fields.push(builder.small(i64::from(octet))?);
+                            }
+                        }
+                        IpAddr::V6(address) => {
+                            for segment in address.segments() {
+                                fields.push(builder.small(i64::from(segment))?);
+                            }
+                        }
+                    }
+                    let address = builder.tuple(&fields)?;
+                    address_list = builder.cons(address, address_list)?;
+                }
+                let hostent =
+                    builder.tuple(&[tag, name_list, aliases, family, length, address_list])?;
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let result = builder.tuple(&[ok, hostent])?;
+                builder.select(result)
+            })
+            .unwrap_or_else(|failure| {
+                selected_udp_close_raise(call, selected_udp_install_exception(failure))
+            }),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname_tm", arity = 3, cost = 30)]
+pub fn bif_gethostbyname_tm_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let family = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(family))) => family,
+        Ok(Ok(None)) => return selected_udp_error_terminal(call, args, atom_einval()),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(_)) | Err(_) => return selected_udp_close_raise(call, ExceptionSpec::RustPanic),
+    };
+    let want_v6 = match family.as_str() {
+        "inet" => false,
+        "inet6" => true,
+        _ => return selected_udp_error_terminal(call, args, atom_einval()),
+    };
+    let name = match args.with_term_ref(0, selected_gethostbyname_name) {
+        Ok(Ok(Some(name))) => name,
+        Ok(Ok(None)) | Ok(Err(SelectedUdpOpenParseFailure::Badarg)) => {
+            return selected_udp_error_terminal(call, args, atom_einval());
+        }
+        Ok(Err(SelectedUdpOpenParseFailure::SystemLimit))
+        | Err(dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        )) => return selected_udp_close_raise(call, ExceptionSpec::SystemLimit),
+        Ok(Err(SelectedUdpOpenParseFailure::Corrupt)) | Err(_) => {
+            return selected_udp_close_raise(call, ExceptionSpec::RustPanic);
         }
     };
-    bif_gethostbyname_impl(hostname, want_v6)
+    let literal = if want_v6 {
+        name.parse::<Ipv6Addr>().ok().map(IpAddr::V6)
+    } else {
+        crate::address::parse_ipv4_relaxed(&name).map(IpAddr::V4)
+    };
+    if let Some(address) = literal {
+        let mut addresses = Vec::new();
+        if addresses.try_reserve_exact(1).is_err() {
+            return selected_udp_close_raise(call, ExceptionSpec::SystemLimit);
+        }
+        addresses.push(address);
+        return selected_hostent_terminal(
+            call,
+            args,
+            SelectedHostentReply::Found {
+                name,
+                want_v6,
+                addresses,
+            },
+        );
+    }
+    match trap_io(
+        async move {
+            let addresses = match tokio::net::lookup_host((name.as_str(), 0)).await {
+                Ok(addresses) => addresses,
+                Err(_) => return SelectedHostentReply::Error(atom_nxdomain()),
+            };
+            let mut selected = Vec::new();
+            for address in addresses.map(|socket| socket.ip()) {
+                if address.is_ipv6() != want_v6 {
+                    continue;
+                }
+                if selected.try_reserve(1).is_err() {
+                    return SelectedHostentReply::SystemLimit;
+                }
+                selected.push(address);
+            }
+            SelectedHostentReply::Found {
+                name,
+                want_v6,
+                addresses: selected,
+            }
+        },
+        || SelectedHostentReply::Error(atom_nxdomain()),
+        selected_hostent_resume,
+        || selected_hostent_resume(SelectedHostentReply::Error(atom_nxdomain())),
+    ) {
+        Ok(InetTrapAdmission::Immediate(reply)) => selected_hostent_terminal(call, args, reply),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_udp_close_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_udp_close_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
 }
 
 /// `inet:gethostbyname(Name, Family, Timeout) -> {ok, hostent()} | {error, posix()}`
@@ -6122,17 +6329,26 @@ fn build_hostent_result(
         return crate::selected_build::error_result(builder, atom_nxdomain());
     };
     let tag = crate::selected_build::atom(builder, "hostent")?;
-    let name = crate::selected_build::charlist(builder, name.as_bytes())?;
+    let mut name_list = builder.nil()?;
+    for character in name.chars().rev() {
+        let head = builder.small(i64::from(u32::from(character)))?;
+        name_list = builder.cons(head, name_list)?;
+    }
     let aliases = builder.nil()?;
     let family = crate::selected_build::atom(builder, if want_v6 { "inet6" } else { "inet" })?;
     let length = builder.small(if want_v6 { 16 } else { 4 })?;
-    let mut addresses = Vec::with_capacity(addrs.len());
+    let mut addresses = Vec::new();
+    addresses
+        .try_reserve_exact(addrs.len())
+        .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
     for address in addrs {
         addresses.push(crate::selected_build::ip(builder, address)?);
     }
     let addresses = crate::selected_build::list(builder, &addresses)?;
-    let hostent =
-        crate::selected_build::tuple(builder, &[tag, name, aliases, family, length, addresses])?;
+    let hostent = crate::selected_build::tuple(
+        builder,
+        &[tag, name_list, aliases, family, length, addresses],
+    )?;
     let result = crate::selected_build::ok_value(builder, hostent)?;
     builder.select_result(result)
 }
@@ -7820,71 +8036,6 @@ mod tests {
         assert!(is_ok(&sn), "live UDP sockname must be ok, got {sn:?}");
 
         let _ = bif_udp_close_1_inner(sock);
-    }
-
-    /// `inet:gethostbyname_tm/3` is the timer-bearing internal resolver entry
-    /// that `inet:getaddrs_tm/3` (and thus `gen_tcp`/`ssh:connect`) reach.
-    /// Before the intercept it crashed `inet_gethost_native` for a literal IP;
-    /// now it resolves like `gethostbyname/1`. A bad family is `{error,einval}`,
-    /// NOT a raised `badarg` (the `_tm` path differs from `gethostbyname/2`
-    /// here). OTP 29.0.5: `inet:gethostbyname_tm("127.0.0.1", inet, infinity)`
-    /// => `{ok,{hostent,"127.0.0.1",[],inet,4,[{127,0,0,1}]}}`;
-    /// `inet:gethostbyname_tm("127.0.0.1", any, infinity)` => `{error,einval}`.
-    #[test]
-    fn gethostbyname_tm_resolves_literal_ip_and_einvals_bad_family() {
-        let rt = rt();
-        let _g = rt.enter();
-        let inf = Term::atom(erly_symbols::Atom::from_utf8(b"infinity").unwrap());
-
-        let ok = term_of(
-            bif_gethostbyname_tm_3_inner(
-                Term::binary(b"127.0.0.1".to_vec()),
-                Term::atom(erly_symbols::Atom::from_utf8(b"inet").unwrap()),
-                inf.clone(),
-            )
-            .expect("must not raise"),
-        );
-        let hostent = match ok.view() {
-            ReprView::Tuple(outer) if outer.len() == 2 => {
-                assert!(
-                    matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-                    "expected ok, got {ok:?}"
-                );
-                outer[1].clone()
-            }
-            _ => panic!("expected {{ok, Hostent}}: {ok:?}"),
-        };
-        let h_name = match hostent.view() {
-            ReprView::Tuple(elems) if elems.len() == 6 => elems[1].clone(),
-            _ => panic!("expected 6-field hostent: {hostent:?}"),
-        };
-        assert_eq!(
-            list_to_string(&h_name).expect("h_name char list"),
-            "127.0.0.1"
-        );
-
-        // Bad family -> {error, einval} (value, not raised).
-        let bad = term_of(
-            bif_gethostbyname_tm_3_inner(
-                Term::binary(b"127.0.0.1".to_vec()),
-                Term::atom(erly_symbols::Atom::from_utf8(b"any").unwrap()),
-                inf,
-            )
-            .expect("must not raise"),
-        );
-        match bad.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
-                    "bad family must be error: {bad:?}"
-                );
-                assert!(
-                    matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "einval"),
-                    "bad family must be einval: {bad:?}"
-                );
-            }
-            _ => panic!("expected {{error, einval}}: {bad:?}"),
-        }
     }
 
     /// `inet:gethostbyname/3` is the *exported* arity-3 form (`inet.erl:2582`)

@@ -151,7 +151,7 @@ fn classify_arg(value: TermRef<'_>) -> Result<ArgShape, AddressFailure> {
 /// is `{error, einval}`.
 ///
 /// Probed on OTP 29.0.5 via `inet:parse_ipv4_address/1`.
-fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
+pub(crate) fn parse_ipv4_relaxed(s: &str) -> Option<Ipv4Addr> {
     // Fields in source order. OTP accumulates them reversed; the arms below
     // name them the way `ipv4_addr/1`'s clause heads do after un-reversing.
     let fields = ipv4_fields(s.as_bytes())?;
