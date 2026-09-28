@@ -104,9 +104,6 @@ fn legacy_interpreter_mailbox_authorities_are_default_only() {
     for marker in [
         "AwaitMailbox(MailboxAwait),",
         "pub struct MailboxAwait {",
-        "pub enum MailboxAwaitEvent {",
-        "pub type MailboxAwaitContinuation =",
-        "pub enum MailboxAwaitResult {",
     ] {
         assert!(
             cfg_prefix(&error, marker).contains("not(feature = \"term-heap-kernel-migration\")"),

@@ -4437,8 +4437,6 @@ pub struct MailboxAwait {
     /// A deadline arms a `DeliveryKind::AwaitTimeout` wheel entry; on expiry the
     /// await resolves with the atom `timeout` in `X[0]`.
     pub deadline_ms: Option<u64>,
-    /// How the runtime presents a match or timeout back to the native caller.
-    pub result: MailboxAwaitResult,
     /// Routing state the runtime releases after any terminal outcome.
     pub cleanup: MailboxAwaitCleanup,
 }
@@ -4467,50 +4465,6 @@ pub struct MailboxAwaitMonitorCleanup {
     pub target: dreamvm_term::Pid,
 }
 
-/// Why a native mailbox continuation resumed.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum MailboxAwaitEvent {
-    /// A watched message arrived. The term is the bare mailbox message, before
-    /// any runtime result wrapper is applied.
-    Message(dreamvm_term::Term),
-    /// The await deadline elapsed before a watched message arrived.
-    TimedOut,
-    /// An observable exit interrupted an otherwise unresolved await.
-    Interrupted,
-}
-
-/// A single-use continuation for an internal native mailbox protocol.
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub type MailboxAwaitContinuation =
-    Box<dyn FnOnce(MailboxAwaitEvent) -> Result<dreamvm_term::Term, Exception> + Send + 'static>;
-
-#[doc(hidden)]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub enum MailboxAwaitResult {
-    /// Return `{ok, Message}` on a match and `timeout` at the deadline.
-    Raw,
-    /// Unwrap a `dreamvm_native:get_state` system reply.
-    GetState,
-    /// Resume a single-use native continuation with the mailbox outcome before
-    /// bytecode continues. This is for internal scheduler-bound specialists;
-    /// application code should use a process home such as `Fiber`.
-    Resume(MailboxAwaitContinuation),
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl std::fmt::Debug for MailboxAwaitResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Raw => f.write_str("Raw"),
-            Self::GetState => f.write_str("GetState"),
-            Self::Resume(_) => f.write_str("Resume(<continuation>)"),
-        }
-    }
-}
-
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 impl MailboxAwait {
     /// Build a mailbox-await request watching `refs` with an optional relative
@@ -4522,50 +4476,6 @@ impl MailboxAwait {
         Self {
             refs: refs.into_iter().collect(),
             deadline_ms,
-            result: MailboxAwaitResult::Raw,
-            cleanup: MailboxAwaitCleanup::None,
-        }
-    }
-
-    /// Build the await used by `dreamvm_native:get_state`.
-    pub fn get_state(
-        alias: dreamvm_term::Ref,
-        monitor: dreamvm_term::Ref,
-        target: dreamvm_term::Pid,
-        deadline_ms: Option<u64>,
-    ) -> Self {
-        Self {
-            refs: smallvec::smallvec![alias.clone(), monitor.clone()],
-            deadline_ms,
-            result: MailboxAwaitResult::GetState,
-            cleanup: MailboxAwaitCleanup::Monitor(Box::new(MailboxAwaitMonitorCleanup {
-                alias: Some(alias),
-                monitor,
-                target,
-            })),
-        }
-    }
-
-    /// Build an internal mailbox await that resumes native code before the
-    /// calling BEAM process continues.
-    ///
-    /// The continuation runs once on the scheduler thread. It receives the
-    /// matched message, timeout, or exit interruption as an owned event and
-    /// returns the term or exception that the original native call exposes to
-    /// bytecode. It must not block. Use a native process home when the resumed
-    /// work itself needs to suspend.
-    pub fn resume<F>(
-        refs: impl IntoIterator<Item = dreamvm_term::Ref>,
-        deadline_ms: Option<u64>,
-        continuation: F,
-    ) -> Self
-    where
-        F: FnOnce(MailboxAwaitEvent) -> Result<dreamvm_term::Term, Exception> + Send + 'static,
-    {
-        Self {
-            refs: refs.into_iter().collect(),
-            deadline_ms,
-            result: MailboxAwaitResult::Resume(Box::new(continuation)),
             cleanup: MailboxAwaitCleanup::None,
         }
     }
@@ -4587,29 +4497,6 @@ impl MailboxAwait {
             target,
         }));
         self
-    }
-
-    /// Apply this await's result policy to one resolution.
-    ///
-    /// `default` is the existing BEAM-facing result for the raw and built-in
-    /// protocols. A resumed native continuation instead receives `event` and
-    /// supplies the final value or exception.
-    ///
-    /// # Errors
-    ///
-    /// Returns whatever `Err(Exception)` the resumed continuation produces
-    /// when this await was built via [`Self::resume`] -- the continuation,
-    /// not this method, decides the exception. Returns `Ok(default)` for the
-    /// `Raw` and `GetState` policies, which cannot fail here.
-    pub fn finish(
-        self,
-        event: MailboxAwaitEvent,
-        default: dreamvm_term::Term,
-    ) -> Result<dreamvm_term::Term, Exception> {
-        match self.result {
-            MailboxAwaitResult::Resume(continuation) => continuation(event),
-            MailboxAwaitResult::Raw | MailboxAwaitResult::GetState => Ok(default),
-        }
     }
 }
 

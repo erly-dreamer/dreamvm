@@ -126,27 +126,25 @@ pub struct MailboxAwaitState {
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[derive(Debug)]
 pub enum MailboxAwaitResolution {
-    /// A watched message matched and was removed from the inbox. `reply` is the
-    /// raw protocol result; a resumed specialist may replace it by running the
-    /// continuation in `spec`. `message` and `token` are retained so the caller
-    /// can apply the same seq-trace semantics as the interpreter's
-    /// `remove_message` opcode. Ordinary receive tracing already happened when
-    /// the message entered the mailbox.
+    /// A watched message matched and was removed from the inbox. `message` and
+    /// `token` are retained so the caller can apply the same seq-trace semantics
+    /// as the interpreter's `remove_message` opcode. Ordinary receive tracing
+    /// already happened when the message entered the mailbox.
     Matched {
-        /// The raw result returned when the await has no continuation.
+        /// The raw result returned for a matched message.
         reply: Term,
         /// The bare consumed message, retained for sequential trace events.
         message: Term,
         /// The three-state seq-trace token attached to the consumed entry.
         token: MsgToken,
-        /// The completed await, including result policy and protocol cleanup.
+        /// The completed await, including protocol cleanup.
         spec: dreamvm_error::MailboxAwait,
     },
     /// The deadline fired with no match.
     TimedOut {
         /// The value to return to the native caller.
         reply: Term,
-        /// The completed await, including result policy and protocol cleanup.
+        /// The completed await, including protocol cleanup.
         spec: dreamvm_error::MailboxAwait,
     },
     /// No match and no timeout yet (a spurious arrival wake): the caller must
@@ -552,47 +550,6 @@ impl OutgoingMonitorTarget {
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn static_atom(name: &str) -> Term {
     Term::atom(erly_symbols::Atom::known(name))
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn mailbox_await_reply(spec: &dreamvm_error::MailboxAwait, message: &Term) -> Term {
-    match &spec.result {
-        dreamvm_error::MailboxAwaitResult::Raw | dreamvm_error::MailboxAwaitResult::Resume(_) => {
-            Term::tuple2(static_atom("ok"), message.clone())
-        }
-        dreamvm_error::MailboxAwaitResult::GetState => {
-            let ReprView::Tuple(parts) = message.view() else {
-                return invalid_get_state_reply(message);
-            };
-            if parts.len() >= 3
-                && matches!(parts[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")
-            {
-                return static_atom("undefined");
-            }
-            if parts.len() != 2 {
-                return invalid_get_state_reply(message);
-            }
-            let ReprView::Tuple(response) = parts[1].view() else {
-                return invalid_get_state_reply(message);
-            };
-            if response.len() != 2 {
-                return invalid_get_state_reply(message);
-            }
-            match response[0].view() {
-                ReprView::Atom(a) if a.atom().as_str() == "ok" => response[1].clone(),
-                ReprView::Atom(a) if a.atom().as_str() == "error" => parts[1].clone(),
-                _ => invalid_get_state_reply(message),
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn invalid_get_state_reply(message: &Term) -> Term {
-    Term::tuple2(
-        static_atom("error"),
-        Term::tuple2(static_atom("invalid_reply"), message.clone()),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -7925,7 +7882,7 @@ impl Process {
             crate::inbox::TakeMatching::Matched { term: msg, token } => {
                 self.trap_wants_mailbox = false;
                 // `state` dropped (not restored) -> `mailbox_await` stays None.
-                let reply = mailbox_await_reply(&state.spec, &msg);
+                let reply = Term::tuple2(static_atom("ok"), msg.clone());
                 Some(MailboxAwaitResolution::Matched {
                     reply,
                     message: msg,
@@ -7938,11 +7895,7 @@ impl Process {
                 state.removals_snapshot = self.inbox.removals();
                 if state.timed_out {
                     self.trap_wants_mailbox = false;
-                    let reply = match &state.spec.result {
-                        dreamvm_error::MailboxAwaitResult::Raw
-                        | dreamvm_error::MailboxAwaitResult::Resume(_) => static_atom("timeout"),
-                        dreamvm_error::MailboxAwaitResult::GetState => static_atom("$busy"),
-                    };
+                    let reply = static_atom("timeout");
                     Some(MailboxAwaitResolution::TimedOut {
                         reply,
                         spec: state.spec,

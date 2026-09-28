@@ -1404,8 +1404,10 @@ monitor/alias pair, message root, and recipe without publication.
 `dreamvm_native:get_state/1,2` is the current complete selected consumer. It
 uses the standard `sys` request shape, softens timeout to `'$busy'`, softens a
 target exit to `undefined`, and rejects a self-call before any mailbox effect.
-The default composition still carries the legacy raw callback and owning-term
-mailbox result path; its deletion remains part of the default C1 cutover.
+The raw selective-reference scan remains in inverse-gated compositions,
+including native-only fiber waits, until those waits use the selected receive
+authority. It returns a plain match or timeout and carries no callback or
+protocol-specific result policy.
 
 This shape preserves scheduler ownership and makes cancellation, migration,
 timeouts, and garbage-collection roots explicit.

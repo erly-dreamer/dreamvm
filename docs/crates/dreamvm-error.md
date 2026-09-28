@@ -211,7 +211,9 @@ as a yielding continuation.
 monitor, and timer messages. It never runs a user predicate while scanning a
 mailbox. One- and two-ref protocols stay allocation-free; larger ref sets are
 supported. Cleanup state owns any monitor or reply alias created by the
-protocol and must be released on match, timeout, or interruption.
+protocol and must be released on match, timeout, or interruption. The
+inverse-gated raw request carries no callback or result policy; selected
+protocol results are built by `MailboxResumeRecipe` under the process heap.
 
 ### Selected term-boundary migration
 
