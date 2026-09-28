@@ -290,6 +290,10 @@ validation and destination tuple builder. On Unix, a narrow `localtime_r`
 wrapper converts the validated UTC instant using the host timezone, including
 years beyond chrono's range; a failed host conversion raises `badarg` as in
 OTP's `univ_to_local`.
+The selected calendar module keeps only source-free clock and civil-date
+helpers. Its old tuple constructors, owning-term argument parser, and direct
+callback tests belong to the inverse profile; every live calendar BIF has a
+lexical provider and builds its result in the destination region.
 
 Selected `erlang:is_tuple/1` classifies one borrowed lexical term without
 projecting or copying its fields. Empty and nonempty tuple classes return

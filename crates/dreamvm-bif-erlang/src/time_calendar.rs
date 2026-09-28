@@ -46,9 +46,11 @@ use chrono::TimeZone;
 use chrono::{Datelike, Local, Timelike, Utc};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -56,16 +58,19 @@ use dreamvm_term::{ReprView, Term};
 // ---------------------------------------------------------------------------
 
 /// Build a `{Year, Month, Day}` tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn date_tuple(y: i64, m: i64, d: i64) -> Term {
     Term::tuple(vec![Term::int(y), Term::int(m), Term::int(d)])
 }
 
 /// Build a `{Hour, Minute, Second}` tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
     Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)])
 }
 
 /// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
     Term::tuple(vec![date_tuple(y, mo, d), time_tuple(h, mi, s)])
 }
@@ -74,6 +79,7 @@ fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
 /// `None` on any structural mismatch. Used by the localtime_to_universaltime
 /// BIFs to validate their datetime argument, and by `stdlib.rs`
 /// `universaltime_to_localtime_1` (now fixed to use real timezone data).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn extract_datetime_pub(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
     extract_datetime(dt)
 }
@@ -108,6 +114,7 @@ fn last_day_of_month(year: i64, month: u32) -> u32 {
 /// lower-bounded here because the two BIFs disagree on the floor
 /// (`universaltime_to_posixtime` allows >= 1600, `localtime_to_universaltime`
 /// >= 1902); each caller applies its own bound. Returns `None` on any mismatch.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
     let ReprView::Tuple(top) = dt.view() else {
         return None;
@@ -671,6 +678,7 @@ enum DstHint {
 }
 
 /// Convert a local `{{Y,M,D},{H,Mi,S}}` term to a UTC `{{Y,M,D},{H,Mi,S}}` term.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception> {
     let fields = extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
     let utc_secs = local_to_utc_seconds(fields, hint).ok_or_else(Exception::badarg_no_interner)?;
@@ -926,6 +934,7 @@ fn selected_calendar_triplet(
 /// Convert POSIX seconds to a `{{Y,M,D},{H,Mi,S}}` UTC tuple.
 ///
 /// Shared helper -- inverse of `universaltime_to_posixtime`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn posix_to_utc_tuple(secs: i64) -> Term {
     let [y, m, d, h, mi, s] = posix_to_utc_fields(secs);
     datetime_tuple(y, m, d, h, mi, s)
@@ -1052,7 +1061,7 @@ pub fn bif_erlang_is_builtin_3_selected<'call>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
     use dreamvm_term::{ReprView, Term};
