@@ -733,6 +733,11 @@ error aborts queued followers with that reason; a call without a process or
 select reference fails before it can install an unwakeable wait. The accepted
 descriptor inherits the listener's OTP receive and control buffer sizes,
 receive-use count, debug flag, and wrap-notice flag before publication.
+The selected private `nif_send/4` takes the wrapper's encoded flags and
+detached binary, issues one nonblocking stream send, and retains a blocked
+writer in the existing per-socket FIFO. A partial result reports only the
+written byte count; the loaded `prim_socket.erl` wrapper retains the unsent
+binary and retries after the readiness notification.
 The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
 and build IPv4, IPv6, or local sockaddr maps under the destination owner.
 The selected `nif_bind/2` projects the already encoded sockaddr map into a

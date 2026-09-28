@@ -2208,10 +2208,18 @@ fn arm_queued_recv_ready(
     registration: Arc<SelectRegistration>,
     rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
 ) {
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
+    arm_queued_recv_ready_ref(socket_ref, registration, rd);
+}
+
+fn arm_queued_recv_ready_ref(
+    socket_ref: dreamvm_term::Ref,
+    registration: Arc<SelectRegistration>,
+    rd: Arc<tokio::sync::Mutex<ModernReadHalf>>,
+) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
-    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
         let readiness = {
@@ -2233,6 +2241,15 @@ fn arm_queued_send_ready(
     registration: Arc<SelectRegistration>,
     wr: Arc<Mutex<Option<ModernWriteHalf>>>,
 ) {
+    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
+    arm_queued_send_ready_ref(socket_ref, registration, wr);
+}
+
+fn arm_queued_send_ready_ref(
+    socket_ref: dreamvm_term::Ref,
+    registration: Arc<SelectRegistration>,
+    wr: Arc<Mutex<Option<ModernWriteHalf>>>,
+) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -2241,19 +2258,11 @@ fn arm_queued_send_ready(
         match write.as_ref().map(|half| half.as_fd().try_clone_to_owned()) {
             Some(Ok(socket)) => socket,
             Some(Err(error)) => {
-                queue_select_notification(
-                    &registration,
-                    socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
-                    select_abort_reason(&error),
-                );
+                queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
                 return;
             }
             None => {
-                queue_select_notification(
-                    &registration,
-                    socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
-                    select_closed(),
-                );
+                queue_select_notification(&registration, socket_ref, select_closed());
                 return;
             }
         }
@@ -2261,15 +2270,10 @@ fn arm_queued_send_ready(
     let readiness = match tokio::io::unix::AsyncFd::new(readiness_socket) {
         Ok(readiness) => readiness,
         Err(error) => {
-            queue_select_notification(
-                &registration,
-                socket_ref_identity(socket_ref).expect("socket handle must be a ref"),
-                select_abort_reason(&error),
-            );
+            queue_select_notification(&registration, socket_ref, select_abort_reason(&error));
             return;
         }
     };
-    let socket_ref = socket_ref_identity(socket_ref).expect("socket handle must be a ref");
     let registration_task = Arc::clone(&registration);
     let task = runtime.spawn(async move {
         let notification = match readiness.writable().await {
@@ -7762,8 +7766,11 @@ pub fn bif_ps_nif_listen_2_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_select_handle(args: BifArgs<'_>) -> Result<Option<dreamvm_term::Ref>, ExceptionSpec> {
-    match args.with_term_ref(1, |value| value.with_ordinary_ref(Clone::clone)) {
+fn selected_select_handle_arg(
+    args: BifArgs<'_>,
+    ordinal: usize,
+) -> Result<Option<dreamvm_term::Ref>, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| value.with_ordinary_ref(Clone::clone)) {
         Ok(Ok(handle)) => Ok(handle),
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
@@ -7871,7 +7878,7 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
     if tokio::runtime::Handle::try_current().is_err() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
-    let handle = match selected_select_handle(args) {
+    let handle = match selected_select_handle_arg(args, 1) {
         Ok(handle) => handle,
         Err(exception) => return selected_socket_raise(call, exception),
     };
@@ -8367,7 +8374,7 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
             selected_socket_raise(call, ExceptionSpec::Badarg)
         };
     };
-    let handle = match selected_select_handle(args) {
+    let handle = match selected_select_handle_arg(args, 1) {
         Ok(Some(handle)) => handle,
         Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
         Err(exception) => return selected_socket_raise(call, exception),
@@ -9032,6 +9039,204 @@ pub fn bif_ps_nif_getopt_3_selected<'call>(
         builder.select(result)
     })
     .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_binary_arg(args: BifArgs<'_>, ordinal: usize) -> Result<Vec<u8>, ExceptionSpec> {
+    match args.with_term_ref(ordinal, |value| value.as_binary_bytes()) {
+        Ok(Ok(Some(bytes))) => Ok(bytes),
+        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            Err(ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) | Err(_) => Err(ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_socket_select_ref_key(
+    handle: &dreamvm_term::Ref,
+    registry: &PrimSocketRegistry,
+) -> Result<RefKey, ExceptionSpec> {
+    let words = handle.ids();
+    if handle.local_parts(&registry.identity_domain).is_none() || words.len() < 3 {
+        return Err(ExceptionSpec::Badarg);
+    }
+    Ok([words[0], words[1], words[2]])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_send_partial<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    written: usize,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_built(args, &[], move |builder| {
+        let select = builder.atom(Atom::known("select"))?;
+        let written = match i64::try_from(written) {
+            Ok(written) => builder.signed_integer(written)?,
+            Err(_) => builder.bigint(num_bigint::BigInt::from(written))?,
+        };
+        let result = builder.tuple(&[select, written])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+/// OTP's private send leaf takes an already encoded flags integer and a
+/// whole-byte binary. A blocked writer keeps its reference in the socket's
+/// FIFO; the wrapper owns the unsent binary and retries after select.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_send",
+    arity = 4,
+    cost = 15,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_send_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return if registry.closed_info(&key).is_some() {
+            selected_open_result(call, args, "error", "closed")
+        } else {
+            selected_socket_raise(call, ExceptionSpec::Badarg)
+        };
+    };
+    let handle = match selected_select_handle_arg(args, 3) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return selected_socket_raise(call, ExceptionSpec::Badarg),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let handle_key = match selected_socket_select_ref_key(&handle, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let data = match selected_socket_binary_arg(args, 1) {
+        Ok(data) => data,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let flags = match selected_socket_option_number(args, 2) {
+        Ok(Some(flags)) => flags,
+        Ok(None) => return selected_socket_integer_range(call, args, 2),
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let wr = {
+        let state = slot.state.lock().expect("socket slot poisoned");
+        match &*state {
+            SockState::Stream(stream) => Arc::clone(&stream.wr),
+            SockState::Closed => return selected_open_result(call, args, "error", "closed"),
+            SockState::Connecting(_) => {
+                return selected_open_result(call, args, "invalid", "state");
+            }
+            _ => return selected_open_result(call, args, "error", "enotconn"),
+        }
+    };
+    if tokio::runtime::Handle::try_current().is_err() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let Some(owner) = async_bif::owning_pid_attribution() else {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    };
+    if owner.local_parts(&registry.identity_domain).is_none() {
+        return selected_socket_raise(call, ExceptionSpec::NoRuntime);
+    }
+    let registration = match admit_operation_ref(
+        &slot.write_queue,
+        &slot.pending_send,
+        handle_key,
+        handle,
+        owner.clone(),
+    ) {
+        QueueAdmission::Waiting(registration) => {
+            let outcome = match call.return_atom(args, Atom::known("select")) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    if let Some(registration) = take_owned_queued_select(
+                        &slot.write_queue,
+                        &slot.pending_send,
+                        &handle_key,
+                        Some(&owner),
+                    ) {
+                        cancel_select_registration(&registration);
+                    }
+                    return selected_socket_raise(call, selected_socket_install_failure(failure));
+                }
+            };
+            arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            return outcome;
+        }
+        QueueAdmission::SystemLimit => {
+            return selected_open_result(call, args, "error", "system_limit");
+        }
+        QueueAdmission::Active(registration) => registration,
+    };
+    slot.counters
+        .lock()
+        .expect("socket counters poisoned")
+        .write_tries += 1;
+    let attempt = try_write_now(&wr, &data, flags);
+    match attempt {
+        WriteNow::Complete(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_success(written);
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            call.return_atom(args, Atom::known("ok"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                })
+        }
+        WriteNow::Partial(written) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_byte += written as u64;
+            let outcome = selected_send_partial(call, args, written);
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::WouldBlock => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_waits += 1;
+            let outcome = call
+                .return_atom(args, Atom::known("select"))
+                .unwrap_or_else(|failure| {
+                    selected_socket_raise(call, selected_socket_install_failure(failure))
+                });
+            if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                arm_queued_send_ready_ref(slot.registry.socket_ref.clone(), registration, wr);
+            } else {
+                complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            }
+            outcome
+        }
+        WriteNow::Error(error) => {
+            slot.counters
+                .lock()
+                .expect("socket counters poisoned")
+                .write_fails += 1;
+            complete_operation(&slot.write_queue, &slot.pending_send, Some(&owner));
+            selected_open_result(call, args, "error", io_reason(&error))
+        }
+    }
 }
 
 /// `prim_socket:supports() -> [{Feature, boolean()}]`.
