@@ -1302,6 +1302,9 @@ Its selected native timer source enters the same scheduler-owned HostOp FIFO
 transaction as a BEAM host source. The kernel retains the pending timer and
 acknowledgement until destination publication or exact owner-exit cleanup;
 the worker never publishes a process timer from outside its resident home.
+The selected hosted-exit source likewise stays in the existing pending exit
+holder. Native-only scheduling builds its reason through the off-VM owned
+plan and settles the same resident replacement or rejection acknowledgement.
 
 Its construction boundary accepts the checked process ceiling and compact
 pending-work defaults together with the atom table. ProcessState is born with

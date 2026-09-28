@@ -751,7 +751,7 @@ pub(crate) enum RustHostSelectedSendDrive {
 }
 
 /// Result of one callback-requested selected hosted-exit preparation pass.
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum RustHostSelectedExitDrive {
     /// The owner-exit transaction now owns the exact reason source.
     Installed,
@@ -46752,7 +46752,7 @@ impl ProcessKernel {
     /// Advance one callback-owned hosted-exit source through semantic build
     /// and owner-exit admission. The `Waiting` state remains as a rootless
     /// HostOp cutoff until owner-exit preparation parks the complete close.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn drive_rust_host_selected_exit(
         &mut self,
         expected_pid: &DreamPid,
@@ -46836,6 +46836,7 @@ impl ProcessKernel {
                 plan,
                 retirement_incident,
             } => {
+                #[cfg(feature = "beam")]
                 match self.prepare_rust_host_selected_exit_source(
                     &pid,
                     directory,
@@ -46858,6 +46859,47 @@ impl ProcessKernel {
                         retirement_incident,
                     },
                     RustHostExitSourceBuildPass::Fatal => {
+                        if let Some(ack) = &ack {
+                            let _ = ack.complete(
+                                dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
+                            );
+                        }
+                        return RustHostSelectedExitDrive::Retired;
+                    }
+                }
+                #[cfg(not(feature = "beam"))]
+                match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                    self.state.term_domain_lease(),
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                ) {
+                    Ok((source, build_retirement_incident)) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::rust_host_exit",
+                                "selected hosted-exit source retirement contained a panic"
+                            );
+                        }
+                        PendingSelectedHostedExitState::Owned(source)
+                    }
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Retry {
+                        owned,
+                        plan,
+                    }) => PendingSelectedHostedExitState::Build {
+                        owned,
+                        plan,
+                        retirement_incident,
+                    },
+                    Err(dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure::Fatal {
+                        retirement_incident: build_retirement_incident,
+                    }) => {
+                        if retirement_incident || build_retirement_incident {
+                            tracing::error!(
+                                target: "dreamvm_sched::rust_host_exit",
+                                "selected hosted-exit owner construction contained a panic"
+                            );
+                        }
                         if let Some(ack) = &ack {
                             let _ = ack.complete(
                                 dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected,
@@ -47557,6 +47599,15 @@ impl ProcessKernel {
                             ref_,
                             false,
                             Some(ack),
+                        );
+                        return;
+                    }
+                    dreamvm_node_substrate::ResidentHostOp::BeginHostedExitSource {
+                        source,
+                        ack,
+                    } => {
+                        self.accept_selected_rust_host_exit_source(
+                            subject, generation, source, ack,
                         );
                         return;
                     }
