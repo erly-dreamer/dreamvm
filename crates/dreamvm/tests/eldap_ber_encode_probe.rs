@@ -332,8 +332,8 @@ fn encode_pdu(
     };
     let entry = sched.spawn_activated_module(module.clone(), entry_point, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
-    match result {
-        EtfTerm::Binary(bytes) => Ok(bytes),
+    match &result {
+        EtfTerm::Binary(bytes) => Ok(bytes.clone()),
         other => Err(format!(
             "eldap_enc_probe:run({selector}) must return a binary; got {other:?}"
         )),
@@ -562,8 +562,8 @@ fn eldap_open_to_closed_port_matches_otp() {
 
     let result = drive_to_exit_timed(&mut sched, &entry)
         .expect("eldap:open/2 to a closed port must complete");
-    let rendered = match result {
-        EtfTerm::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let rendered = match &result {
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("eldap_open_probe:run/1 must return a binary; got {other:?}"),
     };
 
@@ -722,8 +722,8 @@ fn eldap_simple_bind_roundtrip_over_gen_tcp() {
 
     let result =
         drive_to_exit_timed(&mut sched, &entry).expect("eldap bind round-trip must complete");
-    let rendered = match result {
-        EtfTerm::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+    let rendered = match &result {
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("eldap_bind_probe:run/0 must return a binary; got {other:?}"),
     };
 

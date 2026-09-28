@@ -61,7 +61,7 @@ use dreamvm_sched::{
     BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
     pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::OwnedTerm;
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_symbols::Atom;
 
@@ -99,7 +99,7 @@ fn compile_erl(erlc: &Path, dir: &Path, name: &str, src: &str) {
     assert!(status.success(), "erlc compilation failed for {name}");
 }
 
-fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> Term {
+fn drive_entry(sched: &mut Scheduler, entry: &dreamvm_term::Pid, max_slots: usize) -> OwnedTerm {
     let mut idle_parks = 0;
     for _ in 0..max_slots {
         match sched.run_one() {
@@ -228,8 +228,8 @@ fn error_logger_format_depth_reflects_post_boot_set_env() {
 
     let result = drive_entry(&mut sched, &entry, 2_000_000);
 
-    match result.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {
+    match result.as_portable_atom() {
+        Some(atom) if atom.as_str() == "pass" => {
             // All live-depth oracle assertions held.
         }
         other => panic!(
