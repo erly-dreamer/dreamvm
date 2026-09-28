@@ -93,6 +93,9 @@ The source is split by cryptographic contract:
   PEM, DER, certificates, signatures, revocation data, and trust stores;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
+- `info_fips` reports the absence of a FIPS provider and handles OTP's
+  private FIPS mode setter: enabling returns `false`, disabling returns
+  `true`, and non-Boolean input raises `badarg`;
 - `backend` is the optional OpenSSL seam for algorithms without a mature
   pure-Rust implementation.
 
