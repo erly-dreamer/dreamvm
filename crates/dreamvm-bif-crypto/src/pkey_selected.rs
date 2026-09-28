@@ -1,0 +1,857 @@
+//! Lexical owner of OTP's shared private pkey sign and verify NIFs.
+//!
+//! The public sign/verify arities remain in crypto.beam. This module admits
+//! their normalized arguments as typed resident projections before dispatching
+//! the RSA, DSS, ECDSA, EdDSA, or ML-DSA operation.
+
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
+    NativeOutcome, TermRef, TermRefListItem, TermRefListVisit, TermRefWalkControl, TermRefWalkEdge,
+    TermRefWalkEvent, TermRefWalkVisit,
+};
+use dreamvm_term::{
+    LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+};
+
+#[derive(Clone, Copy, Debug)]
+enum PkeyFailure {
+    Badarg,
+    Notsup,
+    Provider,
+    Allocation,
+    Cancelled,
+}
+
+fn exception(failure: PkeyFailure) -> ExceptionSpec {
+    match failure {
+        PkeyFailure::Badarg => ExceptionSpec::Badarg,
+        PkeyFailure::Notsup => ExceptionSpec::ErrorName("notsup"),
+        PkeyFailure::Provider => ExceptionSpec::ErrorName("error"),
+        PkeyFailure::Allocation => ExceptionSpec::SystemLimit,
+        PkeyFailure::Cancelled => ExceptionSpec::RustPanic,
+    }
+}
+
+fn raise<'call>(call: &mut NativeCall<'call>, failure: PkeyFailure) -> NativeOutcome<'call> {
+    call.raise(exception(failure))
+        .expect("rejected private pkey NIF retains its exception terminal")
+}
+
+fn projection_failure(error: RegionSetTermProjectionRejection) -> PkeyFailure {
+    match error {
+        RegionSetTermProjectionRejection::Allocation => PkeyFailure::Allocation,
+        _ => PkeyFailure::Cancelled,
+    }
+}
+
+fn access_failure(error: BifArgAccessRejection) -> PkeyFailure {
+    match error {
+        BifArgAccessRejection::Projection(error) => projection_failure(error),
+        _ => PkeyFailure::Cancelled,
+    }
+}
+
+fn build_failure(error: NativeCallInstallRejection) -> PkeyFailure {
+    match error {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => PkeyFailure::Allocation,
+        _ => PkeyFailure::Cancelled,
+    }
+}
+
+fn atom_at(args: BifArgs<'_>, index: usize) -> Result<String, PkeyFailure> {
+    match args.with_term_ref(index, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => Ok(atom.as_str().to_owned()),
+        Ok(Ok(None)) => Err(PkeyFailure::Badarg),
+        Ok(Err(error)) => Err(projection_failure(error)),
+        Err(error) => Err(access_failure(error)),
+    }
+}
+
+fn binary_at(args: BifArgs<'_>, index: usize) -> Result<Vec<u8>, PkeyFailure> {
+    match args.with_term_ref(index, |value| value.as_binary_bytes()) {
+        Ok(Ok(Some(bytes))) => Ok(bytes),
+        Ok(Ok(None)) => Err(PkeyFailure::Badarg),
+        Ok(Err(error)) => Err(projection_failure(error)),
+        Err(error) => Err(access_failure(error)),
+    }
+}
+
+fn copy_iodata(root: TermRef<'_>) -> Result<Vec<u8>, PkeyFailure> {
+    let mut bytes = Vec::new();
+    let mut failure = None;
+    let visit = root.walk_selected(|event| {
+        let TermRefWalkEvent::Enter { edge, value } = event else {
+            return TermRefWalkControl::Skip;
+        };
+        let class = match value.class() {
+            Ok(class) => class,
+            Err(error) => {
+                failure = Some(projection_failure(error));
+                return TermRefWalkControl::Stop;
+            }
+        };
+        match class {
+            LexicalTermClass::ListCell => TermRefWalkControl::ListCell,
+            LexicalTermClass::Nil => TermRefWalkControl::Skip,
+            LexicalTermClass::Integer if edge == TermRefWalkEdge::ListHead => {
+                match value.as_small() {
+                    Some(byte @ 0..=255) => {
+                        if bytes.try_reserve(1).is_err() {
+                            failure = Some(PkeyFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        bytes.push(byte as u8);
+                    }
+                    _ => {
+                        failure = Some(PkeyFailure::Badarg);
+                        return TermRefWalkControl::Stop;
+                    }
+                }
+                TermRefWalkControl::Skip
+            }
+            LexicalTermClass::Binary { .. } => {
+                match value.as_binary_bytes() {
+                    Ok(Some(chunk)) => {
+                        if bytes.try_reserve(chunk.len()).is_err() {
+                            failure = Some(PkeyFailure::Allocation);
+                            return TermRefWalkControl::Stop;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => failure = Some(PkeyFailure::Badarg),
+                    Err(error) => failure = Some(projection_failure(error)),
+                }
+                if failure.is_some() {
+                    TermRefWalkControl::Stop
+                } else {
+                    TermRefWalkControl::Skip
+                }
+            }
+            _ => {
+                failure = Some(PkeyFailure::Badarg);
+                TermRefWalkControl::Stop
+            }
+        }
+    });
+    if let Some(failure) = failure {
+        return Err(failure);
+    }
+    match visit {
+        Ok(TermRefWalkVisit::Complete { .. }) => Ok(bytes),
+        Ok(_) => Err(PkeyFailure::Badarg),
+        Err(error) => Err(projection_failure(error)),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SignInput {
+    bytes: Vec<u8>,
+    prehashed: bool,
+}
+
+fn read_input(args: BifArgs<'_>, index: usize) -> Result<SignInput, PkeyFailure> {
+    let result = args.with_term_ref(index, |root| {
+        let arity = root.tuple_arity().map_err(projection_failure)?;
+        if let Some(arity) = arity {
+            if arity != 2 {
+                return Err(PkeyFailure::Badarg);
+            }
+            let tag = root
+                .with_tuple_element(0, |value| value.as_atom())
+                .map_err(projection_failure)?
+                .ok_or(PkeyFailure::Badarg)?
+                .map_err(projection_failure)?
+                .ok_or(PkeyFailure::Badarg)?;
+            if tag.as_str() != "digest" {
+                return Err(PkeyFailure::Badarg);
+            }
+            let bytes = root
+                .with_tuple_element(1, copy_iodata)
+                .map_err(projection_failure)?
+                .ok_or(PkeyFailure::Badarg)??;
+            Ok(SignInput {
+                bytes,
+                prehashed: true,
+            })
+        } else {
+            Ok(SignInput {
+                bytes: copy_iodata(root)?,
+                prehashed: false,
+            })
+        }
+    });
+    result.map_err(access_failure)?
+}
+
+fn read_binary_list(
+    args: BifArgs<'_>,
+    index: usize,
+    max: usize,
+) -> Result<Vec<Vec<u8>>, PkeyFailure> {
+    let result = args.with_term_ref(index, |root| {
+        let mut parts = Vec::new();
+        let mut failure = None;
+        let visit = root.visit_list(max + 1, |item| {
+            match item {
+                TermRefListItem::Element(value) => match value.as_binary_bytes() {
+                    Ok(Some(bytes)) => parts.push(bytes),
+                    Ok(None) => failure = Some(PkeyFailure::Badarg),
+                    Err(error) => failure = Some(projection_failure(error)),
+                },
+                TermRefListItem::ImproperTail(_) => failure = Some(PkeyFailure::Badarg),
+            }
+            failure.is_none()
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match visit {
+            Ok(TermRefListVisit::Proper { elements }) if elements <= max => Ok(parts),
+            Ok(_) => Err(PkeyFailure::Badarg),
+            Err(error) => Err(projection_failure(error)),
+        }
+    });
+    result.map_err(access_failure)?
+}
+
+fn read_mldsa_private(
+    args: BifArgs<'_>,
+    index: usize,
+) -> Result<(crate::mldsa::PrivateEncoding, Vec<u8>), PkeyFailure> {
+    let result = args.with_term_ref(index, |root| {
+        if let Some(bytes) = root.as_binary_bytes().map_err(projection_failure)? {
+            return Ok((crate::mldsa::PrivateEncoding::Expanded, bytes));
+        }
+        if root.tuple_arity().map_err(projection_failure)? != Some(2) {
+            return Err(PkeyFailure::Badarg);
+        }
+        let kind = root
+            .with_tuple_element(0, |value| value.as_atom())
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?;
+        let kind = match kind.as_str() {
+            "seed" => crate::mldsa::PrivateEncoding::Seed,
+            "expandedkey" => crate::mldsa::PrivateEncoding::Expanded,
+            _ => return Err(PkeyFailure::Badarg),
+        };
+        let bytes = root
+            .with_tuple_element(1, |value| value.as_binary_bytes())
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?;
+        Ok((kind, bytes))
+    });
+    result.map_err(access_failure)?
+}
+
+fn require_empty_options(args: BifArgs<'_>, index: usize) -> Result<(), PkeyFailure> {
+    let result = args.with_term_ref(index, |root| match root.visit_list(1, |_| true) {
+        Ok(TermRefListVisit::Proper { elements: 0 }) => Ok(()),
+        Ok(_) => Err(PkeyFailure::Badarg),
+        Err(error) => Err(projection_failure(error)),
+    });
+    result.map_err(access_failure)?
+}
+
+fn digest_len(name: &str) -> Option<usize> {
+    match name {
+        "md4" | "md5" => Some(16),
+        "ripemd160" | "sha" => Some(20),
+        "sha224" | "sha512_224" | "sha3_224" => Some(28),
+        "sha256" | "sha512_256" | "sha3_256" | "blake2s" | "sm3" => Some(32),
+        "sha384" | "sha3_384" => Some(48),
+        "sha512" | "sha3_512" | "blake2b" => Some(64),
+        _ => None,
+    }
+}
+
+fn resolve_input(algorithm: &str, digest: &str, input: SignInput) -> Result<Vec<u8>, PkeyFailure> {
+    if algorithm == "eddsa" {
+        return Ok(input.bytes);
+    }
+    if digest == "none"
+        && (algorithm == "rsa" || crate::mldsa::Variant::from_atom(algorithm).is_some())
+    {
+        return Ok(input.bytes);
+    }
+    let expected = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+    if input.prehashed {
+        if input.bytes.len() != expected {
+            return Err(PkeyFailure::Badarg);
+        }
+        return Ok(input.bytes);
+    }
+    use digest::Digest;
+    let bytes = input.bytes.as_slice();
+    Ok(match digest {
+        "sha" => sha1::Sha1::digest(bytes).to_vec(),
+        "sha224" => sha2::Sha224::digest(bytes).to_vec(),
+        "sha256" => sha2::Sha256::digest(bytes).to_vec(),
+        "sha384" => sha2::Sha384::digest(bytes).to_vec(),
+        "sha512" => sha2::Sha512::digest(bytes).to_vec(),
+        "sha512_224" => sha2::Sha512_224::digest(bytes).to_vec(),
+        "sha512_256" => sha2::Sha512_256::digest(bytes).to_vec(),
+        "sha3_224" => sha3::Sha3_224::digest(bytes).to_vec(),
+        "sha3_256" => sha3::Sha3_256::digest(bytes).to_vec(),
+        "sha3_384" => sha3::Sha3_384::digest(bytes).to_vec(),
+        "sha3_512" => sha3::Sha3_512::digest(bytes).to_vec(),
+        "md4" => md4::Md4::digest(bytes).to_vec(),
+        "md5" => md5::Md5::digest(bytes).to_vec(),
+        "ripemd160" => ripemd::Ripemd160::digest(bytes).to_vec(),
+        "sm3" => sm3::Sm3::digest(bytes).to_vec(),
+        "blake2s" => blake2::Blake2s256::digest(bytes).to_vec(),
+        "blake2b" => blake2::Blake2b512::digest(bytes).to_vec(),
+        _ => return Err(PkeyFailure::Badarg),
+    })
+}
+
+fn read_ec_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), PkeyFailure> {
+    let result = args.with_term_ref(index, |root| {
+        if root.tuple_arity().map_err(projection_failure)? != Some(2) {
+            return Err(PkeyFailure::Badarg);
+        }
+        let curve = root
+            .with_tuple_element(0, |params| {
+                params
+                    .with_tuple_element(1, |name| name.as_atom())
+                    .map_err(projection_failure)?
+                    .ok_or(PkeyFailure::Badarg)?
+                    .map_err(projection_failure)?
+                    .map(|atom| atom.as_str().to_owned())
+                    .ok_or(PkeyFailure::Badarg)
+            })
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)??;
+        let key = root
+            .with_tuple_element(1, |value| value.as_binary_bytes())
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?
+            .map_err(projection_failure)?
+            .ok_or(PkeyFailure::Badarg)?;
+        Ok((curve, key))
+    });
+    result.map_err(access_failure)?
+}
+
+fn read_eddsa_key(args: BifArgs<'_>, index: usize) -> Result<(String, Vec<u8>), PkeyFailure> {
+    let result = args.with_term_ref(index, |root| {
+        let mut key = None;
+        let mut curve = None;
+        let mut failure = None;
+        let mut ordinal = 0;
+        let visit = root.visit_list(3, |item| {
+            match item {
+                TermRefListItem::Element(value) => {
+                    match ordinal {
+                        0 => match value.as_binary_bytes() {
+                            Ok(bytes) => key = bytes,
+                            Err(error) => failure = Some(projection_failure(error)),
+                        },
+                        1 => match value.as_atom() {
+                            Ok(atom) => curve = atom.map(|atom| atom.as_str().to_owned()),
+                            Err(error) => failure = Some(projection_failure(error)),
+                        },
+                        _ => failure = Some(PkeyFailure::Badarg),
+                    }
+                    ordinal += 1;
+                }
+                TermRefListItem::ImproperTail(_) => failure = Some(PkeyFailure::Badarg),
+            }
+            failure.is_none()
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match visit {
+            Ok(TermRefListVisit::Proper { elements: 2 }) => Ok((
+                curve.ok_or(PkeyFailure::Badarg)?,
+                key.ok_or(PkeyFailure::Badarg)?,
+            )),
+            Ok(_) => Err(PkeyFailure::Badarg),
+            Err(error) => Err(projection_failure(error)),
+        }
+    });
+    result.map_err(access_failure)?
+}
+
+fn read_rsa_private(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPrivateKey, PkeyFailure> {
+    let parts = read_binary_list(args, index, 16)?;
+    if parts.len() < 3 {
+        return Err(PkeyFailure::Badarg);
+    }
+    let e = rsa::BigUint::from_bytes_be(&parts[0]);
+    let n = rsa::BigUint::from_bytes_be(&parts[1]);
+    let d = rsa::BigUint::from_bytes_be(&parts[2]);
+    let primes = if parts.len() >= 5 {
+        vec![
+            rsa::BigUint::from_bytes_be(&parts[3]),
+            rsa::BigUint::from_bytes_be(&parts[4]),
+        ]
+    } else {
+        Vec::new()
+    };
+    rsa::RsaPrivateKey::from_components(n, e, d, primes).map_err(|_| PkeyFailure::Badarg)
+}
+
+fn read_rsa_public(args: BifArgs<'_>, index: usize) -> Result<rsa::RsaPublicKey, PkeyFailure> {
+    let parts = read_binary_list(args, index, 2)?;
+    if parts.len() != 2 {
+        return Err(PkeyFailure::Badarg);
+    }
+    let e = rsa::BigUint::from_bytes_be(&parts[0]);
+    let n = rsa::BigUint::from_bytes_be(&parts[1]);
+    rsa::RsaPublicKey::new(n, e).map_err(|_| PkeyFailure::Badarg)
+}
+
+fn rsa_sign_pkcs1(
+    digest: &str,
+    hashed: &[u8],
+    key: rsa::RsaPrivateKey,
+) -> Result<Vec<u8>, PkeyFailure> {
+    use rsa::signature::SignatureEncoding;
+    use rsa::signature::hazmat::PrehashSigner;
+    macro_rules! sign {
+        ($digest:ty) => {{
+            rsa::pkcs1v15::SigningKey::<$digest>::new(key)
+                .sign_prehash(hashed)
+                .map(|signature: rsa::pkcs1v15::Signature| signature.to_bytes().to_vec())
+                .map_err(|_| PkeyFailure::Badarg)
+        }};
+    }
+    match digest {
+        "none" => key
+            .sign(rsa::pkcs1v15::Pkcs1v15Sign::new_unprefixed(), hashed)
+            .map_err(|_| PkeyFailure::Badarg),
+        "sha" => sign!(sha1::Sha1),
+        "sha256" => sign!(sha2::Sha256),
+        "sha384" => sign!(sha2::Sha384),
+        "sha512" => sign!(sha2::Sha512),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+fn rsa_verify_pkcs1(
+    digest: &str,
+    hashed: &[u8],
+    signature: &[u8],
+    key: rsa::RsaPublicKey,
+) -> Result<bool, PkeyFailure> {
+    use rsa::signature::hazmat::PrehashVerifier;
+    macro_rules! verify {
+        ($digest:ty) => {{
+            let signature =
+                rsa::pkcs1v15::Signature::try_from(signature).map_err(|_| PkeyFailure::Badarg)?;
+            Ok(rsa::pkcs1v15::VerifyingKey::<$digest>::new(key)
+                .verify_prehash(hashed, &signature)
+                .is_ok())
+        }};
+    }
+    match digest {
+        "none" => Ok(key
+            .verify(
+                rsa::pkcs1v15::Pkcs1v15Sign::new_unprefixed(),
+                hashed,
+                signature,
+            )
+            .is_ok()),
+        "sha" => verify!(sha1::Sha1),
+        "sha256" => verify!(sha2::Sha256),
+        "sha384" => verify!(sha2::Sha384),
+        "sha512" => verify!(sha2::Sha512),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+fn eddsa_sign(message: &[u8], curve: &str, private: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
+    match curve {
+        "ed25519" => {
+            use ed25519_dalek::{Signer, SigningKey};
+            let seed: [u8; 32] = private.try_into().map_err(|_| PkeyFailure::Badarg)?;
+            Ok(SigningKey::from_bytes(&seed)
+                .sign(message)
+                .to_bytes()
+                .to_vec())
+        }
+        "ed448" => Err(PkeyFailure::Notsup),
+        _ => Err(PkeyFailure::Badarg),
+    }
+}
+
+fn eddsa_verify(
+    message: &[u8],
+    signature: &[u8],
+    curve: &str,
+    public: &[u8],
+) -> Result<bool, PkeyFailure> {
+    match curve {
+        "ed25519" => {
+            use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+            let public: [u8; 32] = public.try_into().map_err(|_| PkeyFailure::Badarg)?;
+            let key = VerifyingKey::from_bytes(&public).map_err(|_| PkeyFailure::Badarg)?;
+            let Ok(signature) = Signature::try_from(signature) else {
+                return Ok(false);
+            };
+            Ok(key.verify(message, &signature).is_ok())
+        }
+        "ed448" => Err(PkeyFailure::Notsup),
+        _ => Err(PkeyFailure::Badarg),
+    }
+}
+
+fn pad_scalar(bytes: &[u8], width: usize) -> Result<Vec<u8>, PkeyFailure> {
+    let significant = &bytes[bytes
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(bytes.len())..];
+    if significant.len() > width {
+        return Err(PkeyFailure::Badarg);
+    }
+    let mut padded = vec![0; width - significant.len()];
+    padded.extend_from_slice(significant);
+    Ok(padded)
+}
+
+fn ecdsa_prehash(hashed: &[u8], width: usize) -> Vec<u8> {
+    if width != 66 || hashed.len() >= width {
+        return hashed.to_vec();
+    }
+    let mut padded = vec![0; width - hashed.len()];
+    padded.extend_from_slice(hashed);
+    padded
+}
+
+fn ecdsa_sign(curve: &str, hashed: &[u8], private: &[u8]) -> Result<Vec<u8>, PkeyFailure> {
+    macro_rules! sign {
+        ($module:ident, $width:expr) => {{
+            use $module::ecdsa::signature::hazmat::PrehashSigner;
+            let scalar = pad_scalar(private, $width)?;
+            let key = $module::ecdsa::SigningKey::from_bytes(scalar.as_slice().into())
+                .map_err(|_| PkeyFailure::Badarg)?;
+            let prehash = ecdsa_prehash(hashed, $width);
+            let signature: $module::ecdsa::Signature = key
+                .sign_prehash(&prehash)
+                .map_err(|_| PkeyFailure::Badarg)?;
+            Ok(signature.to_der().as_bytes().to_vec())
+        }};
+    }
+    match curve {
+        "secp256r1" | "prime256v1" => sign!(p256, 32),
+        "secp384r1" => sign!(p384, 48),
+        "secp521r1" => sign!(p521, 66),
+        "secp256k1" => sign!(k256, 32),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+fn ecdsa_verify(
+    curve: &str,
+    hashed: &[u8],
+    signature: &[u8],
+    public: &[u8],
+) -> Result<bool, PkeyFailure> {
+    macro_rules! verify {
+        ($module:ident, $width:expr) => {{
+            use $module::ecdsa::signature::hazmat::PrehashVerifier;
+            let key = $module::ecdsa::VerifyingKey::from_sec1_bytes(public)
+                .map_err(|_| PkeyFailure::Badarg)?;
+            let Ok(signature) = $module::ecdsa::Signature::from_der(signature) else {
+                return Ok(false);
+            };
+            let prehash = ecdsa_prehash(hashed, $width);
+            Ok(key.verify_prehash(&prehash, &signature).is_ok())
+        }};
+    }
+    match curve {
+        "secp256r1" | "prime256v1" => verify!(p256, 32),
+        "secp384r1" => verify!(p384, 48),
+        "secp521r1" => verify!(p521, 66),
+        "secp256k1" => verify!(k256, 32),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RsaPadding {
+    Pkcs1,
+    Pss {
+        salt_len: Option<usize>,
+        mgf1_digest: Option<String>,
+    },
+    X931,
+}
+
+#[derive(Clone, Debug)]
+struct RsaOptions {
+    padding: RsaPadding,
+}
+
+fn read_options(
+    args: BifArgs<'_>,
+    index: usize,
+    algorithm: &str,
+    digest: &str,
+    for_verify: bool,
+) -> Result<RsaOptions, PkeyFailure> {
+    use num_traits::ToPrimitive;
+    let result = args.with_term_ref(index, |root| {
+        let mut padding = String::from("rsa_pkcs1_padding");
+        let mut salt = None;
+        let mut mgf1_digest = None;
+        let mut failure = None;
+        let visit = root.visit_list(usize::MAX, |item| {
+            let TermRefListItem::Element(value) = item else {
+                failure = Some(PkeyFailure::Badarg);
+                return false;
+            };
+            if algorithm != "rsa" {
+                failure = Some(PkeyFailure::Badarg);
+                return false;
+            }
+            let read = (|| {
+                if value.tuple_arity().map_err(projection_failure)? != Some(2) {
+                    return Err(PkeyFailure::Badarg);
+                }
+                let name = value
+                    .with_tuple_element(0, |name| name.as_atom())
+                    .map_err(projection_failure)?
+                    .ok_or(PkeyFailure::Badarg)?
+                    .map_err(projection_failure)?
+                    .ok_or(PkeyFailure::Badarg)?;
+                let name = name.as_str();
+                match name {
+                    "rsa_padding" => {
+                        padding = value
+                            .with_tuple_element(1, |option| option.as_atom())
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?
+                            .as_str()
+                            .to_owned();
+                    }
+                    "rsa_mgf1_md" => {
+                        let name = value
+                            .with_tuple_element(1, |option| option.as_atom())
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?;
+                        if digest_len(name.as_str()).is_none() {
+                            return Err(PkeyFailure::Badarg);
+                        }
+                        mgf1_digest = Some(name.as_str().to_owned());
+                    }
+                    "rsa_pss_saltlen" => {
+                        let value = value
+                            .with_tuple_element(1, |option| option.as_number())
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?
+                            .map_err(projection_failure)?
+                            .ok_or(PkeyFailure::Badarg)?;
+                        let dreamvm_bif_traits::TermNumber::Integer(value) = value else {
+                            return Err(PkeyFailure::Badarg);
+                        };
+                        let value = value.to_i64().ok_or(PkeyFailure::Badarg)?;
+                        if value < -2 {
+                            return Err(PkeyFailure::Badarg);
+                        }
+                        salt = Some(value);
+                    }
+                    _ => return Err(PkeyFailure::Badarg),
+                }
+                Ok(())
+            })();
+            if let Err(error) = read {
+                failure = Some(error);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        match visit {
+            Ok(TermRefListVisit::Proper { .. }) => {}
+            Ok(_) => return Err(PkeyFailure::Badarg),
+            Err(error) => return Err(projection_failure(error)),
+        }
+        if algorithm != "rsa" {
+            return Ok(RsaOptions {
+                padding: RsaPadding::Pkcs1,
+            });
+        }
+        let padding = match padding.as_str() {
+            "rsa_pkcs1_padding" => RsaPadding::Pkcs1,
+            "rsa_x931_padding" => RsaPadding::X931,
+            "rsa_pkcs1_pss_padding" => {
+                let size = digest_len(digest).ok_or(PkeyFailure::Badarg)?;
+                let salt_len = match salt {
+                    None | Some(-1) => Some(size),
+                    Some(-2) if !for_verify => Some(size),
+                    Some(-2) => None,
+                    Some(value) => Some(value as usize),
+                };
+                RsaPadding::Pss {
+                    salt_len,
+                    mgf1_digest,
+                }
+            }
+            _ => return Err(PkeyFailure::Badarg),
+        };
+        Ok(RsaOptions { padding })
+    });
+    result.map_err(access_failure)?
+}
+
+fn rsa_sign_pss(
+    digest: &str,
+    hashed: &[u8],
+    key: rsa::RsaPrivateKey,
+    salt_len: usize,
+) -> Result<Vec<u8>, PkeyFailure> {
+    use rsa::signature::SignatureEncoding;
+    use rsa::signature::hazmat::RandomizedPrehashSigner;
+    macro_rules! sign {
+        ($digest:ty) => {{
+            rsa::pss::SigningKey::<$digest>::new_with_salt_len(key, salt_len)
+                .sign_prehash_with_rng(&mut rand::rngs::OsRng, hashed)
+                .map(|signature: rsa::pss::Signature| signature.to_bytes().to_vec())
+                .map_err(|_| PkeyFailure::Badarg)
+        }};
+    }
+    match digest {
+        "sha" => sign!(sha1::Sha1),
+        "sha256" => sign!(sha2::Sha256),
+        "sha384" => sign!(sha2::Sha384),
+        "sha512" => sign!(sha2::Sha512),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+fn rsa_verify_pss(
+    digest: &str,
+    hashed: &[u8],
+    signature: &[u8],
+    key: rsa::RsaPublicKey,
+    salt_len: usize,
+) -> Result<bool, PkeyFailure> {
+    use rsa::signature::hazmat::PrehashVerifier;
+    let signature = rsa::pss::Signature::try_from(signature).map_err(|_| PkeyFailure::Badarg)?;
+    macro_rules! verify {
+        ($digest:ty) => {{
+            Ok(
+                rsa::pss::VerifyingKey::<$digest>::new_with_salt_len(key, salt_len)
+                    .verify_prehash(hashed, &signature)
+                    .is_ok(),
+            )
+        }};
+    }
+    match digest {
+        "sha" => verify!(sha1::Sha1),
+        "sha256" => verify!(sha2::Sha256),
+        "sha384" => verify!(sha2::Sha384),
+        "sha512" => verify!(sha2::Sha512),
+        _ => Err(PkeyFailure::Notsup),
+    }
+}
+
+fn mldsa_failure(failure: crate::mldsa::MldsaFailure) -> PkeyFailure {
+    match failure {
+        crate::mldsa::MldsaFailure::InvalidKey => PkeyFailure::Badarg,
+        crate::mldsa::MldsaFailure::Sign => PkeyFailure::Provider,
+    }
+}
+
+fn check_algorithm(algorithm: &str) -> Result<(), PkeyFailure> {
+    if matches!(algorithm, "rsa" | "ecdsa" | "dss" | "eddsa")
+        || crate::mldsa::Variant::from_atom(algorithm).is_some()
+    {
+        Ok(())
+    } else {
+        Err(PkeyFailure::Badarg)
+    }
+}
+
+fn sign_leaf(args: BifArgs<'_>) -> Result<Vec<u8>, PkeyFailure> {
+    let algorithm = atom_at(args, 0)?;
+    check_algorithm(&algorithm)?;
+    let digest = atom_at(args, 1)?;
+    let input = resolve_input(&algorithm, &digest, read_input(args, 2)?)?;
+    let options = read_options(args, 4, &algorithm, &digest, false)?;
+    match algorithm.as_str() {
+        "rsa" => {
+            let key = read_rsa_private(args, 3)?;
+            match options.padding {
+                RsaPadding::Pkcs1 => rsa_sign_pkcs1(&digest, &input, key),
+                RsaPadding::Pss {
+                    salt_len: Some(salt_len),
+                    mgf1_digest,
+                } if mgf1_digest.as_deref().is_none_or(|mgf| mgf == digest.as_str()) => {
+                    rsa_sign_pss(&digest, &input, key, salt_len)
+                }
+                RsaPadding::Pss { .. } | RsaPadding::X931 => Err(PkeyFailure::Notsup),
+            }
+        }
+        "ecdsa" => {
+            let (curve, private) = read_ec_key(args, 3)?;
+            ecdsa_sign(&curve, &input, &private)
+        }
+        "eddsa" => {
+            let (curve, private) = read_eddsa_key(args, 3)?;
+            eddsa_sign(&input, &curve, &private)
+        }
+        "dss" => Err(PkeyFailure::Notsup),
+        _ => {
+            let variant =
+                crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;
+            let (encoding, private) = read_mldsa_private(args, 3)?;
+            crate::mldsa::sign(variant, &input, &private, encoding).map_err(mldsa_failure)
+        }
+    }
+}
+
+fn verify_leaf(args: BifArgs<'_>) -> Result<bool, PkeyFailure> {
+    let algorithm = atom_at(args, 0)?;
+    check_algorithm(&algorithm)?;
+    let digest = atom_at(args, 1)?;
+    let input = resolve_input(&algorithm, &digest, read_input(args, 2)?)?;
+    let signature = binary_at(args, 3)?;
+    let options = read_options(args, 5, &algorithm, &digest, true)?;
+    match algorithm.as_str() {
+        "rsa" => {
+            let key = read_rsa_public(args, 4)?;
+            match options.padding {
+                RsaPadding::Pkcs1 => rsa_verify_pkcs1(&digest, &input, &signature, key),
+                RsaPadding::Pss {
+                    salt_len: Some(salt_len),
+                    mgf1_digest,
+                } if mgf1_digest.as_deref().is_none_or(|mgf| mgf == digest.as_str()) => {
+                    rsa_verify_pss(&digest, &input, &signature, key, salt_len)
+                }
+                RsaPadding::Pss { .. } | RsaPadding::X931 => Err(PkeyFailure::Notsup),
+            }
+        }
+        "ecdsa" => {
+            let (curve, public) = read_ec_key(args, 4)?;
+            ecdsa_verify(&curve, &input, &signature, &public)
+        }
+        "eddsa" => {
+            let (curve, public) = read_eddsa_key(args, 4)?;
+            eddsa_verify(&input, &signature, &curve, &public)
+        }
+        "dss" => Err(PkeyFailure::Notsup),
+        _ => {
+            let variant =
+                crate::mldsa::Variant::from_atom(&algorithm).ok_or(PkeyFailure::Badarg)?;
+            let public = binary_at(args, 4)?;
+            crate::mldsa::verify(variant, &input, &signature, &public).map_err(mldsa_failure)
+        }
+    }
+}
