@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Instant;
 
 use dreamvm_term::{
     BinaryRefcInfo, MagicPayload, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
@@ -165,6 +166,17 @@ pub struct ResidentEtsHostTableInfo {
     pub table_type: TableType,
     /// Number of objects in the observed immutable version.
     pub object_count: usize,
+}
+
+/// Why a panic-safe host table snapshot was omitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentEtsTryHostSnapshotFailure {
+    /// A directory, metadata, or table publication lock was unavailable.
+    Busy,
+    /// Exact host-only result storage could not be reserved.
+    Allocation,
+    /// The crashdump's caller-supplied deadline elapsed.
+    Deadline,
 }
 
 /// One item accepted by OTP 29.0.5 `ets:info/2`.
@@ -1553,7 +1565,7 @@ impl ResidentEtsRegistry {
         })
     }
 
-    /// Copy plain metadata for break-handler and crashdump observation.
+    /// Copy plain metadata for ordinary break-handler observation.
     ///
     /// The directory read keeps table identities stable while each row is
     /// copied. The objects remain in their independent immutable versions;
@@ -1582,6 +1594,69 @@ impl ResidentEtsRegistry {
                     ResidentEtsTableStorage::Ordered(store) => store.snapshot().object_count(),
                 },
             });
+        }
+        Ok(infos)
+    }
+
+    /// Copy host table metadata without waiting for any ETS lock.
+    ///
+    /// The panic hook uses this separately from the ordinary blocking break
+    /// observation. If any table is mutating, the entire ETS section is
+    /// omitted rather than reporting a misleading partial table list.
+    pub fn try_snapshot_host_table_infos(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<ResidentEtsHostTableInfo>, ResidentEtsTryHostSnapshotFailure> {
+        let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+        if expired() {
+            return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
+        }
+        let tables = self
+            .tables
+            .try_read()
+            .map_err(|_| ResidentEtsTryHostSnapshotFailure::Busy)?;
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(tables.len())
+            .map_err(|_| ResidentEtsTryHostSnapshotFailure::Allocation)?;
+        ordered.extend(tables.iter().map(|(id, table)| (*id, Arc::clone(table))));
+        ordered.sort_unstable_by_key(|(id, _)| id.0);
+        if expired() {
+            return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
+        }
+        let mut infos = Vec::new();
+        infos
+            .try_reserve_exact(ordered.len())
+            .map_err(|_| ResidentEtsTryHostSnapshotFailure::Allocation)?;
+        for (_, table) in ordered {
+            if expired() {
+                return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
+            }
+            let owner = table
+                .metadata
+                .try_read()
+                .map_err(|_| ResidentEtsTryHostSnapshotFailure::Busy)?
+                .owner
+                .clone();
+            let object_count = match &table.storage {
+                ResidentEtsTableStorage::Hash(store) => store
+                    .try_snapshot()
+                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?
+                    .object_count(),
+                ResidentEtsTableStorage::Ordered(store) => store
+                    .try_snapshot()
+                    .ok_or(ResidentEtsTryHostSnapshotFailure::Busy)?
+                    .object_count(),
+            };
+            infos.push(ResidentEtsHostTableInfo {
+                owner,
+                name: table.name().clone(),
+                table_type: table.table_type(),
+                object_count,
+            });
+        }
+        if expired() {
+            return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
         }
         Ok(infos)
     }
@@ -2436,6 +2511,16 @@ impl ResidentEtsRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panic_snapshot_skips_ets_when_directory_writer_is_held() {
+        let registry = ResidentEtsRegistry::new(VmIdentityDomain::new());
+        let _writer = registry.tables.write().unwrap();
+        assert!(matches!(
+            registry.try_snapshot_host_table_infos(None),
+            Err(ResidentEtsTryHostSnapshotFailure::Busy)
+        ));
+    }
 
     fn atom(name: &str) -> Atom {
         name.parse().unwrap()

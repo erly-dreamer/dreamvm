@@ -677,6 +677,20 @@ impl ResidentEtsHashTable {
         }
     }
 
+    /// Retain the current version only when its publication lock is free.
+    ///
+    /// Crashdump capture uses this path from a panic hook, where waiting for
+    /// a scheduler holding the lock could deadlock the faulting thread.
+    #[must_use]
+    pub fn try_snapshot(&self) -> Option<ResidentEtsHashTableSnapshot> {
+        let current = self.publication.try_read().ok()?;
+        Some(ResidentEtsHashTableSnapshot {
+            table: self.table,
+            generation: current.generation,
+            version: current.version.clone(),
+        })
+    }
+
     /// Publish one allocation-complete mutation after generation validation.
     pub fn commit(
         &self,

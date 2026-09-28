@@ -45,10 +45,14 @@ commits a complete resident table draft before the name is visible. Synthetic
 logger publication builds its primary config row off-VM and commits the
 complete resident table before its name is visible. Break-handler and
 crashdump table observations copy plain metadata from the resident directory.
-The direct
-shutdown fallback scans application-master rows through the resident table
-owner and checks typed PIDs against the VM-wide live-pid set; observation
+The crashdump reader uses try-locks for the directory, owner metadata, and
+table versions, omitting ETS entirely if any lock is busy or its deadline
+expires. The interactive break reader keeps its ordinary blocking snapshot.
+The direct shutdown fallback scans application-master rows through the
+resident table owner and checks typed PIDs against the VM-wide live-pid set; observation
 failure keeps shutdown pending.
+The scheduler advances exported raw ETS key navigation through the same
+recoverable resident action as other ETS cursor steps.
 
 Selected crypto private-NIF errors use one scheduler-owned exception
 transaction for stateless pkey calls and yielding hash calls. It retains the

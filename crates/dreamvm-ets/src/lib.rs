@@ -59,7 +59,7 @@ pub use selected_registry::{
     ResidentEtsInfoStatistics, ResidentEtsInfoValue, ResidentEtsOwnerExitBatch,
     ResidentEtsOwnerTransfer, ResidentEtsPreparedCreate, ResidentEtsPublicHandle,
     ResidentEtsRawKeyCursor, ResidentEtsRawKeyRejection, ResidentEtsRegistry, ResidentEtsTable,
-    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass,
+    ResidentEtsTableLookup, ResidentEtsTid, ResidentEtsTidClass, ResidentEtsTryHostSnapshotFailure,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_store::{

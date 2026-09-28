@@ -38,7 +38,10 @@ input paths and typed semantic requests.
 walks table-owned binary roots with a bounded cursor. `snapshot_all` freezes
 public handles for `ets:all/0`; its creation-order result is a deterministic
 refinement of OTP's unspecified order. `snapshot_host_table_infos` copies plain
-owner, name, type, and object-count records for break and crashdump output.
+owner, name, type, and object-count records for break output. The crashdump
+variant attempts directory, metadata, and immutable store locks
+without waiting; a busy or poisoned lock omits the entire ETS section before
+the caller's deadline instead of risking a panic-hook deadlock.
 `begin_raw_keys` exposes one owned key
 per immutable snapshot step. Bag keys can repeat. The caller still needs
 resident exact comparison to implement `erts_internal:ets_raw_next/2`, and

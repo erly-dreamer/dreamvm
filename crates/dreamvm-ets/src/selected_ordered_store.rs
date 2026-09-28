@@ -907,6 +907,20 @@ impl ResidentEtsOrderedTable {
         }
     }
 
+    /// Retain the current version only when its publication lock is free.
+    ///
+    /// A panic-hook crashdump skips ETS data if a writer already owns this
+    /// lock, rather than waiting for that scheduler to make progress.
+    #[must_use]
+    pub fn try_snapshot(&self) -> Option<ResidentEtsOrderedTableSnapshot> {
+        let publication = self.publication.try_read().ok()?;
+        Some(ResidentEtsOrderedTableSnapshot {
+            table: self.table,
+            generation: publication.generation,
+            version: publication.version.clone(),
+        })
+    }
+
     /// Publish one allocation-complete ordered mutation.
     pub fn commit(
         &self,

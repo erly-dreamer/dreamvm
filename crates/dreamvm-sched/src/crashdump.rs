@@ -222,7 +222,7 @@ impl CrashDumpHandle {
                 .inner
                 .env
                 .resident_ets_registry
-                .snapshot_host_table_infos()
+                .try_snapshot_host_table_infos(deadline)
             {
                 Ok(tables) => {
                     snapshot.ets_tables = tables
