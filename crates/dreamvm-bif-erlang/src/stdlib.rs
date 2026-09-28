@@ -25,7 +25,7 @@ use dreamvm_bif_traits::EnvOps;
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, LexicalNodeContainer, NativeCall,
     NativeCallInstallRejection, NativePinned, TermIntegerSignMagnitude, TermRefListItem,
-    TermRefListVisit,
+    TermRefListVisit, TermRef,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
@@ -1826,6 +1826,7 @@ fn bool_val(t: &Term) -> Result<bool, Exception> {
 ///
 /// The list must terminate in `[]` (proper list). Returns `false` on any
 /// violation, which the caller maps to `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn stacktrace_is_valid(stacktrace: &Term) -> bool {
     fn is_location(t: &Term) -> bool {
         matches!(t.view(), ReprView::Nil | ReprView::Cons(_, _))
@@ -1892,6 +1893,7 @@ fn stacktrace_is_valid(stacktrace: &Term) -> bool {
 /// term and the depth cap is applied centrally.
 ///
 /// OTP source: `erts/emulator/beam/bif.c:1543-1614` (`raise_3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
 pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, Exception> {
     let mut exc = match class.view() {
@@ -1908,6 +1910,163 @@ pub fn bif_raise_3(class: Term, reason: Term, stacktrace: Term) -> Result<Term, 
     }
     exc.provided_stacktrace = Some(Box::new(stacktrace));
     Err(exc)
+}
+
+/// Lexical decision for one selected `erlang:raise/3` call.
+///
+/// OTP's C BIF returns the atom `badarg` for an invalid class or stacktrace;
+/// valid arguments raise with the caller's exact reason and provided trace.
+/// A storage fault is an internal invariant failure, not an OTP badarg.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum SelectedRaise3Decision {
+    Raise {
+        class: Class,
+        frame_count: usize,
+        has_legacy_frames: bool,
+    },
+    ReturnBadarg,
+    StorageFault,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise_frame_class(
+    frame: TermRef<'_>,
+    ordinal: usize,
+) -> Result<LexicalTermClass, RegionSetTermProjectionRejection> {
+    frame
+        .with_tuple_element(ordinal, |value| value.class())?
+        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise_location_valid(
+    frame: TermRef<'_>,
+    ordinal: usize,
+) -> Result<bool, RegionSetTermProjectionRejection> {
+    Ok(matches!(
+        selected_raise_frame_class(frame, ordinal)?,
+        LexicalTermClass::Nil | LexicalTermClass::ListCell
+    ))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise_frame_valid(
+    frame: TermRef<'_>,
+) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+    let Some(arity) = frame.tuple_arity()? else {
+        return Ok(None);
+    };
+    match arity {
+        2 => Ok(matches!(
+            selected_raise_frame_class(frame, 0)?,
+            LexicalTermClass::Function
+        )
+        .then_some(true)),
+        3 => {
+            let first = selected_raise_frame_class(frame, 0)?;
+            if matches!(first, LexicalTermClass::Function) {
+                Ok(selected_raise_location_valid(frame, 2)?.then_some(false))
+            } else {
+                Ok((matches!(first, LexicalTermClass::Atom)
+                    && matches!(
+                        selected_raise_frame_class(frame, 1)?,
+                        LexicalTermClass::Atom
+                    ))
+                .then_some(true))
+            }
+        }
+        4 => Ok((matches!(
+            selected_raise_frame_class(frame, 0)?,
+            LexicalTermClass::Atom
+        ) && matches!(
+            selected_raise_frame_class(frame, 1)?,
+            LexicalTermClass::Atom
+        ) && selected_raise_location_valid(frame, 3)?)
+        .then_some(false)),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_raise_stacktrace_syntax(
+    trace: TermRef<'_>,
+) -> Result<Option<(usize, bool)>, RegionSetTermProjectionRejection> {
+    let mut valid = true;
+    let mut has_legacy_frames = false;
+    let mut storage_fault = None;
+    let visited = trace.visit_list(usize::MAX, |item| match item {
+        TermRefListItem::ImproperTail(_) => {
+            valid = false;
+            false
+        }
+        TermRefListItem::Element(frame) => match selected_raise_frame_valid(frame) {
+            Ok(Some(legacy)) => {
+                has_legacy_frames |= legacy;
+                true
+            }
+            Ok(None) => {
+                valid = false;
+                false
+            }
+            Err(failure) => {
+                storage_fault = Some(failure);
+                false
+            }
+        },
+    })?;
+    if let Some(failure) = storage_fault {
+        return Err(failure);
+    }
+    Ok(match visited {
+        TermRefListVisit::Proper { elements } if valid => Some((elements, has_legacy_frames)),
+        _ => None,
+    })
+}
+
+/// Validate selected `raise/3` without cloning a process term or its trace.
+///
+/// OTP source: `erts/emulator/beam/bif.c::raise_3` (class and full stacktrace
+/// syntax check, including proper list termination). The selected interpreter
+/// consumes this decision at every call site before installing the existing
+/// two-root re-raise exception product.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_raise_3_decision(args: BifArgs<'_>) -> SelectedRaise3Decision {
+    let class = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(class))) => match class.as_str() {
+            "error" => Class::Error,
+            "exit" => Class::Exit,
+            "throw" => Class::Throw,
+            _ => return SelectedRaise3Decision::ReturnBadarg,
+        },
+        Ok(Ok(None)) => return SelectedRaise3Decision::ReturnBadarg,
+        _ => return SelectedRaise3Decision::StorageFault,
+    };
+    match args.with_term_ref(2, selected_raise_stacktrace_syntax) {
+        Ok(Ok(Some((frame_count, has_legacy_frames)))) => SelectedRaise3Decision::Raise {
+            class,
+            frame_count,
+            has_legacy_frames,
+        },
+        Ok(Ok(None)) => SelectedRaise3Decision::ReturnBadarg,
+        _ => SelectedRaise3Decision::StorageFault,
+    }
+}
+
+/// Inventory row for the selected `raise/3` interpreter terminal.
+///
+/// The interpreter preempts this row after using `selected_raise_3_decision`.
+/// Reaching the body means the exact reason/trace roots lost their owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "raise", arity = 3, cost = 1)]
+pub fn bif_raise_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(ExceptionSpec::RustPanic)
+        .expect("an unconsumed raise/3 row retains its exception terminal")
 }
 
 // ---------------------------------------------------------------------------

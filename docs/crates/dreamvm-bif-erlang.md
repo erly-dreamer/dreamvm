@@ -120,6 +120,16 @@ token; every other value raises `badarg`. These are scalar terminals with no
 owned term roles. The default bodies apply the same validation, matching the
 pinned OTP emulator when VM probes are disabled.
 
+The selected `erlang:raise/3` inventory row is a deliberate interpreter
+terminal: its lexical validator checks the class and every stacktrace frame
+without detaching the reason or trace. The interpreter must return the atom
+`badarg` for malformed arguments, or install the existing two-root re-raise
+exception product for a valid call. The decision reports the validated frame
+count and whether old-style fun or MFA frames need OTP's normalization before
+the interpreter stores the provided trace. The interpreter applies the VM's
+backtrace-depth cap after validating the entire list. Reaching the registered
+body is an invariant fault until that intercept is connected.
+
 The selected process table admits only explicit lexical process rows from
 `SelectedProcessBifRegistration`. Legacy process and environment registrations
 remain available in default builds, but neither the selected table builder nor
