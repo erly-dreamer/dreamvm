@@ -155,6 +155,15 @@ distinct higher-order `SslHoBifTable` remains live in both heap modes because
 `ssl:filter_cipher_suites/2` must call user closures through the process-aware
 apply path.
 
+`ssl:clear_pem_cache/0` has a selected lexical terminal. DREAM reparses PEM
+files for every TLS configuration, so it returns `ok` without retaining or
+building an owning term. The remaining selected TLS callbacks still use the
+old owning-term BIF signatures. In particular, the live higher-order
+`filter_cipher_suites/2` entry and its interpreter continuation require a
+process-owned selected apply contract before their raw `Term` carrier can be
+removed. The selected SSL crate remains a structural dependency gap until
+those complete producer and consumer boundaries move together.
+
 ## TLS configuration
 
 Server configuration accepts PEM certificate and private-key files, static

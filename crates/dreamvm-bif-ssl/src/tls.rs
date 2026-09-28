@@ -40,6 +40,8 @@ use std::sync::OnceLock;
 use std::sync::RwLock as StdRwLock;
 
 use dreamvm_bif_traits::BifProcess;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 #[cfg(test)]
 use dreamvm_error::ApplyFunExecution;
 use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome, SslFilterComponent};
@@ -7932,9 +7934,26 @@ pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
 ///
 /// Connection, protocol, and I/O failures are `{error, Reason}` in the return
 /// value, not exceptions -- the split `ssl` makes throughout.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "clear_pem_cache", arity = 0, cost = 3)]
 pub fn bif_clear_pem_cache_0() -> Result<Term, Exception> {
     Ok(ok_term())
+}
+
+/// The selected lexical terminal for `ssl:clear_pem_cache/0`.
+///
+/// DREAM's file-backed TLS setup reparses PEM inputs on each call, so there
+/// is no cache state to discard before returning OTP's `ok` atom.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "clear_pem_cache", arity = 0, cost = 3)]
+pub fn bif_clear_pem_cache_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.return_atom(args, atom_ok()).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected PEM-cache result leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------
