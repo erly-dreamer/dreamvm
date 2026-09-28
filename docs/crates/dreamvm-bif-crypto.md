@@ -89,11 +89,11 @@ The source is split by cryptographic contract:
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
 - `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
-- `pki` and `ocsp` implement native `public_key` leaves for PEM entry decode,
-  DER operations, certificates, and revocation data. OTP's `public_key` and
-  `pubkey_pem` BEAM modules own `pem_decode/1`, `pem_encode/1`, and
-  `pem_entry_encode/2,3`; no native PEM scanner or framing callback is
-  registered;
+- `pki` and `ocsp` implement native `public_key` leaves for DER operations,
+  certificates, and revocation data. OTP's `public_key` and `pubkey_pem` BEAM
+  modules own `pem_decode/1`, `pem_encode/1`, `pem_entry_encode/2,3`, and
+  `pem_entry_decode/1,2`, including password handling and SPKI deep decoding;
+  no native PEM callback is registered;
 - `supports` provides the private algorithm-list NIFs called by OTP
   `crypto.beam:supports/0,1`; `info` describes executable algorithms;
 - `info_fips` reports the absence of a FIPS provider and handles OTP's
@@ -308,14 +308,15 @@ dependency gate is tracked explicitly in the backlog.
 
 ## PEM, DER, certificates, and CA stores
 
-`pki` translates between DER/PEM bytes and OTP's ASN.1-generated record tuples.
+`pki` translates between DER bytes and OTP's ASN.1-generated record tuples.
 The record tag, arity, field order, sentinel atoms, time strings, OIDs, and raw
 extension values are observable API. Do not normalize them to a more
 Rust-friendly shape.
 
 The crate handles RSA and EC key records, PKCS#8 envelopes, subject-public-key
-information, certificates, certificate lists, encrypted PEM forms, and the
-certificate operations required by TLS and SSH.
+information, certificates, certificate lists, and the certificate operations
+required by TLS and SSH. OTP's BEAM modules handle encrypted PEM entries and
+delegate DER decoding and cryptographic primitives to the native leaves.
 Pure-BEAM `public_key` code builds higher-level path validation on these leaves.
 
 The pinned OTP `public_key.beam` owns `sign/3,4` and `verify/4,5`. Its clauses

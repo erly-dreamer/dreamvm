@@ -117,7 +117,7 @@ num-traits = { workspace = true }
 rand = { workspace = true }
 sha1 = { workspace = true }
 md4 = { workspace = true }
-# #pk-1/#pk-2: public_key:pem_entry_decode + der_decode BIFs.
+# Native public_key:der_decode/2 and certificate DER helpers.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
 # pkcs8 0.10.x: PKCS#8 PrivateKeyInfo DER parser for der_decode('PrivateKeyInfo', Der).
 # The `verify` feature turns on x509-parser's ring-backed signature verification

@@ -24,10 +24,7 @@ use crate::generate_key::{
 use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
-use crate::pki::{
-    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_entry_decode_1_shim,
-    bif_pem_entry_decode_2_shim,
-};
+use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
     bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim,
@@ -329,23 +326,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 3,
         cost: CRYPTO_GENERATE_KEY_COST,
         func: bif_decapsulate_key_3_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // #pk-1/#pk-2: public_key:pem_entry_decode/1,2
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "public_key",
-        function: "pem_entry_decode",
-        arity: 1,
-        cost: PK_DER_DECODE_COST,
-        func: bif_pem_entry_decode_1_shim,
-    },
-    BifEntry {
-        module: "public_key",
-        function: "pem_entry_decode",
-        arity: 2,
-        cost: PK_DER_DECODE_COST,
-        func: bif_pem_entry_decode_2_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-2: public_key:der_decode/2
