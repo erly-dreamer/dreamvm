@@ -1890,7 +1890,7 @@ fn register_udp_socket(socket: DatagramSocket, o: OpenOpts) -> Result<Term, Exce
         .store(receive_control, std::sync::atomic::Ordering::Release);
     let state = Resource::new_unregistered(state);
     let (_key, rref) = register_udp(state);
-    let socket_term = Term::resource(rref);
+    let socket_term = Term::resource(rref.clone());
 
     // Arm active mode if requested (or the OTP default `{active, true}` when no
     // `{active, _}` was given). A passive open arms nothing.
@@ -1903,7 +1903,7 @@ fn register_udp_socket(socket: DatagramSocket, o: OpenOpts) -> Result<Term, Exce
     if o.active_notify_passive
         && let Some(owner_pid) = owner_clone
     {
-        socket_delivery::notify_passive(owner_pid, socket_term.clone(), SocketKind::Udp);
+        socket_delivery::notify_passive(owner_pid, rref, SocketKind::Udp);
     }
 
     Ok(ok_tuple(socket_term))
@@ -3637,8 +3637,8 @@ pub(crate) fn try_udp_setopts(socket_term: &Term, opts: &Term) -> Result<Option<
                     inner.arm_budget(next_mode);
                 }
             }
-            if notify_passive {
-                socket_delivery::notify_passive(pid, socket_term.clone(), kind);
+            if notify_passive && let ReprView::Resource(socket) = socket_term.view() {
+                socket_delivery::notify_passive(pid, socket.clone(), kind);
             }
         }
         active_mode = next_mode;
@@ -4078,8 +4078,7 @@ fn apply_udp_active_mode_inner(
     // First arming: register + spawn reader.
     let handle = tokio_handle()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Udp)
-        .ok_or_else(badarg)?;
+    let id = socket_delivery::register(owner.clone(), rref, SocketKind::Udp).ok_or_else(badarg)?;
     socket_delivery::arm(id, mode, owner, Some(rx));
     // Seed the reader's delivery budget before it starts reading.
     inner.arm_budget(mode);

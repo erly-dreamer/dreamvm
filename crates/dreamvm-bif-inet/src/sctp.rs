@@ -694,7 +694,7 @@ fn open_impl(opts: &Term) -> Result<Term, Exception> {
     }
     let state = Resource::new_unregistered(state);
     let (_key, rref) = register_udp(state);
-    let socket_term = Term::resource(rref);
+    let socket_term = Term::resource(rref.clone());
 
     if o.active.is_active()
         && let Some(owner_pid) = owner_for_arm.clone()
@@ -704,7 +704,7 @@ fn open_impl(opts: &Term) -> Result<Term, Exception> {
     if o.active_notify_passive
         && let Some(owner_pid) = owner_for_arm
     {
-        socket_delivery::notify_passive(owner_pid, socket_term.clone(), SocketKind::Sctp);
+        socket_delivery::notify_passive(owner_pid, rref, SocketKind::Sctp);
     }
     Ok(ok_tuple(socket_term))
 }
@@ -1313,7 +1313,7 @@ pub(crate) fn arm_active_mode(
         return Ok(());
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Sctp)
+    let id = socket_delivery::register(owner.clone(), rref.clone(), SocketKind::Sctp)
         .ok_or_else(badarg)?;
     socket_delivery::arm(id, mode, owner, Some(rx));
     spawn_sctp_reader(inner, tx, socket_delivery::waker(), handle);

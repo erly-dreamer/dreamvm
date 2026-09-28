@@ -46,7 +46,9 @@ Classic inet sockets are DREAM resources. Connected TCP streams are split into
 independent owned read and write halves so a pending receive cannot prevent a
 concurrent send. Active-mode reader tasks send typed deliveries through
 `dreamvm-resources`; the scheduler builds the final BEAM message in the owning
-process's region. Active `{packet, http}` charlist fields retain parsed bytes
+process's region. The delivery registry retains the socket's `ResourceRef`
+directly across reader and scheduler turns, so registration does not create a
+second owning socket term. Active `{packet, http}` charlist fields retain parsed bytes
 behind an arrival-positioned inbox placeholder and build at most 256 cons cells
 per owner turn. The placeholder also owns the immediately-following passive
 notification when an active-N budget reaches zero. Binary and `http_bin`

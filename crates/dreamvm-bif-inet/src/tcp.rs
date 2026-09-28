@@ -1291,11 +1291,11 @@ fn listen_unix(
     ls.set_listen_active(active.mode);
     let state = Resource::new_unregistered(ls);
     let (_key, rref) = register_listener(state);
-    let socket_term = Term::resource(rref);
+    let socket_term = Term::resource(rref.clone());
     if active.notify_passive
         && let Some(owner) = owner
     {
-        socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+        socket_delivery::notify_passive(owner, rref, SocketKind::Tcp);
     }
     Ok(ok_tuple(socket_term))
 }
@@ -1362,6 +1362,9 @@ fn register_and_arm_connected_socket_ref(
 /// Returns `true` if a reader was armed (for the scheduler's trace), `false`
 /// otherwise.
 pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
+    let ReprView::Resource(socket) = socket_term.view() else {
+        return false;
+    };
     let Some(res) = lookup_active_socket(socket_term) else {
         return false;
     };
@@ -1377,7 +1380,7 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
         return false;
     };
     if notify_passive && let Some(owner) = owner.clone() {
-        socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+        socket_delivery::notify_passive(owner, socket.clone(), SocketKind::Tcp);
     }
     let Some(mode) = pending else {
         return notify_passive;
@@ -1398,8 +1401,7 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
         return false;
     };
     let (tx, rx) = std::sync::mpsc::channel();
-    let Some(id) = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Tcp)
-    else {
+    let Some(id) = socket_delivery::register(owner.clone(), socket.clone(), SocketKind::Tcp) else {
         return false;
     };
     socket_delivery::arm(id, mode, owner, Some(rx));
@@ -1538,11 +1540,11 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             ls.set_listen_active(active.mode);
             let state = Resource::new_unregistered(ls);
             let (_key, rref) = register_listener(state);
-            let socket_term = Term::resource(rref);
+            let socket_term = Term::resource(rref.clone());
             if active.notify_passive
                 && let Some(owner) = owner
             {
-                socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+                socket_delivery::notify_passive(owner, rref, SocketKind::Tcp);
             }
             Ok(ok_tuple(socket_term))
         }
@@ -3901,8 +3903,8 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                         .as_ref()
                         .and_then(|res| res.with_value(|ls| ls.owner()).ok().flatten())
                 });
-            if let Some(owner) = owner {
-                socket_delivery::notify_passive(owner, socket_term.clone(), SocketKind::Tcp);
+            if let (Some(owner), ReprView::Resource(socket)) = (owner, socket_term.view()) {
+                socket_delivery::notify_passive(owner, socket.clone(), SocketKind::Tcp);
             }
         }
         active_mode = next_mode;
@@ -4752,7 +4754,10 @@ fn apply_active_mode(
         Some(owner) if mode.is_active() => {
             let handle = tokio_handle()?;
             let (tx, rx) = std::sync::mpsc::channel();
-            let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind)
+            let ReprView::Resource(socket) = socket_term.view() else {
+                return Err(badarg());
+            };
+            let id = socket_delivery::register(owner.clone(), socket.clone(), kind)
                 .ok_or_else(badarg)?;
             socket_delivery::arm(id, mode, owner, Some(rx));
             // Seed the reader's framing budget before it starts reading.
