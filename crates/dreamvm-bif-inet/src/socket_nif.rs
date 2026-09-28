@@ -7693,6 +7693,132 @@ pub fn bif_ps_nif_listen_2_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn selected_endpoint_map<'build>(
+    builder: &mut NativeBuild<'_, 'build>,
+    endpoint: SocketEndpoint,
+) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
+    match endpoint {
+        SocketEndpoint::Inet(SocketAddr::V4(address)) => {
+            let mut octets = Vec::new();
+            octets
+                .try_reserve_exact(4)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for octet in address.ip().octets() {
+                octets.push(builder.small(i64::from(octet))?);
+            }
+            let addr = builder.tuple(&octets)?;
+            let family = builder.atom(Atom::known("inet"))?;
+            let port = builder.small(i64::from(address.port()))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("port"), port),
+            ])
+        }
+        SocketEndpoint::Inet(SocketAddr::V6(address)) => {
+            let mut segments = Vec::new();
+            segments
+                .try_reserve_exact(8)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            for segment in address.ip().segments() {
+                segments.push(builder.small(i64::from(segment))?);
+            }
+            let addr = builder.tuple(&segments)?;
+            let family = builder.atom(Atom::known("inet6"))?;
+            let flowinfo = builder.small(i64::from(address.flowinfo()))?;
+            let port = builder.small(i64::from(address.port()))?;
+            let scope_id = builder.small(i64::from(address.scope_id()))?;
+            builder.ordered_atom_map(&[
+                (Atom::known("addr"), addr),
+                (Atom::known("family"), family),
+                (Atom::known("flowinfo"), flowinfo),
+                (Atom::known("port"), port),
+                (Atom::known("scope_id"), scope_id),
+            ])
+        }
+        SocketEndpoint::Local(path) => {
+            let family = builder.atom(Atom::known("local"))?;
+            let path = builder.binary(path)?;
+            builder
+                .ordered_atom_map(&[(Atom::known("family"), family), (Atom::known("path"), path)])
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_endpoint_query<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    peer: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let Some(registry) = current_prim_socket_registry() else {
+        return selected_socket_raise(call, ExceptionSpec::SystemLimit);
+    };
+    let key = match selected_socket_key(args, &registry) {
+        Ok(key) => key,
+        Err(exception) => return selected_socket_raise(call, exception),
+    };
+    let Some(slot) = registry.get(&key) else {
+        return selected_open_result(call, args, "error", "closed");
+    };
+    let endpoint = if peer {
+        let state = slot.state.lock().expect("slot lock");
+        match &*state {
+            SockState::Stream(stream) => Ok(stream.peer.clone()),
+            SockState::Udp(socket) => socket2::SockRef::from(socket.as_ref())
+                .peer_addr()
+                .map_err(|error| io_reason(&error))
+                .and_then(|address| endpoint_from_sockaddr(&address).ok_or("einval")),
+            SockState::Closed => Err("closed"),
+            _ => Err("enotconn"),
+        }
+    } else {
+        local_addr_of(&slot).ok_or("einval")
+    };
+    let endpoint = match endpoint {
+        Ok(endpoint) => endpoint,
+        Err(reason) => return selected_open_result(call, args, "error", reason),
+    };
+    call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(Atom::known("ok"))?;
+        let endpoint = selected_endpoint_map(builder, endpoint)?;
+        let result = builder.tuple(&[ok, endpoint])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| selected_socket_raise(call, selected_socket_install_failure(failure)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_sockname",
+    arity = 1,
+    cost = 3,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_sockname_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_endpoint_query(call, args, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "prim_socket",
+    name = "nif_peername",
+    arity = 1,
+    cost = 3,
+    visibility = "private_nif"
+)]
+pub fn bif_ps_nif_peername_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_endpoint_query(call, args, true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn selected_socket_atom_arg(
     args: BifArgs<'_>,
     ordinal: usize,

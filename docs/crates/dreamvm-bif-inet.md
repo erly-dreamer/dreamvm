@@ -689,6 +689,8 @@ until the rest of the modern socket provider is selected.
 The selected `nif_listen/2` applies the signed C backlog to the live host
 descriptor, preserves a retryable socket when the host refuses the call, and
 promotes a successful listener into reactor-owned typed state.
+The selected `nif_sockname/1` and `nif_peername/1` query the live descriptor
+and build IPv4, IPv6, or local sockaddr maps under the destination owner.
 
 The selected `inet:ip/1` entry keeps OTP's IPv4 tuple short circuit and
 resolves name inputs through the asynchronous host lookup. Lexical inspection
