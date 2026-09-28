@@ -103,6 +103,8 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
 fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
+    #[cfg(feature = "test-observability")]
+    dreamvm_interp::map_update_observation::reset_map_update_observation();
     // Bound both slots and wall time so a selected wait or slow continuation
     // reports its scheduler state before nextest's test timeout fires.
     let started = Instant::now();
@@ -114,6 +116,26 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut first_drain = None;
     for slot in 0..50_000_000u64 {
         if slot & 1023 == 0 && started.elapsed() >= deadline {
+            #[cfg(feature = "test-observability")]
+            {
+                use dreamvm_interp::map_update_observation::{
+                    MapUpdateBackend, MapUpdateOperation, MapUpdateOutcome, MapUpdateSource,
+                    take_map_update_observation,
+                };
+                let observation = take_map_update_observation();
+                for operation in [MapUpdateOperation::Assoc, MapUpdateOperation::Exact] {
+                    for source in [MapUpdateSource::Flat, MapUpdateSource::Hamt] {
+                        let row = observation.site(MapUpdateBackend::Interpreter, operation, source);
+                        eprintln!(
+                            "map-progress {operation:?}/{source:?}: attempts={} completed={} aborted={} max_entries={}",
+                            row.attempts(),
+                            row.outcomes(MapUpdateOutcome::Completed),
+                            row.outcomes(MapUpdateOutcome::Aborted),
+                            row.max_source_entries(),
+                        );
+                    }
+                }
+            }
             return Err(format!(
                 "entry exceeded {deadline:?} at slot {slot}; waiting={waiting}, \
                  resident_action_wait={resident_action_wait}, yielded={yielded}, \
