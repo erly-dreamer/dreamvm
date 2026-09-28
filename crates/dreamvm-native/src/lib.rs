@@ -261,7 +261,9 @@ pub mod codec {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub use dreamvm_nif::{BeamException, BigInt, Bytes, ConvError, ExceptionClass, OwnedTerm};
     #[cfg(feature = "term-heap-kernel-migration")]
-    pub use dreamvm_nif::{Decode, Encode};
+    pub use dreamvm_nif::selected_traits::{Decode, Encode};
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub use dreamvm_nif_derive::{NativeDecode as Decode, NativeEncode as Encode};
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif_derive::{
         NativeDecode as Decode, NativeDecodeRef as DecodeRef, NativeEncode as Encode,

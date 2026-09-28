@@ -19,8 +19,6 @@ pub use dreamvm_term::{CanonicalMapBuildBudget, OwnedTerm, Pid, Port, Ref, Resou
 pub use inventory;
 
 #[cfg(feature = "derive")]
-pub use dreamvm_nif_derive::{Decode, Encode, Inspect};
-#[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{beam_module, resource};
 pub use dreamvm_resources::{
     NifResource, OnOwnerDown, Resource, ResourceError, ResourceOwner, ResourceOwnerError,
@@ -3071,6 +3069,8 @@ mod tests {
     };
 
     use super::*;
+    #[cfg(feature = "derive")]
+    use crate::{Decode, Encode};
 
     #[cfg(feature = "derive")]
     #[derive(Encode)]

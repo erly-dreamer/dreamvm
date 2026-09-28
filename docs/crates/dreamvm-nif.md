@@ -275,6 +275,8 @@ consumer that owns the exact destination scope.
 `dreamvm-nif-derive` is a proc-macro crate and emits paths back through
 `dreamvm-nif`. Generated code used through the SDK facade must preserve the
 one-dependency contract.
+The selected codec exposes a hidden trait-only path so that facade derives
+can resolve through the SDK while implementing these same codec traits.
 
 ## Verification
 

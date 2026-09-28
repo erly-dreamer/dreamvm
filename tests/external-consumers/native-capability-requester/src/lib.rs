@@ -59,7 +59,7 @@ pub fn classify_send_error(error: &SendError) -> &'static str {
 pub fn resolve_eval_source(error: &ResolveError) -> Option<&EvalError> {
     match error {
         ResolveError::Eval { source, .. } => Some(source),
-        ResolveError::NotPid { .. } => None,
+        _ => None,
     }
 }
 
@@ -227,7 +227,6 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use sdk::codec::TermBuilder;
     use sdk::process::{
         AtomTableError, CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner,
         SpawnError, SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
@@ -343,7 +342,7 @@ mod tests {
 
     impl HandleCall<Restart> for RestartingEcho {
         fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
-            TypedCallReply::stop(true, atom("restart_requested"))
+            TypedCallReply::stop(true, OwnedTerm::portable_atom(atom("restart_requested")))
         }
     }
 
@@ -439,12 +438,9 @@ mod tests {
         }
     }
 
-    struct RawIncrement;
-
-    impl Encode for RawIncrement {
-        fn encode(&self, builder: &mut TermBuilder) {
-            atom("increment").encode(builder);
-        }
+    #[derive(Encode)]
+    enum RawIncrement {
+        Increment,
     }
 
     impl Request for RawIncrement {
@@ -739,13 +735,13 @@ mod tests {
         });
         assert_eq!(
             running_child(&supervisor, &anonymous_id)
-                .call_blocking(RawIncrement, Duration::from_secs(1))
+                .call_blocking(RawIncrement::Increment, Duration::from_secs(1))
                 .expect("wake and call the anonymous child"),
             1
         );
         assert_eq!(RAW_RESUMES.load(Ordering::SeqCst), 1);
         assert_eq!(
-            node.call_blocking(named, RawIncrement, Duration::from_secs(1))
+            node.call_blocking(named, RawIncrement::Increment, Duration::from_secs(1))
                 .expect("call the named child through the registry"),
             41
         );

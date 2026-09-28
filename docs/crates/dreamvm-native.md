@@ -107,7 +107,9 @@ named module. This boundary follows the maintained examples and external SDK
 consumer; it is not a requirement that every public item be glob-importable.
 
 - `codec` converts Rust values to and from BEAM terms. It owns the `Encode`,
-  `Decode`, and `DecodeRef` facade paths and their derive macros. Derived
+  `Decode`, and `DecodeRef` facade paths and their derive macros. Selected
+  protocol derives implement the same codec traits without requiring a direct
+  `dreamvm-nif` dependency. Derived
   `Vec<u8>` fields require `#[term(byte_list)]`; binary fields use `Bytes`.
   Maps and sets keyed by `Bytes`, `ByteList`, or flattened `IoData` accept a
   borrowed byte slice for lookup without allocating another wrapper.

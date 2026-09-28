@@ -131,6 +131,15 @@ macro_rules! __dreamvm_nif_codec_boundary {
 mod selected;
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected::*;
+#[cfg(all(feature = "term-heap-kernel-migration", feature = "derive"))]
+pub use dreamvm_nif_derive::{Decode, Encode, Inspect};
+/// Trait-only selected codec path for facades that provide their own derive
+/// macros without changing the underlying codec trait identity.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub mod selected_traits {
+    pub use crate::selected::{Decode, Encode};
+}
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[path = "app_env.rs"]

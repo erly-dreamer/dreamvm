@@ -1319,6 +1319,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-bif-pg"
+version = "0.8.0-dev"
+dependencies = [
+ "dreamvm-atom-table",
+ "dreamvm-bif-macro",
+ "dreamvm-bif-traits",
+ "dreamvm-error",
+ "dreamvm-etf",
+ "dreamvm-host-runtime",
+ "dreamvm-process",
+ "dreamvm-resources",
+ "dreamvm-term",
+ "erly-erldist-tokio",
+ "erly-etf",
+ "erly-pg-tokio",
+ "erly-symbols",
+ "inventory",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "dreamvm-bif-ssl"
 version = "0.8.0-dev"
 dependencies = [
@@ -1405,6 +1427,7 @@ dependencies = [
  "dreamvm-bif-erlang",
  "dreamvm-bif-file",
  "dreamvm-bif-inet",
+ "dreamvm-bif-pg",
  "dreamvm-bif-traits",
  "dreamvm-boot-image",
  "dreamvm-build",
@@ -1482,6 +1505,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "inventory",
+ "num-bigint",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1581,6 +1605,7 @@ name = "dreamvm-fiber"
 version = "0.8.0-dev"
 dependencies = [
  "corosensei",
+ "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-messaging",
  "dreamvm-nif",
@@ -1595,7 +1620,6 @@ name = "dreamvm-gc"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
- "rustc-hash",
 ]
 
 [[package]]
@@ -1676,6 +1700,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "imbl",
+ "num-bigint",
  "smallvec",
  "stacker",
  "thiserror",
@@ -1728,7 +1753,6 @@ dependencies = [
  "page_size",
  "sha2",
  "smallvec",
- "stacker",
  "thiserror",
  "wasmtime-internal-jit-icache-coherence",
 ]
@@ -1894,6 +1918,7 @@ dependencies = [
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-process",
+ "dreamvm-resources",
  "dreamvm-term",
  "erly-etf",
  "erly-node-substrate",
@@ -1961,6 +1986,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
@@ -2037,6 +2063,7 @@ dependencies = [
  "erly-io-lib",
  "erly-symbols",
  "futures-util",
+ "num-bigint",
  "thiserror",
  "tokio",
  "tracing",
@@ -2055,6 +2082,7 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "smallvec",
+ "triomphe",
  "yoke",
 ]
 
@@ -2065,6 +2093,7 @@ dependencies = [
  "dreamvm",
  "dreamvm-code-server",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-host-runtime",
  "dreamvm-messaging",
  "dreamvm-nif",
@@ -2077,7 +2106,9 @@ dependencies = [
  "dreamvm-test-harness",
  "dreamvm-test-macro",
  "dreamvm-test-toolchain",
+ "erly-etf",
  "erly-symbols",
+ "num-bigint",
  "thiserror",
 ]
 
@@ -2091,9 +2122,11 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-interp",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "erly-etf",
  "erly-symbols",
  "num-bigint",
  "serde",
@@ -5524,6 +5557,12 @@ dependencies = [
  "quote",
  "syn",
 ]
+
+[[package]]
+name = "triomphe"
+version = "0.1.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b40688ea6389c8171614b25491f71d4a27946e0c7ce2da1c6de27e25abf1a0ae"
 
 [[package]]
 name = "typenum"
