@@ -682,6 +682,13 @@ removal. Empty and retry outcomes retain the same selector and later-poll
 holder; timeout wins only before a candidate is prepared. No selected path
 peeks or consumes a legacy current message.
 
+Native-only selected fiber `RecvRefs` retains its reference set and deadline in
+the fiber park. Each poll leases the exact resident and heap, advances the
+process-owned reference scan, and resumes with an owned matched message only
+after the selected detach holder commits the exact inbox removal. An unrelated
+message remains in arrival order; a timeout retires the rootless scan cursor.
+The inverse-gated `MailboxAwait` path no longer serves this fiber wait.
+
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that
 capability into ProcessState; host runtime cannot acquire state or Store

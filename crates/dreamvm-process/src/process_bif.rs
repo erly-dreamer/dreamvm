@@ -1259,6 +1259,10 @@ mod selected_atom_intern_tests {
             None
         }
 
+        fn monitor_active(&self, _reference: &dreamvm_term::Ref) -> bool {
+            false
+        }
+
         fn current_module_exports(
             &self,
             _module: &erly_symbols::Atom,

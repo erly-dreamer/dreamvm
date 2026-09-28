@@ -1407,13 +1407,16 @@ retains the same prepared terminal without resending the request or invoking
 the recipe again; cancellation and owner exit retire the timer, remote
 monitor/alias pair, message root, and recipe without publication.
 
-`dreamvm_native:get_state/1,2` is the current complete selected consumer. It
+`dreamvm_native:get_state/1,2` is the callback-bearing selected consumer. It
 uses the standard `sys` request shape, softens timeout to `'$busy'`, softens a
 target exit to `undefined`, and rejects a self-call before any mailbox effect.
-The raw selective-reference scan remains in inverse-gated compositions,
-including native-only fiber waits, until those waits use the selected receive
-authority. It returns a plain match or timeout and carries no callback or
-protocol-specific result policy.
+Selected native-only fiber `RecvRefs` uses a separate process-owned reference
+scan with no callback or protocol-specific result policy. Its rootless cursor
+skips unrelated messages without changing BEAM receive save pointers. A match
+detaches the payload and live trace label as one owned cohort before removing
+the exact inbox entry; timeout clears the cursor. The older raw
+`MailboxAwaitState` reference path remains only for native fiber `GenCall` and
+`MultiCall` while those consumers await the same selected owner cut.
 
 This shape preserves scheduler ownership and makes cancellation, migration,
 timeouts, and garbage-collection roots explicit.
@@ -1733,6 +1736,12 @@ bind once with no current-resident cache or allocation. The latter callers end
 the bind before deadline inspection or wake and park mutation. Native residents
 remain parked and are exact-leased only for the drive; they never enter BEAM
 lanes.
+
+Native-only fiber reference receive uses that same destination-owned detach
+holder with an independent process-owned mailbox cursor. Each unmatched
+candidate advances the cursor while leaving its inbox root and order intact.
+A matching candidate stays rooted through bounded detach retries; only a
+complete owned payload and live trace label permit exact inbox removal.
 
 Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
 opaque lane, index, and generation candidate while the matched mailbox entry

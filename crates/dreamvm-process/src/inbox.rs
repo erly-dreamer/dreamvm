@@ -12657,6 +12657,18 @@ impl Inbox {
         ))
     }
 
+    /// Remove one matched native-fiber ref candidate after its payload and
+    /// live trace label have become owned. Claim and commit are adjacent, so
+    /// no allocation or scheduler yield can expose the temporary nil root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn commit_resident_native_ref_candidate(
+        &mut self,
+        candidate: ResidentMailboxAwaitCandidate,
+    ) -> Result<ResidentInboxMsgToken, ResidentReceiveCandidateRejection> {
+        let _source = self.claim_resident_mailbox_await_candidate(&candidate)?;
+        Ok(self.commit_resident_mailbox_await_candidate(candidate))
+    }
+
     /// Commit one exact native-mailbox removal without resetting bytecode
     /// receive state.
     #[cfg(feature = "term-heap-kernel-migration")]

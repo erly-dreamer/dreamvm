@@ -11678,8 +11678,13 @@ enum NativeFiberPark {
     Sleep(u64),
     #[cfg(not(feature = "beam"))]
     RecvAny(Option<u64>),
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     RecvRefs,
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    RecvRefs {
+        refs: Vec<DreamRef>,
+        deadline: Option<u64>,
+    },
     #[cfg(not(feature = "beam"))]
     GenCall {
         reply_ref: DreamRef,
@@ -11848,7 +11853,14 @@ impl NativeFiberPark {
         match self {
             Self::Ready => {}
             #[cfg(not(feature = "beam"))]
-            Self::StartupWaiting | Self::StartupReleased | Self::RecvRefs => {}
+            Self::StartupWaiting | Self::StartupReleased => {}
+            #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
+            Self::RecvRefs => {}
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::RecvRefs { refs, deadline } => {
+                let _: &Vec<DreamRef> = refs;
+                let _: &Option<u64> = deadline;
+            }
             #[cfg(not(feature = "beam"))]
             Self::Sleep(_) | Self::RecvAny(_) => {}
             #[cfg(not(feature = "beam"))]
@@ -54649,8 +54661,18 @@ impl ProcessKernel {
                             NativeFiberPark::RecvAny(deadline_ms.map(|ms| now.saturating_add(ms)))
                         }
                         Desire::MailboxRefs { refs, deadline_ms } => {
+                            #[cfg(not(feature = "term-heap-kernel-migration"))]
+                            {
                             self.install_fiber_ref_await(&pid, refs, deadline_ms);
                             NativeFiberPark::RecvRefs
+                            }
+                            #[cfg(feature = "term-heap-kernel-migration")]
+                            {
+                                NativeFiberPark::RecvRefs {
+                                    refs,
+                                    deadline: deadline_ms.map(|ms| now.saturating_add(ms)),
+                                }
+                            }
                         }
                         Desire::SelfPid => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
@@ -55150,6 +55172,53 @@ impl ProcessKernel {
         })
     }
 
+    /// Advance one process-owned independent ref scan. A matching payload and
+    /// live trace label detach under the same exact resident/heap lease before
+    /// the inbox coordinate is removed; unrelated messages remain in place.
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn take_selected_native_fiber_ref_message(
+        &mut self,
+        pid: &DreamPid,
+        refs: &[DreamRef],
+    ) -> Result<Option<OwnedTerm>, dreamvm_process::ResidentNativeMailboxTakeFailure> {
+        self.residents
+            .claim_current_thread()
+            .expect("a native fiber ref scan runs on its Store home");
+        let term_lease = self.state.term_domain_lease();
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("an installed native fiber retains Store identity")
+        else {
+            return Ok(None);
+        };
+        assert_eq!(lease.execution_kind(), ResidentExecutionKind::Fiber);
+        let taken = lease.with_exact_resident(|mut resident, mut heap_scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+            terms.take_native_mailbox_matching_owned(
+                resident.process_mut(),
+                term_lease,
+                refs,
+            )
+        });
+        lease.finish_parked();
+        taken.map(|message| {
+            message.map(|(message, token)| {
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    drop(token);
+                })) {
+                    crate::host_attachment::retire_panic_contained(payload);
+                }
+                message
+            })
+        })
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn clear_selected_native_fiber_ref_scan(&mut self, pid: &DreamPid) {
+        let _ = self.with_resident_mut(pid, dreamvm_process::Process::clear_selected_native_ref_scan);
+    }
+
     #[cfg(not(feature = "beam"))]
     fn resolve_fiber_wake(
         &mut self,
@@ -55198,6 +55267,12 @@ impl ProcessKernel {
                         self.restore_fiber_park(pid, NativeFiberPark::RecvAny(deadline));
                         return None;
                     }
+                    Err(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
+                    ) => {
+                        panic!("a selected native mailbox entry retains a valid resident term");
+                    }
                 };
                 if let Some(message) = message {
                     Some(Some(Resume::Message(message)))
@@ -55208,6 +55283,7 @@ impl ProcessKernel {
                     None
                 }
             }
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             NativeFiberPark::RecvRefs => match self.resolve_fiber_ref_await(pid) {
                 Some(resume) => Some(Some(resume)),
                 None => {
@@ -55215,6 +55291,41 @@ impl ProcessKernel {
                     None
                 }
             },
+            #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::RecvRefs { refs, deadline } => {
+                let taken = self.take_selected_native_fiber_ref_message(pid, &refs);
+                match taken {
+                    Ok(Some(message)) => Some(Some(Resume::Message(message))),
+                    Ok(None) if deadline.is_some_and(|deadline| now >= deadline) => {
+                        self.clear_selected_native_fiber_ref_scan(pid);
+                        Some(Some(Resume::TimedOut))
+                    }
+                    Ok(None) => {
+                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                        None
+                    }
+                    Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                        *progressed = true;
+                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                        None
+                    }
+                    Err(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::SlotOccupied
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Detach(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::ColdState(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::StaleCandidate,
+                    ) => {
+                        self.restore_fiber_park(pid, NativeFiberPark::RecvRefs { refs, deadline });
+                        None
+                    }
+                    Err(
+                        dreamvm_process::ResidentNativeMailboxTakeFailure::Term(_)
+                        | dreamvm_process::ResidentNativeMailboxTakeFailure::Projection(_),
+                    ) => {
+                        panic!("a selected native ref candidate retains a valid resident term");
+                    }
+                }
+            }
             NativeFiberPark::GenCall { reply_ref, server } => {
                 match self.resolve_fiber_ref_await(pid) {
                     Some(Resume::Message(message)) => {

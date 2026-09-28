@@ -4670,6 +4670,9 @@ pub struct ProcessRareState {
         crate::ResidentNativeMailboxDetachRequest,
         crate::ResidentNativeMailboxDetachSession,
     )>,
+    /// Independent rootless scan position for one native fiber `recv_refs`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_native_ref_cursor: Option<ResidentMailboxAwaitCursor>,
     /// Monotonic generation for the arrival-ordered selected signal fold.
     #[cfg(feature = "term-heap-kernel-migration")]
     resident_signal_fold_generation: u64,
@@ -4945,6 +4948,8 @@ impl ProcessRareState {
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_native_mailbox_detach,
             #[cfg(feature = "term-heap-kernel-migration")]
+            selected_native_ref_cursor,
+            #[cfg(feature = "term-heap-kernel-migration")]
             resident_signal_fold_generation,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_signal_fold,
@@ -5009,6 +5014,8 @@ impl ProcessRareState {
             crate::ResidentNativeMailboxDetachRequest,
             crate::ResidentNativeMailboxDetachSession,
         )> = resident_native_mailbox_detach;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _: &Option<ResidentMailboxAwaitCursor> = selected_native_ref_cursor;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &u64 = resident_signal_fold_generation;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -5118,6 +5125,8 @@ impl ProcessRareState {
             resident_native_mailbox_detach_generation: 0,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_native_mailbox_detach: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_native_ref_cursor: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             resident_signal_fold_generation: 0,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -7081,6 +7090,64 @@ impl Process {
         request: crate::ResidentNativeMailboxDetachRequest,
     ) -> bool {
         self.take_resident_native_mailbox_detach(request).is_ok()
+    }
+
+    /// Select one independent native-fiber ref-scan candidate without moving
+    /// any mailbox entry or changing the BEAM receive save pointers.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn next_selected_native_ref_candidate(
+        &mut self,
+    ) -> Result<Option<ResidentMailboxAwaitCandidate>, crate::ResidentNativeMailboxTakeFailure>
+    {
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(crate::ResidentNativeMailboxTakeFailure::ColdState)?,
+            );
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("one native ref scan owns its cold process state");
+        if rare.selected_native_ref_cursor.is_none() {
+            rare.selected_native_ref_cursor = Some(
+                self.inbox
+                    .resident_mailbox_await_cursor()
+                    .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?,
+            );
+        }
+        self.inbox
+            .next_resident_mailbox_await_candidate(
+                rare.selected_native_ref_cursor
+                    .as_mut()
+                    .expect("one initialized native ref scan retains its cursor"),
+            )
+            .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)
+    }
+
+    /// Advance only the native-fiber ref cursor after an unrelated message.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn advance_selected_native_ref_candidate(
+        &mut self,
+        candidate: &ResidentMailboxAwaitCandidate,
+    ) -> Result<(), crate::ResidentNativeMailboxTakeFailure> {
+        let cursor = self
+            .rare
+            .as_deref_mut()
+            .and_then(|rare| rare.selected_native_ref_cursor.as_mut())
+            .ok_or(crate::ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+        self.inbox
+            .advance_resident_mailbox_await_candidate(cursor, candidate)
+            .map_err(|_| crate::ResidentNativeMailboxTakeFailure::StaleCandidate)
+    }
+
+    /// Retire the rootless native-fiber scan position at match or timeout.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn clear_selected_native_ref_scan(&mut self) {
+        if let Some(rare) = self.rare.as_deref_mut() {
+            rare.selected_native_ref_cursor = None;
+        }
     }
 
     /// Move the next term-bearing ordinary signal into the process-owned fold

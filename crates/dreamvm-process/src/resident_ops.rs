@@ -53,8 +53,9 @@ use crate::ProcessHeapObservation;
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::inbox::{
     PreparedResidentInboxPublication, PreparedResidentSignalPublication, ResidentInboxMsgToken,
-    ResidentInboxPublicationPreparationError, ResidentMessageTokenIntent, ResidentOwnedSendPayload,
-    ResidentReceiveCandidate, ResidentSeqTraceMetadata, ResidentSignalPublicationPreparationError,
+    ResidentInboxPublicationPreparationError, ResidentMailboxAwaitCandidate,
+    ResidentMessageTokenIntent, ResidentOwnedSendPayload, ResidentReceiveCandidate,
+    ResidentSeqTraceMetadata, ResidentSignalPublicationPreparationError,
     ResidentSignalPublicationRecipe, ResidentStagedMessage, ResidentStagedSeqTrace,
 };
 use crate::{
@@ -3159,6 +3160,26 @@ impl<'scope> ProcessTermContext<'scope> {
         self.heap.borrow_mut().with_term_ref(word, read)
     }
 
+    /// Scan one native-fiber ref candidate and detach a matching message as
+    /// an owned payload before removing its exact inbox coordinate.
+    #[doc(hidden)]
+    pub fn take_native_mailbox_matching_owned(
+        &self,
+        process: &mut Process,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        take_native_mailbox_message_owned_from(
+            process,
+            self,
+            lease,
+            NativeMailboxTakeMode::Refs(refs),
+        )
+    }
+
     /// Lend two execution words through one non-escaping owner borrow.
     pub fn with_term_ref_pair(
         &self,
@@ -4098,6 +4119,16 @@ pub enum ResidentNativeMailboxTakeFailure {
     ColdState(std::collections::TryReserveError),
     /// The retained rootless candidate no longer names the mailbox front.
     StaleCandidate,
+    /// The resident candidate could not be lent as a valid selected term.
+    Term(RegionSetTermRefRejection),
+    /// The candidate's exact ref position could not be projected.
+    Projection(RegionSetTermProjectionRejection),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentNativeMailboxCandidate {
+    Any(ResidentReceiveCandidate),
+    Refs(ResidentMailboxAwaitCandidate),
 }
 
 /// Exact process-owned slot generation for one bounded native mailbox take.
@@ -4113,7 +4144,7 @@ pub struct ResidentNativeMailboxDetachRequest {
 #[doc(hidden)]
 pub struct ResidentNativeMailboxDetachSession {
     detach: dreamvm_gc::ProcessOwnedTermCohortDetachSession,
-    candidate: ResidentReceiveCandidate,
+    candidate: ResidentNativeMailboxCandidate,
     live_token: bool,
 }
 
@@ -6057,8 +6088,15 @@ impl ResidentNativeMailboxTermScope<'_> {
         Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
         ResidentNativeMailboxTakeFailure,
     > {
-        take_native_mailbox_message_owned_from(process, self.0, lease)
+        take_native_mailbox_message_owned_from(process, self.0, lease, NativeMailboxTakeMode::Any)
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum NativeMailboxTakeMode<'refs> {
+    Any,
+    Refs(&'refs [DreamRef]),
 }
 
 /// One receive-trace hook resolved against an exact live resident.
@@ -6090,29 +6128,102 @@ fn take_native_mailbox_message_owned_from(
     process: &mut Process,
     heap: &dyn ProcessTermLender,
     lease: &SchedulerTermLease,
+    mode: NativeMailboxTakeMode<'_>,
 ) -> Result<Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>, ResidentNativeMailboxTakeFailure>
 {
     let request = match process.resident_native_mailbox_detach_request() {
-        Some(request) => request,
+        Some(request) => {
+            let matching_mode =
+                process.with_resident_native_mailbox_detach_mut(request, |session| {
+                    matches!(
+                        (&session.candidate, mode),
+                        (
+                            ResidentNativeMailboxCandidate::Any(_),
+                            NativeMailboxTakeMode::Any
+                        ) | (
+                            ResidentNativeMailboxCandidate::Refs(_),
+                            NativeMailboxTakeMode::Refs(_)
+                        )
+                    )
+                })?;
+            if !matching_mode {
+                return Err(ResidentNativeMailboxTakeFailure::SlotOccupied);
+            }
+            request
+        }
         None => {
-            let candidate = process
-                .inbox
-                .next_resident_receive_candidate()
-                .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
-            let Some(candidate) = candidate else {
-                return Ok(None);
+            let (candidate, detach, live_token) = match mode {
+                NativeMailboxTakeMode::Any => {
+                    let candidate = process
+                        .inbox
+                        .next_resident_receive_candidate()
+                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+                    let Some(candidate) = candidate else {
+                        return Ok(None);
+                    };
+                    let (detach, live_token) = process
+                        .inbox
+                        .with_resident_fiber_receive_candidate_words(
+                            &candidate,
+                            |payload, live_trace| {
+                                let live_token = live_trace.is_some();
+                                let roots =
+                                    [payload, live_trace.map_or(payload, |(label, _)| label)];
+                                let root_count = 1 + usize::from(live_token);
+                                heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
+                                    .map(|detach| (detach, live_token))
+                                    .map_err(ResidentNativeMailboxTakeFailure::Detach)
+                            },
+                        )
+                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
+                    (
+                        ResidentNativeMailboxCandidate::Any(candidate),
+                        detach,
+                        live_token,
+                    )
+                }
+                NativeMailboxTakeMode::Refs(refs) => {
+                    let Some(candidate) = process.next_selected_native_ref_candidate()? else {
+                        return Ok(None);
+                    };
+                    let prepared = process
+                        .inbox
+                        .with_resident_mailbox_await_candidate_words(
+                            &candidate,
+                            |payload, live_trace| {
+                                let mut matched = None;
+                                heap.with_term_ref(payload, &mut |message| {
+                                    matched = Some(resident_mailbox_await_match(message, refs));
+                                })
+                                .map_err(ResidentNativeMailboxTakeFailure::Term)?;
+                                if matched
+                                    .expect("one successful native ref lend invokes its reader")
+                                    .map_err(ResidentNativeMailboxTakeFailure::Projection)?
+                                    .is_none()
+                                {
+                                    return Ok(None);
+                                }
+                                let live_token = live_trace.is_some();
+                                let roots =
+                                    [payload, live_trace.map_or(payload, |(label, _)| label)];
+                                let root_count = 1 + usize::from(live_token);
+                                heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
+                                    .map(|detach| Some((detach, live_token)))
+                                    .map_err(ResidentNativeMailboxTakeFailure::Detach)
+                            },
+                        )
+                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
+                    let Some((detach, live_token)) = prepared else {
+                        process.advance_selected_native_ref_candidate(&candidate)?;
+                        return Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 1 });
+                    };
+                    (
+                        ResidentNativeMailboxCandidate::Refs(candidate),
+                        detach,
+                        live_token,
+                    )
+                }
             };
-            let (detach, live_token) = process
-                .inbox
-                .with_resident_fiber_receive_candidate_words(&candidate, |payload, live_trace| {
-                    let live_token = live_trace.is_some();
-                    let roots = [payload, live_trace.map_or(payload, |(label, _)| label)];
-                    let root_count = 1 + usize::from(live_token);
-                    heap.start_owned_term_cohort_detach(lease, &roots[..root_count])
-                        .map(|detach| (detach, live_token))
-                        .map_err(ResidentNativeMailboxTakeFailure::Detach)
-                })
-                .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)??;
             let request = process.prepare_resident_native_mailbox_detach_slot()?;
             let session = ResidentNativeMailboxDetachSession {
                 detach,
@@ -6201,10 +6312,20 @@ fn take_native_mailbox_message_owned_from(
                 roles.next().is_none(),
                 "one native-mailbox detach consumes every declared role"
             );
-            let token = process
-                .inbox
-                .commit_resident_receive_candidate(candidate)
-                .into_seq_trace_token();
+            let token = match candidate {
+                ResidentNativeMailboxCandidate::Any(candidate) => {
+                    process.inbox.commit_resident_receive_candidate(candidate)
+                }
+                ResidentNativeMailboxCandidate::Refs(candidate) => {
+                    let token = process
+                        .inbox
+                        .commit_resident_native_ref_candidate(candidate)
+                        .map_err(|_| ResidentNativeMailboxTakeFailure::StaleCandidate)?;
+                    process.clear_selected_native_ref_scan();
+                    token
+                }
+            }
+            .into_seq_trace_token();
             let trace = match token {
                 ResidentInboxMsgToken::Undefined => {
                     assert!(!live_token);
@@ -11869,7 +11990,27 @@ mod native_mailbox_tests {
     > {
         heap.with_term_scope(|mut scope| {
             let context = ProcessTermContext::new(&mut scope);
-            take_native_mailbox_message_owned_from(process, &context, lease)
+            take_native_mailbox_message_owned_from(
+                process,
+                &context,
+                lease,
+                NativeMailboxTakeMode::Any,
+            )
+        })
+    }
+
+    fn take_refs_step(
+        process: &mut Process,
+        heap: &mut ProcessHeap,
+        lease: &SchedulerTermLease,
+        refs: &[DreamRef],
+    ) -> Result<
+        Option<(OwnedTerm, Option<crate::OwnedSeqTraceToken>)>,
+        ResidentNativeMailboxTakeFailure,
+    > {
+        heap.with_term_scope(|mut scope| {
+            ProcessTermContext::new(&mut scope)
+                .take_native_mailbox_matching_owned(process, lease, refs)
         })
     }
 
@@ -12629,6 +12770,73 @@ mod native_mailbox_tests {
         assert!(detached.1.is_none());
         assert!(process.resident_native_mailbox_detach_request().is_none());
         assert!(!process.inbox.has_unscanned_message());
+    }
+
+    #[test]
+    fn selected_native_ref_scan_leaves_unrelated_messages_in_order() {
+        let (mut process, mut heap, table) = fixture_process();
+        let watched = table
+            .identity_domain()
+            .mint_ref([91, 0, 0])
+            .expect("fixture watched ref");
+        let unrelated = dreamvm_term::execution_word_proof()
+            .small(73)
+            .expect("fixture unrelated immediate");
+        let matched =
+            install_fiber_reply(&mut heap, table.term_domain_lease(), watched.clone(), false);
+        publish_message(
+            &mut process,
+            unrelated,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        publish_message(
+            &mut process,
+            matched,
+            None,
+            InboxMessageTokenPurpose::Preserve,
+            false,
+        );
+        let before = process.inbox.native_receive_snapshot_for_test();
+        let first = take_refs_step(
+            &mut process,
+            &mut heap,
+            table.term_domain_lease(),
+            std::slice::from_ref(&watched),
+        );
+        assert!(
+            matches!(
+                first,
+                Err(ResidentNativeMailboxTakeFailure::Pending { work_charged: 1 })
+            ),
+            "the unrelated candidate advances exactly once: {first:?}"
+        );
+        assert_eq!(process.inbox.native_receive_snapshot_for_test(), before);
+        let mut matched = None;
+        for _ in 0..128 {
+            match take_refs_step(
+                &mut process,
+                &mut heap,
+                table.term_domain_lease(),
+                std::slice::from_ref(&watched),
+            ) {
+                Err(ResidentNativeMailboxTakeFailure::Pending { .. }) => {}
+                Ok(Some(value)) => {
+                    matched = Some(value);
+                    break;
+                }
+                other => panic!("the watched reply must commit: {other:?}"),
+            }
+        }
+        let matched = matched.expect("the bounded ref detach reaches Ready");
+        assert!(matched.1.is_none());
+        assert_eq!(process.inbox.resident_root_counts(), (1, 0));
+        let remaining = take(&mut process, &mut heap, &table)
+            .expect("the unrelated message remains valid")
+            .expect("the unrelated message remains first");
+        assert!(remaining.1.is_none());
+        assert_eq!(process.inbox.resident_root_counts(), (0, 0));
     }
 
     #[test]
