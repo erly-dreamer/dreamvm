@@ -962,6 +962,9 @@ detached store allocation; descriptor observation reports the one known
 48-byte store payload, generation, the Store and representation-specific
 forest-or-plan and semantic Store edges, plus the Hybrid overlay and origin
 topology. It leaves `Arc` headers, allocator headers, and RSS typed unavailable.
+For a published owner, shallow root admission checks the current marker and
+only the referenced direct coordinate or cold slot. Relocation and collection
+still reconstruct the complete descriptor directory before moving the owner.
 
 The current closed root universe also admits validated Binary and BitBinary
 windows. Its bit-only semantic view exposes kind, significant length, and

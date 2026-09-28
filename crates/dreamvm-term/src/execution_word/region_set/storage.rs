@@ -28161,14 +28161,19 @@ impl RegionSetOwner {
             | DecodedExecutionWord::Nil
             | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
             DecodedExecutionWord::Direct(reference) => {
-                let source = LiveB5Source::open(self).map_err(map_root_storage_rejection)?;
+                // The live owner is already published with a validated dense
+                // layout. A shallow root check needs this exact coordinate,
+                // not a second walk of every cold descriptor in the owner.
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .map_err(map_root_storage_rejection)?;
                 source
                     .direct_coordinate(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)?;
                 Ok(RegionRootLocus::Direct)
             }
             DecodedExecutionWord::External(reference) => {
-                let source = LiveB5Source::open(self).map_err(map_root_storage_rejection)?;
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .map_err(map_root_storage_rejection)?;
                 source
                     .validate_external(reference, RelocationWordLocation::Root(0))
                     .map_err(map_root_storage_rejection)?;
