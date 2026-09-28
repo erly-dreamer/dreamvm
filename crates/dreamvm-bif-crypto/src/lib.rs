@@ -104,6 +104,7 @@ mod info_fips;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod mac;
 mod mldsa;
+#[cfg(feature = "term-heap-kernel-migration")]
 mod mlkem;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod mod_exp_selected;
@@ -164,6 +165,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         generate_key::bif_ecdh_compute_key_nif_3_selected_shim as *const (),
         generate_key::bif_evp_generate_key_nif_2_selected_shim as *const (),
         generate_key::bif_evp_compute_key_nif_3_selected_shim as *const (),
+        mlkem::bif_encapsulate_key_nif_2_selected_shim as *const (),
+        mlkem::bif_decapsulate_key_nif_3_selected_shim as *const (),
     ];
     core::hint::black_box(providers).len()
 }

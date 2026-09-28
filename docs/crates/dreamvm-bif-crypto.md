@@ -86,7 +86,9 @@ The source is split by cryptographic contract:
 - `pubkey`, `generate_key`, and `srp` implement RSA, ECDSA/ECDH, Edwards and
   Montgomery curves, DSA and SRP-3/6/6a where a backend is available, and
   modular arithmetic;
-- `mlkem` and `mldsa` implement the FIPS 203 and FIPS 204 families;
+- `mlkem` supplies the private `encapsulate_key_nif/2` and
+  `decapsulate_key_nif/3` leaves behind OTP's public `crypto.beam` wrappers;
+  `mldsa` implements the FIPS 204 family;
 - `pki` and `ocsp` implement native `public_key` leaves for DER operations,
   certificates, and revocation data. OTP's `public_key` and `pubkey_pem` BEAM
   modules own `pem_decode/1`, `pem_encode/1`, `pem_entry_encode/2,3`, and
@@ -328,6 +330,16 @@ that additive feature does not replace the ML-KEM or ML-DSA RustCrypto
 backends. Revisit the choice if the pinned OTP entry flags or heavy-algorithm
 table changes, not merely because the algorithms use lattice arithmetic.
 
+The selected ML-KEM leaves consume OTP's raw encapsulation key, expanded
+decapsulation key, and ciphertext encodings. The pinned OTP byte vectors now
+live beside the selected owner in `src/mlkem_kat_vectors.rs`; fixed
+decapsulation inputs check exact shared-secret bytes and OTP public keys check
+encapsulation round trips. The public `encapsulate_key/2` and
+`decapsulate_key/3` callbacks are owned by `crypto.beam`. The native failure
+branches currently return the error class without OTP's structured EEP-54
+reason details from `evp.c` and `pkey.c`; exact invalid-input error parity
+remains an acceptance gap for the cross-layer exception installer.
+
 SRP is available with `c-openssl` through the public `generate_key` and
 `compute_key` functions. It accepts OTP's `{user, [...]}` and `{host, [...]}`
 parameter shapes for SRP-3, SRP-6, and SRP-6a. OTP marks private and derived
@@ -467,8 +479,8 @@ The most useful focused suites are:
   vectors and direct/worker threshold have focused owner tests;
 - `pss`, `oaep_padding`,
   `sign_digest`, and the ECDSA/EdDSA suites for public keys;
-- `mlkem_kat`, `mldsa_kat`, and `c_openssl_backend` for
-  optional and post-quantum families;
+- selected `mlkem_kat_vectors` owner tests, `mldsa_kat`, and
+  `c_openssl_backend` for optional and post-quantum families;
 - `pkix_chain_validation`, `pkix_verify_chain`, `ocsp_validate`,
   `ssh_key_format`, and PEM/PKCS#8 suites for `public_key` integration.
 

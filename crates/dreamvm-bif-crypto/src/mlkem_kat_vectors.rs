@@ -1,76 +1,18 @@
-//! ML-KEM (FIPS 203) -- differential KAT against OTP 29.0.5.
+//! OTP 29.0.5 ML-KEM byte vectors retained beside the selected owner.
 //!
-//! These are the load-bearing cross-implementation tests required by ADR 0008:
-//! DREAM's RustCrypto `ml-kem` backend must reproduce, byte-for-byte, the
-//! shared-secret OTP/OpenSSL produced for the same `(decapsulation key,
-//! ciphertext)` pair -- proving two *independent* FIPS 203 implementations
-//! agree, not that DREAM agrees with itself.
-//!
-//! ## Why decapsulation is the differential anchor
-//!
-//! `crypto:decapsulate_key/3` is fully deterministic (including FIPS 203
-//! implicit rejection): a fixed `dk` and `ct` always yield the same 32-byte
-//! shared secret. `generate_key`/`encapsulate_key` are randomized (no seed
-//! argument in OTP's API), so they cannot be pinned to golden bytes; they are
-//! covered by the round-trip unit test in `src/mlkem.rs`. Decapsulation is
-//! where DREAM and OTP can be compared on identical inputs.
-//!
-//! ## Vector provenance
-//!
-//! Each `(EK, DK, CT, SS)` quad was generated on the `mise.toml`-pinned OTP
-//! 29.0.5 and verified reproducible there before capture:
-//!
-//! ```erlang
-//! {Pub, Priv} = crypto:generate_key(mlkem768, []),
-//! {Secret, Encap} = crypto:encapsulate_key(mlkem768, Pub),
-//! Secret = crypto:decapsulate_key(mlkem768, Priv, Encap).   %% deterministic
-//! ```
-//!
-//! The DK is the raw FIPS 203 *expanded* decapsulation key (OTP emits this, not
-//! the 64-byte seed); the EK is embedded inside it and equals the standalone
-//! public key. See `src/mlkem.rs` for the byte-layout notes.
-//!
-//! OTP source: `lib/crypto/c_src/evp.c` (EVP_PKEY ML-KEM decapsulate path).
+//! The fixed decapsulation keys and ciphertexts were captured from the pinned
+//! crypto.beam provider. Their expected shared secrets test RustCrypto against
+//! an independent OpenSSL implementation on identical bytes.
 
-use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{ReprOwned, Term};
-use erly_symbols::Atom;
+use super::{Variant, decapsulate, encapsulate};
 
-fn atom_term(s: &str) -> Term {
-    let a: Atom = s.parse().expect("valid atom");
-    Term::atom(a)
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-    assert!(
-        s.len().is_multiple_of(2),
-        "hex string must have even length"
-    );
-    (0..s.len())
+fn unhex(hex: &str) -> Vec<u8> {
+    assert!(hex.len().is_multiple_of(2));
+    (0..hex.len())
         .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
         .collect()
 }
-
-fn unwrap_term(r: Result<NativeOutcome, Exception>, ctx: &str) -> Term {
-    match r {
-        Ok(NativeOutcome::Return(t)) => t,
-        Ok(_) => unreachable!("no Trap/HO-call from ML-KEM BIFs"),
-        Err(e) => panic!("{ctx}: exception {:?}", e.value),
-    }
-}
-
-fn bytes_of(t: Term) -> Vec<u8> {
-    match t.into_repr_owned() {
-        ReprOwned::Binary(b) => b,
-        other => panic!("expected binary, got {other:?}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// OTP 29.0.5 golden vectors (the load-bearing KAT).
-// ---------------------------------------------------------------------------
 
 const EK_512: &str = "CC150984DC2AA2637DB04138AFB13260A25DF0267749FC1C7017061E4C3C2CF1\
 5375715027350885BA927AAA870909963B258E0A69B0EB43C304332C125C652C\
@@ -521,130 +463,54 @@ C60073D540F6A2C4EAD708836197159425C5E0A1937FAA55B0E00EB30467596C\
 280E918AB3304FBA69BF01FF41717A879B6D713FA4EB6FE4ECC094D6CF9951CC";
 const SS_1024: &str = "3E11ADC87A371F13333C5880DE4B0C466BDD20E691040DEDF0BAA770223545D2";
 
-// ---------------------------------------------------------------------------
-// Differential decapsulation KAT: DREAM reproduces OTP's shared secret.
-// ---------------------------------------------------------------------------
-
-fn assert_decap_matches_otp(variant: &str, dk_hex: &str, ct_hex: &str, ss_hex: &str) {
-    let tbl = BifTable::new();
-    let bif = tbl
-        .lookup("crypto", "decapsulate_key", 3)
-        .expect("decapsulate_key/3 registered");
-    let out = unwrap_term(
-        tbl.dispatch(
-            bif,
-            &[
-                atom_term(variant),
-                Term::binary(unhex(dk_hex)),
-                Term::binary(unhex(ct_hex)),
-            ],
-        ),
-        "decapsulate_key/3 KAT",
-    );
-    assert_eq!(
-        bytes_of(out),
-        unhex(ss_hex),
-        "{variant}: DREAM decapsulate must reproduce OTP 29.0.5's shared secret byte-for-byte",
-    );
+fn assert_decap_matches_otp(variant: Variant, dk: &str, ct: &str, expected: &str) {
+    let actual = decapsulate(variant, &unhex(dk), &unhex(ct)).unwrap();
+    assert_eq!(actual, unhex(expected));
 }
 
 #[test]
-fn decapsulate_mlkem512_matches_otp() {
-    assert_decap_matches_otp("mlkem512", DK_512, CT_512, SS_512);
+fn pinned_otp_decapsulation_vectors() {
+    assert_decap_matches_otp(Variant::MlKem512, DK_512, CT_512, SS_512);
+    assert_decap_matches_otp(Variant::MlKem768, DK_768, CT_768, SS_768);
+    assert_decap_matches_otp(Variant::MlKem1024, DK_1024, CT_1024, SS_1024);
 }
 
 #[test]
-fn decapsulate_mlkem768_matches_otp() {
-    assert_decap_matches_otp("mlkem768", DK_768, CT_768, SS_768);
-}
-
-#[test]
-fn decapsulate_mlkem1024_matches_otp() {
-    assert_decap_matches_otp("mlkem1024", DK_1024, CT_1024, SS_1024);
-}
-
-// ---------------------------------------------------------------------------
-// Cross-VM encapsulate->decapsulate: DREAM encapsulates to OTP's public key,
-// then DREAM decapsulates with OTP's private key and recovers the same secret.
-// (Encapsulation is randomized, so this pins the OTP-pubkey -> DREAM-privkey
-// interop path rather than a golden ciphertext.)
-// ---------------------------------------------------------------------------
-
-fn assert_cross_vm_roundtrip(variant: &str, ek_hex: &str, dk_hex: &str) {
-    let tbl = BifTable::new();
-    let encap = tbl
-        .lookup("crypto", "encapsulate_key", 2)
-        .expect("encapsulate_key/2 registered");
-    let enc_out = unwrap_term(
-        tbl.dispatch(encap, &[atom_term(variant), Term::binary(unhex(ek_hex))]),
-        "encapsulate_key/2 cross-vm",
-    );
-    let ReprOwned::Tuple(parts) = enc_out.into_repr_owned() else {
-        panic!("encapsulate_key returns a {{Secret, EncapSecret}} tuple");
-    };
-    let secret = bytes_of(parts[0].clone());
-    let ciphertext = bytes_of(parts[1].clone());
-    assert_eq!(secret.len(), 32, "{variant}: shared secret is 32 bytes");
-
-    let decap = tbl
-        .lookup("crypto", "decapsulate_key", 3)
-        .expect("decapsulate_key/3 registered");
-    let dec_out = unwrap_term(
-        tbl.dispatch(
-            decap,
-            &[
-                atom_term(variant),
-                Term::binary(unhex(dk_hex)),
-                Term::binary(ciphertext),
-            ],
-        ),
-        "decapsulate_key/3 cross-vm",
-    );
-    assert_eq!(
-        bytes_of(dec_out),
-        secret,
-        "{variant}: decapsulating DREAM's ciphertext with OTP's private key recovers the secret",
-    );
-}
-
-#[test]
-fn cross_vm_roundtrip_mlkem512() {
-    assert_cross_vm_roundtrip("mlkem512", EK_512, DK_512);
-}
-
-#[test]
-fn cross_vm_roundtrip_mlkem768() {
-    assert_cross_vm_roundtrip("mlkem768", EK_768, DK_768);
-}
-
-#[test]
-fn cross_vm_roundtrip_mlkem1024() {
-    assert_cross_vm_roundtrip("mlkem1024", EK_1024, DK_1024);
-}
-
-// ---------------------------------------------------------------------------
-// The OTP DK embeds the standalone EK (FIPS 203 expanded-key layout). Confirm
-// the captured vectors honour that, so the EK we encapsulate to is the public
-// half of the DK we decapsulate with.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn otp_dk_embeds_ek() {
-    let cases = [
-        ("mlkem512", EK_512, DK_512, 800usize, 1632usize),
-        ("mlkem768", EK_768, DK_768, 1184, 2400),
-        ("mlkem1024", EK_1024, DK_1024, 1568, 3168),
-    ];
-    for (variant, ek_hex, dk_hex, ek_len, dk_len) in cases {
-        let ek = unhex(ek_hex);
-        let dk = unhex(dk_hex);
-        assert_eq!(ek.len(), ek_len, "{variant} ek size");
-        assert_eq!(dk.len(), dk_len, "{variant} dk size");
-        let dk_pke_len = dk_len - ek_len - 64;
+fn otp_public_key_encapsulation_round_trips() {
+    for (variant, public, private, expected_ciphertext_size) in [
+        (Variant::MlKem512, EK_512, DK_512, 768),
+        (Variant::MlKem768, EK_768, DK_768, 1088),
+        (Variant::MlKem1024, EK_1024, DK_1024, 1568),
+    ] {
+        let (secret, ciphertext) = encapsulate(variant, &unhex(public)).unwrap();
+        assert_eq!(secret.len(), 32);
+        assert_eq!(ciphertext.len(), expected_ciphertext_size);
         assert_eq!(
-            &dk[dk_pke_len..dk_pke_len + ek_len],
-            &ek[..],
-            "{variant}: expanded dk embeds the standalone ek (FIPS 203 layout)",
+            decapsulate(variant, &unhex(private), &ciphertext).unwrap(),
+            secret
         );
     }
+}
+
+#[test]
+fn otp_expanded_private_keys_embed_public_keys() {
+    for (public, private, public_size, private_size) in [
+        (EK_512, DK_512, 800, 1632),
+        (EK_768, DK_768, 1184, 2400),
+        (EK_1024, DK_1024, 1568, 3168),
+    ] {
+        let public = unhex(public);
+        let private = unhex(private);
+        assert_eq!(public.len(), public_size);
+        assert_eq!(private.len(), private_size);
+        let offset = private_size - public_size - 64;
+        assert_eq!(&private[offset..offset + public_size], public.as_slice());
+    }
+}
+
+#[test]
+fn malformed_lengths_are_rejected() {
+    assert!(encapsulate(Variant::MlKem768, &[0; 8]).is_err());
+    assert!(decapsulate(Variant::MlKem768, &[0; 8], &[0; 1088]).is_err());
+    assert!(decapsulate(Variant::MlKem768, &unhex(DK_768), &[0; 8]).is_err());
 }

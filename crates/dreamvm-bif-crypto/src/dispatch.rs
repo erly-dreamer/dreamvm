@@ -18,7 +18,6 @@ use crate::cipher::{
     bif_crypto_init_4_shim, bif_crypto_one_time_4_shim, bif_crypto_one_time_5_shim,
     bif_crypto_one_time_aead_6_shim, bif_crypto_one_time_aead_7_shim, bif_crypto_update_2_shim,
 };
-use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pki::{bif_der_decode_2_shim, bif_der_encode_2_shim};
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
@@ -229,28 +228,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 6,
         cost: CRYPTO_VERIFY_COST,
         func: bif_verify_6_shim,
-    },
-    // ---------------------------------------------------------------------------
-    // ML-KEM (FIPS 203 post-quantum KEM): encapsulate_key/2 + decapsulate_key/3.
-    // generate_key(mlkem*, []) is served by the generate_key/{2,3} entries above
-    // (dispatched to crate::mlkem). OTP source: lib/crypto/src/crypto.erl:
-    // encapsulate_key/2, decapsulate_key/3. OTP registers all three underlying
-    // EVP NIF entries with flags 0, so these are deliberately direct rather
-    // than blocking traps.
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "crypto",
-        function: "encapsulate_key",
-        arity: 2,
-        cost: CRYPTO_GENERATE_KEY_COST,
-        func: bif_encapsulate_key_2_shim,
-    },
-    BifEntry {
-        module: "crypto",
-        function: "decapsulate_key",
-        arity: 3,
-        cost: CRYPTO_GENERATE_KEY_COST,
-        func: bif_decapsulate_key_3_shim,
     },
     // ---------------------------------------------------------------------------
     // #pk-2: public_key:der_decode/2
