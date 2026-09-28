@@ -1,9 +1,9 @@
 # Observability
 
-A native Rust process is an ordinary BEAM process from the outside, which means
-the tools you already use — `process_info/2`, `sys:get_state/1`, crashdumps —
-work on it. DREAM adds a few things on top for the parts that are genuinely
-new: Rust-owned state, resource handles, and the `tracing` ecosystem.
+DREAM exposes BEAM process inspection, crashdumps, logging, and health probes.
+Rust-only process homes have their own pid, mailbox, and lifecycle inspection.
+BEAM-started Rust services await a selected resident binding, so examples of
+`sys:get_state/1` on such services are not current C1 deployment paths.
 
 This guide covers logging, inspecting processes from both sides, exposing
 service state, reading crashdumps, and health probes.

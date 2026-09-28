@@ -1,8 +1,8 @@
 # Known limitations
 
 DREAM is pre-1.0. This page lists the current user-visible gaps and
-incompatibilities. For what DREAM can do today, including Phoenix LiveView,
-distributed clusters, and mixed Rust/BEAM applications, see
+incompatibilities. For what DREAM can do today, including BEAM-only Phoenix
+LiveView, distributed clusters, and Rust-driven BEAM applications, see
 [What works end-to-end](what-works.md).
 
 Compatibility statements below use the OTP version pinned in `mise.toml`
@@ -22,10 +22,10 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **A Rustler crate runs only to the extent the 0.37.4 shim covers it.** Check
-   your crate against the
-   [compatibility ledger](../plans/rustler-shim-ledger.md) before planning
-   around it. See [Migrating Rustler NIFs](../guides/migrating-nifs.md).
+3. **BEAM-started Rust entries are not registered under selected C1.** The
+   `#[bif]` and Rustler shim codecs have focused tests, but generated native
+   execution and BEAM-started Rust services await a selected resident binding.
+   See [Native extension compatibility](#native-extension-compatibility).
 4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
    default features to get a Rust-only runtime also removes ETS, ports,
    distribution, code loading, and bytecode execution. Budget for that before
@@ -141,6 +141,12 @@ Common native packages require a DREAM-native implementation or curated Rust/C
 backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
 surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
+The selected C1 runtime does not register linked application Rust callbacks,
+including DREAM-native `#[bif]` entries and Rustler shim NIFs. Its selected
+resource and term codec tests do not establish end-to-end native deployment.
+The [ported-NIF directory](../../examples/ported-nif/) retains only the stock
+OTP Rustler oracle for a future selected port.
+
 ## Rust interoperability
 
 The Rust SDK is active pre-1.0 work. Important current limits include:
@@ -175,10 +181,10 @@ before 1.0.
 ## Upgrades and acceptance
 
 Same-ERTS release handling and code change paths are implemented. Replacing the
-emulator across ERTS versions is not supported. The strict three-node
-Tokenboard scenario covers an abrupt node loss and replacement with a newly
-assembled native component; see
-[Rust interop acceptance](../reference/rust-sdk/acceptance.md).
+emulator across ERTS versions is not supported. Current three-node acceptance
+covers BEAM-only Phoenix and distribution behavior; see
+[Rust interop acceptance](../reference/rust-sdk/acceptance.md). Native rollout
+is not part of the selected C1 acceptance path.
 
 `just preflight` fails before the suite when the pinned toolchains,
 `cargo-nextest`, or Unix PTY support are unavailable. Direct Cargo runs of a

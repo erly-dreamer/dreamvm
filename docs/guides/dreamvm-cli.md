@@ -45,13 +45,15 @@ follows that ecosystem's normal conventions:
 
 ```console
 dreamvm new --native sample-service   # Rust only, no BEAM engine
-dreamvm new --erlang sample-service   # rebar3 project + Rust service
-dreamvm new --elixir sample-service   # Mix project + Rust service
-dreamvm new --gleam  sample-service   # Gleam project + Rust service
+dreamvm new --erlang sample-service   # rebar3 and Rust project
+dreamvm new --elixir sample-service   # Mix and Rust project
+dreamvm new --gleam  sample-service   # Gleam and Rust project
 ```
 
 The destination must not exist. Its directory name becomes the package name;
 use `--name NAME` when the two should differ.
+The selected C1 runtime runs their BEAM output; BEAM-started Rust registration
+awaits a selected resident binding.
 
 Because DREAM's crates are not published yet, the generated `.dreamvm/source`
 directory holds the exact SDK sources bundled with your `dreamvm` executable,

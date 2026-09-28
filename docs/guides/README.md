@@ -1,9 +1,8 @@
 # Guides
 
 These pages walk through building with DREAM, from a first Rust service to a
-deployed mixed-language application. Each one is task-shaped: it names an
-outcome, shows the smallest code that reaches it, and links to a runnable
-example you can check out and run.
+deployed BEAM application. Each page names the current runnable path and
+identifies native integration that awaits the selected resident binding.
 
 If you are still deciding whether DREAM fits your problem, read
 [Why DREAM](../concepts/why-dream.md) first. If you want the ideas rather than the
@@ -25,10 +24,10 @@ converge.
 [supervision](supervision.md).
 
 **You know Erlang, Elixir, or Gleam, and Rust is new.** Start at
-[Coming from Erlang or Elixir](coming-from-beam.md), then add a service to a
-project you already have — [Elixir](elixir-with-rust.md),
-[Erlang](erlang-with-rust.md), or [Gleam](gleam-with-rust.md) — then
-[messaging](messaging.md), [typed imports](imports.md), and
+[Coming from Erlang or Elixir](coming-from-beam.md), then use the
+[Elixir](elixir-with-rust.md), [Erlang](erlang-with-rust.md), or
+[Gleam](gleam-with-rust.md) guide for current BEAM assembly and Rust embedding.
+Continue with [typed imports](imports.md) and
 [application assembly](assembly.md).
 
 ## Start here
@@ -53,12 +52,12 @@ share the same terms, pids, and processes.
 
 - [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir, or
   Gleam functions from Rust and get typed values back.
-- [Call Rust from BEAM code](calling-rust-from-beam.md): expose Rust as an
-  ordinary module function or an ordinary process.
+- [Call Rust from BEAM code](calling-rust-from-beam.md): current boundary and
+  the selected resident binding needed for linked callbacks.
 - [Typed imports](imports.md): declare stable, checked Rust signatures for the
   BEAM functions you call often.
-- [Native functions](native-functions.md): write short BEAM-callable Rust
-  functions with `#[bif]`, opaque resources, and scheduler budgeting.
+- [Native functions](native-functions.md): selected `#[bif]` codec and resource
+  evidence, scheduling rules, and deployment status.
 
 ## Build processes and protocols
 
@@ -81,19 +80,19 @@ share the same terms, pids, and processes.
 
 ## Add Rust to a BEAM project
 
-- [Elixir with Rust](elixir-with-rust.md): supervise a typed Rust service from
-  a Mix application and call it with `GenServer.call/2`.
-- [Erlang with Rust](erlang-with-rust.md): the same shape from a rebar3
-  application, using `gen_server:call/3`.
-- [Gleam with Rust](gleam-with-rust.md): share ordinary tagged BEAM messages
-  between Gleam and a Rust service.
+- [Elixir with Rust](elixir-with-rust.md): run Elixir from a Rust host and
+  assemble a Mix application.
+- [Erlang with Rust](erlang-with-rust.md): call Erlang from Rust and assemble a
+  rebar3 application.
+- [Gleam with Rust](gleam-with-rust.md): package Gleam BEAM code and call it
+  from Rust.
 - [Move a hot path to Rust](move-a-hot-path-to-rust.md): reimplement one slow
   function in Rust without changing its callers, and prove it returns the same
   answers.
-- [Phoenix and LiveView](phoenix-liveview.md): run a clustered Phoenix
-  application, optionally with LiveViews implemented in Rust.
-- [Migrating Rustler NIFs](migrating-nifs.md): run an existing Rustler crate on
-  DREAM through the compatibility shim, and when to port it natively.
+- [Phoenix and LiveView](phoenix-liveview.md): run the BEAM-only clustered
+  Phoenix application.
+- [Migrating Rustler NIFs](migrating-nifs.md): preserve a stock OTP oracle and
+  plan a selected port.
 - [Rustler or DREAM-native?](rustler-vs-native.md): the detailed comparison
   behind that choice. DREAM-native is the default; the shim is for source that
   must also build on standard Erlang/OTP.
@@ -111,8 +110,7 @@ share the same terms, pids, and processes.
   real BEAM code, control time, and stand up a hermetic in-process cluster with
   deterministic node failure and network faults.
 - [Test from Erlang, Elixir, or Gleam](testing-from-beam.md): ExUnit, EUnit,
-  and Common Test suites against Rust services, plus comparing DREAM with
-  standard Erlang/OTP.
+  and Common Test on DREAM with pinned OTP comparisons.
 - [Acceptance testing](acceptance-testing.md): full-stack tests that build a
   real executable and drive it from outside.
 
@@ -138,10 +136,9 @@ Each of these hands off to a longer operator reference —
 
 ## Worked examples
 
-Every example under [`examples/`](../../examples/) is a buildable project with
-an automated test for the behavior it teaches. The guides above link to the
-relevant one; the [project README](../../README.md) has a table that routes by
-outcome.
+The runnable examples under [`examples/`](../../examples/) name the checked
+behavior they teach. The ported-NIF directory is retained as a stock OTP
+oracle. The [project README](../../README.md) routes by outcome.
 
 For exact commands and configuration fields, continue to the
 [reference index](../reference/README.md). Each guide above has a matching

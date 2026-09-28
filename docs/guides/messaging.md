@@ -165,5 +165,3 @@ task stalls that executor thread.
 - [Errors and process lifecycle](errors-and-lifecycle.md) — `Delivery::Down`
   and `Delivery::Exit` in context.
 - [Process homes](process-homes.md) — which receive API each home offers.
-- [Erlang interop example](../../examples/erlang-interop/) — the same messages
-  from an Erlang caller.

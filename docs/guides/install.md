@@ -1,7 +1,7 @@
 # Installing DREAM
 
 After building DREAM from source, you will have a single executable that can
-run Erlang and Elixir applications, host Rust services alongside them, and
+run Erlang and Elixir applications and support Rust-owned process homes, and
 provide `erl`, `elixir`, `iex`, `mix`, and other familiar BEAM tool commands.
 DREAM is currently source-only; there are no published crates or prebuilt
 binaries yet.

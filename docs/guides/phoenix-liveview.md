@@ -1,86 +1,49 @@
 # Phoenix and LiveView on DREAM
 
-DREAM boots ordinary Elixir applications, and that includes the full Phoenix
-stack. An existing Phoenix application runs unmodified. If you want to go
-further, a LiveView's lifecycle can be implemented in Rust while Phoenix keeps
-handling WebSockets, DOM diffing, and the client protocol.
+DREAM runs the Phoenix application under
+[`acceptance/phoenix_app`](../../acceptance/phoenix_app/) as BEAM code. The
+selected runtime drives LiveView, Channels, PubSub, Presence, HTTP, TLS, and
+distribution through real daemon processes. Application code in this checked
+path is Elixir; a Rust LiveView adapter is not part of the current runtime.
 
-That split is the interesting part: Phoenix is very good at the browser-facing
-half, and it does not need to know that the process holding a LiveView's state
-is written in Rust.
+## Run the checked application
 
-## What runs today
+Install the pinned tools and prepare the fixture from the workspace root:
 
-DREAM runs standard Mix releases using their own generated start scripts. The
-acceptance suite, pinned to the OTP release named in `mise.toml`, covers:
+```console
+mise install
+just acceptance-fixtures
+```
 
-- **Phoenix 1.7+ and LiveView** — the full WebSocket join, render, diff, and
-  event path.
-- **Distribution** — clustered nodes over mutual TLS with a shared EPMD.
-- **PubSub and Presence** — cross-node broadcasts and presence diffs.
-- **Ecto** — database connectivity and query execution.
-- **HTTP/2 and HTTPS** — endpoint termination for JSON, channels, and
-  telemetry.
+Run the Phoenix feature check or the full acceptance suite:
 
-[What works end-to-end today](../reference/what-works.md) names the test behind each of
-these.
+```console
+just acceptance-test phoenix_features
+just acceptance
+```
 
-## Running a Phoenix application
+The feature test covers JSON endpoints and BEAM application behavior. Other
+acceptance binaries cover LiveView WebSocket joins and events, cross-node
+PubSub and Presence, Channels, HTTP/2, and TLS. See the
+[acceptance guide](../reference/rust-sdk/acceptance.md) for the exact test
+surface and commands.
 
-Nothing about the workflow changes. Build a Mix release as usual and run it on
-DREAM, either by putting DREAM's `bin/` first on `PATH` (see
-[Deployment](deployment.md)) or by assembling the application and its Rust
-components into a single executable (see [Application assembly](assembly.md)).
+## Develop and deploy
 
-During development, the assembled executable stands in for `mix`:
+The assembled executable can run the application's Mix commands:
 
 ```console
 ./build/bin/dreamvm mix phx.server
 ```
 
-## The Tokenboard reference application
+`just acceptance-phoenix-reload` edits an Elixir module and resource, then
+checks that Phoenix serves the new revision. For an existing Mix release,
+use DREAM's compatibility entries as described in [Deployment](deployment.md).
 
-[Tokenboard](../../examples/tokenboard/) is a clustered Phoenix LiveView
-application backed by Rust services — the fullest worked example of this
-combination. It pairs a standard Phoenix frontend in `acceptance/phoenix_app/`
-with two Rust components:
+BEAM-started Rust services and generated native execution await a selected
+resident binding. The former Tokenboard Rust integration remains in Git
+history. Use the BEAM-only Phoenix fixture for current runtime evaluation.
 
-- **`native/services/`** — a typed gen server with timers and dirty-CPU
-  cancellation, exposing the `ExTokenize` NIF-shaped API and making typed calls
-  back into live Elixir policy code.
-- **`native/liveview/`** — a `"counter"` LiveView implemented entirely in Rust,
-  served through `DreamVM.LiveView.Adapter`, handling mount, render, diff, and
-  server-initiated pushes.
-
-Elixir starts both through ordinary OTP child specs. They are supervised like
-any other child: if a Rust component panics, it crashes and is restarted with a
-fresh pid and clean state, exactly as an Erlang process would be.
-
-To see the whole stack run:
-
-```console
-just acceptance-test tokenboard_native_gen_server
-```
-
-That scenario assembles the locked executable and exercises NIF interception,
-supervision, fiber calls, timers, typed imports, HTTPS, LiveView, and native
-rollout through the acceptance harness.
-
-## What to watch out for
-
-The Phoenix stack itself runs well, but DREAM's runtime is a separate
-implementation rather than a port of the C BEAM. The things most likely to
-cause trouble are tools that reach past the documented interfaces: deep
-introspection of scheduler internals, unsupported NIFs, and code that depends
-on C BEAM implementation details rather than OTP behaviour.
-
-Check [known limitations](../reference/known-limitations.md) for the current inventory of
-gaps before committing a production Phoenix deployment.
-
-## What to read next
-
-- [Deployment](deployment.md) — Mix releases and running a node.
-- [Distributed clusters](distributed-clusters.md) — the clustering LiveView and
-  PubSub rely on.
-- [Elixir with Rust](elixir-with-rust.md) — adding a Rust service to a Mix
-  application.
+See [known limitations](../reference/known-limitations.md) before a production
+trial, and [What works today](../reference/what-works.md) for the checked
+scenarios.

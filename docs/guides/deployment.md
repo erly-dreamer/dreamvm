@@ -1,8 +1,8 @@
 # Deployment
 
 Deploying a DREAM application is mostly a matter of copying one file. Assembly
-produces a standalone executable containing the VM, the runtime profile, your
-BEAM code, and your Rust services, so there is no Erlang to install, no ERTS
+produces a standalone executable containing the VM, the runtime profile, and
+your BEAM code, so there is no Erlang to install, no ERTS
 directory, and no shared objects to locate at startup.
 
 This guide covers running that executable as a long-lived node, the alternative
@@ -102,9 +102,11 @@ DREAM boots and runs, verified by the acceptance suite:
   LiveView pages with PubSub and Presence across the cluster.
 - **Mix releases** — standard `mix release` builds, unmodified, using their own
   generated start scripts.
-- **Supervised Rust services** — native services inside Elixir supervision
-  trees, crashing and restarting correctly.
-- **Cross-language calls** — Rust, Erlang, Elixir, and Gleam in one executable.
+- **Rust-owned process homes** — native-only Rust applications can use pids,
+  mailboxes, links, monitors, and supervision without a BEAM engine.
+
+BEAM-started Rust services and generated native execution await a selected
+resident binding.
 
 [What works end-to-end today](../reference/what-works.md) names the test or example
 behind each claim.

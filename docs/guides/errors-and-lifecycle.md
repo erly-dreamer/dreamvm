@@ -46,15 +46,15 @@ let worker = ProcessSpec::thread(|mut ctx| {
     ctx.ready();
 
     if connection_lost {
-        return Err(ExitReason::stop(atom("connection_lost")));
+        return Err(SelectedNativeExitSource::stop(atom("connection_lost")));
     }
 
     Ok(())
 });
 ```
 
-With `term-heap-kernel-migration`, async, thread, and fiber bodies return
-`Result<(), SelectedNativeExitSource>` instead. It supplies the same `normal`,
+Async, thread, and fiber bodies return
+`Result<(), SelectedNativeExitSource>`. It supplies the same `normal`,
 `kill`, `stop`, and `shutdown` intent without constructing a DREAM term outside
 the resident scheduler. Typed `stop` and `shutdown` payloads must implement
 `Encode + Send + 'static`.
@@ -176,5 +176,3 @@ better response than starting over?"
 - [Supervision](supervision.md) — restart policies and child specs.
 - [Messaging](messaging.md) — how `Delivery::Down` and `Delivery::Exit` reach a
   receive loop.
-- [Supervised counter example](../../examples/supervised-counter/) — an Elixir
-  supervisor restarting a Rust service.

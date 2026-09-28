@@ -178,8 +178,8 @@ names, supervision, embedding, introspection, and the async, thread, and fiber
 process homes. It omits bytecode execution, BIF implementations, ETS, ports,
 distribution, code loading, and runtime bundles.
 
-The default `beam` and `term-heap-kernel-migration` features include
-`native-processes` and run BEAM code on the selected process heap. If any
+The default `beam` feature includes `native-processes` and runs BEAM code on
+the selected process heap. If any
 dependency enables `beam`, normal Cargo feature unification produces a
 BEAM-capable build.
 
@@ -326,9 +326,9 @@ it. Configure application startup when the service should be running before
 `Vm::start` returns.
 
 Start with [Embedded rules](../../examples/embedded-rules/) for a Rust-owned
-Erlang application, [Embedded Elixir](../../examples/embedded-elixir/) for a
-host-owned Elixir VM, or [Supervised counter](../../examples/supervised-counter/)
-when an Elixir supervisor should own the Rust service. The
+Erlang application or [Embedded Elixir](../../examples/embedded-elixir/) for a
+host-owned Elixir VM. BEAM-started Rust service registration awaits a selected
+resident binding. The
 [embedding guide](../reference/rust-sdk/embedding.md) and [assembly guide](../reference/rust-sdk/assembly.md) cover
 the configuration choices.
 

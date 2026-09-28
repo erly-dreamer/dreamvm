@@ -164,5 +164,3 @@ side, so it goes in a child spec like any other. See
   restart policies react to.
 - [Native supervision example](../../examples/native-supervision/) — this guide
   as a checked program.
-- [Supervised counter example](../../examples/supervised-counter/) — the same
-  idea driven from Elixir.
