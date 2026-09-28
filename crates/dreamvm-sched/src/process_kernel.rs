@@ -27296,17 +27296,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             link,
             monitor,
         } = request;
-        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-            eprintln!(
-                "local-spawn begin parent={:?} {}:{}/{} link={} monitor={}",
-                self.process().pid,
-                module,
-                function,
-                arity,
-                link.is_some(),
-                monitor.is_some()
-            );
-        }
         let home = self
             .context
             .state
@@ -27426,15 +27415,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             published, child,
             "one reserved local child publishes its exact PID"
         );
-        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-            eprintln!("local-spawn published child={published:?}");
-        }
         task.interp
             .finish_direct_process_bif_return_build(call, built)
             .expect("a leased local-spawn call retains its prepared return destination");
-        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-            eprintln!("local-spawn returned child={published:?}");
-        }
         report_running_resident_stateless_build_retirement(retirement_incident, "local-spawn");
         Ok(RunningSelectedProcessBifSettlement::Continue)
     }
@@ -51935,27 +51918,16 @@ impl ProcessKernel {
             ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
         };
 
-        let trace_spawn = std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some();
-        if trace_spawn {
-            eprintln!("pending-spawn activate begin child={pid:?} arity={expected_arity}");
-        }
-
         let (state, residents, absence) = match self.split_resident_gc_owner(pid) {
             Ok(parts) => parts,
             Err(_) => return SelectedPendingBeamActivation::Stale,
         };
-        if trace_spawn {
-            eprintln!("pending-spawn split owner child={pid:?}");
-        }
         let term_lease = state.term_domain_lease();
         let state_roots = state.gc_root_authorities();
         let atom_table = state.arc_atom_table();
         let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
             return SelectedPendingBeamActivation::Stale;
         };
-        if trace_spawn {
-            eprintln!("pending-spawn leased child={pid:?}");
-        }
         if lease.execution_kind() != ResidentExecutionKind::PendingSpawn {
             let _ = lease.restore_origin();
             return SelectedPendingBeamActivation::Stale;
@@ -51963,9 +51935,6 @@ impl ProcessKernel {
         let mut claim = lease
             .claim_pending_beam_intent()
             .expect("an exact pending-spawn lease claims its current FIFO front");
-        if trace_spawn {
-            eprintln!("pending-spawn claimed intent child={pid:?}");
-        }
         let intent = claim.take_intent();
         let dreamvm_process::SpawnIntent::Mfa {
             module: intent_module,
@@ -52009,13 +51978,7 @@ impl ProcessKernel {
 
         let mut owned = Some(args);
         let mut plan = Some(plan);
-        if trace_spawn {
-            eprintln!("pending-spawn start import child={pid:?}");
-        }
         let build = claim.with_heap_scope_pinned_activation(&activation, |process, mut heap_scope, store| {
-            if trace_spawn {
-                eprintln!("pending-spawn heap scope child={pid:?}");
-            }
             let Some(mut interp) =
                 dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
@@ -52025,9 +51988,6 @@ impl ProcessKernel {
             else {
                 return SelectedPendingBeamBuild::Retry;
             };
-            if trace_spawn {
-                eprintln!("pending-spawn prepared interp child={pid:?}");
-            }
             let root_plan = RootCountPlan::taskless(process);
             let authorities = TasklessResidentRootAuthorities {
                 state: state_roots,
@@ -52052,9 +52012,6 @@ impl ProcessKernel {
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
             );
-            if trace_spawn {
-                eprintln!("pending-spawn prepared installer child={pid:?}");
-            }
             let installer = match installer {
                 Ok(installer) => installer,
                 Err(
@@ -52077,18 +52034,12 @@ impl ProcessKernel {
                     return SelectedPendingBeamBuild::Retry;
                 }
             };
-            if trace_spawn {
-                eprintln!("pending-spawn installed arguments child={pid:?}");
-            }
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             let projection = interp
                 .with_selected_spawn_argument_slots(expected_arity, |slots| {
                     heap_scope.unpack_built_tuple_into_slice(built, slots)
                 })
                 .expect("selected spawn register capacity was reserved before source transit");
-            if trace_spawn {
-                eprintln!("pending-spawn projected arguments child={pid:?}");
-            }
             drop(retained_zero_roots);
             if projection.is_err() {
                 return SelectedPendingBeamBuild::Fatal;
@@ -52102,9 +52053,6 @@ impl ProcessKernel {
 
         match build {
             SelectedPendingBeamBuild::Retry => {
-                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-                    eprintln!("pending-spawn activate retry child={pid:?}");
-                }
                 let args = owned.expect("a retry retains every selected spawn argument");
                 drop(plan);
                 claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
@@ -52117,9 +52065,6 @@ impl ProcessKernel {
                 SelectedPendingBeamActivation::Retry
             }
             SelectedPendingBeamBuild::Fatal => {
-                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-                    eprintln!("pending-spawn activate fatal child={pid:?}");
-                }
                 drop(owned);
                 drop(plan);
                 claim.commit_taskless();
@@ -52130,9 +52075,6 @@ impl ProcessKernel {
                 interp,
                 retirement_incident,
             } => {
-                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
-                    eprintln!("pending-spawn activate ready child={pid:?}");
-                }
                 debug_assert!(owned.is_none());
                 debug_assert!(plan.is_none());
                 let arity = u32::try_from(expected_arity)

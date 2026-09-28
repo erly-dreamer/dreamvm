@@ -2888,6 +2888,45 @@ impl PreparedTwoRootSignal {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl ResidentSignalPublicationRecipe {
+    /// Observe an untagged DOWN before the destination owner qualifies the
+    /// monitor origin's custom tag. The exact reference is identity-only.
+    pub(crate) fn untagged_down_ref(&self) -> Option<&Ref> {
+        match &self.kind {
+            ResidentSignalRecipeKind::Down {
+                ref_id,
+                tagged: false,
+                ..
+            } => Some(ref_id),
+            _ => None,
+        }
+    }
+
+    /// Attach one immutable observer-owned tag to an untagged DOWN recipe.
+    ///
+    /// Storage is reserved before the original reason cohort is moved. On
+    /// failure the guarded producer front and its exact reason remain intact.
+    pub(crate) fn try_attach_down_tag(&mut self, tag: OwnedTerm) -> Result<(), ()> {
+        if self.untagged_down_ref().is_none()
+            || !matches!(&self.roots, Some(ResidentSignalOwnedRoots::Cohort(roots)) if roots.len() == 1)
+        {
+            return Err(());
+        }
+        let mut roots = Vec::new();
+        roots.try_reserve_exact(2).map_err(|_| ())?;
+        let Some(ResidentSignalOwnedRoots::Cohort(reason)) = self.roots.take() else {
+            unreachable!("one qualified untagged DOWN retains its reason cohort")
+        };
+        roots.push(tag);
+        roots.extend(reason.into_terms());
+        debug_assert_eq!(roots.len(), 2);
+        self.roots = Some(ResidentSignalOwnedRoots::Batch(roots));
+        let ResidentSignalRecipeKind::Down { tagged, .. } = &mut self.kind else {
+            unreachable!("one qualified untagged DOWN retains its recipe kind")
+        };
+        *tagged = true;
+        Ok(())
+    }
+
     fn exact_owned_roots(
         roots: Option<ResidentSignalOwnedRoots>,
         expected: usize,
@@ -8710,6 +8749,29 @@ pub enum ResidentStagedFrontPreparation<'drain> {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl GuardedResidentStagedFront<'_> {
+    /// Reference carried by an untagged resident DOWN at this exact front.
+    pub(crate) fn untagged_down_ref(&self) -> Option<&Ref> {
+        let StagedEntry::Signal(signal) = self.entry.as_ref()? else {
+            return None;
+        };
+        let StagedSignalKind::Resident(recipe) = &signal.0 else {
+            return None;
+        };
+        recipe.untagged_down_ref()
+    }
+
+    /// Enrich this same front before destination prevalidation. The caller
+    /// keeps its original immutable tag owner until signal fold commits.
+    pub(crate) fn try_attach_down_tag(&mut self, tag: OwnedTerm) -> Result<(), ()> {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            return Err(());
+        };
+        let StagedSignalKind::Resident(recipe) = &mut signal.0 else {
+            return Err(());
+        };
+        recipe.try_attach_down_tag(tag)
+    }
+
     fn restore_current(&mut self) {
         let Some(entry) = self.entry.take() else {
             return;

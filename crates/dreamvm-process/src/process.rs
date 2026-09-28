@@ -6468,8 +6468,17 @@ impl Process {
     pub fn prepare_running_resident_inbox<'drain>(
         &mut self,
         placeholder: ExecutionWord,
-        front: crate::GuardedResidentStagedFront<'drain>,
+        mut front: crate::GuardedResidentStagedFront<'drain>,
     ) -> crate::ResidentStagedFrontPreparation<'drain> {
+        if let Some(reference) = front.untagged_down_ref()
+            && let Some(tag) = self
+                .rare_opt()
+                .and_then(|rare| rare.selected_monitor_tags.get(reference))
+                .cloned()
+            && front.try_attach_down_tag(tag).is_err()
+        {
+            return crate::ResidentStagedFrontPreparation::Retry(front);
+        }
         self.inbox
             .prepare_selected_guarded_staged_publication(placeholder, front)
     }
@@ -7435,7 +7444,10 @@ impl Process {
                 trace_token.map_or(ResidentInboxMsgToken::Nil, ResidentInboxMsgToken::Token)
             }
             Signal::PortExit { .. } => ResidentInboxMsgToken::Nil,
-            Signal::Down { .. } => ResidentInboxMsgToken::Undefined,
+            Signal::Down { ref_id, .. } => {
+                rare.selected_monitor_tags.remove(&ref_id);
+                ResidentInboxMsgToken::Undefined
+            }
             Signal::AliasMsg { token, .. } => token,
             _ => unreachable!("only a converting signal reserves message publication"),
         };
