@@ -226,8 +226,17 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
                 file_path.display()
             )
         })?;
+        let unlinked_pg = file_path
+            .components()
+            .any(|component| component.as_os_str() == "dreamvm-bif-pg");
         for (module, name, arity) in extract_wants_process_bifs(&source) {
             let selected_lexical = selected.contains(&module, &name, arity);
+            // Default-off legacy bodies remain in source while the selected
+            // provider replaces their runtime registration. Inspect active
+            // lexical callbacks, plus every declaration in unlinked pg.
+            if !selected_lexical && !unlinked_pg {
+                continue;
+            }
             declared.push((module, name, arity, file_path.clone(), selected_lexical));
         }
     }
