@@ -37,9 +37,9 @@ use crate::pki::{
     bif_pk_verify_5_shim,
 };
 use crate::pubkey::{
-    bif_mod_pow_3_shim, bif_private_decrypt_4_shim,
-    bif_private_encrypt_4_shim, bif_public_decrypt_4_shim, bif_public_encrypt_4_shim,
-    bif_sign_4_shim, bif_sign_5_shim, bif_verify_5_shim, bif_verify_6_shim,
+    bif_mod_pow_3_shim, bif_private_decrypt_4_shim, bif_private_encrypt_4_shim,
+    bif_public_decrypt_4_shim, bif_public_encrypt_4_shim, bif_sign_4_shim, bif_sign_5_shim,
+    bif_verify_5_shim, bif_verify_6_shim,
 };
 use crate::rand::{
     bif_rand_uniform_2_shim, bif_strong_rand_bytes_1_shim, bif_strong_rand_range_1_shim,
@@ -47,7 +47,7 @@ use crate::rand::{
 use crate::streaming::{
     bif_hash_final_1_shim, bif_hash_final_xof_2_shim, bif_hash_init_1_shim, bif_hash_update_2_shim,
 };
-use crate::supports::{bif_info_fips_0_shim, bif_supports_0_shim, bif_supports_1_shim};
+use crate::supports::{bif_supports_0_shim, bif_supports_1_shim};
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -248,16 +248,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: CRYPTO_SUPPORTS_COST,
         func: bif_supports_1_shim,
-    },
-    // crypto:info_fips/0 -- FIPS-mode probe. NIF stub in OTP; DREAM has no
-    // FIPS provider so it answers `not_supported`. Required by
-    // ssh_transport:default_algorithms/0 at ssh:start/1.
-    BifEntry {
-        module: "crypto",
-        function: "info_fips",
-        arity: 0,
-        cost: CRYPTO_SUPPORTS_COST,
-        func: bif_info_fips_0_shim,
     },
     // crypto:cipher_info/1 -- algorithm metadata map (type, mode, prop_aead,
     // key_length, iv_length, block_size). OTP source: api_ng.c:cipher_info_nif.

@@ -36,6 +36,10 @@ OTP also implements `crypto:bytes_to_integer/1` entirely in BEAM through
 `bin_to_int/1`. No native callback is registered for it; this preserves OTP's
 binary conversion, `undefined` clause, and `function_clause` frame directly.
 
+`crypto:info_fips/0` is an OTP NIF stub. The selected lexical provider returns
+`not_supported`, matching OTP's `fips.c` result without `FIPS_SUPPORT`, since
+DREAM has no FIPS provider.
+
 Most bodies use the workspace `#[bif]` macro, but the crate retains a small
 hand-built aggregate registry because several implementation modules predate
 inventory registration. New behavior belongs in the owning module; do not add
