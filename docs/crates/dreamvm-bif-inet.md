@@ -503,6 +503,9 @@ The selected `connect/3,4,5` and `connect_init/3,4,5` paths detach address
 and ordered options before host DNS and association wait. Each wait owns its
 receipt, so cancellation retires only that wait, and the resumed association
 record is built under the destination owner.
+Its sockaddr projection applies OTP's inet and inet6 defaults, validates
+visible host names, and checks timeout and address family before host work.
+Service-name lookup uses the host resolver with the SCTP protocol key.
 `connect/3,4,5` blocks until the association's `comm_up`
 `#sctp_assoc_change{}` arrives and returns that record, `connect_init/3,4,5`
 returns as soon as the INIT is on its way, and `send/3,4`, `recv/1,2`,

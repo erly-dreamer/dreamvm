@@ -920,6 +920,16 @@ fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -
     Some(u16::from_be(port as u16))
 }
 
+/// Resolve a detached service name with the same serialized host lookup as
+/// `prim_net:getservbyname/2`. SCTP connect supplies `"sctp"` here rather
+/// than accepting a TCP service with the same name.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn selected_named_service_port(name: &str, protocol: &str) -> Option<u16> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let protocol = std::ffi::CString::new(protocol).ok()?;
+    getservbyname_lookup(name.as_ptr(), protocol.as_ptr())
+}
+
 /// `getservbyport(3)` wrapper: copies the service name under the static-buffer
 /// lock before a selected destination build can begin.
 ///

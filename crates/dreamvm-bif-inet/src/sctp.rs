@@ -2847,7 +2847,7 @@ pub(crate) fn arm_active_mode(
 /// or a host name to resolve on the asynchronous host lane.
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedSctpConnectTarget {
-    Direct(SocketAddr),
+    Direct(SocketAddr, bool),
     Name(String, u16),
 }
 
@@ -2857,27 +2857,30 @@ fn selected_sctp_host(term: TermRef<'_>) -> Result<SelectedSctpConnectTargetHost
         return selected_ip(term).map(SelectedSctpConnectTargetHost::Ip);
     }
     if let Some(name) = selected_projection(term.as_atom())? {
-        return match name.as_str() {
-            "any" => Ok(SelectedSctpConnectTargetHost::Ip(IpAddr::V4(
-                Ipv4Addr::UNSPECIFIED,
-            ))),
-            "loopback" => Ok(SelectedSctpConnectTargetHost::Ip(IpAddr::V4(
-                Ipv4Addr::LOCALHOST,
-            ))),
-            name => {
-                let mut owned = String::new();
-                owned
-                    .try_reserve_exact(name.len())
-                    .map_err(|_| ExceptionSpec::SystemLimit)?;
-                owned.push_str(name);
-                Ok(name
-                    .parse()
-                    .map(SelectedSctpConnectTargetHost::Ip)
-                    .unwrap_or(SelectedSctpConnectTargetHost::Name(owned)))
-            }
-        };
+        let name = name.as_str();
+        if !name.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(name.len())
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        owned.push_str(name);
+        return Ok(name
+            .parse()
+            .map(SelectedSctpConnectTargetHost::Ip)
+            .unwrap_or(SelectedSctpConnectTargetHost::Name(owned)));
+    }
+    if !matches!(
+        selected_projection(term.class())?,
+        LexicalTermClass::ListCell | LexicalTermClass::Nil
+    ) {
+        return Err(ExceptionSpec::Badarg);
     }
     let bytes = selected_ip_bytes(term)?;
+    if !bytes.iter().all(|byte| (0x21..=0x7e).contains(byte)) {
+        return Err(ExceptionSpec::Badarg);
+    }
     let name = String::from_utf8(bytes).map_err(|_| ExceptionSpec::Badarg)?;
     Ok(name
         .parse()
@@ -2897,7 +2900,8 @@ fn selected_sctp_service(term: TermRef<'_>) -> Result<u16, ExceptionSpec> {
         return u16::try_from(number).map_err(|_| ExceptionSpec::Badarg);
     }
     let name = selected_atom(term)?;
-    crate::tcp::service_name_to_port(name.as_str()).ok_or(ExceptionSpec::Badarg)
+    crate::net_nif::selected_named_service_port(name.as_str(), "sctp")
+        .ok_or(ExceptionSpec::Badarg)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2907,7 +2911,7 @@ fn selected_sctp_addr_target(
 ) -> Result<SelectedSctpConnectTarget, ExceptionSpec> {
     Ok(match selected_sctp_host(addr)? {
         SelectedSctpConnectTargetHost::Ip(ip) => {
-            SelectedSctpConnectTarget::Direct(SocketAddr::new(ip, port))
+            SelectedSctpConnectTarget::Direct(SocketAddr::new(ip, port), false)
         }
         SelectedSctpConnectTargetHost::Name(name) => SelectedSctpConnectTarget::Name(name, port),
     })
@@ -2927,10 +2931,14 @@ fn selected_sctp_sockaddr_target(
     };
     let mut family = None;
     let mut address = None;
-    let mut port = None;
+    let mut loopback = false;
+    let mut port = 0;
+    let mut flowinfo = 0;
+    let mut scope_id = 0;
+    let mut saw_v6_extra = false;
     for (key, value) in pairs {
         let LexicalBoundedMapField::Atom(key) = key else {
-            continue;
+            return Err(ExceptionSpec::Badarg);
         };
         match key.as_str() {
             "family" => match value {
@@ -2944,6 +2952,16 @@ fn selected_sctp_sockaddr_target(
             },
             "addr" => {
                 let ip = match value {
+                    LexicalBoundedMapField::Atom(name) if name.as_str() == "any" => {
+                        address = None;
+                        loopback = false;
+                        continue;
+                    }
+                    LexicalBoundedMapField::Atom(name) if name.as_str() == "loopback" => {
+                        address = None;
+                        loopback = true;
+                        continue;
+                    }
                     LexicalBoundedMapField::SmallTuple(parts) if parts.len() == 4 => {
                         let octets = parts
                             .iter()
@@ -2972,28 +2990,63 @@ fn selected_sctp_sockaddr_target(
                     _ => return Err(ExceptionSpec::Badarg),
                 };
                 address = Some(ip);
+                loopback = false;
             }
             "port" => {
-                port = Some(match value {
+                port = match value {
                     LexicalBoundedMapField::Small(value) => {
                         u16::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
                     }
                     _ => return Err(ExceptionSpec::Badarg),
-                });
+                };
             }
-            _ => {}
+            "flowinfo" => {
+                saw_v6_extra = true;
+                flowinfo = match value {
+                    LexicalBoundedMapField::Small(value) => {
+                        u32::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
+                    }
+                    _ => return Err(ExceptionSpec::Badarg),
+                };
+            }
+            "scope_id" => {
+                saw_v6_extra = true;
+                scope_id = match value {
+                    LexicalBoundedMapField::Small(value) => {
+                        u32::try_from(value).map_err(|_| ExceptionSpec::Badarg)?
+                    }
+                    _ => return Err(ExceptionSpec::Badarg),
+                };
+            }
+            _ => return Err(ExceptionSpec::Badarg),
         }
     }
-    let address = address.ok_or(ExceptionSpec::Badarg)?;
-    if let Some(v6) = family
-        && address.is_ipv6() != v6
-    {
+    let v6 = family.ok_or(ExceptionSpec::Badarg)?;
+    let address = address.unwrap_or_else(|| {
+        if v6 {
+            IpAddr::V6(if loopback {
+                Ipv6Addr::LOCALHOST
+            } else {
+                Ipv6Addr::UNSPECIFIED
+            })
+        } else {
+            IpAddr::V4(if loopback {
+                Ipv4Addr::LOCALHOST
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            })
+        }
+    });
+    if address.is_ipv6() != v6 || (!v6 && saw_v6_extra) {
         return Err(ExceptionSpec::Badarg);
     }
-    Ok(SelectedSctpConnectTarget::Direct(SocketAddr::new(
-        address,
-        port.ok_or(ExceptionSpec::Badarg)?,
-    )))
+    let address = match address {
+        IpAddr::V4(address) => SocketAddr::new(IpAddr::V4(address), port),
+        IpAddr::V6(address) => SocketAddr::V6(std::net::SocketAddrV6::new(
+            address, port, flowinfo, scope_id,
+        )),
+    };
+    Ok(SelectedSctpConnectTarget::Direct(address, true))
 }
 
 /// Preserve `prim_inet:chgopts/2`'s list order. A later failed option does not
@@ -3176,14 +3229,20 @@ async fn selected_sctp_resolve_connect_target(
     descriptor: &SctpDescriptor,
     timeout_ms: Option<u64>,
 ) -> Result<SocketAddr, erly_symbols::Atom> {
+    let ipv6 = descriptor
+        .socket()
+        .local_addr()
+        .ok()
+        .is_some_and(|address| address.as_socket_ipv6().is_some());
     match target {
-        SelectedSctpConnectTarget::Direct(target) => Ok(target),
+        SelectedSctpConnectTarget::Direct(target, from_map) => {
+            if !from_map && target.is_ipv6() != ipv6 {
+                Err(erly_symbols::Atom::known("eafnosupport"))
+            } else {
+                Ok(target)
+            }
+        }
         SelectedSctpConnectTarget::Name(name, port) => {
-            let ipv6 = descriptor
-                .socket()
-                .local_addr()
-                .ok()
-                .is_some_and(|address| address.as_socket_ipv6().is_some());
             let lookup = async {
                 let addresses = tokio::net::lookup_host((name.as_str(), port))
                     .await
@@ -3213,7 +3272,7 @@ async fn selected_sctp_connect_host(
     registry: Arc<SocketDeliveryRegistry>,
     handle: tokio::runtime::Handle,
     target: SelectedSctpConnectTarget,
-    options: Vec<SelectedSctpConnectOption>,
+    options: Result<Vec<SelectedSctpConnectOption>, erly_symbols::Atom>,
     timeout_ms: Option<u64>,
     wait_for_assoc: bool,
 ) -> SctpTrapReply {
@@ -3228,6 +3287,10 @@ async fn selected_sctp_connect_host(
     if inner.is_closed() {
         return SctpTrapReply::Error(erly_symbols::Atom::known("closed"));
     }
+    let options = match options {
+        Ok(options) => options,
+        Err(reason) => return SctpTrapReply::Error(reason),
+    };
     for option in options {
         if let Err(reason) =
             apply_selected_sctp_connect_option(&socket, &resource, option, &handle, &registry)
@@ -3314,7 +3377,7 @@ fn selected_sctp_connect_admit<'call>(
     args: BifArgs<'call>,
     resource: dreamvm_term::ResourceRef,
     target: SelectedSctpConnectTarget,
-    options: Vec<SelectedSctpConnectOption>,
+    options: Result<Vec<SelectedSctpConnectOption>, erly_symbols::Atom>,
     timeout_ms: Option<u64>,
     wait_for_assoc: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
@@ -3399,29 +3462,6 @@ fn selected_sctp_connect_entry<'call>(
     timeout_ordinal: Option<usize>,
     wait_for_assoc: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let resource = match selected_sctp_resource(args, 0) {
-        Ok(resource) => resource,
-        Err(exception) => return selected_open_raise(call, exception),
-    };
-    let target = if has_map {
-        selected_sctp_connect_arg(args, 1, selected_sctp_sockaddr_target)
-    } else {
-        let port = match selected_sctp_connect_arg(args, 2, selected_sctp_service) {
-            Ok(port) => port,
-            Err(ExceptionSpec::Badarg) => {
-                return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
-            }
-            Err(exception) => return selected_open_raise(call, exception),
-        };
-        selected_sctp_connect_arg(args, 1, |address| selected_sctp_addr_target(address, port))
-    };
-    let target = match target {
-        Ok(target) => target,
-        Err(ExceptionSpec::Badarg) if !has_map => {
-            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
-        }
-        Err(exception) => return selected_open_raise(call, exception),
-    };
     let options_class = match selected_sctp_connect_arg(args, opts_ordinal, |opts| {
         selected_projection(opts.class())
     }) {
@@ -3434,13 +3474,29 @@ fn selected_sctp_connect_entry<'call>(
     ) {
         return selected_open_raise(call, ExceptionSpec::Badarg);
     }
-    let options = match selected_sctp_connect_arg(args, opts_ordinal, selected_sctp_connect_options)
-    {
-        Ok(options) => options,
-        Err(ExceptionSpec::Badarg) => {
-            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
-        }
+    let resource = match selected_sctp_resource(args, 0) {
+        Ok(resource) => resource,
         Err(exception) => return selected_open_raise(call, exception),
+    };
+    if lookup_sctp(&resource).is_none() {
+        return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("closed"));
+    }
+    let port = if has_map {
+        None
+    } else {
+        Some(
+            match selected_sctp_connect_arg(args, 2, selected_sctp_service) {
+                Ok(port) => port,
+                Err(ExceptionSpec::Badarg) => {
+                    return selected_sctp_listen_error(
+                        call,
+                        args,
+                        erly_symbols::Atom::known("einval"),
+                    );
+                }
+                Err(exception) => return selected_open_raise(call, exception),
+            },
+        )
     };
     let timeout_ms = match timeout_ordinal {
         Some(ordinal) => match selected_sctp_connect_arg(args, ordinal, selected_sctp_recv_timeout)
@@ -3449,6 +3505,25 @@ fn selected_sctp_connect_entry<'call>(
             Err(exception) => return selected_open_raise(call, exception),
         },
         None => None,
+    };
+    let target = if has_map {
+        selected_sctp_connect_arg(args, 1, selected_sctp_sockaddr_target)
+    } else {
+        let port = port.expect("address form parsed one service port");
+        selected_sctp_connect_arg(args, 1, |address| selected_sctp_addr_target(address, port))
+    };
+    let target = match target {
+        Ok(target) => target,
+        Err(ExceptionSpec::Badarg) if !has_map => {
+            return selected_sctp_listen_error(call, args, erly_symbols::Atom::known("einval"));
+        }
+        Err(exception) => return selected_open_raise(call, exception),
+    };
+    let options = match selected_sctp_connect_arg(args, opts_ordinal, selected_sctp_connect_options)
+    {
+        Ok(options) => Ok(options),
+        Err(ExceptionSpec::Badarg) => Err(erly_symbols::Atom::known("einval")),
+        Err(exception) => return selected_open_raise(call, exception),
     };
     selected_sctp_connect_admit(
         call,
