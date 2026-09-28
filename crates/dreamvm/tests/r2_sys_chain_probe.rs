@@ -296,7 +296,7 @@ fn r2_sys_chain_suspend_change_code_resume() {
         legs.len()
     );
     let mut seen = Vec::new();
-    for leg in &legs {
+    for leg in legs {
         let EtfTerm::Tuple(pair) = leg else {
             panic!("each leg must be a {{Behaviour, Status}} pair; got {leg:?}");
         };

@@ -41,12 +41,10 @@ use std::time::{Duration, Instant};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, EntryPoint, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -236,12 +234,15 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
 /// Drive the scheduler until `entry` exits. Polls on a tight cadence so async
 /// TCP completions land promptly; generous wall-clock bound so a genuine hang
 /// surfaces as a failure.
-fn drive_to_exit_timed(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit_timed(
+    sched: &mut Scheduler,
+    entry: &dreamvm_term::Pid,
+) -> Result<EtfTerm, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("probe exited abnormally: {reason:?}"));
@@ -315,8 +316,8 @@ fn ftp_active_mode_transfer_over_gen_tcp_byte_identical_to_otp() {
     );
 
     let result = drive_to_exit_timed(&mut sched, &entry).expect("ftp active probe must complete");
-    let rendered = match result.view() {
-        ReprView::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+    let rendered = match &result {
+        EtfTerm::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         other => panic!("ftp_active_probe:run/0 must return a binary; got {other:?}"),
     };
 

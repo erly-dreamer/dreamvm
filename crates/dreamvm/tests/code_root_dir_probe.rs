@@ -21,8 +21,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 // ---------------------------------------------------------------------------
 // Helpers shared with other probe tests in this suite
@@ -55,10 +55,12 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Spin the scheduler until the entry process exits; return its exit value.
-fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
+fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> EtfTerm {
     for _ in 0..8_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, _, value) if &pid == entry => return value,
+            RunResult::Exited(pid, _, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).expect("portable code path result");
+            }
             RunResult::Exception(pid, exc) if &pid == entry => {
                 panic!("entry process raised: {exc:?}")
             }
@@ -70,26 +72,22 @@ fn drive(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Term {
 }
 
 /// Decode a proper charlist to a Rust String for assertion messages.
-fn charlist_to_string(term: &Term) -> Option<String> {
+fn charlist_to_string(term: &EtfTerm) -> Option<String> {
     let mut buf = String::new();
-    let mut cur = term;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Some(buf),
-            ReprView::Cons(pair_h, pair_t) => {
-                let (head, tail) = (pair_h, pair_t);
-                match head.view() {
-                    ReprView::Int(n) if (0..=0x10FFFF).contains(&n) => {
-                        let ch = char::from_u32(n as u32)?;
-                        buf.push(ch);
-                        cur = tail;
-                    }
-                    _ => return None,
-                }
-            }
+    let elements = match term {
+        EtfTerm::Nil => return Some(buf),
+        EtfTerm::List { elements, tail } if matches!(tail.as_ref(), EtfTerm::Nil) => elements,
+        _ => return None,
+    };
+    for element in elements {
+        let codepoint = match element {
+            EtfTerm::SmallInteger(value) => u32::from(*value),
+            EtfTerm::Integer(value) => u32::try_from(*value).ok()?,
             _ => return None,
-        }
+        };
+        buf.push(char::from_u32(codepoint)?);
     }
+    Some(buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -177,10 +175,10 @@ fn code_root_dir_returns_non_empty_charlist() {
     let result = drive(&mut sched, &entry);
 
     // Expected: {ok, Root, Lib} where both are non-empty charlists.
-    match result.view() {
-        ReprView::Tuple(elems) if elems.len() == 3 => {
-            match elems[0].view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "ok"),
+    match &result {
+        EtfTerm::Tuple(elems) if elems.len() == 3 => {
+            match &elems[0] {
+                EtfTerm::Atom(a) => assert_eq!(a.as_str(), "ok"),
                 other => panic!("expected ok atom in first position, got {other:?}"),
             }
             let root_str = charlist_to_string(&elems[1]).expect(
