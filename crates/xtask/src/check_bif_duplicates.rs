@@ -15,18 +15,14 @@
 //!    `#[bif]`-annotated function in all linked crates. Detects duplicate
 //!    `(module, name, arity)` triples.
 //!
-//! 2. **PROCESS_BIF_REGISTRY**: walks the collected legacy process-aware BIF
-//!    view (`inventory::iter::<dreamvm_process::ProcessBifRegistration>()`) for
-//!    the same uniqueness property.
+//! 2. **Selected process inventory**: walks the linked lexical process BIF
+//!    registrations for the same uniqueness property.
 //!
 //! 3. **wants_process coverage**: scans workspace source files for every
 //!    `#[bif(...wants_process = true...)]` declaration. Legacy signatures must
-//!    appear in `PROCESS_BIF_REGISTRY`. The exact lexical
-//!    `NativeCall + BifArgs + ProcessBifContext` signature is instead the
-//!    source authority that makes the macro emit a
-//!    `SelectedProcessBifRegistration`; selected-only providers do not invent a
-//!    legacy callback merely to satisfy this check. An unregistered legacy row
-//!    or a malformed lexical signature is reported as an error.
+//!    use the exact lexical `NativeCall + BifArgs + ProcessBifContext`
+//!    signature that makes the macro emit a selected process registration.
+//!    The linked inventory is checked for duplicate MFAs.
 //!
 //! 4. **Interp-BIF overlap**: scans `dreamvm-interp/src/lib.rs` for the
 //!    hard-coded dispatch functions that intercept `erlang:*` and
@@ -58,7 +54,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use dreamvm_bif_erlang::{BIF_REGISTRY, PROCESS_BIF_REGISTRY};
+use dreamvm_bif_erlang::{BIF_REGISTRY, SELECTED_PROCESS_BIF_REGISTRY};
 
 use crate::mfa_set::MfaSet;
 
@@ -67,13 +63,13 @@ pub fn cmd_check_bif_duplicates() -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
 
     check_inventory_bifs(&mut errors);
-    check_process_bif_registry(&mut errors);
+    check_selected_process_bif_registry(&mut errors);
     check_wants_process_registry_coverage(&mut errors)?;
     check_interp_bif_overlap(&mut errors)?;
 
     if errors.is_empty() {
         let inv_count = BIF_REGISTRY.len();
-        let proc_count = PROCESS_BIF_REGISTRY.len();
+        let proc_count = SELECTED_PROCESS_BIF_REGISTRY.len();
         eprintln!(
             "check-bif-duplicates: ok ({inv_count} inventory BIFs + \
              {proc_count} process BIFs; no duplicates)"
@@ -121,12 +117,11 @@ fn check_inventory_bifs(errors: &mut Vec<String>) {
     }
 }
 
-/// Walk `PROCESS_BIF_REGISTRY` and report any `(module, name, arity)` that
-/// appears more than once.
-fn check_process_bif_registry(errors: &mut Vec<String>) {
+/// Walk the selected lexical process inventory and report duplicate MFAs.
+fn check_selected_process_bif_registry(errors: &mut Vec<String>) {
     let mut seen: HashMap<(&'static str, &'static str, u32), usize> = HashMap::new();
 
-    for entry in PROCESS_BIF_REGISTRY.iter() {
+    for entry in SELECTED_PROCESS_BIF_REGISTRY.iter() {
         *seen
             .entry((entry.module, entry.function, entry.arity))
             .or_insert(0) += 1;
@@ -138,9 +133,9 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 
     for ((module, function, arity), count) in duplicates {
         errors.push(format!(
-            "check-bif-duplicates: duplicate PROCESS_BIF_REGISTRY entry \
+            "check-bif-duplicates: duplicate selected process BIF entry \
              {module}:{function}/{arity} registered {count} times \
-             (two or more ProcessBifEntry structs claim the same MFA)"
+             (two or more lexical process providers claim the same MFA)"
         ));
     }
 }
@@ -154,9 +149,8 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 ///
 /// ## Why this is necessary
 ///
-/// A legacy callback makes the macro emit `ProcessBifRegistration` and must
-/// therefore appear in the linked `PROCESS_BIF_REGISTRY`. A lexical callback
-/// has the exact signature the macro recognizes: immutable `Pid`, mutable
+/// A lexical callback has the exact signature the macro recognizes:
+/// immutable `Pid`, mutable
 /// `NativeCall`, `BifArgs`, mutable `ProcessBifContext`, and `NativeOutcome`.
 /// That signature makes the macro emit only `SelectedProcessBifRegistration`.
 /// Selected-only providers such as `dreamvm-bif-pg` are not linked into the
@@ -176,8 +170,8 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 /// 3. Parse each file's source text: locate every `#[bif(` attribute block,
 ///    check whether it contains `wants_process = true`, and if so extract the
 ///    `module`, `name`, and `arity` values.
-/// 4. Compare the extracted MFAs against `PROCESS_BIF_REGISTRY`. Report any
-///    that are absent.
+/// 4. Compare linked MFAs against the selected process inventory. For an
+///    unlinked provider, use the exact lexical signature as the source proof.
 ///
 /// ## Parsing approach
 ///
@@ -189,8 +183,8 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 /// `rg` is required to be on PATH. If it is absent, the check returns an
 /// informational `Err` (not a silent pass) so the missing tool is surfaced.
 fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(), String> {
-    // Build the PROCESS_BIF_REGISTRY lookup set: (module, function, arity).
-    let registry_set: MfaSet = PROCESS_BIF_REGISTRY
+    // Build the selected process lookup set: (module, function, arity).
+    let registry_set: MfaSet = SELECTED_PROCESS_BIF_REGISTRY
         .iter()
         .map(|e| (e.module.to_string(), e.function.to_string(), e.arity))
         .collect();
@@ -242,17 +236,22 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
     declared.sort_by(|a, b| (&a.0, &a.1, a.2).cmp(&(&b.0, &b.1, b.2)));
 
     for (module, name, arity, path, selected_lexical) in &declared {
+        // pg's host dispatcher is intentionally absent from xtask's link
+        // graph. Every other source declaration must have a linked row.
+        let unlinked_pg = path
+            .components()
+            .any(|component| component.as_os_str() == "dreamvm-bif-pg");
         if !wants_process_declaration_is_covered(
             &registry_set,
             module,
             name,
             *arity,
-            *selected_lexical,
+            *selected_lexical && unlinked_pg,
         ) {
             errors.push(format!(
                 "check-bif-duplicates: {module}:{name}/{arity} declared \
-                 wants_process = true but is neither an exact selected lexical \
-                 callback nor present in PROCESS_BIF_REGISTRY \
+                 wants_process = true but has no selected process registration \
+                 (unlinked pg callbacks require the exact lexical signature) \
                  ({})",
                 path.display()
             ));
@@ -261,8 +260,11 @@ fn check_wants_process_registry_coverage(errors: &mut Vec<String>) -> Result<(),
 
     let covered = declared
         .iter()
-        .filter(|(m, f, a, _, selected)| {
-            wants_process_declaration_is_covered(&registry_set, m, f, *a, *selected)
+        .filter(|(m, f, a, path, selected)| {
+            let unlinked_pg = path
+                .components()
+                .any(|component| component.as_os_str() == "dreamvm-bif-pg");
+            wants_process_declaration_is_covered(&registry_set, m, f, *a, *selected && unlinked_pg)
         })
         .count();
     let selected = declared
@@ -337,8 +339,8 @@ fn find_candidate_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// the imported short form `#[bif(...)]` and the fully-namespaced
 /// `#[dreamvm_bif_macro::bif(...)]` form (live `wants_process = true` BIFs use
 /// the namespaced spelling, e.g. `io:format/1`). Missing the namespaced form
-/// would let a namespaced wants_process BIF be omitted from
-/// `PROCESS_BIF_REGISTRY` without this guard catching it.
+/// would let a namespaced wants_process BIF be omitted from the
+/// selected process inventory without this guard catching it.
 ///
 /// Handles both the multi-line form (each key on its own line) and the
 /// single-line form (`#[bif(module = "m", name = "f", arity = N, ...,
@@ -1099,7 +1101,7 @@ fn dispatch_erts_internal_bif(
     /// is declared with the imported short form `#[bif(...)]` or the
     /// fully-namespaced `#[dreamvm_bif_macro::bif(...)]` form. Live
     /// wants_process BIFs (e.g. `io:format/1`) use the namespaced spelling;
-    /// missing it would let such a BIF escape the PROCESS_BIF_REGISTRY guard.
+    /// missing it would let such a BIF escape the selected inventory guard.
     #[test]
     fn extract_wants_process_bifs_detects_both_attribute_forms() {
         let source = r#"

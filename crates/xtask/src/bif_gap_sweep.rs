@@ -6,10 +6,8 @@
 //! 1. Walks the selected OTP installation's `lib/*/ebin/*.beam` files.
 //! 2. For each `.beam`, extracts the `ImpT` chunk via `erly-beam-format`
 //!    and accumulates the set of `{module, function, arity}` imports.
-//! 3. Filters against DREAM's known BIFs: the static `BIF_REGISTRY` +
-//!    every per-crate extension (`lists`, `maps`, `crypto`,
-//!    `persistent_term`, `asn1rt_nif`, `gen_tcp`/`inet`, `ssl`,
-//!    `crypto`, `pg`, `file`/`prim_file`/`erl_prim_loader`).
+//! 3. Filters against DREAM's selected stateless and process BIF
+//!    inventories, plus the host-dispatched `pg` surface.
 //! 4. Reports the gaps grouped by called module, with a count of distinct
 //!    callers per MFA -- the "biggest blockers if we don't implement them"
 //!    are the modules with the most distinct gaps + the highest caller
@@ -372,11 +370,9 @@ fn unique_callers(mfas: &ModuleMfaCallers) -> BTreeSet<String> {
 /// Build the set of `(module, function, arity)` BIFs DREAM currently
 /// implements.
 ///
-/// `BIF_REGISTRY` covers the bulk of `erlang:*` plus the per-crate
-/// extensions DREAM merges into the canonical table via
-/// `dreamvm::build_bif_table`. Iterating each registry directly here
-/// avoids constructing a runtime `BifTable` (which would pull in
-/// scheduling / atom-table state we don't need for a static report).
+/// `BIF_REGISTRY` is the linked selected stateless inventory across all BIF
+/// crates. The selected process inventory covers process-context BIFs.
+/// Reading both avoids constructing a runtime dispatch table.
 fn known_bifs() -> MfaSet {
     let mut set = MfaSet::default();
 
@@ -384,33 +380,6 @@ fn known_bifs() -> MfaSet {
         if e.visibility == BifVisibility::Public {
             set.insert(e.module, e.function, e.arity);
         }
-    }
-    for e in dreamvm_bif_lists::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_maps::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_crypto::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_persistent_term::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_asn1::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_inet::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_ssl::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_file::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
-    }
-    for e in dreamvm_bif_jiffy::BIF_REGISTRY {
-        set.insert(e.module, e.function, e.arity);
     }
     // `dreamvm-bif-pg` uses a different dispatch shape (host-process
     // style) that doesn't expose a flat `BIF_REGISTRY` slice; pg's
@@ -430,16 +399,9 @@ fn known_bifs() -> MfaSet {
     ] {
         set.insert(m, f, a);
     }
-    // Process BIFs (handle_call-style; collected from the shared
-    // `ProcessBifRegistration` inventory rather than the stateless table). The
-    // tool only needs the MFA identity.
-    for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
-        set.insert(e.module, e.function, e.arity);
-    }
-    // Env-aware BIFs have their own registry because they need VM-owned
-    // services without the whole process handle. They are just as reachable
-    // from BEAM as the stateless and process-aware registrations above.
-    for e in dreamvm_bif_erlang::ENV_BIF_REGISTRY.iter() {
+    // The selected process inventory carries lexical process and environment
+    // callbacks in the same resolver space.
+    for e in dreamvm_bif_erlang::SELECTED_PROCESS_BIF_REGISTRY.iter() {
         set.insert(e.module, e.function, e.arity);
     }
     // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed
@@ -568,11 +530,10 @@ mod tests {
             known.contains("pg", "get_members", 2),
             "pg:get_members/2 must be known"
         );
-        // erlang:make_ref/0 is stable ENV_BIF_REGISTRY coverage. Omitting that
-        // inventory made the sweep report implemented env-aware BIFs as gaps.
+        // erlang:make_ref/0 uses the selected process-context inventory.
         assert!(
             known.contains("erlang", "make_ref", 0),
-            "erlang:make_ref/0 (ENV_BIF_REGISTRY) must be known"
+            "erlang:make_ref/0 selected process BIF must be known"
         );
     }
 
