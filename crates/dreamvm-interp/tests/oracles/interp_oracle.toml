@@ -871,6 +871,20 @@ args = []
 expected_value = "true"
 
 [[entries]]
+name = "float_math_pi"
+fixture = "float_arith"
+function = "math_pi"
+args = []
+expected_value = "true"
+
+[[entries]]
+name = "float_math_tau"
+fixture = "float_arith"
+function = "math_tau"
+args = []
+expected_value = "true"
+
+[[entries]]
 name = "float_fsub_ok"
 fixture = "float_arith"
 function = "fsub_ok"

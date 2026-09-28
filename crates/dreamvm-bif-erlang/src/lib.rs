@@ -169,6 +169,8 @@ impl dreamvm_error::ResumeRecipe for OwnedTrapReplyFailure {
 // `dreamvm-interp` receives the typed owner explicitly for `finish_loading/1`.
 pub mod lifecycle;
 mod magic_ref;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod math_constants_selected;
 mod math_mod;
 pub mod msacc;
 mod native_errors;
@@ -247,6 +249,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_atomics_compare_exchange_selected_shim as *const (),
         erts_internal::bif_atomics_info_selected_shim as *const (),
         time_units_selected::bif_erts_internal_time_unit_selected_shim as *const (),
+        math_constants_selected::bif_math_pi_selected_shim as *const (),
+        math_constants_selected::bif_math_tau_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
         dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),

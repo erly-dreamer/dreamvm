@@ -34,6 +34,8 @@
     fsub_ok/0,
     fmul_ok/0,
     fdiv_ok/0,
+    math_pi/0,
+    math_tau/0,
     ftrunc/0,
     ftrunc_neg/0,
     fround_half_even_2/0,
@@ -73,6 +75,10 @@ fmul_ok() -> (2.0 * 3.5) =:= 7.0.
 
 %% 7.0 / 2.0 = 3.5
 fdiv_ok() -> (7.0 / 2.0) =:= 3.5.
+
+%% OTP math.erl defines both constants as ordinary BEAM functions.
+math_pi() -> math:pi() =:= 3.1415926535897932.
+math_tau() -> math:tau() =:= 6.2831853071795864.
 
 %% trunc/1 on a float returns an integer.
 ftrunc() -> trunc(3.7).

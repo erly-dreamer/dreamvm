@@ -133,6 +133,10 @@ The selected `erts_internal:time_unit/0` and `perf_counter_unit/0`
 providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
+
+The selected `math:pi/0` and `tau/0` providers build OTP's literal floating
+constants in the destination heap. Their old owning-term callbacks are gone;
+the remaining native `math` functions still need the same conversion.
 Selected `erts_internal:no_aux_work_threads/0`, `get_dflags/0`, and
 `get_creation/0` similarly return the runtime's fixed worker count,
 distribution flags, and current node creation through lexical terminals.
