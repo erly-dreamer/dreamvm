@@ -505,7 +505,10 @@ mod tests {
     #[test]
     fn pinned_otp_eligible_digest_vectors() {
         let vectors = [
-            (Digest::Sha1, "4b007901b765489abead49d926f721d065a429c1"),
+            (
+                Digest::Sha1,
+                "4b007901b765489abead49d926f721d065a429c12e463f6c4cd79401085b03db",
+            ),
             (
                 Digest::Sha224,
                 "218c453bf90635bd0a21a75d172703ff6108ef603f65bb821aedade1d6961683",
