@@ -10112,6 +10112,7 @@ struct ResidentMapUpdateHolder {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     next_ip: usize,
+    bif_tail: bool,
     owner: ExecutionModuleDispatchBorrow,
     operation: ResidentMapUpdateOperation,
     fail: Label,
@@ -35572,9 +35573,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let destination = holder.dst;
         let result = holder.result;
         let next_ip = holder.next_ip;
+        let bif_tail = holder.bif_tail;
+        if bif_tail && (self.direct_tail_return_pending || self.direct_tail_return_after_yielding) {
+            return Err(MapUpdateSettlementFailure::StaleRequest);
+        }
         *self.prepared_operand_destination_slot(destination) = result;
         self.ip = next_ip;
         self.resident_map_update = None;
+        // The next interpreter entry consumes the ordinary tail-return path.
+        // Arm it only after publication, never while a point retry is pending.
+        if bif_tail {
+            self.direct_tail_return_pending = true;
+        }
         Ok(())
     }
 
@@ -53268,6 +53278,49 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn try_dispatch_selected_map_update_bif(
+        &mut self,
+        bif: BifRef,
+        operands: &[Operand],
+        destination: Register,
+        fail: Label,
+        live: u32,
+        site: ResidentStatelessBifSite,
+    ) -> Result<Option<DispatchStep>, InterpError> {
+        let entry = self
+            .bif_table
+            .entry_view(bif)
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        let operation = match (entry.module, entry.function, entry.arity) {
+            ("maps", "put", 3) => ResidentMapUpdateOperation::Assoc,
+            ("maps", "update", 3) => ResidentMapUpdateOperation::Exact,
+            _ => return Ok(None),
+        };
+        let [key, value, source] = operands else {
+            return Err(ResidentStatelessBifFailure::Dispatch.into());
+        };
+        let bif_tail = match site {
+            ResidentStatelessBifSite::CallExtOnly => true,
+            ResidentStatelessBifSite::CallExt
+            | ResidentStatelessBifSite::Bif
+            | ResidentStatelessBifSite::GcBif => false,
+            ResidentStatelessBifSite::NifStartBifIntercept => {
+                return Err(ResidentStatelessBifFailure::Dispatch.into());
+            }
+        };
+        self.admit_selected_map_update(
+            operation,
+            fail,
+            live,
+            source,
+            destination,
+            &[(key.clone(), value.clone())],
+            bif_tail,
+        )
+        .map(Some)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn try_dispatch_selected_map_query_bif(
         &mut self,
         bif: BifRef,
@@ -53611,6 +53664,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         fail: Label,
         fail_ip: Option<usize>,
         next_ip: usize,
+        bif_tail: bool,
         live: usize,
         source: &Operand,
         destination: Register,
@@ -53675,6 +53729,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             || holder.fail != fail
             || holder.fail_ip != fail_ip
             || holder.next_ip != next_ip
+            || holder.bif_tail != bif_tail
             || holder.live != live
             || holder.y_extent != self.process.y_top
             || holder.destination != destination
@@ -53734,9 +53789,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         source: &Operand,
         destination: Register,
         pairs: &[(Operand, Operand)],
+        bif_tail: bool,
     ) -> Result<DispatchStep, InterpError> {
         if pairs.is_empty()
-            || (operation == ResidentMapUpdateOperation::Assoc && fail != Label::NO_FAIL)
+            || (bif_tail && (fail != Label::NO_FAIL || destination != Register::X(0)))
             || (pairs.len() > 1
                 && pairs
                     .iter()
@@ -53906,6 +53962,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 generation,
                 resume_ip,
                 next_ip,
+                bif_tail,
                 owner: owner.shared_dispatch_borrow(),
                 operation,
                 fail,
@@ -53954,6 +54011,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             fail,
             fail_ip,
             next_ip,
+            bif_tail,
             live,
             source,
             destination,
@@ -71168,6 +71226,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Operand::Register(Register::X(1)),
                 Operand::Register(Register::X(2)),
             ];
+            if let Some(step) = self.try_dispatch_selected_map_update_bif(
+                bif_ref,
+                &operands,
+                Register::X(0),
+                Label::NO_FAIL,
+                3,
+                selected_site,
+            )? {
+                return Ok(step);
+            }
             if let Some(step) = self.try_dispatch_selected_map_query_bif(
                 bif_ref,
                 &operands,
@@ -73024,6 +73092,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         destination: Register,
         fail: Label,
         gc_aware: bool,
+        live: u32,
     ) -> Result<DispatchStep, InterpError> {
         if let Some(operation) = self.selected_pdict_target(bif)? {
             if gc_aware {
@@ -73046,6 +73115,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::Bif
         };
+        if let Some(step) =
+            self.try_dispatch_selected_map_update_bif(bif, operands, destination, fail, live, site)?
+        {
+            return Ok(step);
+        }
         if let Some(step) =
             self.try_dispatch_selected_map_query_bif(bif, operands, destination, fail, site)?
         {
@@ -73076,7 +73150,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone(), b.clone()], *dst, *fail, true)
+        self.dispatch_resident_stateless_opcode(
+            *bif,
+            &[a.clone(), b.clone()],
+            *dst,
+            *fail,
+            true,
+            *live,
+        )
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -73118,7 +73199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             return self.dispatch_direct_process_bif(call);
         }
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, true)
+        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, true, *live)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -73141,6 +73222,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *dst,
             *fail,
             true,
+            *live,
         )
     }
 
@@ -73182,7 +73264,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             return self.dispatch_direct_process_bif(call);
         }
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone(), b.clone()], *dst, *fail, false)
+        self.dispatch_resident_stateless_opcode(
+            *bif,
+            &[a.clone(), b.clone()],
+            *dst,
+            *fail,
+            false,
+            0,
+        )
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -73220,7 +73309,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )?;
             return self.dispatch_direct_process_bif(call);
         }
-        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, false)
+        self.dispatch_resident_stateless_opcode(*bif, &[a.clone()], *dst, *fail, false, 0)
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -73241,6 +73330,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *dst,
             *fail,
             false,
+            0,
         )
     }
 
@@ -73254,7 +73344,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let module_name = module.atom(dest.module).atom().as_str();
         let function_name = module.atom(dest.function).atom().as_str();
         if let Some(bif) = self.bif_table.lookup(module_name, function_name, 0) {
-            return self.dispatch_resident_stateless_opcode(bif, &[], *dst, Label::NO_FAIL, false);
+            return self.dispatch_resident_stateless_opcode(
+                bif,
+                &[],
+                *dst,
+                Label::NO_FAIL,
+                false,
+                0,
+            );
         }
         let selected = self
             .proc_ctx
@@ -77116,6 +77213,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             src,
             *dst,
             pairs,
+            false,
         );
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::maps::put_map_assoc(self.process, &self.cur_module, *fail, src, *dst, pairs)?;
@@ -77150,6 +77248,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             src,
             *dst,
             pairs,
+            false,
         );
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         dispatch::maps::put_map_exact(self.process, &self.cur_module, *fail, src, *dst, pairs)?;
@@ -92179,6 +92278,7 @@ mod tests {
             generation,
             resume_ip: 0,
             next_ip: 1,
+            bif_tail: false,
             owner: dispatch.shared_dispatch_borrow(),
             operation: ResidentMapUpdateOperation::Exact,
             fail,
