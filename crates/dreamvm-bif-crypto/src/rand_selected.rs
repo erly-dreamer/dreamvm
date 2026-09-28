@@ -40,7 +40,7 @@ fn access_exception(rejection: BifArgAccessRejection) -> ExceptionSpec {
     }
 }
 
-fn binary_install_is_allocation(rejection: NativeCallInstallRejection) -> bool {
+fn binary_install_is_allocation(rejection: &NativeCallInstallRejection) -> bool {
     matches!(
         rejection,
         NativeCallInstallRejection::Allocation
@@ -121,7 +121,7 @@ pub fn bif_strong_rand_bytes_nif_1_selected<'call>(
     }
     match call.return_binary(args, bytes) {
         Ok(outcome) => outcome,
-        Err(rejection) if binary_install_is_allocation(rejection) => return_false(call, args),
+        Err(rejection) if binary_install_is_allocation(&rejection) => return_false(call, args),
         Err(_) => raise(call, ExceptionSpec::RustPanic),
     }
 }
@@ -150,7 +150,7 @@ pub fn bif_strong_rand_range_nif_1_selected<'call>(
     };
     match call.return_binary(args, bn_bytes(&result)) {
         Ok(outcome) => outcome,
-        Err(rejection) if binary_install_is_allocation(rejection) => return_false(call, args),
+        Err(rejection) if binary_install_is_allocation(&rejection) => return_false(call, args),
         Err(_) => raise(call, ExceptionSpec::RustPanic),
     }
 }
@@ -212,7 +212,7 @@ pub fn bif_rand_uniform_nif_2_selected<'call>(
     mpint.extend_from_slice(&result);
     match call.return_binary(args, mpint) {
         Ok(outcome) => outcome,
-        Err(rejection) if binary_install_is_allocation(rejection) => {
+        Err(rejection) if binary_install_is_allocation(&rejection) => {
             raise(call, ExceptionSpec::Badarg)
         }
         Err(_) => raise(call, ExceptionSpec::RustPanic),

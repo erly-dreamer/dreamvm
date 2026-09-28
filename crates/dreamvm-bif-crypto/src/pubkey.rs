@@ -1572,10 +1572,13 @@ fn rsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excepti
             use rsa::pkcs1v15::SigningKey;
             let sk = SigningKey::<$D>::new(priv_key);
             match &input {
-                SignInput::Plaintext(msg) => sk.sign_with_rng(&mut OsRng, msg).to_bytes().to_vec(),
+                SignInput::Plaintext(msg) => sk
+                    .sign_with_rng(&mut OsRng, msg.as_slice())
+                    .to_bytes()
+                    .to_vec(),
                 SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    sk.sign_prehash(prehash)
+                    check_prehash_len(&dt, prehash.as_slice())?;
+                    sk.sign_prehash(prehash.as_slice())
                         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
                         .to_bytes()
                         .to_vec()
@@ -1620,10 +1623,10 @@ fn rsa_verify(
             let sig = Signature::try_from(sig_bytes.as_ref())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             match &input {
-                SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),
+                SignInput::Plaintext(msg) => vk.verify(msg.as_slice(), &sig).is_ok(),
                 SignInput::Prehashed(prehash) => {
-                    check_prehash_len(&dt, prehash)?;
-                    vk.verify_prehash(prehash, &sig).is_ok()
+                    check_prehash_len(&dt, prehash.as_slice())?;
+                    vk.verify_prehash(prehash.as_slice(), &sig).is_ok()
                 }
             }
         }};
