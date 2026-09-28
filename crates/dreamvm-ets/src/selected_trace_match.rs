@@ -4354,7 +4354,7 @@ mod tests {
         tuple(fields)
     }
 
-    fn build_source_index(events: Vec<OwnedTermBoundedVisitEvent>) -> SourceIndexBuilder {
+    fn build_source_index(events: &[OwnedTermBoundedVisitEvent]) -> SourceIndexBuilder {
         let mut builder = SourceIndexBuilder::new();
         let bound = events.len().saturating_add(1);
         builder
@@ -4366,7 +4366,7 @@ mod tests {
             })
             .unwrap();
         for event in events {
-            builder.process(&event).unwrap();
+            builder.process(event).unwrap();
         }
         assert!(builder.frames.is_empty());
         assert!(builder.root.is_some());
@@ -4399,7 +4399,7 @@ mod tests {
         events: Vec<OwnedTermBoundedVisitEvent>,
         target: TraceMatchSpecTarget,
     ) -> Arc<SelectedTraceMatchProgram> {
-        let mut builder = build_source_index(events);
+        let mut builder = build_source_index(&events);
         validate_builder(&mut builder, target).unwrap();
         Arc::new(SelectedTraceMatchProgram {
             identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
@@ -4419,7 +4419,7 @@ mod tests {
         events: Vec<OwnedTermBoundedVisitEvent>,
         pattern: bool,
     ) -> Arc<SelectedTraceMatchProgram> {
-        let mut builder = build_source_index(events);
+        let mut builder = build_source_index(&events);
         let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
         if pattern {
             let mut tasks = vec![ValidationTask::Pattern {
@@ -4528,13 +4528,15 @@ mod tests {
 
     #[test]
     fn ets_object_pattern_reuses_tuple_binding_and_nested_map_subset() {
-        let repeated = tuple(vec![
-            vec![atom("repeat")],
-            vec![atom("$1")],
-            vec![atom("$1")],
-        ]);
+        let repeated = || {
+            tuple(vec![
+                vec![atom("repeat")],
+                vec![atom("$1")],
+                vec![atom("$1")],
+            ])
+        };
         assert!(synthetic_ets_match(
-            repeated.clone(),
+            repeated(),
             tuple(vec![
                 vec![atom("repeat")],
                 vec![atom("red")],
@@ -4542,7 +4544,7 @@ mod tests {
             ])
         ));
         assert!(!synthetic_ets_match(
-            repeated,
+            repeated(),
             tuple(vec![
                 vec![atom("repeat")],
                 vec![atom("red")],
@@ -4550,27 +4552,29 @@ mod tests {
             ])
         ));
 
-        let compound_key = tuple(vec![vec![atom("key")], vec![atom("$256")]]);
-        let pattern = tuple(vec![
-            vec![atom("nested")],
-            map(vec![(compound_key.clone(), vec![atom("$1")])]),
-            vec![atom("$1")],
-        ]);
+        let compound_key = || tuple(vec![vec![atom("key")], vec![atom("$256")]]);
+        let pattern = || {
+            tuple(vec![
+                vec![atom("nested")],
+                map(vec![(compound_key(), vec![atom("$1")])]),
+                vec![atom("$1")],
+            ])
+        };
         let matching = tuple(vec![
             vec![atom("nested")],
             map(vec![
-                (compound_key.clone(), vec![atom("red")]),
+                (compound_key(), vec![atom("red")]),
                 (vec![atom("extra")], small(2)),
             ]),
             vec![atom("red")],
         ]);
         let mismatching = tuple(vec![
             vec![atom("nested")],
-            map(vec![(compound_key, vec![atom("blue")])]),
+            map(vec![(compound_key(), vec![atom("blue")])]),
             vec![atom("red")],
         ]);
-        assert!(synthetic_ets_match(pattern.clone(), matching));
-        assert!(!synthetic_ets_match(pattern, mismatching));
+        assert!(synthetic_ets_match(pattern(), matching));
+        assert!(!synthetic_ets_match(pattern(), mismatching));
     }
 
     fn true_outcome() -> SelectedTraceBodyOutcome {
@@ -4656,7 +4660,7 @@ mod tests {
             Vec::new(),
             vec![vec![atom("$0")]],
         )]);
-        let mut accepted = build_source_index(accepted);
+        let mut accepted = build_source_index(&accepted);
         validate_builder(&mut accepted, TraceMatchSpecTarget::Call).unwrap();
 
         let rejected = list(vec![clause(
@@ -4664,7 +4668,7 @@ mod tests {
             Vec::new(),
             vec![vec![atom("$2")]],
         )]);
-        let mut rejected = build_source_index(rejected);
+        let mut rejected = build_source_index(&rejected);
         assert!(matches!(
             validate_builder(&mut rejected, TraceMatchSpecTarget::Call),
             Err(SelectedTraceMatchCompileRejection::Invalid(
@@ -4677,7 +4681,7 @@ mod tests {
             Vec::new(),
             vec![vec![atom("true")]],
         )]);
-        let mut over_bound = build_source_index(over_bound);
+        let mut over_bound = build_source_index(&over_bound);
         assert!(matches!(
             validate_builder(&mut over_bound, TraceMatchSpecTarget::Call),
             Err(SelectedTraceMatchCompileRejection::SystemLimit)
@@ -4692,7 +4696,7 @@ mod tests {
             vec![message],
             vec![vec![atom("true")]],
         )]);
-        let mut guarded = build_source_index(guarded);
+        let mut guarded = build_source_index(&guarded);
         assert!(matches!(
             validate_builder(&mut guarded, TraceMatchSpecTarget::Call),
             Err(SelectedTraceMatchCompileRejection::Invalid(
@@ -4735,11 +4739,11 @@ mod tests {
             Vec::new(),
             actions.into_iter().collect(),
         )]);
-        let mut body = build_source_index(body);
+        let mut body = build_source_index(&body);
         validate_builder(&mut body, TraceMatchSpecTarget::Call).unwrap();
 
         let empty = list(vec![clause(vec![atom("_")], Vec::new(), Vec::new())]);
-        let mut empty = build_source_index(empty);
+        let mut empty = build_source_index(&empty);
         validate_builder(&mut empty, TraceMatchSpecTarget::Receive).unwrap();
     }
 
@@ -4788,7 +4792,7 @@ mod tests {
             ],
             vec![call("element", vec![vec![atom("$0")], vec![atom("$_")]])],
         )]);
-        let mut accepted = build_source_index(accepted);
+        let mut accepted = build_source_index(&accepted);
         validate_builder(&mut accepted, TraceMatchSpecTarget::Call).unwrap();
 
         for depth in [small(-1), vec![atom("$0")]] {
@@ -4797,7 +4801,7 @@ mod tests {
                 Vec::new(),
                 vec![call("current_stacktrace", vec![depth])],
             )]);
-            let mut rejected = build_source_index(rejected);
+            let mut rejected = build_source_index(&rejected);
             assert!(matches!(
                 validate_builder(&mut rejected, TraceMatchSpecTarget::Call),
                 Err(SelectedTraceMatchCompileRejection::Invalid(
