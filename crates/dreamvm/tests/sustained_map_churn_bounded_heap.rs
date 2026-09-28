@@ -114,7 +114,6 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Etf
     let mut first_drain = None;
     for slot in 0..50_000_000u64 {
         if slot & 1023 == 0 && started.elapsed() >= deadline {
-            eprintln!("{}", sched.render_process_snapshot());
             return Err(format!(
                 "entry exceeded {deadline:?} at slot {slot}; waiting={waiting}, \
                  resident_action_wait={resident_action_wait}, yielded={yielded}, \
