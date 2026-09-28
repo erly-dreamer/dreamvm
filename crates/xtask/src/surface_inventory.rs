@@ -19,7 +19,8 @@
 //!   `dreamvm-interp/src/dispatch/runtime_native_info.rs`.
 //!
 //! - The Rust SDK surface comes from `dreamvm-native/src/lib.rs`: each public
-//!   module, its `Stability:` rustdoc tag, and its re-exported items. Doc-hidden
+//!   module, its `Stability:` rustdoc tag, and its re-exported items in the
+//!   default `beam` and `term-heap-kernel-migration` composition. Doc-hidden
 //!   macro plumbing is excluded.
 //!
 //! The prelude is a curated subset of the non-internal modules. The check keeps
@@ -41,6 +42,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::BufRead as _;
 use std::path::{Path, PathBuf};
+
+use syn::parse::Parser as _;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::BifVisibility;
@@ -478,7 +481,7 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
     let mut prelude: BTreeSet<String> = BTreeSet::new();
     for item in &parsed.items {
         let syn::Item::Mod(m) = item else { continue };
-        if m.ident != "prelude" {
+        if m.ident != "prelude" || !selected_default_enabled(&m.attrs) {
             continue;
         }
         for (_, name) in mod_reexports(m) {
@@ -493,6 +496,7 @@ fn scan_sdk_surface(root: &Path) -> Result<SdkSurface, String> {
         if m.ident == "prelude"
             || !matches!(m.vis, syn::Visibility::Public(_))
             || is_doc_hidden(&m.attrs)
+            || !selected_default_enabled(&m.attrs)
         {
             continue;
         }
@@ -546,7 +550,10 @@ fn collect_sdk_modules(
         let syn::Item::Mod(child) = child else {
             continue;
         };
-        if !matches!(child.vis, syn::Visibility::Public(_)) || is_doc_hidden(&child.attrs) {
+        if !matches!(child.vis, syn::Visibility::Public(_))
+            || is_doc_hidden(&child.attrs)
+            || !selected_default_enabled(&child.attrs)
+        {
             continue;
         }
         collect_sdk_modules(child, &format!("{name}::{}", child.ident), source, modules)?;
@@ -607,6 +614,72 @@ fn is_doc_hidden(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Include exports active in the default selected SDK. Unknown feature
+/// conditions remain in the inventory so this scan cannot silently hide a
+/// public item from another supported composition.
+fn selected_default_enabled(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("cfg"))
+        .all(|attr| {
+            let syn::Meta::List(list) = &attr.meta else {
+                return true;
+            };
+            syn::parse2::<syn::Meta>(list.tokens.clone())
+                .ok()
+                .and_then(|meta| selected_default_cfg(&meta))
+                != Some(false)
+        })
+}
+
+fn selected_default_cfg(meta: &syn::Meta) -> Option<bool> {
+    match meta {
+        syn::Meta::NameValue(value) if value.path.is_ident("feature") => {
+            let syn::Expr::Lit(expr) = &value.value else {
+                return None;
+            };
+            let syn::Lit::Str(feature) = &expr.lit else {
+                return None;
+            };
+            match feature.value().as_str() {
+                "beam" | "term-heap-kernel-migration" => Some(true),
+                _ => None,
+            }
+        }
+        syn::Meta::List(list) => {
+            let args = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated
+                .parse2(list.tokens.clone())
+                .ok()?;
+            if list.path.is_ident("not") {
+                return (args.len() == 1)
+                    .then(|| args.first().and_then(selected_default_cfg).map(|yes| !yes))
+                    .flatten();
+            }
+            let values: Vec<Option<bool>> = args.iter().map(selected_default_cfg).collect();
+            if list.path.is_ident("all") {
+                if values.contains(&Some(false)) {
+                    Some(false)
+                } else if values.iter().all(|value| *value == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else if list.path.is_ident("any") {
+                if values.contains(&Some(true)) {
+                    Some(true)
+                } else if values.iter().all(|value| *value == Some(false)) {
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Every `(origin_crate, exported_name)` a module's `pub use` statements carry.
 fn mod_reexports(m: &syn::ItemMod) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -615,7 +688,7 @@ fn mod_reexports(m: &syn::ItemMod) -> Vec<(String, String)> {
     };
     for item in items {
         let syn::Item::Use(u) = item else { continue };
-        if !matches!(u.vis, syn::Visibility::Public(_)) {
+        if !matches!(u.vis, syn::Visibility::Public(_)) || !selected_default_enabled(&u.attrs) {
             continue;
         }
         flatten_use(&u.tree, None, &mut out);
@@ -666,8 +739,9 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(
         s,
         "This page lists DREAM's BEAM-visible extensions and the public items\n\
-         re-exported by `dreamvm-native`. Each entry names its current stability\n\
-         tier and owning subsystem. For compatibility with OTP's existing surface,\n\
+         re-exported by `dreamvm-native` in its default selected build. Each\n\
+         entry names its current stability tier and owning subsystem. For\n\
+         compatibility with OTP's existing surface,\n\
          see [BEAM compatibility](../beam-compat-matrix.md)."
     );
     let _ = writeln!(s);
@@ -744,15 +818,6 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
             m.items.len()
         );
         let _ = writeln!(s);
-        if m.name == "config" {
-            let _ = writeln!(
-                s,
-                "This module is present only in the default owning-term `beam` composition. The\n\
-                 selected term-kernel composition does not expose application-environment\n\
-                 accessors."
-            );
-            let _ = writeln!(s);
-        }
         let _ = writeln!(s, "| Item | Owning subsystem |");
         let _ = writeln!(s, "| --- | --- |");
         for i in &m.items {
@@ -766,9 +831,7 @@ fn render(verbs: &[BeamVerb], surface: &SdkSurface) -> String {
     let _ = writeln!(s);
     let _ = writeln!(
         s,
-        "`ExitReasonExt` is sealed because it is an extension trait for the concrete\n\
-         `ExitReason` type and no generic API consumes downstream implementations.\n\
-         Application traits such as `Encode`, `Decode`, `Request`,\n\
+        "Application traits such as `Encode`, `Decode`, `Request`,\n\
          `TypedGenServer`, `Resource`, and `IntoDest` remain open\n\
          for downstream implementations."
     );
@@ -1048,6 +1111,27 @@ mod tests {
         let err = enforce_prelude_is_owned(&mods, &names(&["Node", "Ghost"])).unwrap_err();
         assert!(err.contains("no non-internal owning module"), "{err}");
         assert!(err.contains("Ghost"), "{err}");
+    }
+
+    #[test]
+    fn selected_default_inventory_excludes_legacy_reexports() {
+        let module: syn::ItemMod = syn::parse_quote! {
+            pub mod codec {
+                #[cfg(not(feature = "term-heap-kernel-migration"))]
+                pub use legacy::TermRef;
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pub use selected::OwnedTerm;
+            }
+        };
+        assert_eq!(
+            mod_reexports(&module),
+            vec![("selected".into(), "OwnedTerm".into())]
+        );
+        let legacy_module: syn::ItemMod = syn::parse_quote! {
+            #[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
+            pub mod config {}
+        };
+        assert!(!selected_default_enabled(&legacy_module.attrs));
     }
 
     #[test]

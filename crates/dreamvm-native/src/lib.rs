@@ -95,8 +95,8 @@
 //! - [`resources`] stores shared Rust state behind BEAM resource handles.
 //! - [`introspection`] reads process and memory information.
 //!
-//! With the default `beam` feature, the `bif`, `env`, and `imports` modules add
-//! BEAM-facing authoring APIs. The legacy codec also exposes `config`.
+//! With the default `beam` feature, the `bif` and `imports` modules add
+//! BEAM-facing authoring APIs. Legacy builds also expose `env` and `config`.
 //!
 //! Use [`process::TypedGenServer`] for request/reply services. Use
 //! [`process::ProcessSpec`] when the work is better expressed as a receive loop,
@@ -294,7 +294,7 @@ pub mod messaging {
     pub use dreamvm_nif_derive::NativeRequest as Request;
 }
 
-#[cfg(feature = "beam")]
+#[cfg(all(feature = "beam", not(feature = "term-heap-kernel-migration")))]
 pub mod env {
     //! Native BIF call contexts.
     //!
@@ -324,20 +324,16 @@ pub mod bif {
     //! and names the module once, giving authoring that reads like a Rustler
     //! NIF.
     //!
-    //! A regular BIF names ordinary codec types in its signature. Owned
-    //! arguments implement [`Decode`](crate::codec::Decode), borrowed `&str`
-    //! and `&[u8]` arguments use the legacy `DecodeRef` codec, and the
-    //! return value implements [`Encode`](crate::codec::Encode). A conversion
-    //! failure raises BEAM's ordinary `badarg` before the body runs.
-    //!
-    //! The legacy callback permits raw [`Term`] arguments and results through
-    //! `decode_arg` and `encode_return`. The selected callback uses
-    //! [`BifArgs`](crate::bif::BifArgs) and
-    //! [`NativeCall`](crate::bif::NativeCall) to project arguments and install
-    //! a result inside the executing process's term scope.
+    //! The default callback receives `BifArgs` and `NativeCall` to project
+    //! arguments and install a result inside the executing process's term
+    //! scope. It returns `NativeOutcome` and declares its BEAM arity
+    //! explicitly. A conversion failure raises BEAM's ordinary `badarg`
+    //! before the body runs. Legacy callbacks instead accept codec types,
+    //! including borrowed `DecodeRef` views or raw `Term` values, and return
+    //! values implementing [`Encode`](crate::codec::Encode).
     //!
     //! In a legacy build, `wants_env = true` supplies
-    //! `&mut dyn `[`EnvOps`](crate::env::EnvOps) for non-suspending process
+    //! `&mut dyn EnvOps` for non-suspending process
     //! effects. The selected callback uses its scoped `NativeCall` instead.
     //! Dirty BIF registration is unavailable in the selected build.
     //!
@@ -376,6 +372,7 @@ pub mod bif {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_nif::{decode_arg, encode_return};
     pub use dreamvm_resources::cancel::CancelToken;
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub use dreamvm_term::{ReprView, Term};
 }
 
@@ -782,7 +779,7 @@ pub mod imports {
     //! uses an isolated BEAM process through [`Node`](crate::process::Node).
     //! The legacy `#[import(inline)]` form generates only the declared function
     //! and requires an `EnvImportHost`, constructed from a BIF body's
-    //! [`EnvOps`](crate::env::EnvOps) call context. Every wrapper returns
+    //! `EnvOps` call context. Every wrapper returns
     //! `Result<T, `[`ImportError`]`>`. The macro also registers each target for
     //! boot and reload validation.
     //!

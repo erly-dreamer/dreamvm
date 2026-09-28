@@ -3,8 +3,9 @@
 # Public API surface inventory
 
 This page lists DREAM's BEAM-visible extensions and the public items
-re-exported by `dreamvm-native`. Each entry names its current stability
-tier and owning subsystem. For compatibility with OTP's existing surface,
+re-exported by `dreamvm-native` in its default selected build. Each
+entry names its current stability tier and owning subsystem. For
+compatibility with OTP's existing surface,
 see [BEAM compatibility](../beam-compat-matrix.md).
 
 ## Stability tiers
@@ -16,7 +17,7 @@ see [BEAM compatibility](../beam-compat-matrix.md).
 | `experimental` | Still growing. Expect the shape to move; pin a version if you depend on it. |
 | `internal` | Reachable VM plumbing that is not a supported application API. |
 
-## The BEAM-visible surface (27 verbs)
+## The BEAM-visible surface (21 verbs)
 
 These DREAM-specific functions are additive to OTP, so they have no OTP
 analogue for differential testing. Public Erlang-visible extensions use a
@@ -37,12 +38,6 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_internal:emit_log_event/1` | `internal` | `dreamvm-logging` |
 | `dreamvm_internal:get_net_ticktime/0` | `internal` | `dreamvm-bif-erlang` |
 | `dreamvm_internal:set_net_ticktime/2` | `internal` | `dreamvm-bif-erlang` |
-| `dreamvm_liveview:adapter_beam/0` | `experimental` | `dreamvm-liveview` |
-| `dreamvm_liveview:handle_event/4` | `experimental` | `dreamvm-liveview` |
-| `dreamvm_liveview:handle_info/3` | `experimental` | `dreamvm-liveview` |
-| `dreamvm_liveview:mount/3` | `experimental` | `dreamvm-liveview` |
-| `dreamvm_liveview:render_dynamics/3` | `experimental` | `dreamvm-liveview` |
-| `dreamvm_liveview:template/1` | `experimental` | `dreamvm-liveview` |
 | `dreamvm_native:get_state/1` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native:get_state/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_native_errors:format_error/2` | `internal` | `dreamvm-bif-erlang` |
@@ -52,29 +47,25 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:rust/2` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (203 items, 11 modules)
+## The Rust SDK surface: `dreamvm-native` (184 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 37 common-path items.
+`use dreamvm_native::prelude::*` names 32 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (37 items)
+### Curated prelude (32 items)
 
 - `Atom`
 - `AtomLimit`
-- `ByteList`
 - `Bytes`
 - `Decode`
-- `DecodeRef`
 - `Delivery`
 - `DistributedSpawnCleanupLimit`
 - `DownObject`
 - `Encode`
-- `ExitReason`
-- `ExitReasonExt`
 - `HandleCall`
 - `NoMessage`
 - `Node`
@@ -91,7 +82,6 @@ The named modules below remain the complete facade.
 - `ServiceSpec`
 - `ShutdownError`
 - `ShutdownOutcome`
-- `TermRef`
 - `TypedAction`
 - `TypedCallReply`
 - `TypedGenServer`
@@ -101,26 +91,18 @@ The named modules below remain the complete facade.
 - `atom`
 - `calls`
 
-### `dreamvm_native::codec` (tier `candidate`, 16 items)
+### `dreamvm_native::codec` (tier `candidate`, 8 items)
 
 | Item | Owning subsystem |
 | --- | --- |
 | `BeamException` | `dreamvm-nif` |
 | `BigInt` | `dreamvm-nif` |
-| `ByteList` | `dreamvm-nif` |
 | `Bytes` | `dreamvm-nif` |
 | `ConvError` | `dreamvm-nif` |
-| `ConvErrorKind` | `dreamvm-nif` |
-| `ConvErrorPathSegment` | `dreamvm-nif` |
 | `Decode` | `dreamvm-nif` |
-| `DecodeRef` | `dreamvm-nif` |
 | `Encode` | `dreamvm-nif` |
 | `ExceptionClass` | `dreamvm-nif` |
-| `Inspect` | `dreamvm-nif` |
-| `IoData` | `dreamvm-nif` |
 | `OwnedTerm` | `dreamvm-nif` |
-| `TermBuilder` | `dreamvm-nif` |
-| `TermRef` | `dreamvm-nif` |
 
 ### `dreamvm_native::messaging` (tier `experimental`, 15 items)
 
@@ -142,24 +124,18 @@ The named modules below remain the complete facade.
 | `Sig` | `dreamvm-messaging` |
 | `classify` | `dreamvm-messaging` |
 
-### `dreamvm_native::env` (tier `candidate`, 1 item)
-
-| Item | Owning subsystem |
-| --- | --- |
-| `EnvOps` | `dreamvm-bif-traits` |
-
 ### `dreamvm_native::bif` (tier `experimental`, 9 items)
 
 | Item | Owning subsystem |
 | --- | --- |
+| `BifArgs` | `dreamvm-bif-traits` |
 | `CancelToken` | `dreamvm-resources` |
 | `Exception` | `dreamvm-error` |
-| `ReprView` | `dreamvm-term` |
-| `Term` | `dreamvm-term` |
+| `ExceptionSpec` | `dreamvm-bif-traits` |
+| `NativeCall` | `dreamvm-bif-traits` |
+| `NativeOutcome` | `dreamvm-bif-traits` |
 | `bif` | `dreamvm-bif-macro` |
 | `bif_module` | `dreamvm-bif-macro` |
-| `decode_arg` | `dreamvm-nif` |
-| `encode_return` | `dreamvm-nif` |
 | `register_nif_interception` | `dreamvm-code-server` |
 
 ### `dreamvm_native::embed` (tier `experimental`, 43 items)
@@ -210,7 +186,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 82 items)
+### `dreamvm_native::process` (tier `experimental`, 79 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -229,8 +205,6 @@ The named modules below remain the complete facade.
 | `ErlPort` | `erly-symbols` |
 | `ErlRef` | `erly-symbols` |
 | `EvalError` | `dreamvm-host-runtime` |
-| `ExitReason` | `dreamvm-host-runtime` |
-| `ExitReasonExt` | `dreamvm-host-runtime` |
 | `Fiber` | `dreamvm-fiber` |
 | `FiberCallError` | `dreamvm-fiber` |
 | `FiberEvalError` | `dreamvm-fiber` |
@@ -295,9 +269,8 @@ The named modules below remain the complete facade.
 | `WaitError` | `dreamvm-host-runtime` |
 | `atom` | `dreamvm-native` |
 | `calls` | `dreamvm-host-runtime` |
-| `register_native_typed_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::process::raw` (tier `experimental`, 19 items)
+### `dreamvm_native::process::raw` (tier `experimental`, 16 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -311,35 +284,19 @@ The named modules below remain the complete facade.
 | `GenServer` | `dreamvm-host-runtime` |
 | `Hibernate` | `dreamvm-host-runtime` |
 | `InfoReply` | `dreamvm-host-runtime` |
-| `NativeFiber` | `dreamvm-host-runtime` |
 | `ReplyError` | `dreamvm-host-runtime` |
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `SysReply` | `dreamvm-host-runtime` |
 | `SystemMessage` | `dreamvm-host-runtime` |
 | `TermConversionError` | `dreamvm-host-runtime` |
 | `Timeout` | `dreamvm-host-runtime` |
-| `register_native_fiber` | `dreamvm-host-runtime` |
-| `register_native_gen_server` | `dreamvm-host-runtime` |
 
-### `dreamvm_native::imports` (tier `experimental`, 3 items)
+### `dreamvm_native::imports` (tier `experimental`, 2 items)
 
 | Item | Owning subsystem |
 | --- | --- |
-| `EnvImportHost` | `dreamvm-messaging` |
 | `ImportError` | `dreamvm-nif` |
 | `beam_module` | `dreamvm-nif-derive` |
-
-### `dreamvm_native::config` (tier `experimental`, 3 items)
-
-This module is present only in the default owning-term `beam` composition. The
-selected term-kernel composition does not expose application-environment
-accessors.
-
-| Item | Owning subsystem |
-| --- | --- |
-| `AppEnvError` | `dreamvm-nif` |
-| `AppEnvLookupError` | `dreamvm-nif` |
-| `app_env` | `dreamvm-nif-derive` |
 
 ### `dreamvm_native::resources` (tier `experimental`, 9 items)
 
@@ -365,8 +322,6 @@ accessors.
 
 ## API policy
 
-`ExitReasonExt` is sealed because it is an extension trait for the concrete
-`ExitReason` type and no generic API consumes downstream implementations.
 Application traits such as `Encode`, `Decode`, `Request`,
 `TypedGenServer`, `Resource`, and `IntoDest` remain open
 for downstream implementations.

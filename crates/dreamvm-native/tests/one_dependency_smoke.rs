@@ -2,8 +2,8 @@
 //!
 //! Two proofs:
 //!
-//! 1. `author_surface` proves the small prelude covers the common path and the
-//!    complete specialist surface remains reachable through named modules.
+//! 1. `author_surface` proves the legacy specialist surface. The selected
+//!    public API is exercised by the typed and raw service calls below.
 //!
 //! 2. `end_to_end` spawns typed, raw, and async services through `Node` and
 //!    calls them with `Node::call_blocking`.
@@ -15,6 +15,7 @@
 // ===========================================================================
 // Proof 1: the common path is prelude-only; specialist APIs use named modules.
 // ===========================================================================
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 mod author_surface {
     #![allow(dead_code, unused_imports, type_alias_bounds)]
 
