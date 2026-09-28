@@ -62,7 +62,6 @@ pub enum ProcessEffectError {
     /// construction or publication failure becomes the source process's
     /// terminal instead. Acknowledged effects, including direct exit, may
     /// still return this error before their effect becomes visible.
-    #[cfg(feature = "term-heap-kernel-migration")]
     EncodingUnavailable,
     /// The reply capability did not originate in this VM.
     ReplyScope(ReplyScopeError),
@@ -83,7 +82,6 @@ impl std::fmt::Display for ProcessEffectError {
                 f.write_str("destination requires a BEAM resolver callback")
             }
             Self::VmStopped => f.write_str("the VM stopped before applying the effect"),
-            #[cfg(feature = "term-heap-kernel-migration")]
             Self::EncodingUnavailable => {
                 f.write_str("selected effect construction or publication failed")
             }
