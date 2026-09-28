@@ -184,6 +184,10 @@ pub enum SelectedTraceCallOpcode {
 
 struct SourceNode {
     kind: SourceNodeKind,
+    parent: Option<SourceNodeId>,
+    parent_child: u32,
+    event_start: usize,
+    event_end: usize,
     first_child: Option<u32>,
     last_child: Option<u32>,
     pattern_opcode: Option<SelectedTracePatternOpcode>,
@@ -236,6 +240,9 @@ pub struct SelectedTraceMatchProgram {
     edges: Vec<SourceEdge>,
     root: SourceNodeId,
     variable_slots: usize,
+    ets_pattern: bool,
+    ets_object: bool,
+    ets_events: Option<Vec<OwnedTermBoundedVisitEvent>>,
 }
 
 impl dreamvm_trace::registry::SelectedTraceMatchProgram for SelectedTraceMatchProgram {
@@ -249,6 +256,13 @@ impl SelectedTraceMatchProgram {
     #[must_use]
     pub const fn target(&self) -> TraceMatchSpecTarget {
         self.target
+    }
+
+    /// Whether this program holds one ETS object pattern instead of a trace
+    /// match-specification clause list.
+    #[must_use]
+    pub const fn is_ets_pattern(&self) -> bool {
+        self.ets_pattern
     }
 
     /// Clone the immutable source specifically for `trace_info` read-back.
@@ -281,7 +295,9 @@ impl SelectedTraceMatchProgram {
         let Some((pattern, guards, body)) = self.three_children(clause) else {
             return false;
         };
-        self.target == TraceMatchSpecTarget::Call
+        !self.ets_pattern
+            && !self.ets_object
+            && self.target == TraceMatchSpecTarget::Call
             && matches!(
                 self.node(self.root).map(|node| &node.kind),
                 Some(SourceNodeKind::Cons)
@@ -350,6 +366,27 @@ impl SelectedTraceMatchProgram {
                 field_count: *field_count,
             },
         })
+    }
+
+    /// Recover one rootless source role step for a qualified syntax node.
+    /// The standalone ETS pattern source remains rooted by its process owner;
+    /// this index supplies only child ordinals and never a storage address.
+    #[must_use]
+    pub fn program_node_parent_step(
+        &self,
+        node: SelectedTraceProgramNode,
+    ) -> Option<(SelectedTraceProgramNode, u32)> {
+        if node.program != self.identity {
+            return None;
+        }
+        let child = self.nodes.get(node.ordinal as usize)?;
+        Some((
+            SelectedTraceProgramNode {
+                program: self.identity,
+                ordinal: child.parent?.0,
+            },
+            child.parent_child,
+        ))
     }
 
     fn node(&self, id: SourceNodeId) -> Option<&SourceNode> {
@@ -1061,6 +1098,7 @@ struct SourceIndexBuilder {
     edges: Vec<SourceEdge>,
     frames: Vec<SourceFrame>,
     root: Option<SourceNodeId>,
+    event_index: usize,
 }
 
 impl SourceIndexBuilder {
@@ -1070,6 +1108,7 @@ impl SourceIndexBuilder {
             edges: Vec::new(),
             frames: Vec::new(),
             root: None,
+            event_index: 0,
         }
     }
 
@@ -1171,6 +1210,10 @@ impl SourceIndexBuilder {
             .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
         self.nodes.push(SourceNode {
             kind,
+            parent: None,
+            parent_child: 0,
+            event_start: self.event_index,
+            event_end: 0,
             first_child: None,
             last_child: None,
             pattern_opcode: None,
@@ -1183,6 +1226,13 @@ impl SourceIndexBuilder {
         &mut self,
         node: SourceNodeId,
     ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        self.nodes
+            .get_mut(node.0 as usize)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?
+            .event_end = self
+            .event_index
+            .checked_add(1)
+            .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?;
         let Some(parent) = self.frames.last_mut() else {
             if self.root.replace(node).is_some() {
                 return Err(SelectedTraceMatchCompileRejection::Invalid(
@@ -1197,6 +1247,14 @@ impl SourceIndexBuilder {
             child: node,
             next: None,
         });
+        let child_index = u32::try_from(parent.visited_children)
+            .map_err(|_| SelectedTraceMatchCompileRejection::SystemLimit)?;
+        let child_node = self
+            .nodes
+            .get_mut(node.0 as usize)
+            .ok_or(SelectedTraceMatchCompileRejection::SourceProjection)?;
+        child_node.parent = Some(parent.node);
+        child_node.parent_child = child_index;
         let parent_node = self
             .nodes
             .get_mut(parent.node.0 as usize)
@@ -1252,15 +1310,27 @@ impl SourceIndexBuilder {
 
     fn process(
         &mut self,
-        event: OwnedTermBoundedVisitEvent,
+        event: &OwnedTermBoundedVisitEvent,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        self.process_event(event)?;
+        self.event_index = self
+            .event_index
+            .checked_add(1)
+            .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?;
+        Ok(())
+    }
+
+    fn process_event(
+        &mut self,
+        event: &OwnedTermBoundedVisitEvent,
     ) -> Result<(), SelectedTraceMatchCompileRejection> {
         match event {
             OwnedTermBoundedVisitEvent::Small(value) => {
-                let node = self.push_node(SourceNodeKind::Small(value))?;
+                let node = self.push_node(SourceNodeKind::Small(*value))?;
                 self.attach_complete(node)
             }
             OwnedTermBoundedVisitEvent::Atom(atom) => {
-                let node = self.push_node(SourceNodeKind::Atom(atom))?;
+                let node = self.push_node(SourceNodeKind::Atom(atom.clone()))?;
                 self.attach_complete(node)
             }
             OwnedTermBoundedVisitEvent::Nil => {
@@ -1272,10 +1342,13 @@ impl SourceIndexBuilder {
                 self.attach_complete(node)
             }
             OwnedTermBoundedVisitEvent::BeginBigInt { sign, limb_count } => self.begin(
-                SourceNodeKind::BigInt { sign, limb_count },
+                SourceNodeKind::BigInt {
+                    sign: *sign,
+                    limb_count: *limb_count,
+                },
                 0,
                 SourceFrameKind::BigInt {
-                    expected_limbs: limb_count,
+                    expected_limbs: *limb_count,
                     visited_limbs: 0,
                 },
             ),
@@ -1320,10 +1393,10 @@ impl SourceIndexBuilder {
                 self.attach_complete(node)
             }
             OwnedTermBoundedVisitEvent::BeginBinary { bit_len, .. } => self.begin(
-                SourceNodeKind::Binary { bit_len },
+                SourceNodeKind::Binary { bit_len: *bit_len },
                 0,
                 SourceFrameKind::Binary {
-                    expected_bits: bit_len,
+                    expected_bits: *bit_len,
                     visited_bits: 0,
                 },
             ),
@@ -1339,7 +1412,7 @@ impl SourceIndexBuilder {
                     return Err(SelectedTraceMatchCompileRejection::SourceProjection);
                 };
                 *visited_bits = visited_bits
-                    .checked_add(u64::from(width))
+                    .checked_add(u64::from(*width))
                     .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?;
                 if *visited_bits > *expected_bits {
                     return Err(SelectedTraceMatchCompileRejection::SourceProjection);
@@ -1356,8 +1429,8 @@ impl SourceIndexBuilder {
                 )
             }),
             OwnedTermBoundedVisitEvent::BeginTuple { arity } => self.begin(
-                SourceNodeKind::Tuple { arity },
-                arity,
+                SourceNodeKind::Tuple { arity: *arity },
+                *arity,
                 SourceFrameKind::Compound,
             ),
             OwnedTermBoundedVisitEvent::BeginCons => {
@@ -1368,7 +1441,9 @@ impl SourceIndexBuilder {
                     .checked_mul(2)
                     .ok_or(SelectedTraceMatchCompileRejection::SystemLimit)?;
                 self.begin(
-                    SourceNodeKind::Map { pair_count },
+                    SourceNodeKind::Map {
+                        pair_count: *pair_count,
+                    },
                     children,
                     SourceFrameKind::Compound,
                 )
@@ -1376,7 +1451,19 @@ impl SourceIndexBuilder {
             OwnedTermBoundedVisitEvent::BeginFun(header) => {
                 let count = header.env_len;
                 self.begin(
-                    SourceNodeKind::Fun(header),
+                    SourceNodeKind::Fun(OwnedTermFunHeader {
+                        kind: header.kind,
+                        module: header.module.clone(),
+                        function: header.function.clone(),
+                        arity: header.arity,
+                        fun_label: header.fun_label,
+                        index: header.index,
+                        old_index: header.old_index,
+                        old_uniq: header.old_uniq,
+                        new_uniq: header.new_uniq,
+                        creator: header.creator.clone(),
+                        env_len: header.env_len,
+                    }),
                     count,
                     SourceFrameKind::Compound,
                 )
@@ -1388,14 +1475,14 @@ impl SourceIndexBuilder {
                 field_count,
             } => self.begin(
                 SourceNodeKind::NativeRecord {
-                    module,
-                    name,
-                    is_exported,
-                    field_count,
+                    module: module.clone(),
+                    name: name.clone(),
+                    is_exported: *is_exported,
+                    field_count: *field_count,
                 },
-                field_count,
+                *field_count,
                 SourceFrameKind::NativeRecord {
-                    expected_fields: field_count,
+                    expected_fields: *field_count,
                     visited_fields: 0,
                 },
             ),
@@ -1789,6 +1876,9 @@ enum ValidationTask {
 #[doc(hidden)]
 pub struct SelectedTraceMatchCompileWorkspace {
     target: TraceMatchSpecTarget,
+    ets_pattern: bool,
+    ets_object: bool,
+    ets_events: Vec<OwnedTermBoundedVisitEvent>,
     cursor: Option<OwnedTermVisitCursor>,
     cursor_ready: bool,
     event: EventSlot,
@@ -2300,6 +2390,9 @@ impl SelectedTraceMatchCompileWorkspace {
     pub fn new(source: OwnedTerm, target: TraceMatchSpecTarget) -> Self {
         Self {
             target,
+            ets_pattern: false,
+            ets_object: false,
+            ets_events: Vec::new(),
             cursor: Some(OwnedTermVisitCursor::new(source)),
             cursor_ready: false,
             event: EventSlot(None),
@@ -2310,6 +2403,25 @@ impl SelectedTraceMatchCompileWorkspace {
             state: CompileState::Reading,
             failed_source: None,
         }
+    }
+
+    /// Compile one ETS object pattern with the same bounded structural
+    /// validator used for match-specification heads. No guard or body syntax
+    /// is admitted on this route.
+    #[must_use]
+    pub fn new_ets_pattern(source: OwnedTerm) -> Self {
+        let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
+        workspace.ets_pattern = true;
+        workspace
+    }
+
+    /// Index one exact ETS snapshot object under the same bounded owner
+    /// visitor. Object atoms remain data and are never parsed as variables.
+    #[must_use]
+    pub fn new_ets_object(source: OwnedTerm) -> Self {
+        let mut workspace = Self::new(source, TraceMatchSpecTarget::Call);
+        workspace.ets_object = true;
+        workspace
     }
 
     /// Reserve every requested host-only capacity between source reads.
@@ -2412,8 +2524,18 @@ impl SelectedTraceMatchCompileWorkspace {
                                 required,
                             });
                         }
-                        if let Err(rejection) = self.builder.process(event) {
+                        if (self.ets_pattern || self.ets_object)
+                            && self.ets_events.try_reserve(1).is_err()
+                        {
+                            self.event.0 = Some(event);
+                            return Err(self
+                                .fail(SelectedTraceMatchCompileRejection::Storage, work_charged));
+                        }
+                        if let Err(rejection) = self.builder.process(&event) {
                             return Err(self.fail(rejection, work_charged + 1));
+                        }
+                        if self.ets_pattern || self.ets_object {
+                            self.ets_events.push(event);
                         }
                         work_charged += 1;
                         if self.cursor_ready {
@@ -2477,7 +2599,7 @@ impl SelectedTraceMatchCompileWorkspace {
                             work_charged,
                         ));
                     };
-                    if !self.validation_started {
+                    if !self.validation_started && !self.ets_object {
                         if self.validation.capacity() < 1 {
                             return Ok(SelectedTraceMatchCompileProgress::NeedCapacity {
                                 work_charged,
@@ -2489,7 +2611,14 @@ impl SelectedTraceMatchCompileWorkspace {
                                 ),
                             });
                         }
-                        self.validation.push(ValidationTask::ClauseList(root));
+                        self.validation.push(if self.ets_pattern {
+                            ValidationTask::Pattern {
+                                node: root,
+                                ground_map_key: false,
+                            }
+                        } else {
+                            ValidationTask::ClauseList(root)
+                        });
                         self.validation_started = true;
                     }
                     if let Some(task) = self.validation.pop() {
@@ -2556,6 +2685,10 @@ impl SelectedTraceMatchCompileWorkspace {
                         edges,
                         root,
                         variable_slots: self.bound_variables.len(),
+                        ets_pattern: self.ets_pattern,
+                        ets_object: self.ets_object,
+                        ets_events: (self.ets_pattern || self.ets_object)
+                            .then(|| core::mem::take(&mut self.ets_events)),
                     });
                     self.state = CompileState::Terminal;
                     return Ok(SelectedTraceMatchCompileProgress::Ready {
@@ -2813,6 +2946,17 @@ fn reserve_evaluation_vec<T>(
 fn no_selected_trace_match() -> SelectedTraceBodyOutcome {
     SelectedTraceBodyOutcome {
         emit: false,
+        result_slot: None,
+        return_trace: false,
+        exception_trace: false,
+        silent: None,
+        flag_actions: Vec::new().into_boxed_slice(),
+    }
+}
+
+fn matched_ets_object_pattern() -> SelectedTraceBodyOutcome {
+    SelectedTraceBodyOutcome {
+        emit: true,
         result_slot: None,
         return_trace: false,
         exception_trace: false,
@@ -3556,8 +3700,14 @@ impl SelectedTraceMatchEvaluationWorkspace {
                     ordinal: 0,
                 };
                 self.root_input = Some(root_input);
-                self.tasks
-                    .push(EvaluationTask::ClauseList(self.program.root));
+                self.tasks.push(if self.program.ets_pattern {
+                    EvaluationTask::Pattern {
+                        pattern: self.program.root,
+                        input: root_input,
+                    }
+                } else {
+                    EvaluationTask::ClauseList(self.program.root)
+                });
                 self.started = true;
                 work_charged += 1;
                 continue;
@@ -3567,7 +3717,11 @@ impl SelectedTraceMatchEvaluationWorkspace {
                 self.terminal = true;
                 return Ok(SelectedTraceMatchEvaluationProgress::Ready {
                     work_charged,
-                    outcome: no_selected_trace_match(),
+                    outcome: if self.program.ets_pattern {
+                        matched_ets_object_pattern()
+                    } else {
+                        no_selected_trace_match()
+                    },
                 });
             };
 
@@ -3598,6 +3752,518 @@ impl SelectedTraceMatchEvaluationWorkspace {
     }
 }
 
+/// Host-only capacity needed by one bounded ETS object-pattern comparison.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedEtsPatternMatchCapacity {
+    pub tasks: usize,
+    pub bindings: usize,
+}
+
+/// One bounded comparison step over two immutable selected owners.
+#[doc(hidden)]
+pub enum SelectedEtsPatternMatchProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required: SelectedEtsPatternMatchCapacity,
+    },
+    Ready {
+        work_charged: usize,
+        matched: bool,
+    },
+}
+
+/// A malformed source index or exhausted host capacity cannot be mistaken for
+/// a nonmatching BEAM object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedEtsPatternMatchRejection {
+    Storage,
+    Projection,
+    Terminal,
+    EmptyWorkBudget,
+}
+
+#[derive(Clone, Copy)]
+enum EtsMatchTask {
+    Pattern {
+        pattern: SourceNodeId,
+        object: SourceNodeId,
+    },
+    Children {
+        pattern_edge: Option<u32>,
+        object_edge: Option<u32>,
+        remaining: usize,
+    },
+    Exact {
+        left: SourceNodeId,
+        right: SourceNodeId,
+        left_is_pattern: bool,
+        offset: usize,
+    },
+    MapPairs {
+        pattern_edge: Option<u32>,
+        remaining: usize,
+        object_map: SourceNodeId,
+    },
+    MapSearch {
+        key: SourceNodeId,
+        value: SourceNodeId,
+        next_pattern_edge: Option<u32>,
+        remaining_pattern_pairs: usize,
+        object_map: SourceNodeId,
+        candidate_edge: Option<u32>,
+        offset: usize,
+    },
+}
+
+/// Bounded standalone ETS pattern matcher. Pattern and object are immutable
+/// `OwnedTerm` owners indexed by the selected visitor. Only rootless node and
+/// event ordinals survive a yield; no owning `Term` or heap coordinate enters
+/// this workspace.
+#[doc(hidden)]
+pub struct SelectedEtsPatternMatchWorkspace {
+    pattern: Arc<SelectedTraceMatchProgram>,
+    object: Arc<SelectedTraceMatchProgram>,
+    tasks: Vec<EtsMatchTask>,
+    bindings: Vec<Option<SourceNodeId>>,
+    started: bool,
+    terminal: bool,
+}
+
+fn ets_exact_event_equal(
+    left: &OwnedTermBoundedVisitEvent,
+    right: &OwnedTermBoundedVisitEvent,
+) -> bool {
+    use OwnedTermBoundedVisitEvent as Event;
+    match (left, right) {
+        (Event::Small(a), Event::Small(b)) => a == b,
+        (Event::Atom(a), Event::Atom(b)) => a == b,
+        (Event::Nil, Event::Nil) => true,
+        (Event::Float(a), Event::Float(b)) => a == b,
+        (
+            Event::BeginBigInt {
+                sign: a,
+                limb_count: ac,
+            },
+            Event::BeginBigInt {
+                sign: b,
+                limb_count: bc,
+            },
+        ) => a == b && ac == bc,
+        (Event::BigIntLimb(a), Event::BigIntLimb(b)) => a == b,
+        (Event::EndBigInt, Event::EndBigInt) => true,
+        (Event::Reference(a), Event::Reference(b)) => a == b,
+        (Event::Port(a), Event::Port(b)) => a == b,
+        (Event::Pid(a), Event::Pid(b)) => a == b,
+        (Event::BeginBinary { bit_len: a, .. }, Event::BeginBinary { bit_len: b, .. }) => a == b,
+        (Event::BinaryChunk { bits: a, width: aw }, Event::BinaryChunk { bits: b, width: bw }) => {
+            a == b && aw == bw
+        }
+        (Event::EndBinary, Event::EndBinary) => true,
+        (Event::BeginTuple { arity: a }, Event::BeginTuple { arity: b }) => a == b,
+        (Event::BeginCons, Event::BeginCons) => true,
+        (Event::BeginMap { pair_count: a }, Event::BeginMap { pair_count: b }) => a == b,
+        (Event::BeginFun(a), Event::BeginFun(b)) => match (a.kind, b.kind) {
+            (dreamvm_term::FunKind::Local, dreamvm_term::FunKind::Local) => {
+                a.module == b.module
+                    && a.index == b.index
+                    && a.old_uniq == b.old_uniq
+                    && a.arity == b.arity
+                    && a.env_len == b.env_len
+            }
+            (dreamvm_term::FunKind::External, dreamvm_term::FunKind::External) => {
+                a.module == b.module && a.function == b.function && a.arity == b.arity
+            }
+            _ => false,
+        },
+        (
+            Event::BeginNativeRecord {
+                module: am,
+                name: an,
+                is_exported: ae,
+                field_count: ac,
+            },
+            Event::BeginNativeRecord {
+                module: bm,
+                name: bn,
+                is_exported: be,
+                field_count: bc,
+            },
+        ) => am == bm && an == bn && ae == be && ac == bc,
+        (Event::NativeRecordField { atom: a, .. }, Event::NativeRecordField { atom: b, .. }) => {
+            a == b
+        }
+        (Event::NativeRecordValue { .. }, Event::NativeRecordValue { .. }) => true,
+        (Event::End, Event::End) => true,
+        _ => false,
+    }
+}
+
+impl SelectedEtsPatternMatchWorkspace {
+    /// Join one validated pattern and one fully indexed snapshot object.
+    pub fn new(
+        pattern: Arc<SelectedTraceMatchProgram>,
+        object: Arc<SelectedTraceMatchProgram>,
+    ) -> Result<Self, SelectedEtsPatternMatchRejection> {
+        if !pattern.ets_pattern || !object.ets_object {
+            return Err(SelectedEtsPatternMatchRejection::Projection);
+        }
+        Ok(Self {
+            pattern,
+            object,
+            tasks: Vec::new(),
+            bindings: Vec::new(),
+            started: false,
+            terminal: false,
+        })
+    }
+
+    /// Reserve only host scratch before advancing another comparison step.
+    pub fn reserve_capacity(
+        &mut self,
+        required: SelectedEtsPatternMatchCapacity,
+    ) -> Result<(), SelectedEtsPatternMatchRejection> {
+        if self.terminal {
+            return Err(SelectedEtsPatternMatchRejection::Terminal);
+        }
+        if self.tasks.capacity() < required.tasks {
+            self.tasks
+                .try_reserve_exact(required.tasks - self.tasks.len())
+                .map_err(|_| SelectedEtsPatternMatchRejection::Storage)?;
+        }
+        if self.bindings.capacity() < required.bindings {
+            self.bindings
+                .try_reserve_exact(required.bindings - self.bindings.len())
+                .map_err(|_| SelectedEtsPatternMatchRejection::Storage)?;
+        }
+        Ok(())
+    }
+
+    fn node<'a>(
+        program: &'a SelectedTraceMatchProgram,
+        id: SourceNodeId,
+    ) -> Result<&'a SourceNode, SelectedEtsPatternMatchRejection> {
+        program
+            .nodes
+            .get(id.0 as usize)
+            .ok_or(SelectedEtsPatternMatchRejection::Projection)
+    }
+
+    fn edge(
+        program: &SelectedTraceMatchProgram,
+        id: u32,
+    ) -> Result<SourceEdge, SelectedEtsPatternMatchRejection> {
+        program
+            .edges
+            .get(id as usize)
+            .copied()
+            .ok_or(SelectedEtsPatternMatchRejection::Projection)
+    }
+
+    fn events<'a>(
+        program: &'a SelectedTraceMatchProgram,
+        id: SourceNodeId,
+    ) -> Result<&'a [OwnedTermBoundedVisitEvent], SelectedEtsPatternMatchRejection> {
+        let node = Self::node(program, id)?;
+        program
+            .ets_events
+            .as_ref()
+            .and_then(|events| events.get(node.event_start..node.event_end))
+            .ok_or(SelectedEtsPatternMatchRejection::Projection)
+    }
+
+    fn need_capacity(&self, work_charged: usize) -> SelectedEtsPatternMatchProgress {
+        SelectedEtsPatternMatchProgress::NeedCapacity {
+            work_charged,
+            required: SelectedEtsPatternMatchCapacity {
+                tasks: self.tasks.len().saturating_add(2),
+                bindings: self.pattern.variable_slots,
+            },
+        }
+    }
+
+    fn finish(&mut self, work_charged: usize, matched: bool) -> SelectedEtsPatternMatchProgress {
+        self.terminal = true;
+        self.tasks.clear();
+        SelectedEtsPatternMatchProgress::Ready {
+            work_charged,
+            matched,
+        }
+    }
+
+    /// Match at most `work_budget` syntax nodes, map keys, or exact event
+    /// tokens. A large Hybrid map key therefore cannot monopolize a scheduler
+    /// reduction slice.
+    pub fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<SelectedEtsPatternMatchProgress, SelectedEtsPatternMatchRejection> {
+        if self.terminal {
+            return Err(SelectedEtsPatternMatchRejection::Terminal);
+        }
+        if work_budget == 0 {
+            return Err(SelectedEtsPatternMatchRejection::EmptyWorkBudget);
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            if self.tasks.capacity() < self.tasks.len().saturating_add(2)
+                || self.bindings.capacity() < self.pattern.variable_slots
+            {
+                return Ok(self.need_capacity(charged));
+            }
+            if !self.started {
+                self.bindings.resize(self.pattern.variable_slots, None);
+                self.tasks.push(EtsMatchTask::Pattern {
+                    pattern: self.pattern.root,
+                    object: self.object.root,
+                });
+                self.started = true;
+                charged += 1;
+                continue;
+            }
+            let Some(task) = self.tasks.pop() else {
+                return Ok(self.finish(charged, true));
+            };
+            charged += 1;
+            match task {
+                EtsMatchTask::Pattern { pattern, object } => {
+                    let pattern_node = Self::node(&self.pattern, pattern)?;
+                    let object_node = Self::node(&self.object, object)?;
+                    match pattern_node
+                        .pattern_opcode
+                        .ok_or(SelectedEtsPatternMatchRejection::Projection)?
+                    {
+                        SelectedTracePatternOpcode::Wildcard => {}
+                        SelectedTracePatternOpcode::Bind(variable) => {
+                            let slot = self
+                                .bindings
+                                .get_mut(variable as usize)
+                                .ok_or(SelectedEtsPatternMatchRejection::Projection)?;
+                            if let Some(previous) = *slot {
+                                self.tasks.push(EtsMatchTask::Exact {
+                                    left: previous,
+                                    right: object,
+                                    left_is_pattern: false,
+                                    offset: 0,
+                                });
+                            } else {
+                                *slot = Some(object);
+                            }
+                        }
+                        SelectedTracePatternOpcode::Literal => {
+                            self.tasks.push(EtsMatchTask::Exact {
+                                left: pattern,
+                                right: object,
+                                left_is_pattern: true,
+                                offset: 0,
+                            });
+                        }
+                        SelectedTracePatternOpcode::Tuple => {
+                            let (
+                                SourceNodeKind::Tuple { arity: a },
+                                SourceNodeKind::Tuple { arity: b },
+                            ) = (&pattern_node.kind, &object_node.kind)
+                            else {
+                                return Ok(self.finish(charged, false));
+                            };
+                            if a != b {
+                                return Ok(self.finish(charged, false));
+                            }
+                            self.tasks.push(EtsMatchTask::Children {
+                                pattern_edge: pattern_node.first_child,
+                                object_edge: object_node.first_child,
+                                remaining: *a,
+                            });
+                        }
+                        SelectedTracePatternOpcode::Cons => {
+                            if !matches!(object_node.kind, SourceNodeKind::Cons) {
+                                return Ok(self.finish(charged, false));
+                            }
+                            self.tasks.push(EtsMatchTask::Children {
+                                pattern_edge: pattern_node.first_child,
+                                object_edge: object_node.first_child,
+                                remaining: 2,
+                            });
+                        }
+                        SelectedTracePatternOpcode::MapSubset => {
+                            let (
+                                SourceNodeKind::Map { pair_count: wanted },
+                                SourceNodeKind::Map {
+                                    pair_count: available,
+                                },
+                            ) = (&pattern_node.kind, &object_node.kind)
+                            else {
+                                return Ok(self.finish(charged, false));
+                            };
+                            if wanted > available {
+                                return Ok(self.finish(charged, false));
+                            }
+                            self.tasks.push(EtsMatchTask::MapPairs {
+                                pattern_edge: pattern_node.first_child,
+                                remaining: *wanted,
+                                object_map: object,
+                            });
+                        }
+                    }
+                }
+                EtsMatchTask::Children {
+                    pattern_edge,
+                    object_edge,
+                    remaining,
+                } => {
+                    if remaining == 0 {
+                        if pattern_edge.is_some() || object_edge.is_some() {
+                            return Err(SelectedEtsPatternMatchRejection::Projection);
+                        }
+                        continue;
+                    }
+                    let pattern_edge = Self::edge(
+                        &self.pattern,
+                        pattern_edge.ok_or(SelectedEtsPatternMatchRejection::Projection)?,
+                    )?;
+                    let object_edge = Self::edge(
+                        &self.object,
+                        object_edge.ok_or(SelectedEtsPatternMatchRejection::Projection)?,
+                    )?;
+                    self.tasks.push(EtsMatchTask::Children {
+                        pattern_edge: pattern_edge.next,
+                        object_edge: object_edge.next,
+                        remaining: remaining - 1,
+                    });
+                    self.tasks.push(EtsMatchTask::Pattern {
+                        pattern: pattern_edge.child,
+                        object: object_edge.child,
+                    });
+                }
+                EtsMatchTask::Exact {
+                    left,
+                    right,
+                    left_is_pattern,
+                    offset,
+                } => {
+                    let left_events = Self::events(
+                        if left_is_pattern {
+                            &self.pattern
+                        } else {
+                            &self.object
+                        },
+                        left,
+                    )?;
+                    let right_events = Self::events(&self.object, right)?;
+                    if left_events.len() != right_events.len() {
+                        return Ok(self.finish(charged, false));
+                    }
+                    if offset < left_events.len() {
+                        if !ets_exact_event_equal(&left_events[offset], &right_events[offset]) {
+                            return Ok(self.finish(charged, false));
+                        }
+                        self.tasks.push(EtsMatchTask::Exact {
+                            left,
+                            right,
+                            left_is_pattern,
+                            offset: offset + 1,
+                        });
+                    }
+                }
+                EtsMatchTask::MapPairs {
+                    pattern_edge,
+                    remaining,
+                    object_map,
+                } => {
+                    if remaining == 0 {
+                        if pattern_edge.is_some() {
+                            return Err(SelectedEtsPatternMatchRejection::Projection);
+                        }
+                        continue;
+                    }
+                    let key = Self::edge(
+                        &self.pattern,
+                        pattern_edge.ok_or(SelectedEtsPatternMatchRejection::Projection)?,
+                    )?;
+                    let value = Self::edge(
+                        &self.pattern,
+                        key.next
+                            .ok_or(SelectedEtsPatternMatchRejection::Projection)?,
+                    )?;
+                    let candidate_edge = Self::node(&self.object, object_map)?.first_child;
+                    self.tasks.push(EtsMatchTask::MapSearch {
+                        key: key.child,
+                        value: value.child,
+                        next_pattern_edge: value.next,
+                        remaining_pattern_pairs: remaining - 1,
+                        object_map,
+                        candidate_edge,
+                        offset: 0,
+                    });
+                }
+                EtsMatchTask::MapSearch {
+                    key,
+                    value,
+                    next_pattern_edge,
+                    remaining_pattern_pairs,
+                    object_map,
+                    candidate_edge,
+                    offset,
+                } => {
+                    let Some(candidate_edge) = candidate_edge else {
+                        return Ok(self.finish(charged, false));
+                    };
+                    let candidate_key = Self::edge(&self.object, candidate_edge)?;
+                    let candidate_value = Self::edge(
+                        &self.object,
+                        candidate_key
+                            .next
+                            .ok_or(SelectedEtsPatternMatchRejection::Projection)?,
+                    )?;
+                    let left = Self::events(&self.pattern, key)?;
+                    let right = Self::events(&self.object, candidate_key.child)?;
+                    if left.len() == right.len()
+                        && offset < left.len()
+                        && ets_exact_event_equal(&left[offset], &right[offset])
+                    {
+                        self.tasks.push(EtsMatchTask::MapSearch {
+                            key,
+                            value,
+                            next_pattern_edge,
+                            remaining_pattern_pairs,
+                            object_map,
+                            candidate_edge: Some(candidate_edge),
+                            offset: offset + 1,
+                        });
+                    } else if left.len() == right.len() && offset == left.len() {
+                        self.tasks.push(EtsMatchTask::MapPairs {
+                            pattern_edge: next_pattern_edge,
+                            remaining: remaining_pattern_pairs,
+                            object_map,
+                        });
+                        self.tasks.push(EtsMatchTask::Pattern {
+                            pattern: value,
+                            object: candidate_value.child,
+                        });
+                    } else {
+                        self.tasks.push(EtsMatchTask::MapSearch {
+                            key,
+                            value,
+                            next_pattern_edge,
+                            remaining_pattern_pairs,
+                            object_map,
+                            candidate_edge: candidate_value.next,
+                            offset: 0,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(SelectedEtsPatternMatchProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3616,6 +4282,23 @@ mod tests {
         }];
         for child in children {
             events.extend(child);
+        }
+        events.push(OwnedTermBoundedVisitEvent::End);
+        events
+    }
+
+    fn map(
+        pairs: Vec<(
+            Vec<OwnedTermBoundedVisitEvent>,
+            Vec<OwnedTermBoundedVisitEvent>,
+        )>,
+    ) -> Vec<OwnedTermBoundedVisitEvent> {
+        let mut events = vec![OwnedTermBoundedVisitEvent::BeginMap {
+            pair_count: pairs.len(),
+        }];
+        for (key, value) in pairs {
+            events.extend(key);
+            events.extend(value);
         }
         events.push(OwnedTermBoundedVisitEvent::End);
         events
@@ -3662,7 +4345,7 @@ mod tests {
             })
             .unwrap();
         for event in events {
-            builder.process(event).unwrap();
+            builder.process(&event).unwrap();
         }
         assert!(builder.frames.is_empty());
         assert!(builder.root.is_some());
@@ -3705,7 +4388,71 @@ mod tests {
             edges: builder.edges,
             root: builder.root.unwrap(),
             variable_slots: MAX_SELECTED_TRACE_VARIABLES,
+            ets_pattern: false,
+            ets_object: false,
+            ets_events: None,
         })
+    }
+
+    fn synthetic_ets_program(
+        events: Vec<OwnedTermBoundedVisitEvent>,
+        pattern: bool,
+    ) -> Arc<SelectedTraceMatchProgram> {
+        let mut builder = build_source_index(events);
+        let mut bindings = Vec::with_capacity(MAX_SELECTED_TRACE_VARIABLES);
+        if pattern {
+            let mut tasks = vec![ValidationTask::Pattern {
+                node: builder.root.unwrap(),
+                ground_map_key: false,
+            }];
+            while let Some(task) = tasks.pop() {
+                let expansion =
+                    validation_expansion(&builder, TraceMatchSpecTarget::Call, task).unwrap();
+                install_validation_opcode(
+                    &mut builder,
+                    &mut bindings,
+                    TraceMatchSpecTarget::Call,
+                    task,
+                )
+                .unwrap();
+                if let Some(second) = expansion[1] {
+                    tasks.push(second);
+                }
+                if let Some(first) = expansion[0] {
+                    tasks.push(first);
+                }
+            }
+        }
+        Arc::new(SelectedTraceMatchProgram {
+            identity: NEXT_SELECTED_TRACE_PROGRAM_ID.fetch_add(1, Ordering::Relaxed),
+            source: OwnedTerm::portable_nil(),
+            target: TraceMatchSpecTarget::Call,
+            nodes: builder.nodes,
+            edges: builder.edges,
+            root: builder.root.unwrap(),
+            variable_slots: bindings.len(),
+            ets_pattern: pattern,
+            ets_object: !pattern,
+            ets_events: Some(events),
+        })
+    }
+
+    fn synthetic_ets_match(
+        pattern: Vec<OwnedTermBoundedVisitEvent>,
+        object: Vec<OwnedTermBoundedVisitEvent>,
+    ) -> bool {
+        let pattern = synthetic_ets_program(pattern, true);
+        let object = synthetic_ets_program(object, false);
+        let mut matcher = SelectedEtsPatternMatchWorkspace::new(pattern, object).unwrap();
+        loop {
+            match matcher.resume(1).unwrap() {
+                SelectedEtsPatternMatchProgress::Pending { .. } => {}
+                SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => {
+                    matcher.reserve_capacity(required).unwrap();
+                }
+                SelectedEtsPatternMatchProgress::Ready { matched, .. } => return matched,
+            }
+        }
     }
 
     fn compile_real(
@@ -3722,6 +4469,87 @@ mod tests {
                 SelectedTraceMatchCompileProgress::Ready { program, .. } => return Ok(program),
             }
         }
+    }
+
+    #[test]
+    fn standalone_ets_pattern_compiles_and_matches_without_a_trace_clause() {
+        let mut compiler = SelectedTraceMatchCompileWorkspace::new_ets_pattern(
+            OwnedTerm::portable_atom(Atom::known("_")),
+        );
+        let program = loop {
+            match compiler.resume(1).unwrap() {
+                SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
+                    compiler.reserve_capacity(required).unwrap();
+                }
+                SelectedTraceMatchCompileProgress::Ready { program, .. } => break program,
+            }
+        };
+        assert!(program.is_ets_pattern());
+        assert!(!program.supports_rootless_call_v1());
+        let mut evaluation = SelectedTraceMatchEvaluationWorkspace::new(program);
+        loop {
+            match evaluation.resume(1).unwrap() {
+                SelectedTraceMatchEvaluationProgress::Pending { .. } => {}
+                SelectedTraceMatchEvaluationProgress::NeedCapacity { required, .. } => {
+                    evaluation.reserve_capacity(required).unwrap();
+                }
+                SelectedTraceMatchEvaluationProgress::NeedSemantic { .. } => {
+                    panic!("wildcard pattern needs no semantic reply")
+                }
+                SelectedTraceMatchEvaluationProgress::Ready { outcome, .. } => {
+                    assert!(outcome.emit);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ets_object_pattern_reuses_tuple_binding_and_nested_map_subset() {
+        let repeated = tuple(vec![
+            vec![atom("repeat")],
+            vec![atom("$1")],
+            vec![atom("$1")],
+        ]);
+        assert!(synthetic_ets_match(
+            repeated.clone(),
+            tuple(vec![
+                vec![atom("repeat")],
+                vec![atom("red")],
+                vec![atom("red")]
+            ])
+        ));
+        assert!(!synthetic_ets_match(
+            repeated,
+            tuple(vec![
+                vec![atom("repeat")],
+                vec![atom("red")],
+                vec![atom("blue")]
+            ])
+        ));
+
+        let compound_key = tuple(vec![vec![atom("key")], small(1)]);
+        let pattern = tuple(vec![
+            vec![atom("nested")],
+            map(vec![(compound_key.clone(), vec![atom("$1")])]),
+            vec![atom("$1")],
+        ]);
+        let matching = tuple(vec![
+            vec![atom("nested")],
+            map(vec![
+                (compound_key.clone(), vec![atom("red")]),
+                (vec![atom("extra")], small(2)),
+            ]),
+            vec![atom("red")],
+        ]);
+        let mismatching = tuple(vec![
+            vec![atom("nested")],
+            map(vec![(compound_key, vec![atom("blue")])]),
+            vec![atom("red")],
+        ]);
+        assert!(synthetic_ets_match(pattern.clone(), matching));
+        assert!(!synthetic_ets_match(pattern, mismatching));
     }
 
     fn true_outcome() -> SelectedTraceBodyOutcome {

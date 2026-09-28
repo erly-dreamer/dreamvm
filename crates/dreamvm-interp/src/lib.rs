@@ -5144,6 +5144,7 @@ pub enum ResidentEtsOperation {
     InsertNew,
     FoldLeft,
     FoldRight,
+    MatchObject,
 }
 
 /// Failure to preserve one selected ETS point transaction.
@@ -5252,6 +5253,12 @@ enum ResidentEtsStage {
     },
     FoldCallback {
         cursor: ResidentEtsFoldCursor,
+    },
+    MatchPatternDetach {
+        table: Arc<ResidentEtsTable>,
+    },
+    MatchPatternCompile {
+        table: Arc<ResidentEtsTable>,
     },
     Hash {
         table: Arc<ResidentEtsTable>,
@@ -5483,6 +5490,12 @@ struct ResidentEtsHolder {
     heir_data_root: Option<ProcessWord>,
     fold_fun_root: Option<ProcessWord>,
     fold_acc_root: Option<ProcessWord>,
+    match_compile: Option<SelectedTraceMatchCompileWorkspace>,
+    match_program: Option<Arc<SelectedTraceMatchProgram>>,
+    match_object_compile: Option<SelectedTraceMatchCompileWorkspace>,
+    match_evaluation: Option<dreamvm_ets::SelectedEtsPatternMatchWorkspace>,
+    match_candidate: Option<dreamvm_term::OwnedTerm>,
+    match_results: Vec<dreamvm_term::OwnedTerm>,
     stage: ResidentEtsStage,
 }
 
@@ -5523,6 +5536,12 @@ pub enum ResidentEtsAction {
     BeginFold,
     /// Import or finish at most one object from the frozen fold version.
     AdvanceFold,
+    /// Detach the inventoried ETS pattern for bounded compilation.
+    DetachMatchPattern,
+    /// Validate one bounded slice of the standalone ETS pattern.
+    AdvanceMatchPatternCompile,
+    /// Compare one bounded slice of a frozen object with the compiled pattern.
+    AdvanceMatchCandidate,
     /// Project the configured tuple key into an inventoried holder slot.
     ProjectInsertKey,
     /// Import one table-owned collision candidate for exact comparison.
@@ -24942,7 +24961,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             destination,
             registry,
             lookup_element_index: None,
-            key_root: None,
+            key_root: (operation == ResidentEtsOperation::MatchObject)
+                .then_some(self.x_regs[1]),
             candidate_root: None,
             default_root: (operation == ResidentEtsOperation::LookupElementDefault)
                 .then_some(self.x_regs[3]),
@@ -24958,6 +24978,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
             )
             .then_some(self.x_regs[1]),
+            match_compile: None,
+            match_program: None,
+            match_object_compile: None,
+            match_evaluation: None,
+            match_candidate: None,
+            match_results: Vec::new(),
             stage: if operation == ResidentEtsOperation::All {
                 ResidentEtsStage::AllStart
             } else {
@@ -26232,6 +26258,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::DeleteTable { .. } => Ok(ResidentEtsAction::CommitDeleteTable),
             ResidentEtsStage::FoldStart { .. } => Ok(ResidentEtsAction::BeginFold),
             ResidentEtsStage::FoldCursor { .. } => Ok(ResidentEtsAction::AdvanceFold),
+            ResidentEtsStage::MatchPatternDetach { .. } => {
+                Ok(ResidentEtsAction::DetachMatchPattern)
+            }
+            ResidentEtsStage::MatchPatternCompile { .. } => {
+                Ok(ResidentEtsAction::AdvanceMatchPatternCompile)
+            }
             ResidentEtsStage::ProjectInsertKey { .. } => Ok(ResidentEtsAction::ProjectInsertKey),
             ResidentEtsStage::HashCandidates {
                 route, candidate, ..
@@ -26744,6 +26776,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentEtsStage::Ready => Ok(ResidentEtsAction::Ready),
             ResidentEtsStage::Badarg => Ok(ResidentEtsAction::Badarg),
             ResidentEtsStage::SystemLimit => Ok(ResidentEtsAction::SystemLimit),
+            ResidentEtsStage::FoldCallback { .. }
+                if operation == ResidentEtsOperation::MatchObject =>
+            {
+                Ok(ResidentEtsAction::AdvanceMatchCandidate)
+            }
             ResidentEtsStage::ResolveTable
             | ResidentEtsStage::FoldCallback { .. }
             | ResidentEtsStage::Hash { .. }
@@ -26809,8 +26846,127 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             _ => return Err(ResidentEtsFailure::StaleRequest),
         };
+        if holder.operation == ResidentEtsOperation::MatchObject {
+            if holder.match_program.is_none() {
+                return Err(ResidentEtsFailure::StaleRequest);
+            }
+        }
         holder.stage = ResidentEtsStage::FoldCursor { cursor };
         Ok(())
+    }
+
+    /// Return the still-inventoried pattern before its table-independent
+    /// bounded compilation starts.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn ets_match_pattern_source_word(
+        &self,
+        request: &ResidentEtsRequest,
+    ) -> Result<ProcessWord, ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_ref().expect("validated holder");
+        if !matches!(&holder.stage, ResidentEtsStage::MatchPatternDetach { .. }) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        holder.key_root.ok_or(ResidentEtsFailure::StaleRequest)
+    }
+
+    /// Retain a detached copy of the source while the process root continues
+    /// to represent the original pattern for exact semantic comparisons.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn install_ets_match_pattern_source(
+        &mut self,
+        request: &ResidentEtsRequest,
+        source: dreamvm_term::OwnedTerm,
+    ) -> Result<(), (ResidentEtsFailure, dreamvm_term::OwnedTerm)> {
+        if let Err(failure) = self.validate_ets_request(request) {
+            return Err((failure, source));
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::MatchPatternDetach { table } = old else {
+            holder.stage = old;
+            return Err((ResidentEtsFailure::StaleRequest, source));
+        };
+        holder.match_compile = Some(SelectedTraceMatchCompileWorkspace::new_ets_pattern(source));
+        holder.stage = ResidentEtsStage::MatchPatternCompile { table };
+        Ok(())
+    }
+
+    /// Charge bounded pattern validation before taking a table snapshot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_ets_match_pattern_compile(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.fcalls <= 0 {
+            return Ok(());
+        }
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if !matches!(&holder.stage, ResidentEtsStage::MatchPatternCompile { .. }) {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        let workspace = holder
+            .match_compile
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
+        let progress = workspace.resume(budget);
+        let charged = match &progress {
+            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged })
+            | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
+                work_charged,
+                ..
+            })
+            | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready {
+                work_charged,
+                ..
+            }) => *work_charged,
+            Err(failure) => failure.work_charged,
+        };
+        self.fcalls = self
+            .fcalls
+            .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+        match progress {
+            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }) => Ok(()),
+            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity { required, .. }) => {
+                workspace.reserve_capacity(required).map_err(|rejection| match rejection {
+                    dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
+                        ResidentEtsFailure::Allocation
+                    }
+                    _ => ResidentEtsFailure::Projection,
+                })
+            }
+            Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. }) => {
+                let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+                let ResidentEtsStage::MatchPatternCompile { table } = old else {
+                    return Err(ResidentEtsFailure::StaleRequest);
+                };
+                holder.match_compile = None;
+                holder.match_program = Some(program);
+                holder.stage = ResidentEtsStage::FoldStart { table };
+                Ok(())
+            }
+            Err(failure) => {
+                holder.stage = match failure.rejection {
+                    dreamvm_ets::SelectedTraceMatchCompileRejection::Invalid(_) => {
+                        ResidentEtsStage::Badarg
+                    }
+                    dreamvm_ets::SelectedTraceMatchCompileRejection::SystemLimit => {
+                        ResidentEtsStage::SystemLimit
+                    }
+                    dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
+                        ResidentEtsStage::SystemLimit
+                    }
+                    _ => return Err(ResidentEtsFailure::Projection),
+                };
+                holder.match_compile = None;
+                Ok(())
+            }
+        }
     }
 
     /// Advance one exact fold object without replaying a completed callback.
@@ -26831,25 +26987,53 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .ok_or(ResidentEtsFailure::StaleRequest)?
             == 0
         {
-            let holder = self.resident_ets.as_ref().expect("validated holder");
-            let result = holder
-                .fold_acc_root
-                .ok_or(ResidentEtsFailure::StaleRequest)?;
-            let destination = holder.destination;
-            *self.prepared_operand_destination_slot(destination) = result;
-            self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Ready;
+            if self
+                .resident_ets
+                .as_ref()
+                .is_some_and(|holder| holder.operation == ResidentEtsOperation::MatchObject)
+            {
+                let holder = self.resident_ets.as_mut().expect("validated holder");
+                let plan = Self::ets_lookup_plan(holder.match_results.len())?;
+                let results = core::mem::take(&mut holder.match_results);
+                holder.match_candidate = None;
+                holder.candidate_root = None;
+                holder.key_root = None;
+                holder.match_program = None;
+                holder.stage = ResidentEtsStage::ResultImport {
+                    owned: Some(results),
+                    plan: Some(plan),
+                };
+            } else {
+                let holder = self.resident_ets.as_ref().expect("validated holder");
+                let result = holder
+                    .fold_acc_root
+                    .ok_or(ResidentEtsFailure::StaleRequest)?;
+                let destination = holder.destination;
+                *self.prepared_operand_destination_slot(destination) = result;
+                self.resident_ets.as_mut().expect("validated holder").stage = ResidentEtsStage::Ready;
+            }
             return Ok(true);
         }
         if self.fcalls <= 0 {
             return Ok(false);
         }
-        let plan = Self::ets_existing_plan()?;
+        let match_object = self
+            .resident_ets
+            .as_ref()
+            .is_some_and(|holder| holder.operation == ResidentEtsOperation::MatchObject);
+        let plan = if match_object {
+            None
+        } else {
+            Some(Self::ets_existing_plan()?)
+        };
         let mut owned = Vec::new();
-        owned
-            .try_reserve_exact(1)
-            .map_err(|_| ResidentEtsFailure::Allocation)?;
-        if owned.capacity() < 1 {
-            return Err(ResidentEtsFailure::Allocation);
+        if !match_object {
+            owned
+                .try_reserve_exact(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+            if owned.capacity() < 1 {
+                return Err(ResidentEtsFailure::Allocation);
+            }
         }
 
         let holder = self.resident_ets.as_mut().expect("validated holder");
@@ -26897,16 +27081,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .remaining
             .checked_sub(1)
             .ok_or(ResidentEtsFailure::Table)?;
-        owned.push(object);
         let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
         let ResidentEtsStage::FoldCursor { cursor } = old else {
             unreachable!("the fold cursor stage was checked")
         };
-        holder.stage = ResidentEtsStage::CandidateImport {
-            continuation: Some(ResidentEtsCandidateContinuation::Fold { cursor }),
-            owned: Some(owned),
-            plan: Some(plan),
-        };
+        if match_object {
+            holder.match_candidate = Some(object);
+            holder.stage = ResidentEtsStage::FoldCallback { cursor };
+        } else {
+            owned.push(object);
+            holder.stage = ResidentEtsStage::CandidateImport {
+                continuation: Some(ResidentEtsCandidateContinuation::Fold { cursor }),
+                owned: Some(owned),
+                plan,
+            };
+        }
         self.fcalls = self.fcalls.saturating_sub(1);
         Ok(false)
     }
@@ -27544,6 +27733,170 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         Ok(())
+    }
+
+    /// Commit one completed object-pattern decision. The table-owned source
+    /// survives matching, so the result list retains the exact snapshot
+    /// object without copying it through the process heap.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_ets_match_candidate(
+        &mut self,
+        request: &ResidentEtsRequest,
+        matched: bool,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if holder.operation != ResidentEtsOperation::MatchObject {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if holder.match_candidate.is_none() {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if matched && holder.match_results.len() >= holder.match_results.capacity() {
+            return Err(ResidentEtsFailure::Allocation);
+        }
+        let old = core::mem::replace(&mut holder.stage, ResidentEtsStage::Badarg);
+        let ResidentEtsStage::FoldCallback { cursor } = old else {
+            holder.stage = old;
+            return Err(ResidentEtsFailure::StaleRequest);
+        };
+        let candidate = holder.match_candidate.take().expect("candidate was checked");
+        if matched {
+            holder.match_results.push(candidate);
+        }
+        holder.candidate_root = None;
+        holder.match_evaluation = None;
+        holder.stage = ResidentEtsStage::FoldCursor { cursor };
+        Ok(())
+    }
+
+    /// Project and compare one snapshot object under bounded host-only work.
+    /// Both source owners are immutable detached values; this path neither
+    /// mutates the table nor lends a process-heap coordinate across yields.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn advance_ets_match_candidate(
+        &mut self,
+        request: &ResidentEtsRequest,
+    ) -> Result<(), ResidentEtsFailure> {
+        self.validate_ets_request(request)?;
+        if self.fcalls <= 0 {
+            return Ok(());
+        }
+        let budget = usize::try_from(self.fcalls).unwrap_or(usize::MAX).min(64);
+        let holder = self.resident_ets.as_mut().expect("validated holder");
+        if holder.operation != ResidentEtsOperation::MatchObject
+            || !matches!(&holder.stage, ResidentEtsStage::FoldCallback { .. })
+        {
+            return Err(ResidentEtsFailure::StaleRequest);
+        }
+        if holder.match_results.len() >= holder.match_results.capacity() {
+            holder
+                .match_results
+                .try_reserve(1)
+                .map_err(|_| ResidentEtsFailure::Allocation)?;
+        }
+        if holder.match_evaluation.is_none() {
+            if holder.match_object_compile.is_none() {
+                let source = holder
+                    .match_candidate
+                    .as_ref()
+                    .ok_or(ResidentEtsFailure::StaleRequest)?
+                    .clone();
+                holder.match_object_compile =
+                    Some(SelectedTraceMatchCompileWorkspace::new_ets_object(source));
+            }
+            let compiler = holder
+                .match_object_compile
+                .as_mut()
+                .ok_or(ResidentEtsFailure::StaleRequest)?;
+            let progress = compiler.resume(budget);
+            let charged = match &progress {
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { work_charged })
+                | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
+                    work_charged,
+                    ..
+                })
+                | Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready {
+                    work_charged,
+                    ..
+                }) => *work_charged,
+                Err(failure) => failure.work_charged,
+            };
+            self.fcalls = self
+                .fcalls
+                .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+            match progress {
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Pending { .. }) => {}
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::NeedCapacity {
+                    required,
+                    ..
+                }) => compiler.reserve_capacity(required).map_err(|rejection| match rejection {
+                    dreamvm_ets::SelectedTraceMatchCompileRejection::Storage => {
+                        ResidentEtsFailure::Allocation
+                    }
+                    _ => ResidentEtsFailure::Projection,
+                })?,
+                Ok(dreamvm_ets::SelectedTraceMatchCompileProgress::Ready { program, .. }) => {
+                    let pattern = holder
+                        .match_program
+                        .as_ref()
+                        .ok_or(ResidentEtsFailure::StaleRequest)?
+                        .clone();
+                    holder.match_evaluation = Some(
+                        dreamvm_ets::SelectedEtsPatternMatchWorkspace::new(pattern, program)
+                            .map_err(|_| ResidentEtsFailure::Projection)?,
+                    );
+                    holder.match_object_compile = None;
+                }
+                Err(failure) => {
+                    holder.match_object_compile = None;
+                    holder.match_candidate = None;
+                    holder.stage = match failure.rejection {
+                        dreamvm_ets::SelectedTraceMatchCompileRejection::Storage
+                        | dreamvm_ets::SelectedTraceMatchCompileRejection::SystemLimit => {
+                            ResidentEtsStage::SystemLimit
+                        }
+                        _ => return Err(ResidentEtsFailure::Projection),
+                    };
+                }
+            }
+            return Ok(());
+        }
+        let matcher = holder
+            .match_evaluation
+            .as_mut()
+            .ok_or(ResidentEtsFailure::StaleRequest)?;
+        let progress = matcher.resume(budget).map_err(|_| ResidentEtsFailure::Projection)?;
+        let charged = match &progress {
+            dreamvm_ets::SelectedEtsPatternMatchProgress::Pending { work_charged }
+            | dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity {
+                work_charged,
+                ..
+            }
+            | dreamvm_ets::SelectedEtsPatternMatchProgress::Ready {
+                work_charged,
+                ..
+            } => *work_charged,
+        };
+        self.fcalls = self
+            .fcalls
+            .saturating_sub(i32::try_from(charged).unwrap_or(i32::MAX));
+        match progress {
+            dreamvm_ets::SelectedEtsPatternMatchProgress::Pending { .. } => Ok(()),
+            dreamvm_ets::SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => {
+                matcher.reserve_capacity(required).map_err(|rejection| match rejection {
+                    dreamvm_ets::SelectedEtsPatternMatchRejection::Storage => {
+                        ResidentEtsFailure::Allocation
+                    }
+                    _ => ResidentEtsFailure::Projection,
+                })
+            }
+            dreamvm_ets::SelectedEtsPatternMatchProgress::Ready { matched, .. } => {
+                self.finish_ets_match_candidate(request, matched)
+            }
+        }
     }
 
     /// Retain an imported take result until its table removal commits.
@@ -66510,6 +66863,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("insert_new", 2) => (ResidentEtsOperation::InsertNew, "insert_new"),
             ("foldl", 3) => (ResidentEtsOperation::FoldLeft, "foldl"),
             ("foldr", 3) => (ResidentEtsOperation::FoldRight, "foldr"),
+            ("match_object", 2) => (ResidentEtsOperation::MatchObject, "match_object"),
             _ => return None,
         };
         let Some(registry) = self
@@ -66699,7 +67053,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             ResidentEtsOperation::Lookup
                             | ResidentEtsOperation::LookupElement
                             | ResidentEtsOperation::LookupElementDefault
-                            | ResidentEtsOperation::Member,
+                            | ResidentEtsOperation::Member
+                            | ResidentEtsOperation::MatchObject,
                             dreamvm_ets::AccessMode::Public | dreamvm_ets::AccessMode::Protected,
                         ) => true,
                         (
@@ -66825,7 +67180,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         operation,
                         ResidentEtsOperation::Insert | ResidentEtsOperation::InsertNew
                     );
-                    if matches!(
+                    if operation == ResidentEtsOperation::MatchObject {
+                        self.process
+                            .resident_ets
+                            .as_mut()
+                            .expect("an ETS holder was admitted")
+                            .stage = ResidentEtsStage::MatchPatternDetach { table };
+                    } else if matches!(
                         operation,
                         ResidentEtsOperation::FoldLeft | ResidentEtsOperation::FoldRight
                     ) {
@@ -66897,6 +67258,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 Some(ResidentEtsStage::FoldCallback { .. }) => {
+                    if operation == ResidentEtsOperation::MatchObject {
+                        return Some(Err(InterpError::EtsSettlementRequested {
+                            request: self.process.ets_request().unwrap_or_else(|failure| {
+                                panic!("validated ETS holder rejected its request: {failure}")
+                            }),
+                        }));
+                    }
                     if self.process.x_regs.len() < 3 {
                         return Some(Err(InterpError::EtsSettlementFailed(
                             ResidentEtsFailure::StaleRequest,
@@ -67251,6 +67619,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | ResidentEtsStage::SelectedHash { .. }
                     | ResidentEtsStage::FoldStart { .. }
                     | ResidentEtsStage::FoldCursor { .. }
+                    | ResidentEtsStage::MatchPatternDetach { .. }
+                    | ResidentEtsStage::MatchPatternCompile { .. }
                     | ResidentEtsStage::SelectedOrdered { .. }
                     | ResidentEtsStage::Missing { .. }
                     | ResidentEtsStage::ProjectInsertKey { .. }

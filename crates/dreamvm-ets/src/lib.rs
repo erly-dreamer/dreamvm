@@ -202,6 +202,8 @@ pub use selected_store::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use selected_trace_match::{
+    SelectedEtsPatternMatchCapacity, SelectedEtsPatternMatchProgress,
+    SelectedEtsPatternMatchRejection, SelectedEtsPatternMatchWorkspace,
     MAX_SELECTED_TRACE_PATTERN_NODES, SelectedTraceBodyOutcome, SelectedTraceCallOpcode,
     SelectedTraceInputPathId, SelectedTraceInputPathStep, SelectedTraceInputRole,
     SelectedTraceMatchCompileCapacity, SelectedTraceMatchCompileFailure,

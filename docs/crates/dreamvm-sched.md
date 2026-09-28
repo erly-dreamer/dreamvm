@@ -1382,6 +1382,13 @@ same FIFO cutoff. A local destination prepares its resident signal before the
 monitored reply alias is installed; publication then consumes both admissions.
 Retry keeps the built owner, cancellation drops it, and an absent process
 completes the caller with `noproc`.
+An exact resident native exit source uses the same owner-exit FIFO transaction
+as a startup close; normal async and thread completion must publish that
+source before the resident can disappear. A callback-requested hosted exit
+releases its rootless FIFO head only after the complete close is parked. Its
+exact generation may then publish the callback's ordered reply while the host
+is terminal-pending, before the completion fence consumes the close. Closing
+attachments cannot publish another callback effect.
 
 A native-only selected fiber retains a send or direct-exit encode recipe in its
 park holder until it becomes one owned value. The destination route prepares

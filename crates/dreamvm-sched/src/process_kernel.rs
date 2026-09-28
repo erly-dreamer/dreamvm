@@ -25337,6 +25337,46 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 Err(failure) => abort(task, request, failure),
             },
+            Action::DetachMatchPattern => {
+                let source = match task.interp.ets_match_pattern_source_word(&request) {
+                    Ok(source) => source,
+                    Err(failure) => return abort(task, request, failure),
+                };
+                let owned = match self.detach_running_owned_term(task, heap_scope, source) {
+                    Ok(owned) => owned,
+                    Err(RunningOwnedTermDetachFailure::RootInventory) => {
+                        return RunningResidentMaterialization::Retry(request);
+                    }
+                    Err(RunningOwnedTermDetachFailure::Detach(_)) => {
+                        return abort(task, request, Failure::HeapInstall);
+                    }
+                };
+                match task.interp.install_ets_match_pattern_source(&request, owned) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err((failure, owned)) => {
+                        drop(owned);
+                        abort(task, request, failure)
+                    }
+                }
+            }
+            Action::AdvanceMatchPatternCompile => {
+                match task.interp.advance_ets_match_pattern_compile(&request) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
+            Action::AdvanceMatchCandidate => {
+                match task.interp.advance_ets_match_candidate(&request) {
+                    Ok(()) => RunningResidentMaterialization::Installed,
+                    Err(Failure::Allocation | Failure::RootInventory) => {
+                        RunningResidentMaterialization::Retry(request)
+                    }
+                    Err(failure) => abort(task, request, failure),
+                }
+            }
             Action::AdvanceFold => match task.interp.advance_ets_fold(&request) {
                 Ok(_) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {
@@ -45027,7 +45067,10 @@ impl ProcessKernel {
                     .directory_generation(&from)
                     == Some(generation)
                     && self.contains_resident(&from)
-                    && self.host_attachments.selected_native_effect_identity(&from).map(|(active, _)| active)
+                    && self
+                        .host_attachments
+                        .selected_native_effect_identity(&from)
+                        .map(|(active, _)| active)
                         == Some(generation)
             });
         if !valid_subject || self.selected_host_op_cutoff_active() {
@@ -45237,8 +45280,11 @@ impl ProcessKernel {
             } if self.state().pid_directory_handle().directory_generation(&pending.from)
                 != Some(*generation)
                 || !self.contains_resident(&pending.from)
-                || self.host_attachments.selected_native_effect_identity(&pending.from)
-                    .map(|(active, _)| active) != Some(*generation)
+                || self
+                    .host_attachments
+                    .selected_native_effect_identity(&pending.from)
+                    .map(|(active, _)| active)
+                    != Some(*generation)
         ) {
             let incident = match pending.state {
                 PendingSelectedOffVmSendState::Semantic(source) => source.retire_with_incident(),
@@ -45811,7 +45857,10 @@ impl ProcessKernel {
                 .directory_generation(&from)
                 != Some(generation)
                 || !self.contains_resident(&from)
-                || self.host_attachments.selected_native_effect_identity(&from).map(|(active, _)| active)
+                || self
+                    .host_attachments
+                    .selected_native_effect_identity(&from)
+                    .map(|(active, _)| active)
                     != Some(generation)
         }) {
             if let Some(incident) = retire_selected_send_values(message) {
