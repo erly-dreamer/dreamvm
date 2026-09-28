@@ -1157,27 +1157,25 @@ impl YieldingBifContinuation for ListDirContinuation {
             String::new()
         };
         match trap_blocking_resume_future_with(
-            move |token| {
-                match kind {
-                    ListDirKind::PrimFile => crate::ops::blocking_selected_list_dir(
-                        &path,
-                        &caller,
-                        invalid_name,
-                        encoding,
-                        &token,
-                    ),
-                    ListDirKind::Loader => crate::ops::blocking_selected_loader_list_dir(
-                        &path,
-                        &caller,
-                        target,
-                        source
-                            .as_ref()
-                            .expect("loader listing retains its virtual source snapshot"),
-                        invalid_name,
-                        encoding,
-                        &token,
-                    ),
-                }
+            move |token| match kind {
+                ListDirKind::PrimFile => crate::ops::blocking_selected_list_dir(
+                    &path,
+                    &caller,
+                    invalid_name,
+                    encoding,
+                    &token,
+                ),
+                ListDirKind::Loader => crate::ops::blocking_selected_loader_list_dir(
+                    &path,
+                    &caller,
+                    target,
+                    source
+                        .as_ref()
+                        .expect("loader listing retains its virtual source snapshot"),
+                    invalid_name,
+                    encoding,
+                    &token,
+                ),
             },
             file_resume_recipe,
             move || {
@@ -2128,7 +2126,7 @@ pub fn prim_file_read_link_info1_selected<'call>(
 fn start_metadata_with_options<'call>(follow_links: bool) -> NativeOutcome<'call> {
     NativeOutcome::YieldingBifStart(YieldingBifStart::new(MetadataSeed {
         follow_links,
-        encoding: crate::native_name_encoding(),
+        encoding: crate::encoding::resolve_native_name_encoding(),
     }))
 }
 

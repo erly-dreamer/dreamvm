@@ -150,10 +150,17 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         selected::prim_file_read_link_info1_selected_shim as *const (),
         selected::prim_file_read_file_info2_selected_shim as *const (),
         selected::prim_file_read_link_info2_selected_shim as *const (),
-        #[cfg(unix)]
-        selected::prim_file_get_device_cwd_nif_selected_shim as *const (),
     ];
-    core::hint::black_box(providers).len()
+    let count = core::hint::black_box(providers).len();
+    #[cfg(unix)]
+    {
+        let unix_provider = selected::prim_file_get_device_cwd_nif_selected_shim as *const ();
+        count + usize::from(!core::hint::black_box(unix_provider).is_null())
+    }
+    #[cfg(not(unix))]
+    {
+        count
+    }
 }
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
