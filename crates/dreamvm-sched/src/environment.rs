@@ -19,6 +19,7 @@ use std::sync::{
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::VmRegistries;
 use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_ssl::SslHoBifTable;
 use dreamvm_code_server::{ActivatedExecutionModule, CodePath, CodeServer};
 use dreamvm_config::BootMode;
@@ -261,6 +262,7 @@ pub struct BifDispatch {
     ///
     /// Routes `ssl:filter_cipher_suites/2` through the interpreter's rooted
     /// staged apply-fun continuation.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ssl_ho_bif_table: SslHoBifTable,
 }
 
@@ -297,6 +299,7 @@ impl BifDispatch {
         for (module, function, arity) in self.ets_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         for (module, function, arity) in self.ssl_ho_bif_table.iter_native_mfas() {
             insert(module, function, arity);
         }
@@ -976,8 +979,7 @@ impl Environment {
         atom_table: Arc<AtomTable>,
         bif_table: BifTable,
         modules: ModuleRegistry,
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        ets_registry: EtsRegistry,
+        #[cfg(not(feature = "term-heap-kernel-migration"))] ets_registry: EtsRegistry,
         vm_registries: Arc<VmRegistries>,
         logging_backend: Arc<dreamvm_logging::Backend>,
         identity_domain: dreamvm_term::VmIdentityDomain,
@@ -1007,6 +1009,7 @@ impl Environment {
             ets_bif_table: EtsBifTable::new(),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: EtsHoBifTable::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ssl_ho_bif_table: SslHoBifTable::new(),
         });
         vm_registries

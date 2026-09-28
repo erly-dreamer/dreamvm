@@ -125,6 +125,7 @@ use smallvec::SmallVec;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{NetKernelStartOpts, ProcessBifKind, ProcessBifTable};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_ssl::SslHoBifTable;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::NifLoadTermDocumentSession as OwnedTermDocumentSession;
@@ -1591,6 +1592,7 @@ pub struct ProcessBifCtx<'a> {
     /// continuation shared by the other interpreter-backed higher-order BIFs.
     /// `None` means HO ssl BIFs are disabled for this slot: the call falls
     /// through to user-module dispatch.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub ssl_ho_bif_table: Option<&'a SslHoBifTable>,
     /// Module table for cross-module `call_ext`/`call_ext_only` dispatch.
     ///
@@ -2331,6 +2333,7 @@ impl<'a> ProcessBifCtx<'a> {
             port_table: None,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             ets_ho_bif_table: None,
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             ssl_ho_bif_table: None,
             module_table: None,
             code_server: None,

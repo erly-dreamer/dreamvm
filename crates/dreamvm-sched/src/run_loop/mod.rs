@@ -5543,6 +5543,7 @@ impl Scheduler {
                                     &slot.env.resident_ets_registry,
                                 )),
                                 ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
+                                #[cfg(not(feature = "term-heap-kernel-migration"))]
                                 ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
                                 module_table: Some(module_table),
                                 code_server: Some(Arc::clone(&slot.env.code_server)),
@@ -5684,6 +5685,7 @@ impl Scheduler {
                     #[cfg(feature = "term-heap-kernel-migration")]
                     resident_ets_registry: Some(Arc::clone(&slot.env.resident_ets_registry)),
                     ets_ho_bif_table: Some(&slot.env.bifs.ets_ho_bif_table),
+                    #[cfg(not(feature = "term-heap-kernel-migration"))]
                     ssl_ho_bif_table: Some(&slot.env.bifs.ssl_ho_bif_table),
                     // Dispatch snapshot for this slot. Refreshed from the module
                     // registry only when code loading/purge bumped the generation.
