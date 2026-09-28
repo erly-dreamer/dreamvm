@@ -177,10 +177,6 @@ pub(crate) fn list_dir_invalid_name() -> InvalidName {
 /// binary regardless of the mode. The boot path selects the `list_dir` variant
 /// via [`list_dir_invalid_name`] from `VmFlags::filename_warning_mode`
 /// installed by `dreamvm-cli`.
-pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
-    ok_dir_names_with_warning(names, invalid, |_| {})
-}
-
 /// Render directory names and report each undecodable entry selected by the
 /// `+fnuw` policy before skipping it. Keeping the callback here lets the
 /// term-and-filesystem adapter remain independent of process ownership while
@@ -220,39 +216,6 @@ fn ok_dir_names_with_warning_in_encoding(
     }
     items.reverse();
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) fn selected_ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> FileReply {
-    let encoding = crate::encoding::resolve_native_name_encoding();
-    selected_ok_dir_names_in_encoding(names, invalid, encoding)
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-fn selected_ok_dir_names_in_encoding(
-    names: Vec<Vec<u8>>,
-    invalid: InvalidName,
-    encoding: crate::encoding::NativeNameEncoding,
-) -> FileReply {
-    let mut items = Vec::with_capacity(names.len());
-    for name in names.into_iter().rev() {
-        match selected_decode_native_name(&name, encoding) {
-            Some(charlist) => items.push(charlist),
-            None => match invalid {
-                InvalidName::Skip | InvalidName::Warning => {}
-                InvalidName::KeepAsBinary => items.push(FileReply::binary(name)),
-                InvalidName::Error => {
-                    let reason = FileReply::tuple([
-                        FileReply::atom("no_translation"),
-                        FileReply::binary(name),
-                    ]);
-                    return FileReply::tuple([FileReply::atom("error"), reason]);
-                }
-            },
-        }
-    }
-    items.reverse();
-    FileReply::ok_value(FileReply::list(items))
 }
 
 /// Selected `prim_file:list_dir/1` reply and its ordered filename warnings.
@@ -480,11 +443,6 @@ pub(crate) fn selected_error_named_reason(reason: &str) -> FileReply {
     FileReply::error_named(reason)
 }
 
-/// `error`: the bare atom `erl_prim_loader:read_file/1` returns on failure.
-pub(crate) fn error_atom() -> Term {
-    term_atom(atom_error())
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn selected_error_atom() -> FileReply {
     FileReply::atom("error")
@@ -500,8 +458,8 @@ pub(crate) fn selected_error_atom() -> FileReply {
 /// bytes fall back to a per-byte latin-1 rendering so the boot path keeps
 /// working on a path that happens to mix encodings. This is the single-name
 /// path (`get_cwd`, `read_link`); the directory-listing verbs go through
-/// [`ok_dir_names`], which is encoding-aware and applies the OTP skip / raw-
-/// binary treatment to undecodable entries.
+/// the encoding-aware directory conversion, which applies the OTP skip and
+/// raw-binary treatment to undecodable entries.
 pub(crate) fn bytes_to_charlist(bytes: &[u8]) -> Term {
     match std::str::from_utf8(bytes) {
         Ok(s) => int_charlist(s.chars().map(|c| c as i64)),
@@ -753,14 +711,14 @@ mod tests {
             crate::encoding::NativeNameEncoding::Utf8,
             |raw| FilenameWarning::new(caller.clone(), raw),
         );
-        let visible_reply = selected_ok_dir_names_in_encoding(
+        let visible_reply = selected_list_dir_reply_in_encoding(
             names.clone(),
             InvalidName::Skip,
             crate::encoding::NativeNameEncoding::Utf8,
-        )
-        .into_term();
+            |_| unreachable!("skip mode cannot construct a warning DTO"),
+        );
 
-        assert_eq!(result.reply.into_term(), visible_reply);
+        assert_eq!(result.reply.into_term(), visible_reply.reply.into_term());
         assert_eq!(result.warnings.len(), 2);
         let expected_names = [&b"bad_b_\xfe"[..], &b"bad_a_\xff"[..]];
         for (warning, expected_name) in result.warnings.iter().zip(expected_names) {

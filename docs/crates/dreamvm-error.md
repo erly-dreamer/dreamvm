@@ -109,12 +109,13 @@ return-plan source. One destination prepares and publishes the complete
 warning-and-return transaction or retains the intact request for retry. The
 filesystem operation is never replayed on destination refusal.
 
-Selected `erl_prim_loader:get_file/1` uses the same one-shot boundary for an
-uncommon POSIX error. `LoaderFileResumeRequest` retains the rootless report
-description and the bare `error` return plan. The destination prepares the
-registered-logger event and caller return before publishing either. A
-prepublication refusal retains the complete request without repeating the
-file read.
+Selected `erl_prim_loader:get_file/1` and `list_dir/1` use the same one-shot
+boundary for an uncommon POSIX error. `LoaderFileResumeRequest` retains the
+rootless report description and the bare `error` return plan. The destination
+prepares the registered-logger event and caller return before publishing
+either. A prepublication refusal retains the complete request without
+repeating the host operation. The report description names the exact loader
+operation, so retry cannot change `list_dir` into `get_file`.
 
 ## Boundaries and verification
 

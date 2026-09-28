@@ -25,9 +25,8 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    InvalidName, VirtualFileInfo, error_atom, error_named_reason, error_posix,
-    list_dir_invalid_name, ok_atom, ok_binary, ok_dir_names, ok_dir_names_with_warning,
-    ok_virtual_file_info,
+    VirtualFileInfo, error_named_reason, error_posix, list_dir_invalid_name, ok_atom, ok_binary,
+    ok_dir_names_with_warning, ok_virtual_file_info,
 };
 
 fn atom_term(name: &str) -> Term {
@@ -239,36 +238,6 @@ pub fn list_dir_detached(dirname: Term) -> Result<Term, Exception> {
     list_dir_with_warning(dirname, |_| {})
 }
 
-/// `erl_prim_loader:list_dir(Dirname) -> {ok, Names} | error`.
-#[dreamvm_bif_macro::bif(module = "erl_prim_loader", name = "list_dir", arity = 1, cost = 5)]
-pub fn bif_erl_prim_loader_list_dir_1(dirname: Term) -> Result<NativeOutcome, Exception> {
-    let Ok(path) = extract_path(&dirname) else {
-        return Ok(NativeOutcome::Return(error_atom()));
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(names) => ok_dir_names(names, InvalidName::Skip),
-                BlockingIo::Posix(_) | BlockingIo::Closed => error_atom(),
-            },
-        )
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        crate::trap::trap_io_cancellable_build(
-            move |token| blocking_list_dir(&path, &token),
-            |result| match result {
-                BlockingIo::Ok(names) => {
-                    crate::reply::selected_ok_dir_names(names, InvalidName::Skip)
-                }
-                BlockingIo::Posix(_) | BlockingIo::Closed => crate::reply::selected_error_atom(),
-            },
-        )
-    }
-}
-
 // ---------------------------------------------------------------------------
 // prim_file:write_file/2
 // ---------------------------------------------------------------------------
@@ -464,6 +433,87 @@ pub(crate) fn blocking_selected_list_dir(
         BlockingIo::Closed => crate::trap::FileTrapTerminal::Return(
             crate::reply::selected_error_named_reason("closed"),
         ),
+    }
+}
+
+/// Complete one loader host listing with OTP's bare error and logger policy.
+///
+/// Successful listings share `prim_file:list_dir/1`'s selected filename
+/// conversion and warning transaction. The loader's `check_file_result/3`
+/// then collapses a translation failure to bare `error`.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn blocking_selected_loader_list_dir(
+    path: &Path,
+    caller: &dreamvm_term::Pid,
+    target: String,
+    source: &dreamvm_process::SelectedLoaderFileSource,
+    invalid_name: crate::reply::InvalidName,
+    encoding: crate::NativeNameEncoding,
+    token: &CancelToken,
+) -> crate::trap::FileTrapTerminal {
+    if token.is_cancelled() {
+        return crate::trap::FileTrapTerminal::Return(crate::reply::selected_error_atom());
+    }
+    if let Some(virtual_names) = source.list_virtual_dir(path) {
+        let reply = match virtual_names {
+            Some(names) => {
+                let names = names.into_iter().map(|name| {
+                    crate::trap::FileReply::list(
+                        name.chars()
+                            .map(|character| crate::trap::FileReply::integer(u32::from(character))),
+                    )
+                });
+                crate::trap::FileReply::ok_value(crate::trap::FileReply::list(names))
+            }
+            None => crate::reply::selected_error_atom(),
+        };
+        return crate::trap::FileTrapTerminal::Return(reply);
+    }
+    match blocking_list_dir(path, token) {
+        BlockingIo::Ok(names) => {
+            let result = crate::reply::selected_list_dir_reply_in_encoding(
+                names,
+                invalid_name,
+                encoding,
+                |raw_name| dreamvm_error::FilenameWarning::new(caller.clone(), raw_name),
+            );
+            if matches!(
+                &result.reply,
+                crate::trap::FileReply::Tuple(fields)
+                    if matches!(fields.first(), Some(crate::trap::FileReply::Atom(atom)) if atom.as_str() == "error")
+            ) {
+                crate::trap::FileTrapTerminal::Return(crate::reply::selected_error_atom())
+            } else {
+                crate::trap::FileTrapTerminal::PrimFileListDir {
+                    reply: result.reply,
+                    warnings: result.warnings,
+                }
+            }
+        }
+        BlockingIo::Posix(reason) => {
+            let reply = crate::reply::selected_error_atom();
+            if matches!(
+                &reason,
+                erly_file::PosixError::Enoent
+                    | erly_file::PosixError::Enotdir
+                    | erly_file::PosixError::Einval
+            ) {
+                crate::trap::FileTrapTerminal::Return(reply)
+            } else {
+                crate::trap::FileTrapTerminal::LoaderFileError {
+                    reply,
+                    error: dreamvm_error::LoaderFileError::new(
+                        caller.clone(),
+                        target.into_boxed_str(),
+                        reason.to_atom_str().into(),
+                        dreamvm_error::LoaderFileOperation::ListDir,
+                    ),
+                }
+            }
+        }
+        BlockingIo::Closed => {
+            crate::trap::FileTrapTerminal::Return(crate::reply::selected_error_atom())
+        }
     }
 }
 

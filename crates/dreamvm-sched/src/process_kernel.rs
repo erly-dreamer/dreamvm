@@ -8052,7 +8052,9 @@ fn selected_loader_file_error_report(
     if !target.is_empty() {
         report.push_str(&format!("Target: {target}. "));
     }
-    report.push_str("Function: get_file. ");
+    report.push_str("Function: ");
+    report.push_str(error.operation().as_str());
+    report.push_str(". ");
     if let Some(name) = registered_name {
         report.push_str(&format!("Process: {}.", name.as_str()));
     }

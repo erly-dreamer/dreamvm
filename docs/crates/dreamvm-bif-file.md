@@ -135,6 +135,17 @@ before releasing the caller.
 For a registered port, the scheduler publishes OTP's `badsig` signal to its
 connected process while leaving the port alive.
 
+Selected `erl_prim_loader:list_dir/1` uses the rooted
+`prim_file:list_dir/1` path collector and cancellable directory worker for
+host directories. The loader owns a frozen virtual-directory source, so an
+`.ez` directory is listed on that worker rather than probed as a host
+directory. The interpreter answers embedded and primary archive paths from
+their in-memory snapshots. Host success retains OTP's directory-name order
+and filename warning policy; translation failure and ordinary host errors
+become the bare atom `error`. An uncommon POSIX error publishes the typed
+`list_dir` logger event before the caller's bare error return. The old
+owning-term callback and static registry row are gone.
+
 The host-file branch of `erl_prim_loader:read_file_info/1` now uses the same
 rooted path collector and dirty-I/O terminal as selected private metadata.
 It builds `{ok, #file_info{}}` with local timestamps or the bare atom `error`.

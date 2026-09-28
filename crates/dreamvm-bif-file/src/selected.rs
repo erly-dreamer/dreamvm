@@ -33,6 +33,14 @@ struct ListDirSeed {
     caller: Pid,
     invalid_name: crate::reply::InvalidName,
     encoding: crate::NativeNameEncoding,
+    kind: ListDirKind,
+    source: Option<SelectedLoaderFileSource>,
+}
+
+#[derive(Clone, Copy)]
+enum ListDirKind {
+    PrimFile,
+    Loader,
 }
 
 impl YieldingBifSeed for ListDirSeed {
@@ -59,7 +67,12 @@ impl YieldingBifSeed for ListDirSeed {
             caller: self.caller,
             invalid_name: self.invalid_name,
             encoding: self.encoding,
-            path: PathCollector::new(*path),
+            path: match self.kind {
+                ListDirKind::PrimFile => PathCollector::new(*path),
+                ListDirKind::Loader => PathCollector::for_loader_get_file(*path, self.encoding),
+            },
+            kind: self.kind,
+            source: self.source,
         }))
     }
 }
@@ -304,6 +317,8 @@ struct ListDirContinuation {
     invalid_name: crate::reply::InvalidName,
     encoding: crate::NativeNameEncoding,
     path: PathCollector,
+    kind: ListDirKind,
+    source: Option<SelectedLoaderFileSource>,
 }
 
 #[derive(Clone, Copy)]
@@ -735,6 +750,7 @@ impl YieldingBifContinuation for LoaderGetFileContinuation {
                                 caller,
                                 target.into_boxed_str(),
                                 reason.to_atom_str().into(),
+                                dreamvm_error::LoaderFileOperation::GetFile,
                             ),
                         }
                     }
@@ -1107,7 +1123,11 @@ impl YieldingBifContinuation for ListDirContinuation {
         let path = match self.path.resume(context)? {
             PathCollection::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
             PathCollection::Invalid => {
-                return finish_reply(context, FileReply::error(Atom::known("badarg")));
+                let reply = match self.kind {
+                    ListDirKind::PrimFile => FileReply::error(Atom::known("badarg")),
+                    ListDirKind::Loader => crate::reply::selected_error_atom(),
+                };
+                return finish_reply(context, reply);
             }
             PathCollection::Untranslatable => {
                 return Err(YieldingResumeFailure::BackendInvariant);
@@ -1117,18 +1137,56 @@ impl YieldingBifContinuation for ListDirContinuation {
         let caller = self.caller.clone();
         let invalid_name = self.invalid_name;
         let encoding = self.encoding;
+        let kind = self.kind;
+        let source = self.source.clone();
+        let target = if matches!(kind, ListDirKind::Loader) {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if self.path.binary {
+                String::new()
+            } else {
+                match encoding {
+                    crate::NativeNameEncoding::Utf8 => std::str::from_utf8(bytes)
+                        .expect("the loader list collector emits valid UTF-8")
+                        .to_owned(),
+                    crate::NativeNameEncoding::Latin1 => {
+                        bytes.iter().map(|byte| char::from(*byte)).collect()
+                    }
+                }
+            }
+        } else {
+            String::new()
+        };
         match trap_blocking_resume_future_with(
             move |token| {
-                crate::ops::blocking_selected_list_dir(
-                    &path,
-                    &caller,
-                    invalid_name,
-                    encoding,
-                    &token,
-                )
+                match kind {
+                    ListDirKind::PrimFile => crate::ops::blocking_selected_list_dir(
+                        &path,
+                        &caller,
+                        invalid_name,
+                        encoding,
+                        &token,
+                    ),
+                    ListDirKind::Loader => crate::ops::blocking_selected_loader_list_dir(
+                        &path,
+                        &caller,
+                        target,
+                        source
+                            .as_ref()
+                            .expect("loader listing retains its virtual source snapshot"),
+                        invalid_name,
+                        encoding,
+                        &token,
+                    ),
+                }
             },
             file_resume_recipe,
-            || file_resume_recipe(FileTrapTerminal::Return(FileReply::error_named("closed"))),
+            move || {
+                let reply = match kind {
+                    ListDirKind::PrimFile => FileReply::error_named("closed"),
+                    ListDirKind::Loader => crate::reply::selected_error_atom(),
+                };
+                file_resume_recipe(FileTrapTerminal::Return(reply))
+            },
         ) {
             Ok(future) => Ok(YieldingBifStep::Trap {
                 future,
@@ -1746,6 +1804,8 @@ pub fn list_dir_selected<'call>(
         caller: caller.clone(),
         invalid_name: crate::reply::list_dir_invalid_name(),
         encoding: crate::encoding::resolve_native_name_encoding(),
+        kind: ListDirKind::PrimFile,
+        source: None,
     }))
 }
 
@@ -1777,6 +1837,48 @@ pub fn list_dir_all_selected<'call>(
         caller: caller.clone(),
         invalid_name: crate::reply::InvalidName::KeepAsBinary,
         encoding: crate::encoding::resolve_native_name_encoding(),
+        kind: ListDirKind::PrimFile,
+        source: None,
+    }))
+}
+
+/// List a host or `.ez` directory for OTP's loader with its bare error contract.
+///
+/// The interpreter resolves embedded archive directories first. The host
+/// continuation keeps its path rooted until projection, then lets the dirty
+/// worker query its frozen archive snapshot before the host filesystem. It
+/// publishes filename warnings or an uncommon POSIX logger event before the
+/// caller's return.
+#[dreamvm_bif_macro::bif(
+    module = "erl_prim_loader",
+    name = "list_dir",
+    arity = 1,
+    cost = 5,
+    charge_owner = "continuation",
+    wants_process = true
+)]
+pub fn erl_prim_loader_list_dir_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    _: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a mismatched loader caller leaves the exception terminal available");
+    }
+    let Some(source) = process.take_loader_file_source() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("a missing loader snapshot leaves the exception terminal available");
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(ListDirSeed {
+        caller: caller.clone(),
+        invalid_name: crate::reply::list_dir_invalid_name(),
+        encoding: crate::encoding::resolve_native_name_encoding(),
+        kind: ListDirKind::Loader,
+        source: Some(source),
     }))
 }
 

@@ -13,7 +13,7 @@
 pub use dreamvm_error::BifFn;
 
 use crate::ops::{
-    bif_erl_prim_loader_list_dir_1_shim, bif_file_native_name_encoding_0_shim,
+    bif_file_native_name_encoding_0_shim,
     bif_file_write_file_2_shim, bif_file_write_file_3_shim, bif_prim_file_advise_4_shim,
     bif_prim_file_allocate_3_shim, bif_prim_file_close_1_shim, bif_prim_file_copy_3_shim,
     bif_prim_file_datasync_1_shim, bif_prim_file_ipread_s32bu_p32bu_3_shim,
@@ -264,16 +264,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 1,
         cost: 3,
         func: bif_prim_file_get_handle_1_shim,
-    },
-    // -----------------------------------------------------------------------
-    // erl_prim_loader
-    // -----------------------------------------------------------------------
-    BifEntry {
-        module: "erl_prim_loader",
-        function: "list_dir",
-        arity: 1,
-        cost: 5,
-        func: bif_erl_prim_loader_list_dir_1_shim,
     },
     // -----------------------------------------------------------------------
     // file module

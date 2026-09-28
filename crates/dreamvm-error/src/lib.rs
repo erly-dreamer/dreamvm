@@ -692,22 +692,50 @@ impl PrimFileListDirResumeRejection {
     }
 }
 
+/// Loader operation named in an OTP `check_file_result/3` report.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoaderFileOperation {
+    /// `erl_prim_loader:get_file/1`.
+    GetFile,
+    /// `erl_prim_loader:list_dir/1`.
+    ListDir,
+}
+
+impl LoaderFileOperation {
+    /// Return the atom name printed by the pinned OTP report.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GetFile => "get_file",
+            Self::ListDir => "list_dir",
+        }
+    }
+}
+
 /// Rootless description of one loader file error reported to `logger`.
 #[doc(hidden)]
 pub struct LoaderFileError {
     caller: dreamvm_term::Pid,
     target: Box<str>,
     reason: Box<str>,
+    operation: LoaderFileOperation,
 }
 
 impl LoaderFileError {
     /// Retain the original caller, requested filename, and POSIX atom name.
     #[must_use]
-    pub fn new(caller: dreamvm_term::Pid, target: Box<str>, reason: Box<str>) -> Self {
+    pub fn new(
+        caller: dreamvm_term::Pid,
+        target: Box<str>,
+        reason: Box<str>,
+        operation: LoaderFileOperation,
+    ) -> Self {
         Self {
             caller,
             target,
             reason,
+            operation,
         }
     }
 
@@ -715,6 +743,12 @@ impl LoaderFileError {
     #[must_use]
     pub fn parts(&self) -> (&dreamvm_term::Pid, &str, &str) {
         (&self.caller, &self.target, &self.reason)
+    }
+
+    /// Return the exact public loader operation whose failure is reported.
+    #[must_use]
+    pub const fn operation(&self) -> LoaderFileOperation {
+        self.operation
     }
 }
 

@@ -2048,14 +2048,15 @@ retires the request without late output. An absent logger, or one that dies
 before commit, drops the best-effort warning without losing the directory
 return. The default composition still uses its separate raw staged-send path.
 
-Selected `erl_prim_loader:get_file/1` carries an uncommon POSIX error and its
-bare `error` result through a similar parked destination. The destination
-reads the caller's current group leader and registered name, resolves the
-registered `logger`, builds OTP's report and metadata map, and prepares the
-logger route and return before either is published. The return is installed
-first, then the event is delivered while the caller remains parked. A
-prepublication refusal retains the complete request without rerunning the
-file read.
+Selected `erl_prim_loader:get_file/1` and `list_dir/1` carry an uncommon
+POSIX error and its bare `error` result through a similar parked destination.
+The destination reads the caller's current group leader and registered name,
+resolves the registered `logger`, builds OTP's report and metadata map, and
+prepares the logger route and return before either is published. The return
+is installed first, then the event is delivered while the caller remains
+parked. A prepublication refusal retains the complete request without
+rerunning the host operation. The report's function name comes from the typed loader
+operation retained by the request.
 When no logger is registered, the same terminal prints the fixed label tuple
 and Report charlist with OTP's printable-list rules before releasing the
 caller. Write failure is best-effort, as in OTP's `display/1`.
