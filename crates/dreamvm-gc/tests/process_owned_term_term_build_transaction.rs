@@ -1,7 +1,5 @@
 //! Atomic process recipient construction from retained OwnedTerm roles.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::convert::Infallible;
 
 use dreamvm_gc::{ProcessHeap, Rootset};

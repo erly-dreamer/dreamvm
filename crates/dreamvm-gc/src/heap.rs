@@ -1,26 +1,18 @@
 //! Per-process heap and generational collection policy.
 //!
 //! The selected ProcessHeap owns one RegionSet and collects through a complete
-//! mutable execution-word inventory. An inverse-gated snapshot model remains
-//! for the native-only feature closure.
+//! mutable execution-word inventory.
 //!
 //! Heap sizing follows the pinned 64-bit OTP reference: a 233-word initial
 //! young heap, OTP's Fibonacci-plus-growth table, a fixed old-space limit
 //! between full sweeps, and `u16::MAX` minor collections by default. A major
 //! collection discards old space and resizes young space to the survivor set.
 //!
-//! Before releasing a dead resource term, the collector invokes the optional
-//! [`ResourceDropHook`]. Production call sites install
-//! `ForceCloseResourceDropHook`; focused tests may pass `None`.
+//! Resource retirement is part of the RegionSet owner transaction.
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use std::collections::HashMap;
-// FxHash over the internal set of heap addresses: keys are `usize` box
-// addresses, never adversarial, so the cheap non-crypto hash beats SipHash.
-// Matches `collector.rs`, which already keys its scan scratch on FxHash.
 use std::time::Instant;
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 std::thread_local! {
     static FAIL_NEXT_GUARDED_ROOT_SCRATCH: std::cell::Cell<bool> = const {
         std::cell::Cell::new(false)
@@ -30,13 +22,13 @@ std::thread_local! {
     };
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 std::thread_local! {
     static TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 fn take_test_process_region_term_build_retirement_incident() -> bool {
     TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT.with(|armed| armed.replace(false))
 }
@@ -47,7 +39,7 @@ fn take_test_process_region_term_build_retirement_incident() -> bool {
 /// This test-only observation seam changes only the incident bit returned
 /// after the RegionSet replacement has committed. It does not bypass term
 /// construction, root rewriting, heap accounting, or result publication.
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub fn test_arm_process_region_term_build_retirement_incident() {
     TEST_NEXT_PROCESS_REGION_TERM_BUILD_RETIREMENT_INCIDENT.with(|armed| {
@@ -58,7 +50,6 @@ pub fn test_arm_process_region_term_build_retirement_incident() {
     });
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReplacementOwnerExitFanoutStorageFault {
     Destinations,
@@ -66,7 +57,6 @@ enum ReplacementOwnerExitFanoutStorageFault {
     Cohorts,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn take_replacement_owner_exit_fanout_storage_fault(
     #[cfg_attr(not(test), allow(unused_variables))] point: ReplacementOwnerExitFanoutStorageFault,
 ) -> bool {
@@ -84,7 +74,7 @@ fn take_replacement_owner_exit_fanout_storage_fault(
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod guarded_owned_cohort_tests {
     use core::convert::Infallible;
 
@@ -266,7 +256,7 @@ mod guarded_owned_cohort_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod active_writable_process_facade_tests {
     use core::convert::Infallible;
 
@@ -405,7 +395,7 @@ mod active_writable_process_facade_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod get_map_elements_selection_tests {
     use core::{convert::Infallible, num::NonZeroU64};
 
@@ -527,7 +517,7 @@ mod get_map_elements_selection_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod off_vm_owned_plan_tests {
     use core::convert::Infallible;
 
@@ -598,7 +588,7 @@ mod off_vm_owned_plan_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod provided_stacktrace_normalization_tests {
     use core::convert::Infallible;
 
@@ -728,7 +718,7 @@ mod provided_stacktrace_normalization_tests {
     }
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod replacement_owner_exit_fanout_tests {
     use core::num::NonZeroUsize;
 
@@ -770,9 +760,6 @@ mod replacement_owner_exit_fanout_tests {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     AtomIndex, DetachedTerm, ExecutionWord, ExecutionWordError, LexicalTermClass,
     ModuleLiteralTermBuildPreparationRejection, ModuleLiteralValueBatchPreparationRejection,
@@ -805,7 +792,6 @@ use dreamvm_term::{
 };
 
 /// Irreversible production RegionSet collection outcome.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct RegionSetGcCommit {
@@ -836,15 +822,12 @@ pub struct ProcessHeapObservation {
     pub max_minor_gcs: u16,
     /// BEAM-visible young heap capacity with selected off-heap mailbox-only
     /// storage removed from RegionSet's physical capacity history.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub max_heap_young_limit: usize,
     /// BEAM-visible old heap capacity paired with `max_heap_young_limit`.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub max_heap_old_limit: usize,
 }
 
 /// Why one process-owned execution value could not become an immutable owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessOwnedTermDetachFailure {
@@ -866,7 +849,6 @@ pub enum ProcessOwnedTermDetachFailure {
 }
 
 /// Why one process-owned value could not become a move-only detached value.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ProcessDetachedTermDetachFailure {
@@ -880,7 +862,6 @@ pub enum ProcessDetachedTermDetachFailure {
 /// available for retry. `Detach` follows the resident owner swap but still
 /// precedes reply publication; callers must contain it as a fatal target-side
 /// settlement rather than retrying an unrooted constructed result.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ProcessDetachedTermBuildFailure {
@@ -894,7 +875,6 @@ pub enum ProcessDetachedTermBuildFailure {
 ///
 /// Pins are transaction-local roles. The supplied trace remains in the
 /// scheduler's complete root inventory until the build commits.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "the prepared trace must build or retire"]
 pub struct PreparedProvidedStacktraceNormalization {
@@ -902,7 +882,6 @@ pub struct PreparedProvidedStacktraceNormalization {
     pins: Vec<RegionSetPinnedTerm>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl PreparedProvidedStacktraceNormalization {
     /// Consume the prepared trace into the existing pin-aware build terminal.
     #[must_use]
@@ -912,7 +891,6 @@ impl PreparedProvidedStacktraceNormalization {
 }
 
 /// Failure before any owner or root publication while normalizing a trace.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessProvidedStacktraceNormalizationFailure {
@@ -926,7 +904,6 @@ pub enum ProcessProvidedStacktraceNormalizationFailure {
     Build(RegionSetTermBuildRejection),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum ProvidedStacktraceFrame {
     Modern(usize),
@@ -934,7 +911,6 @@ enum ProvidedStacktraceFrame {
     LegacyMfa([usize; 3]),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn pin_provided_stacktrace_field(
     frame: &RegionSetTermRef<'_>,
     index: usize,
@@ -946,7 +922,6 @@ fn pin_provided_stacktrace_field(
         .map_err(ProcessProvidedStacktraceNormalizationFailure::Projection)
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn prepare_provided_stacktrace_from_ref(
     trace: RegionSetTermRef<'_>,
     prefix_len: usize,
@@ -1090,7 +1065,6 @@ fn prepare_provided_stacktrace_from_ref(
 }
 
 /// Preparation failure before one writable-binary purpose transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessRegionWritableAppendPreparationFailure<InventoryError> {
@@ -1107,7 +1081,6 @@ pub enum ProcessRegionWritableAppendPreparationFailure<InventoryError> {
 }
 
 /// Source-conserving prepublication writable-append failure.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionWritableAppendFailure {
     /// Exact unconsumed tail for retry or terminal retirement.
@@ -1116,7 +1089,6 @@ pub struct ProcessRegionWritableAppendFailure {
     pub rejection: RegionSetWritableAppendRejection,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ProcessRegionWritableAppendFailure {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -1133,7 +1105,6 @@ impl core::fmt::Debug for ProcessRegionWritableAppendFailure {
 /// and `Publication` follow that swap and are terminal. The temporary owner
 /// never contains caller roots or arbitrary resource hooks, and no owner,
 /// word, or root identity escapes this purpose transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum OffVmOwnedTermBuildFailure<ResolveError> {
@@ -1155,7 +1126,6 @@ pub enum OffVmOwnedTermBuildFailure<ResolveError> {
 ///
 /// A retry carries the exact role vector and unconsumed plan. A fatal result
 /// follows the private owner swap, so replay would duplicate that transition.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum OffVmRecoverableOwnedTermBuildFailure {
     /// The private build rejected before publication.
@@ -1172,7 +1142,6 @@ pub enum OffVmRecoverableOwnedTermBuildFailure {
     },
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
     /// Whether retry would replay a committed temporary-owner transition.
     #[must_use]
@@ -1186,7 +1155,6 @@ impl<ResolveError> OffVmOwnedTermBuildFailure<ResolveError> {
 /// `Install` is prepublication and returns the exact original recipe. The
 /// remaining variants follow the sole resident-owner swap and are fatal
 /// settlement failures; retry would replay a committed heap transition.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ProcessRecoverableOwnedTermBuildFailure {
     /// Destination installation rejected before publication.
@@ -1219,7 +1187,6 @@ pub enum ProcessRecoverableOwnedTermBuildFailure {
 /// The exact immutable source roles and semantic plan remain caller-owned so
 /// an outer durable event can restore its original front without rebuilding
 /// or replaying any source hook.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRecoverableOwnedTermInstallFailure {
     /// Exact caller-owned roles in their original order.
@@ -1230,7 +1197,6 @@ pub struct ProcessRecoverableOwnedTermInstallFailure {
     pub failure: RegionSetFragmentInstallFailure,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ProcessRecoverableOwnedTermBuildFailure {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -1260,7 +1226,6 @@ impl core::fmt::Debug for ProcessRecoverableOwnedTermBuildFailure {
 }
 
 /// Why one tuple child could not become an immutable owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessOwnedTupleElementDetachFailure {
@@ -1273,7 +1238,6 @@ pub enum ProcessOwnedTupleElementDetachFailure {
 }
 
 /// Why one exact process-owned root cohort could not become immutable.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessOwnedTermCohortDetachFailure {
@@ -1318,7 +1282,6 @@ pub enum ProcessOwnedTermCohortDetachFailure {
 }
 
 /// One bounded step of a process-owned cohort detach.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ProcessOwnedTermCohortDetachProgress {
     /// One charged semantic unit completed without publication.
@@ -1341,7 +1304,6 @@ pub enum ProcessOwnedTermCohortDetachProgress {
 }
 
 /// Move-only process owner for one bounded immutable cohort detach.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessOwnedTermCohortDetachSession {
     roles: Vec<ProcessOwnedTermCohortProjection>,
@@ -1350,7 +1312,6 @@ pub struct ProcessOwnedTermCohortDetachSession {
     detach: Option<RegionSetFragmentDetachSession>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessOwnedTermCohortDetachSession {
     /// Visit every source root retained by the suspended lower transaction.
     pub fn visit_roots_mut<'roots>(&'roots mut self, visit: impl FnMut(&'roots mut ExecutionWord)) {
@@ -1369,7 +1330,6 @@ impl ProcessOwnedTermCohortDetachSession {
 }
 
 /// Why one preallocated owner-exit fanout could not detach its source roles.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub enum ProcessOwnedTermFanoutDetachFailure {
@@ -1400,7 +1360,6 @@ pub enum ProcessOwnedTermFanoutDetachFailure {
 }
 
 /// Why one replacement owner-exit reason could not enter its exact fanout.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ReplacementOwnerExitFanoutRejection {
@@ -1421,7 +1380,6 @@ pub enum ReplacementOwnerExitFanoutRejection {
 ///
 /// The reason remains valid because every fallible allocation and schema
 /// check completes before its sealed owner is duplicated or moved.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct ReplacementOwnerExitFanoutFailure {
@@ -1429,7 +1387,6 @@ pub struct ReplacementOwnerExitFanoutFailure {
     rejection: ReplacementOwnerExitFanoutRejection,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ReplacementOwnerExitFanoutFailure {
     /// Borrow the exact pre-consumption rejection.
     #[must_use]
@@ -1444,7 +1401,6 @@ impl ReplacementOwnerExitFanoutFailure {
 }
 
 /// One exact destination-ordered fanout of immutable owned-term cohorts.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "every owned-term cohort must publish or retire"]
 pub struct OwnedTermFanout {
@@ -1452,13 +1408,11 @@ pub struct OwnedTermFanout {
 }
 
 /// Allocation-free consuming iteration over an owner-exit fanout.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct OwnedTermFanoutIntoIter {
     cohorts: std::vec::IntoIter<OwnedTermCohort>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl OwnedTermFanout {
     /// Number of destination cohorts in exact publication order.
     #[must_use]
@@ -1481,7 +1435,6 @@ impl OwnedTermFanout {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Iterator for OwnedTermFanoutIntoIter {
     type Item = OwnedTermCohort;
 
@@ -1494,17 +1447,14 @@ impl Iterator for OwnedTermFanoutIntoIter {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl DoubleEndedIterator for OwnedTermFanoutIntoIter {
     fn next_back(&mut self) -> Option<Self::Item> {
         self.cohorts.next_back()
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ExactSizeIterator for OwnedTermFanoutIntoIter {}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl std::iter::FusedIterator for OwnedTermFanoutIntoIter {}
 
 /// Duplicate one sealed replacement reason into exact one-role exit cohorts.
@@ -1526,7 +1476,6 @@ impl std::iter::FusedIterator for OwnedTermFanoutIntoIter {}
 ///
 /// Returns the intact reason with an empty-destination, non-singular arity, or
 /// exact-storage rejection. No error publishes a destination cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub fn fanout_replacement_owner_exit_reason(
     reason: OwnedTerm,
@@ -1620,13 +1569,11 @@ pub fn fanout_replacement_owner_exit_reason(
     })
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ProcessOwnedTermProjection {
     Inline(Result<OwnedTerm, PortableImmediateRejection>),
     Compound,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 enum ProcessOwnedTermCohortProjection {
     Inline(OwnedTerm),
     Compound,
@@ -1639,14 +1586,12 @@ enum ProcessOwnedTermCohortProjection {
 /// this scope, so no bare word can recover heap authority and no second owner
 /// or ambient process lookup is introduced. Named operations never return the
 /// heap or its RegionSet owner.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessTermScope<'scope> {
     heap: &'scope mut ProcessHeap,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessTermScope<'_> {
     /// Collect this process through one complete scheduler-admitted root set.
     #[doc(hidden)]
@@ -5021,7 +4966,6 @@ impl ProcessTermScope<'_> {
 }
 
 /// One move-only payload plus optional live-label Fragment transit.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ProcessDetachedMessageRootBatch {
@@ -5029,7 +4973,6 @@ pub struct ProcessDetachedMessageRootBatch {
 }
 
 /// Source-resident scalar classification for one selected I/O reply body.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessDetachedIoReplyShape {
@@ -5039,7 +4982,6 @@ pub enum ProcessDetachedIoReplyShape {
     Other,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessDetachedMessageRootBatch {
     /// Borrow the same-VM Internal ReplyAs identity, when classified.
     #[must_use]
@@ -5081,7 +5023,6 @@ impl ProcessDetachedMessageRootBatch {
 /// The admission carries no projection, construction, collection, import,
 /// retirement, or raw owner access. It exists only while preparing one exact
 /// collection or Fragment-import root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionRootAdmission<'scan> {
     owner: &'scan mut RegionSetOwner,
@@ -5094,7 +5035,6 @@ pub struct ProcessRegionRootAdmission<'scan> {
 /// The scheduler constructs this value from its sealed category ranges. It
 /// retains no root slot or RegionSet owner. The collector consumes it against
 /// the already rewritten word buffer before finalizing the pass accounting.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionPostCollection<'roots> {
     map_update: Option<ProcessRegionMapUpdatePostCollection<'roots>>,
@@ -5104,7 +5044,6 @@ pub struct ProcessRegionPostCollection<'roots> {
     yielding_semantic_pair: Option<ProcessRegionYieldingSemanticPairPostCollection<'roots>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ProcessRegionMapUpdatePostCollection<'roots> {
     update_generation: u64,
     category_start: usize,
@@ -5113,7 +5052,6 @@ struct ProcessRegionMapUpdatePostCollection<'roots> {
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ProcessRegionMapQueryPostCollection<'roots> {
     update_generation: u64,
     category_start: usize,
@@ -5122,7 +5060,6 @@ struct ProcessRegionMapQueryPostCollection<'roots> {
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct ProcessRegionLexicalSemanticPostCollection<'roots> {
     update_generation: u64,
     category_start: usize,
@@ -5133,7 +5070,6 @@ struct ProcessRegionLexicalSemanticPostCollection<'roots> {
 
 /// One yielding snapshot workspace bound to exact `YieldingBif` category
 /// coordinates for allocation-free postcollection refresh.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
     snapshot_generation: u64,
@@ -5144,7 +5080,6 @@ pub struct ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
 }
 
 /// One yielding semantic-pair workspace bound to `YieldingBif` coordinates.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionYieldingSemanticPairPostCollection<'roots> {
     generation: u64,
@@ -5155,7 +5090,6 @@ pub struct ProcessRegionYieldingSemanticPairPostCollection<'roots> {
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'roots> ProcessRegionYieldingSemanticPairPostCollection<'roots> {
     #[must_use]
     pub fn new(
@@ -5177,7 +5111,6 @@ impl<'roots> ProcessRegionYieldingSemanticPairPostCollection<'roots> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'roots> ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
     #[must_use]
     pub fn new(
@@ -5197,7 +5130,6 @@ impl<'roots> ProcessRegionYieldingMapSnapshotPostCollection<'roots> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'roots> ProcessRegionPostCollection<'roots> {
     /// Construct an empty post-rewrite operation for a taskless or hibernate
     /// inventory.
@@ -5530,7 +5462,6 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 #[allow(
     dead_code,
     reason = "the body is a compile-time negative capability proof"
@@ -5628,7 +5559,6 @@ fn assert_process_region_capabilities_are_move_only_and_thread_bound() {
     > as AmbiguousIfSync<_>>::check;
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionRootAdmission<'_> {
     /// Validate one root word against the exact process owner.
     ///
@@ -5645,7 +5575,6 @@ impl ProcessRegionRootAdmission<'_> {
 }
 
 /// Terminal of one process root-inventory collection operation.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionCollectionFailure<InventoryError> {
@@ -5658,7 +5587,6 @@ pub enum ProcessRegionCollectionFailure<InventoryError> {
 }
 
 /// Preparation failure before a staged Fragment message is consumed.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionFragmentInstallPreparationFailure<InventoryError> {
@@ -5671,7 +5599,6 @@ pub enum ProcessRegionFragmentInstallPreparationFailure<InventoryError> {
 }
 
 /// Preparation failure before one direct destination build.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> {
@@ -5688,7 +5615,6 @@ pub enum ProcessRegionTermBuildPreparationFailure<InventoryError, ResolveError> 
 }
 
 /// Preparation failure for a callback-complete rootless term build.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub enum ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, ResolveError> {
     /// The term lease no longer names the exact destination owner.
@@ -5707,7 +5633,6 @@ pub enum ProcessRegionRootlessTermBuildPreparationFailure<InventoryError, Resolv
 }
 
 /// Preparation failure before a fused module-literal build may mutate B5.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, ResolveError> {
@@ -5722,7 +5647,6 @@ pub enum ProcessRegionModuleLiteralTermBuildPreparationFailure<InventoryError, R
 }
 
 /// Preparation failure before a fused OwnedTerm build may mutate B5.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, ResolveError> {
@@ -5737,7 +5661,6 @@ pub enum ProcessRegionOwnedTermTermBuildPreparationFailure<InventoryError, Resol
 }
 
 /// Failure before one persistent-map pair result becomes publishable.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
@@ -5752,7 +5675,6 @@ pub enum ProcessRegionPersistentMapPairFailure<InventoryError, ResolveError> {
 }
 
 /// Failure before a resident map snapshot cons becomes publishable.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionResidentMapSnapshotFailure<InventoryError> {
@@ -5763,7 +5685,6 @@ pub enum ProcessRegionResidentMapSnapshotFailure<InventoryError> {
 }
 
 /// Failure before one dynamic map-semantic root joins its holder inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionMapUpdateSemanticRootFailure<InventoryError> {
@@ -5778,7 +5699,6 @@ pub enum ProcessRegionMapUpdateSemanticRootFailure<InventoryError> {
 }
 
 /// Failure before one logical map-update point joins the complete inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionMapUpdatePointFailure<InventoryError> {
@@ -5810,7 +5730,6 @@ pub enum ProcessRegionMapUpdatePointFailure<InventoryError> {
 }
 
 /// Postcommit status for one holder-private map-update result point.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessRegionMapUpdatePointCommit {
@@ -5819,7 +5738,6 @@ pub struct ProcessRegionMapUpdatePointCommit {
 }
 
 /// Opaque result and scalar progress from one persistent-map snapshot step.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionPersistentMapSnapshotStep {
@@ -5832,7 +5750,6 @@ pub enum ProcessRegionPersistentMapSnapshotStep {
 }
 
 /// Preparation failure before a same-VM owned value can enter a process.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermInstallPreparationFailure<InventoryError, ResolveError> {
@@ -5848,7 +5765,6 @@ pub enum ProcessRegionOwnedTermInstallPreparationFailure<InventoryError, Resolve
 
 /// Preparation failure before an activated-literal batch can enter one
 /// process transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError> {
@@ -5863,7 +5779,6 @@ pub enum ProcessRegionModuleLiteralBatchInstallPreparationFailure<InventoryError
 }
 
 /// Preparation failure before an owned-value cohort enters one process.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, ResolveError> {
@@ -5886,7 +5801,6 @@ pub enum ProcessRegionOwnedTermCohortInstallPreparationFailure<InventoryError, R
 
 /// Preparation failure before an independently backed owned-value batch enters
 /// one process transaction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum ProcessRegionOwnedTermImportBatchInstallPreparationFailure<InventoryError, ResolveError> {
@@ -5903,7 +5817,6 @@ pub enum ProcessRegionOwnedTermImportBatchInstallPreparationFailure<InventoryErr
 }
 
 /// Irreversible process-heap publication of one Fragment root cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessRegionFragmentInstallCommit {
@@ -5914,7 +5827,6 @@ pub struct ProcessRegionFragmentInstallCommit {
 }
 
 /// Prepared sole-owner transaction for one complete process root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionFragmentInstaller<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -5925,7 +5837,6 @@ pub struct ProcessRegionFragmentInstaller<'heap, 'roots> {
 }
 
 /// Prepared one-shot direct construction under a complete process inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionTermBuilder<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -5937,7 +5848,6 @@ pub struct ProcessRegionTermBuilder<'heap, 'roots> {
 }
 
 /// Prepared fused literal import and enclosing build under one root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -5949,7 +5859,6 @@ pub struct ProcessRegionModuleLiteralTermBuildInstaller<'heap, 'roots> {
 }
 
 /// Prepared fused OwnedTerm import and build under one root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -5961,7 +5870,6 @@ pub struct ProcessRegionOwnedTermTermBuildInstaller<'heap, 'roots> {
 }
 
 /// Recoverable prepared owned-role build under one complete root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -5980,7 +5888,6 @@ pub struct ProcessRegionRecoverableOwnedTermTermBuildInstaller<'heap, 'roots> {
 /// consumer is the interpreter's holder-aware trap-result publisher, which
 /// validates either a saved direct process-BIF X0 continuation or the generic
 /// native/fiber X0 destination.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a built process term must publish into its reserved holder"]
@@ -5990,7 +5897,6 @@ pub struct ProcessBuiltTerm {
 }
 
 /// Why one opaque built tuple could not fill its unpublished output cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum ProcessBuiltTupleProjectionRejection {
@@ -6009,7 +5915,6 @@ pub enum ProcessBuiltTupleProjectionRejection {
     Projection(RegionSetTermProjectionRejection),
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessBuiltTerm {
     /// Fill the exact private holder slot owned by a scheduler publication
     /// partition.
@@ -6027,7 +5932,6 @@ impl ProcessBuiltTerm {
 /// The cohort is move-only and exposes no word, root identity, Fragment
 /// owner, Store, or caller output slot. Consuming traversal retains the exact
 /// input role order.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a built process term cohort must publish every ordered role"]
 pub struct ProcessBuiltTermCohort {
@@ -6036,14 +5940,12 @@ pub struct ProcessBuiltTermCohort {
 }
 
 /// Allocation-free consuming traversal of one built process-term cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessBuiltTermCohortIter {
     words: std::vec::IntoIter<ExecutionWord>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessBuiltTermCohort {
     /// Number of ordered roles produced by the atomic import.
     #[must_use]
@@ -6068,7 +5970,6 @@ impl ProcessBuiltTermCohort {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl Iterator for ProcessBuiltTermCohortIter {
     type Item = ProcessBuiltTerm;
 
@@ -6084,10 +5985,8 @@ impl Iterator for ProcessBuiltTermCohortIter {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ExactSizeIterator for ProcessBuiltTermCohortIter {}
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl core::fmt::Debug for ProcessBuiltTermCohort {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -6098,7 +5997,6 @@ impl core::fmt::Debug for ProcessBuiltTermCohort {
 }
 
 /// Irreversible publication of one directly constructed resident value.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ProcessRegionTermBuildCommit {
@@ -6112,7 +6010,6 @@ pub struct ProcessRegionTermBuildCommit {
 }
 
 /// Irreversible publication of one active-writable result.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ProcessRegionWritableAppendCommit {
@@ -6123,7 +6020,6 @@ pub struct ProcessRegionWritableAppendCommit {
     pub retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionWritableAppendCommit {
     /// Consume the commit into its unpublished result and scalar observations.
     #[doc(hidden)]
@@ -6137,7 +6033,6 @@ impl ProcessRegionWritableAppendCommit {
 }
 
 /// Irreversible fused activated-literal import and enclosing construction.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ProcessRegionModuleLiteralTermBuildCommit {
@@ -6152,7 +6047,6 @@ pub struct ProcessRegionModuleLiteralTermBuildCommit {
     pub retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionModuleLiteralTermBuildCommit {
     /// Consume the committed transaction into its unpublished result and report.
     pub fn into_parts(
@@ -6175,7 +6069,6 @@ impl ProcessRegionModuleLiteralTermBuildCommit {
 }
 
 /// Irreversible publication of one ordered activated-module value cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct ProcessRegionModuleLiteralBatchInstallCommit {
@@ -6186,7 +6079,6 @@ pub struct ProcessRegionModuleLiteralBatchInstallCommit {
     pub retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionModuleLiteralBatchInstallCommit {
     /// Consume the commit into its opaque ordered values and observations.
     pub fn into_parts(self) -> (ProcessBuiltTermCohort, RegionSetFragmentInstallReport, bool) {
@@ -6194,7 +6086,6 @@ impl ProcessRegionModuleLiteralBatchInstallCommit {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionTermBuildCommit {
     /// Consume the committed heap transaction into its unpublished result and
     /// scalar report.
@@ -6213,7 +6104,6 @@ impl ProcessRegionTermBuildCommit {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionWritableAppendInstaller<'_, '_> {
     /// Publish one active-writable result and rewrite every admitted root.
     ///
@@ -6269,7 +6159,6 @@ impl ProcessRegionWritableAppendInstaller<'_, '_> {
 }
 
 /// Prepared same-VM owned-value installation under one complete root cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermInstaller<'heap, 'roots> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
@@ -6277,7 +6166,6 @@ pub struct ProcessRegionOwnedTermInstaller<'heap, 'roots> {
 }
 
 /// Prepared complete-root writable append under one process heap borrow.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionWritableAppendInstaller<'heap, 'roots> {
     heap: &'heap mut ProcessHeap,
@@ -6291,7 +6179,6 @@ pub struct ProcessRegionWritableAppendInstaller<'heap, 'roots> {
 }
 
 /// Prepared ordered activated-literal batch under one complete root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionModuleLiteralBatchInstaller<'heap, 'roots> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
@@ -6299,7 +6186,6 @@ pub struct ProcessRegionModuleLiteralBatchInstaller<'heap, 'roots> {
 }
 
 /// Prepared same-VM owned-value cohort under one complete root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermCohortInstaller<'heap, 'roots, 'outputs> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
@@ -6308,7 +6194,6 @@ pub struct ProcessRegionOwnedTermCohortInstaller<'heap, 'roots, 'outputs> {
 }
 
 /// Prepared multi-backing owned import under one complete root inventory.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
     inner: ProcessRegionFragmentInstaller<'heap, 'roots>,
@@ -6317,7 +6202,6 @@ pub struct ProcessRegionOwnedTermImportBatchInstaller<'heap, 'roots, 'outputs> {
 }
 
 /// Irreversible process-heap publication of one owned-value cohort.
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessRegionOwnedTermCohortInstallCommit {
@@ -6329,7 +6213,6 @@ pub struct ProcessRegionOwnedTermCohortInstallCommit {
     pub retirement_incident: bool,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     /// Publish one prepared value into an unpublished resident slot.
     ///
@@ -6475,7 +6358,6 @@ impl<'heap, 'roots> ProcessRegionTermBuilder<'heap, 'roots> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
     /// Commit the literal import and enclosing result through one owner swap.
     ///
@@ -6531,7 +6413,6 @@ impl ProcessRegionModuleLiteralTermBuildInstaller<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
     /// Commit the owned-role import and enclosing result through one swap.
     ///
@@ -6582,7 +6463,6 @@ impl ProcessRegionOwnedTermTermBuildInstaller<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     /// Commit one cloned destination preparation into an unpublished result.
     ///
@@ -6756,7 +6636,6 @@ impl ProcessRegionRecoverableOwnedTermTermBuildInstaller<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionOwnedTermInstaller<'_, '_> {
     /// Consume the prepared source and fill one unpublished resident slot.
     ///
@@ -6793,7 +6672,6 @@ impl ProcessRegionOwnedTermInstaller<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
     /// Commit all activated values and return their opaque ordered cohort.
     ///
@@ -6839,7 +6717,6 @@ impl ProcessRegionModuleLiteralBatchInstaller<'_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
     /// Commit every owned field and fill the prepared unpublished slots.
     ///
@@ -6881,7 +6758,6 @@ impl ProcessRegionOwnedTermCohortInstaller<'_, '_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
     /// Commit all imported sources and fill the unpublished output cohort.
     ///
@@ -6923,7 +6799,6 @@ impl ProcessRegionOwnedTermImportBatchInstaller<'_, '_, '_> {
     }
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 impl ProcessRegionFragmentInstaller<'_, '_> {
     /// Install one whole heap-only mailbox payload and optional live label.
     ///
@@ -7101,8 +6976,6 @@ impl ProcessRegionFragmentInstaller<'_, '_> {
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::hook::ResourceDropHook;
 use crate::rootset::Rootset;
 use crate::stats::GcStats;
 
@@ -7116,31 +6989,6 @@ use crate::stats::GcStats;
 /// collectors compare it with physical BEAM-word occupancy.
 pub const INITIAL_HEAP_SIZE: usize = 233;
 
-/// Bytes per BEAM word on the supported 64-bit targets, matching the
-/// `sizeof(Eterm)` divisor OTP applies when charging binary overhead.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-const BEAM_WORD_BYTES: usize = 8;
-
-/// Off-heap binary payload reachable from `term`, in BEAM words.
-///
-/// Mirrors OTP's `MSO(p).overhead` contribution for one heap value: each
-/// refcounted binary header contributes `orig_size / sizeof(Eterm)`, the *whole
-/// retained allocation* rather than the visible subrange, because that is what
-/// a collection would release. Values under OTP's on-heap threshold contribute
-/// nothing; they live in the heap proper and are already charged there.
-///
-/// Repeated references are counted repeatedly. Two sub-binaries retaining one
-/// allocation are two off-heap headers on OTP's list and are charged twice, so
-/// the sum tracks header count rather than unique allocations.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub fn binary_overhead_words(term: &Term) -> usize {
-    let mut words = 0usize;
-    term.for_each_refc_binary(|info| {
-        words = words.saturating_add(info.size / BEAM_WORD_BYTES);
-    });
-    words
-}
-
 #[inline]
 fn young_binary_vheap_is_full(used: usize, limit: usize) -> bool {
     used > limit
@@ -7151,7 +6999,6 @@ fn old_binary_vheap_is_full(used: usize, limit: usize) -> bool {
     used >= limit
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 fn hibernate_region_set_young_limit(live_words: usize) -> usize {
     INITIAL_HEAP_SIZE.max(live_words.saturating_add(1))
 }
@@ -7372,7 +7219,6 @@ impl ProcessBinaryVHeapPolicy {
     }
 
     /// Replace physical young and old usage while preserving policy limits.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn with_imported_usage(self, bin_vheap: usize, bin_old_vheap: usize) -> Self {
         Self {
             bin_vheap,
@@ -7408,14 +7254,6 @@ impl ProcessBinaryVHeapPolicy {
         }
     }
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn with_young_credit(self, words: usize) -> Self {
-        Self {
-            bin_vheap: self.bin_vheap.saturating_add(words),
-            ..self
-        }
-    }
-
     /// Replace only the floor, matching OTP `process_flag/2`.
     fn with_minimum(self, min_bin_vheap_size: usize) -> Self {
         Self {
@@ -7438,14 +7276,7 @@ impl ProcessBinaryVHeapPolicy {
 /// process holds a scheduler slot. Cross-process and cross-thread transfer
 /// uses a detached owner; the heap itself is never shared.
 pub struct ProcessHeap {
-    /// Terms allocated since the last minor GC (new-space).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    young: Vec<Term>,
-    /// Terms that have survived at least one minor GC.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    old: Vec<Term>,
     /// Sole owner of both direct generations and every cold descriptor.
-    #[cfg(feature = "term-heap-kernel-migration")]
     region_set: RegionSetOwner,
     /// Capacity limit for the young generation before triggering GC.
     young_limit: usize,
@@ -7456,7 +7287,6 @@ pub struct ProcessHeap {
     /// RegionSet physically contains selected off-heap mailbox graphs. This
     /// limit follows the same sizing transitions while excluding storage that
     /// OTP keeps in message fragments.
-    #[cfg(feature = "term-heap-kernel-migration")]
     max_heap_limits: MaxHeapSizeLimits,
     /// Atomic owner of young/old binary usage, their limits, and their floor.
     binary_vheap_policy: ProcessBinaryVHeapPolicy,
@@ -7468,16 +7298,14 @@ pub struct ProcessHeap {
     max_minor_gcs: u16,
 }
 
-#[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
+#[cfg(target_pointer_width = "64")]
 const _: [(); 88] = [(); core::mem::size_of::<ProcessHeap>()];
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MaxHeapSizeLimits {
     young: usize,
     old: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct MaxHeapCollectionSizing {
     kind: RegionSetCollectionKind,
     young_before: usize,
@@ -7489,7 +7317,6 @@ struct MaxHeapCollectionSizing {
     reserved_young_words: usize,
 }
 
-#[cfg(feature = "term-heap-kernel-migration")]
 struct RegionSetCollectionPolicy {
     kind: RegionSetCollectionKind,
     min_heap_size: usize,
@@ -7504,7 +7331,6 @@ impl ProcessHeap {
     /// and install rejection before the temporary RegionSet commits. Success
     /// returns only canonical immutable ownership. No process root inventory or
     /// compatibility `Term` crosses this transaction.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn build_off_vm_owned_plan_recoverable<ResolveError>(
         lease: &SchedulerTermLease,
@@ -7583,7 +7409,6 @@ impl ProcessHeap {
     ///
     /// Returns a typed phase-aware rejection. A postcommit rejection must be
     /// contained as terminal destination failure rather than retried.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn build_off_vm_owned_plan<ResolveError>(
         lease: &SchedulerTermLease,
@@ -7637,9 +7462,7 @@ impl ProcessHeap {
             min_bin_vheap_size: self.binary_vheap_policy.min_bin_vheap_size,
             minor_gcs: self.minor_gc_count(),
             max_minor_gcs: self.max_minor_gcs(),
-            #[cfg(feature = "term-heap-kernel-migration")]
             max_heap_young_limit: self.max_heap_limits.young,
-            #[cfg(feature = "term-heap-kernel-migration")]
             max_heap_old_limit: self.max_heap_limits.old,
         }
     }
@@ -7647,7 +7470,6 @@ impl ProcessHeap {
     /// Project the two physical RegionSet usage totals from the whole process
     /// policy. The term layer neither owns nor reconstructs the three limit
     /// words.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn region_set_binary_vheap_base(&self) -> RegionSetFragmentInstallVHeapBase {
         RegionSetFragmentInstallVHeapBase {
             young_binary_words: self.binary_vheap_policy.bin_vheap,
@@ -7657,29 +7479,15 @@ impl ProcessHeap {
 
     /// Publish one RegionSet replacement's physical usage into the complete
     /// process policy while preserving its limits and floor.
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_region_set_binary_usage(&mut self, young: usize, old: usize) {
         self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(young, old);
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_region_set_install_report(&mut self, report: &RegionSetFragmentInstallReport) {
         self.settle_region_set_binary_usage(
             report.replacement_young_binary_words,
             report.replacement_old_binary_words,
         );
-    }
-
-    /// Create a new `ProcessHeap` with BEAM-default initial limits.
-    ///
-    /// Young-generation limit: `INITIAL_HEAP_SIZE` (233 slots). The young
-    /// backing `Vec` itself starts empty and grows on demand (see
-    /// [`with_capacity`][ProcessHeap::with_capacity]). Old-generation limit:
-    /// `0` -- the old heap is unallocated at spawn (matching OTP's
-    /// `OLD_HEAP(p) == NULL`), sized on the first tenuring minor GC.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn new() -> Self {
-        Self::with_capacity(INITIAL_HEAP_SIZE)
     }
 
     /// Create the sole process heap inside one scheduler term domain.
@@ -7688,26 +7496,10 @@ impl ProcessHeap {
     ///
     /// Returns the exact term-domain, allocation, or RegionSet layout
     /// rejection before publishing a process heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn new_in_term_domain(
         lease: &SchedulerTermLease,
     ) -> Result<Self, RegionSetOwnerBuildRejection> {
         Self::with_capacity_in_term_domain(lease, INITIAL_HEAP_SIZE)
-    }
-
-    /// Create a heap with the given initial young-generation limit.
-    ///
-    /// The old-generation limit starts at `0`: OTP allocates no old heap until
-    /// the first minor GC finds mature data to promote, so a freshly spawned
-    /// process reports `process_info(total_heap_size) == heap_size` and
-    /// `old_heap_block_size == 0`.
-    ///
-    /// Snapshot backing vectors start empty and grow on demand. The configured
-    /// limit remains the value reported through process introspection; it is not
-    /// a Rust allocation capacity.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn with_capacity(initial_young: usize) -> Self {
-        Self::with_capacity_and_min_bin_vheap_size(initial_young, BIN_VH_MIN_SIZE, BIN_VH_MIN_SIZE)
     }
 
     /// Create a process heap with an exact young-generation policy limit.
@@ -7716,7 +7508,6 @@ impl ProcessHeap {
     ///
     /// Returns the exact term-domain, allocation, or RegionSet layout
     /// rejection before publishing a process heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn with_capacity_in_term_domain(
         lease: &SchedulerTermLease,
         initial_young: usize,
@@ -7729,51 +7520,12 @@ impl ProcessHeap {
         )
     }
 
-    /// Create a fresh heap with a requested binary virtual-heap floor.
-    ///
-    /// OTP rounds the spawn option through its heap-size table after applying
-    /// the current VM-local floor, then initializes `min_vheap_size`,
-    /// `bin_vheap_sz`, and `bin_old_vheap_sz` to that same value. Runtime
-    /// `process_flag/2` updates use
-    /// [`set_min_bin_vheap_size`][Self::set_min_bin_vheap_size] instead and do
-    /// not rewrite the two live limits.
-    ///
-    /// OTP 29.0.5 source: `erts/emulator/beam/erl_process.c`, process
-    /// initialization of `min_vheap_size`, `bin_vheap_sz`, and
-    /// `bin_old_vheap_sz`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn with_capacity_and_min_bin_vheap_size(
-        initial_young: usize,
-        requested_min_bin_vheap_size: usize,
-        vm_min_bin_vheap_size: usize,
-    ) -> Self {
-        let min_bin_vheap_size =
-            next_bin_vheap_size_with_floor(requested_min_bin_vheap_size, vm_min_bin_vheap_size);
-        Self {
-            young: Vec::new(),
-            old: Vec::new(),
-            young_limit: initial_young,
-            // Old heap unallocated until the first tenuring minor GC (OTP
-            // `OLD_HEAP == NULL`). Sized then to `next_heap_size(size_before, 1)`
-            // in `size_limits_after_minor`.
-            old_limit: 0,
-            // Both virtual heaps start empty at the OTP floor. A process that
-            // never touches an off-heap binary never moves these.
-            binary_vheap_policy: ProcessBinaryVHeapPolicy::new(min_bin_vheap_size),
-            minor_gc_count: 0,
-            max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-            // Fresh regions share one box so their scheduler-visible addresses
-            // remain stable if the containing Process moves.
-        }
-    }
-
     /// Create a fresh RegionSet-backed heap with binary virtual-heap policy.
     ///
     /// # Errors
     ///
     /// Returns the exact term-domain, allocation, or RegionSet layout
     /// rejection before publishing a process heap.
-    #[cfg(feature = "term-heap-kernel-migration")]
     pub fn with_capacity_and_min_bin_vheap_size_in_term_domain(
         lease: &SchedulerTermLease,
         initial_young: usize,
@@ -7801,7 +7553,6 @@ impl ProcessHeap {
     /// The higher-ranked callback prevents the owner borrow from escaping or
     /// coexisting with collection. The scope exposes value operations, never
     /// the raw RegionSet owner.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn with_term_scope<R>(
         &mut self,
@@ -7823,7 +7574,6 @@ impl ProcessHeap {
     ///
     /// Returns the exact prepublication RegionSet domain, root, allocation,
     /// or storage rejection with the original heap authority restored.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     fn collect_region_set_roots(
         &mut self,
@@ -7943,7 +7693,7 @@ impl ProcessHeap {
                 old_before.saturating_sub(report.reachable_old_words),
             )
         };
-        Ok(RegionSetGcCommit {
+        let result = RegionSetGcCommit {
             stats: GcStats {
                 young_kept: report.reachable_young_words,
                 young_dropped: young_before.saturating_sub(report.reachable_young_words),
@@ -7953,7 +7703,10 @@ impl ProcessHeap {
             },
             retirement_incident: commit.retirement_incident,
             excluded: report.excluded,
-        })
+        };
+        #[cfg(feature = "test-observability")]
+        crate::observability::record_completed_collection(kind, roots.len(), &result.stats);
+        Ok(result)
     }
 
     /// Validate, seal, and collect one complete process root inventory.
@@ -7970,7 +7723,6 @@ impl ProcessHeap {
     ///
     /// Returns a term-domain failure, the caller's typed inventory failure, or
     /// the exact prepublication collection rejection.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn collect_with_region_root_inventory<'roots, InventoryError>(
         &mut self,
@@ -7991,7 +7743,6 @@ impl ProcessHeap {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn collect_with_region_root_inventory_and_min_heap_size<'roots, InventoryError>(
         &mut self,
@@ -8032,7 +7783,6 @@ impl ProcessHeap {
         .map_err(ProcessRegionCollectionFailure::Collection)
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn collect_with_region_root_inventory_and_max_heap_semantics<'roots, InventoryError>(
         &mut self,
@@ -8061,7 +7811,6 @@ impl ProcessHeap {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn collect_with_region_root_inventory_and_max_heap_semantics_lexical<
         'roots,
@@ -8094,7 +7843,6 @@ impl ProcessHeap {
         )
     }
 
-    #[cfg(feature = "term-heap-kernel-migration")]
     fn collect_with_region_root_inventory_and_max_heap_semantics_inner<'roots, InventoryError>(
         &mut self,
         lease: &SchedulerTermLease,
@@ -8154,53 +7902,11 @@ impl ProcessHeap {
         self.max_minor_gcs = n;
     }
 
-    /// Allocate a term in the young generation.
-    ///
-    /// The term is pushed onto the young-generation `Vec`. If the young
-    /// generation has reached its limit, the caller is expected to run
-    /// `gc_minor` before the next allocation (the scheduler handles this
-    /// decision; `ProcessHeap` does not auto-collect).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn alloc(&mut self, term: Term) {
-        // The snapshot model's allocation unit is a whole value, so the payload
-        // it brings is charged here. The walk costs what this collector already
-        // pays per term in `heap_word_size`, and short-circuits on leaves. The
-        // selected RegionSet accounting is handled by its own publication path.
-        self.credit_binary_overhead(binary_overhead_words(&term));
-        self.young.push(term);
-    }
-
     /// Whether the young generation has reached its current size limit.
     ///
     /// The scheduler consults this to decide when to trigger a minor GC.
     pub fn young_full(&self) -> bool {
-        // The selected heap counts physical BEAM words. The inverse-gated
-        // snapshot model counts stored values.
-        {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                self.young.len() > self.young_limit
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                self.region_set.young_word_len() > self.young_limit
-            }
-        }
-    }
-
-    /// Credit newly owned off-heap binary payload to the young virtual heap.
-    ///
-    /// `words` is the payload's retained size in BEAM words, matching OTP's
-    /// `orig_size / sizeof(Eterm)`. Call this when a process takes ownership of
-    /// a *newly allocated* refc payload, not when an existing payload's handle
-    /// is cloned: OTP charges the allocation once, and a refcount bump adds no
-    /// new bytes to reclaim.
-    ///
-    /// This is the snapshot model's crediting point, reached from
-    /// [`alloc`][Self::alloc].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn credit_binary_overhead(&mut self, words: usize) {
-        self.binary_vheap_policy = self.binary_vheap_policy.with_young_credit(words);
+        self.region_set.young_word_len() > self.young_limit
     }
 
     /// Whether accumulated off-heap binary payload has passed its limit.
@@ -8266,37 +7972,6 @@ impl ProcessHeap {
         prior
     }
 
-    /// Apply the binary-vheap transition after a minor collection.
-    ///
-    /// Every surviving young BinRef becomes old, so the young usage resets and
-    /// promoted usage accumulates. The young limit follows the ratio policy.
-    /// OTP deliberately leaves `bin_old_vheap_sz` unchanged between full
-    /// sweeps.
-    ///
-    /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
-    /// `minor_collection` and `sweep_off_heap`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn binary_vheaps_after_minor(&mut self, promoted: usize) {
-        self.binary_vheap_policy = self.binary_vheap_policy.after_minor(0, promoted);
-    }
-
-    /// Apply the binary-vheap transition after a full sweep.
-    ///
-    /// `young_before` is the process's young off-heap overhead before sweeping.
-    /// OTP uses that value to resize the old limit, then resets old usage and
-    /// sizes the young limit from the surviving BinRefs. Keeping these inputs
-    /// distinct is observable through `garbage_collection_info`.
-    ///
-    /// OTP 29.0.5 source: `erts/emulator/beam/erl_gc.c`,
-    /// `major_collection` around the `do_next_vheap_size` calls, and
-    /// `sweep_off_heap`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn binary_vheaps_after_full_sweep(&mut self, young_before: usize, surviving_young: usize) {
-        self.binary_vheap_policy = self
-            .binary_vheap_policy
-            .after_full_sweep(young_before, surviving_young);
-    }
-
     /// Whether the old generation has reached its current size limit.
     ///
     /// When true, the next collection should be a major GC regardless of
@@ -8305,26 +7980,13 @@ impl ProcessHeap {
     /// `old_limit == 0` means the old heap is unallocated (OTP's `OLD_HEAP ==
     /// NULL` at spawn, before any tenuring); an unallocated old gen is never
     /// "full" -- the first minor GC allocates and sizes it. Without this guard
-    /// a fresh heap (`old_limit == 0`, `old` empty) would read `0 >= 0` as full
+    /// a fresh heap with no old generation would read `0 >= 0` as full
     /// and wrongly escalate the very first collection to a major.
     pub fn old_full(&self) -> bool {
-        if self.old_limit == 0 {
-            return false;
-        }
-        {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                self.old.len() >= self.old_limit
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                self.region_set.old_word_len() >= self.old_limit
-            }
-        }
+        self.old_limit != 0 && self.region_set.old_word_len() >= self.old_limit
     }
 
-    /// Whether the next [`gc_minor_roots`](Self::gc_minor_roots) would run a
-    /// full sweep instead of a minor pass.
+    /// Whether a requested minor collection would run a full sweep.
     ///
     /// Decidable from heap state alone, before any collection begins: the minor
     /// entry points consult exactly this predicate as their first act. That is
@@ -8343,33 +8005,14 @@ impl ProcessHeap {
 
     /// Current young-generation occupancy.
     ///
-    /// The selected heap returns physical BEAM words. The inverse-gated
-    /// snapshot model returns stored top-level values.
+    /// Occupancy counts physical BEAM words.
     pub fn young_len(&self) -> usize {
-        {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                self.young.len()
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                self.region_set.young_word_len()
-            }
-        }
+        self.region_set.young_word_len()
     }
 
     /// Current old-generation occupancy; see [`young_len`](Self::young_len).
     pub fn old_len(&self) -> usize {
-        {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                self.old.len()
-            }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            {
-                self.region_set.old_word_len()
-            }
-        }
+        self.region_set.old_word_len()
     }
 
     /// Number of minor GCs performed since the last major GC.
@@ -8419,385 +8062,6 @@ impl ProcessHeap {
     pub fn old_limit(&self) -> usize {
         self.old_limit
     }
-
-    /// Collect the snapshot young generation and promote surviving values.
-    ///
-    /// This convenience entry point is for the safe snapshot model and focused
-    /// tests. Each root occurrence retains at most one structurally equal
-    /// snapshot entry. Runtime integration uses
-    /// [`gc_minor_roots`](Self::gc_minor_roots), which rewrites the arena
-    /// collector's actual pointers.
-    ///
-    /// The optional hook runs before each dead term is dropped. Collection
-    /// escalates to a major sweep when old space is full or the configured minor
-    /// count has been reached.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn gc_minor(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Minor,
-            roots.len(),
-        );
-        // Adapt the value-slice convenience API to the borrowed-slot core.
-        // Used by the standalone heap tests and benches, which build roots as
-        // owned `Vec<Term>` / array literals. The live VM path uses
-        // [`gc_minor_roots`] with `&mut Term` slots and no value snapshot.
-        let refs: Vec<&Term> = roots.iter().collect();
-        self.gc_minor_refs(&refs, hook)
-    }
-
-    /// Minor GC from the complete `&mut`-slot [`Rootset`].
-    ///
-    /// The inverse-gated snapshot model reads complete root slots through
-    /// `roots.iter()` without cloning their values.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn gc_minor_roots(
-        &mut self,
-        roots: &mut Rootset<'_>,
-        hook: Option<&dyn ResourceDropHook>,
-    ) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Minor,
-            roots.len(),
-        );
-        {
-            let refs: Vec<&Term> = roots.iter().collect();
-            self.gc_minor_refs(&refs, hook)
-        }
-    }
-
-    /// Minor-GC core over borrowed root references.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn gc_minor_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
-        let start = Instant::now();
-
-        if self.minor_escalates_to_major() {
-            // Escalate to major GC, on the shared predicate the scheduler also
-            // reads to pick the `gc_*_start` trace tag before the sweep begins.
-            #[cfg(feature = "test-observability")]
-            crate::observability::record_minor_escalation();
-            let mut stats = self.gc_major_refs(roots, hook);
-            stats.elapsed = start.elapsed();
-            return stats;
-        }
-
-        let young_before = self.young.len();
-        let old_before = self.old.len();
-        let drained: Vec<Term> = self.young.drain(..).collect();
-        let mut kept = 0usize;
-        let mut dropped = 0usize;
-        let mut kept_words = 0usize;
-        let mut dropped_words = 0usize;
-
-        // The snapshot model has value-owned terms rather than arena pointers,
-        // so it represents allocation identity by occurrence: one root claims
-        // one equal candidate. A set is not enough here. It would let one root
-        // retain every separately allocated `=:=` candidate, delaying resource
-        // cleanup and inflating the snapshot heap. The count map keeps average
-        // O(1) lookup while consuming each root occurrence at most once.
-        let mut live = root_occurrences(roots);
-
-        // Every survivor of a minor tenures straight to old here, so this
-        // minor's binary payload leaves the young virtual heap entirely and
-        // joins the promoted one. Dropped terms release their payload with the
-        // term, which is the reclamation this whole budget exists to force.
-        let mut promoted_binary_words = 0usize;
-
-        for term in drained {
-            if claim_root_occurrence(&mut live, &term) {
-                kept_words = kept_words.saturating_add(term.heap_word_size() as usize);
-                promoted_binary_words =
-                    promoted_binary_words.saturating_add(binary_overhead_words(&term));
-                self.old.push(term);
-                kept += 1;
-            } else {
-                dropped_words = dropped_words.saturating_add(term.heap_word_size() as usize);
-                if let Some(h) = hook {
-                    h.on_term_dropped(&term);
-                }
-                dropped += 1;
-                // `term` drops here.
-            }
-        }
-
-        // `self.old` only grows across minors, so accumulating is exact and
-        // costs one pass over the survivors rather than a rescan of old space.
-        let promoted_total = self
-            .binary_vheap_policy
-            .bin_old_vheap
-            .saturating_add(promoted_binary_words);
-        self.binary_vheaps_after_minor(promoted_total);
-
-        size_limits_after_minor(
-            young_before,
-            &mut self.young_limit,
-            &mut self.old_limit,
-            kept,
-            old_before,
-            self.old.len(),
-            INITIAL_HEAP_SIZE,
-        );
-
-        self.minor_gc_count = self.minor_gc_count.saturating_add(1);
-
-        debug_assert_eq!(kept + dropped, young_before);
-
-        let stats = GcStats {
-            young_kept: kept_words,
-            young_dropped: dropped_words,
-            old_kept: 0,
-            old_dropped: 0,
-            elapsed: start.elapsed(),
-        };
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_completed_pass(
-            crate::observability::GcPassKind::Minor,
-            &stats,
-        );
-        stats
-    }
-
-    /// Collect both snapshot generations into one fresh young generation.
-    ///
-    /// As with [`gc_minor`](Self::gc_minor), each root occurrence retains at
-    /// most one equal snapshot entry. Dead terms pass through the optional drop
-    /// hook. The old generation is discarded and the minor counter resets.
-    /// Runtime integration should use [`gc_major_roots`](Self::gc_major_roots).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn gc_major(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Major,
-            roots.len(),
-        );
-        let refs: Vec<&Term> = roots.iter().collect();
-        let start = Instant::now();
-        let mut stats = self.gc_major_refs(&refs, hook);
-        stats.elapsed = start.elapsed();
-        stats
-    }
-
-    /// Major GC from the complete mutable-slot [`Rootset`]. See
-    /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn gc_major_roots(
-        &mut self,
-        roots: &mut Rootset<'_>,
-        hook: Option<&dyn ResourceDropHook>,
-    ) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Major,
-            roots.len(),
-        );
-        {
-            let refs: Vec<&Term> = roots.iter().collect();
-            let start = Instant::now();
-            let mut stats = self.gc_major_refs(&refs, hook);
-            stats.elapsed = start.elapsed();
-            stats
-        }
-    }
-
-    /// Inner major-GC logic (no timing), over borrowed root references.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn gc_major_refs(&mut self, roots: &[&Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
-        let binary_young_before = self.bin_vheap();
-        let young_before = self.young.len();
-        let old_before = self.old.len();
-
-        // Drain both generations into candidates.
-        let mut candidates: Vec<Term> = Vec::with_capacity(young_before + old_before);
-        candidates.append(&mut self.young);
-        candidates.append(&mut self.old);
-
-        let mut new_young: Vec<Term> = Vec::with_capacity(candidates.len().max(INITIAL_HEAP_SIZE));
-        let mut young_kept = 0usize;
-        let mut young_dropped = 0usize;
-        let mut old_kept = 0usize;
-        let mut old_dropped = 0usize;
-
-        // Preserve root multiplicity for the safe snapshot model. See the
-        // minor path: one occurrence claims one equal candidate.
-        let mut live = root_occurrences(roots);
-
-        // A major discards the old generation, so every survivor lands back in
-        // young space and the promoted virtual heap resets to zero with it.
-        let mut surviving_binary_words = 0usize;
-
-        for (i, term) in candidates.into_iter().enumerate() {
-            let was_young = i < young_before;
-            let words = term.heap_word_size() as usize;
-            if claim_root_occurrence(&mut live, &term) {
-                surviving_binary_words =
-                    surviving_binary_words.saturating_add(binary_overhead_words(&term));
-                new_young.push(term);
-                if was_young {
-                    young_kept = young_kept.saturating_add(words);
-                } else {
-                    old_kept = old_kept.saturating_add(words);
-                }
-            } else {
-                if let Some(h) = hook {
-                    h.on_term_dropped(&term);
-                }
-                if was_young {
-                    young_dropped = young_dropped.saturating_add(words);
-                } else {
-                    old_dropped = old_dropped.saturating_add(words);
-                }
-                // `term` drops here.
-            }
-        }
-
-        self.binary_vheaps_after_full_sweep(binary_young_before, surviving_binary_words);
-
-        // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): all
-        // survivors -- young and old alike -- land in a single fresh young heap;
-        // the old generation is freed outright. `candidates.append(&mut self.old)`
-        // above already emptied `self.old`; keep it empty and drop `old_limit` to
-        // 0 so `process_info(garbage_collection_info)` reports
-        // `old_heap_block_size == 0` / `old_heap_size == 0` like C BEAM after any
-        // fullsweep (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`, erl_gc.c:2020-2025).
-        self.young = new_young;
-        self.old_limit = 0;
-
-        // Size the young (new) heap to the post-sweep survivors, mirroring OTP's
-        // `adjust_after_fullsweep` (erl_gc.c:2031-2066). `young_limit` is DREAM's
-        // analogue of the post-fullsweep `HEAP_SIZE`; `young.len()` is the analogue
-        // of `need_after`. The grow and shrink branches are mutually exclusive
-        // (occupancy is either at/over the limit, or well under it, never both).
-        self.young_limit =
-            adjust_after_fullsweep(self.young_limit, self.young.len(), INITIAL_HEAP_SIZE);
-
-        // Reset minor GC counter.
-        self.minor_gc_count = 0;
-
-        let stats = GcStats {
-            young_kept,
-            young_dropped,
-            old_kept,
-            old_dropped,
-            elapsed: std::time::Duration::ZERO,
-        };
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_completed_pass(
-            crate::observability::GcPassKind::MajorFullSweep,
-            &stats,
-        );
-        stats
-    }
-
-    /// Hibernate: run a full GC and collapse the heap to the minimal footprint.
-    ///
-    /// Matches `erlang:hibernate/3` semantics: both generations are fully
-    /// collected (the same liveness check and drop-hook pipeline as a major
-    /// GC), then the heap is shrunk to the minimum.
-    ///
-    /// Post-hibernate state: old generation is discarded (`old_limit == 0`,
-    /// empty); the young generation contains only the surviving root terms;
-    /// `young_limit` is at the `INITIAL_HEAP_SIZE` floor (minimum heap
-    /// footprint). This mirrors OTP's `garbage_collect_hibernate`, which frees
-    /// the old heap in `full_sweep_heaps` and compacts everything into one
-    /// young heap.
-    ///
-    /// Routing through the major-collection path (rather than cloning roots
-    /// directly) ensures the drop hook visits every dead term. A blind copy
-    /// would bypass [`ResourceDropHook::on_term_dropped`] for terms not in
-    /// `roots`, silently leaking the OS handle behind explicit-close resources
-    /// such as file descriptors and sockets.
-    ///
-    /// # Parameters
-    ///
-    /// Same as [`gc_minor`][ProcessHeap::gc_minor] and
-    /// [`gc_major`][ProcessHeap::gc_major].
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Hibernate,
-            roots.len(),
-        );
-        let start = Instant::now();
-        let refs: Vec<&Term> = roots.iter().collect();
-        let mut stats = self.gc_major_refs(&refs, hook);
-        // Fullsweep already discarded the old heap (survivors in young, old empty,
-        // `old_limit == 0`). Hibernate compacts to the minimal footprint: shrink
-        // the young limit to the INITIAL_HEAP_SIZE floor. OTP
-        // `garbage_collect_hibernate` (erl_gc.c) frees the old heap in
-        // `full_sweep_heaps` and reallocs the young heap to an exact minimal size.
-        self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
-        // `gc_major_refs` leaves `elapsed` zero for its callers to fill, the
-        // same contract `gc_major_roots` uses. The compaction above is part of
-        // the hibernating collection, so it is inside the measured span.
-        stats.elapsed = start.elapsed();
-        stats
-    }
-
-    /// Hibernate from the complete mutable-slot [`Rootset`]. See
-    /// [`gc_minor_roots`][ProcessHeap::gc_minor_roots] for the slot rationale.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn hibernate_roots(
-        &mut self,
-        roots: &mut Rootset<'_>,
-        hook: Option<&dyn ResourceDropHook>,
-    ) -> GcStats {
-        #[cfg(feature = "test-observability")]
-        crate::observability::record_request(
-            crate::observability::GcRequestKind::Hibernate,
-            roots.len(),
-        );
-        // The fullsweep discarded the old heap (survivors in young, `old_limit ==
-        // 0`); hibernate compacts to the minimal footprint by shrinking the young
-        // limit to the INITIAL_HEAP_SIZE floor. See [`hibernate`].
-        {
-            let start = Instant::now();
-            let refs: Vec<&Term> = roots.iter().collect();
-            let mut stats = self.gc_major_refs(&refs, hook);
-            self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
-            stats.elapsed = start.elapsed();
-            stats
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl Default for ProcessHeap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Count structurally equal root occurrences for the safe snapshot model.
-///
-/// Safe-mode `Term` values own their storage and clone into independent
-/// storage. The snapshot heap cannot use arena addresses, but it can preserve
-/// the same cardinality: each owned root accounts for one live candidate.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn root_occurrences<'a>(roots: &[&'a Term]) -> HashMap<&'a Term, usize> {
-    let mut occurrences = HashMap::with_capacity(roots.len());
-    for &root in roots {
-        *occurrences.entry(root).or_insert(0) += 1;
-    }
-    occurrences
-}
-
-/// Consume one root occurrence structurally equal to `candidate`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn claim_root_occurrence(occurrences: &mut HashMap<&Term, usize>, candidate: &Term) -> bool {
-    let Some(count) = occurrences.get_mut(candidate) else {
-        return false;
-    };
-    if *count == 0 {
-        return false;
-    }
-    *count -= 1;
-    true
 }
 
 /// Find the next heap size equal to or greater than `size`.
@@ -8926,7 +8190,6 @@ fn size_limits_after_minor(
 /// deliberately remain identical to the physical heap policy; only their
 /// inputs differ. `reserved_young_words` covers the allocation that caused the
 /// collection, so the semantic limit is ready for the instruction to retry.
-#[cfg(feature = "term-heap-kernel-migration")]
 fn size_max_heap_limits_after_region_collection(
     limits: &mut MaxHeapSizeLimits,
     sizing: MaxHeapCollectionSizing,
@@ -9042,7 +8305,7 @@ fn adjust_after_fullsweep(heap_size: usize, need_after: usize, min_heap_size: us
     adjusted.max(min_heap_size)
 }
 
-#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+#[cfg(test)]
 mod selected_max_heap_limit_tests {
     use super::*;
 

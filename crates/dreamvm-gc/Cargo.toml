@@ -7,11 +7,9 @@ license.workspace = true
 description = "Per-process generational garbage collection for DREAM terms"
 
 [features]
-default = ["term-heap-kernel-migration"]
-# The selected ProcessHeap owns one B5 RegionSetOwner.
-term-heap-kernel-migration = [
-    "dreamvm-term/term-heap-kernel-migration",
-]
+default = []
+# Temporary no-op alias for downstream manifests during the workspace cutover.
+term-heap-kernel-migration = []
 # Caller-thread counters for focused collection and term-storage measurements,
 # plus one postcommit term-build retirement-incident seam. Normal builds contain
 # neither the observation storage nor its recording and injection calls.

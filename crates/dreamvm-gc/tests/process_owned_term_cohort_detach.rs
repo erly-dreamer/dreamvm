@@ -1,7 +1,5 @@
 //! Atomic process-owned cohort detachment coverage.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::{any::Any, convert::Infallible, num::NonZeroUsize};
 use std::sync::{
     Arc,

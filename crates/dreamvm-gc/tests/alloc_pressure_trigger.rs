@@ -22,9 +22,7 @@
 //! mid-slot GC via `process_info(minor_gcs)`) is covered by
 //! `dreamvm-sched/tests/alloc_pressure_oracle.rs` against a committed fixture.
 //! This file pins the *mechanism* directly through the public trigger API so a
-//! regression in the cap/flag plumbing is caught without the full VM stack, and
-//! The inverse-gated snapshot-specific assertion remains available under
-//! `--no-default-features`.
+//! regression in the cap/flag plumbing is caught without the full VM stack.
 //!
 //! # OTP citation
 //!
@@ -94,42 +92,5 @@ fn heap_need_checks_include_the_logical_stack() {
         "the next heap word must collect"
     );
     assert_eq!(take_young_capacity_request(), Some(8));
-    clear_alloc_pressure_cap();
-}
-
-/// Under the snapshot collector (`--no-default-features`), the scheduler seeds
-/// the reservation counter from the reference heap's existing occupancy. Cons
-/// allocation itself remains outside that reference heap and does not advance
-/// the counter between slot boundaries.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[test]
-fn snapshot_collector_reservations_include_existing_occupancy() {
-    use dreamvm_term::Term;
-
-    arm_alloc_pressure_cap(9, 4);
-    assert!(
-        request_young_capacity(4),
-        "four occupied plus four requested fits"
-    );
-    assert!(!young_alloc_pressure());
-    assert!(
-        !request_young_capacity(5),
-        "the snapshot reference must include its four existing entries"
-    );
-    assert_eq!(take_young_capacity_request(), Some(6));
-    arm_alloc_pressure_cap(9, 4);
-
-    // Snapshot cons cells do not advance the physical-word counter. The
-    // scheduler re-seeds it from ProcessHeap::young_len at each context-in.
-    // Build well past the armed cap. Under the snapshot model these cons cells
-    // go through the RAII pool, not the arena, so the cap counter never moves.
-    let mut list = Term::nil();
-    for n in 0..64_i64 {
-        list = Term::cons(Term::from(n), list);
-    }
-    assert!(
-        !young_alloc_pressure(),
-        "standalone snapshot cons allocation does not advance the installed count"
-    );
     clear_alloc_pressure_cap();
 }

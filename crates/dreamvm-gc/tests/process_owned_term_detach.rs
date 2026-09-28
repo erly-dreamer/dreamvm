@@ -1,7 +1,5 @@
 //! Exact process-value to immutable-owner detachment coverage.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::convert::Infallible;
 
 use dreamvm_gc::{ProcessHeap, ProcessOwnedTermDetachFailure, Rootset};

@@ -9,8 +9,7 @@
 //!
 //! # Why mutable slots
 //!
-//! The selected RegionSet collector rewrites each root after relocation. The
-//! inverse-gated snapshot model reads the same slots for structural liveness.
+//! The RegionSet collector rewrites each root after relocation.
 //!
 //! # Completeness is a correctness invariant
 //!
@@ -31,10 +30,7 @@
 //! therefore a collectable root while the token is active or owned by an inbox
 //! entry.
 
-#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::ExecutionWord as RootWord;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term as RootWord;
 
 /// The complete set of in-place-rewritable term-slot roots for one collection.
 ///
@@ -64,7 +60,7 @@ impl<'a> Rootset<'a> {
 
     /// Consume one already complete exact-slot allocation.
     ///
-    /// This is a workspace-internal migration seam for the scheduler's typed
+    /// This is a scheduler boundary for the typed
     /// root-category seal. It returns `None` if any reserved position was not
     /// filled, so a count mismatch cannot reach the collector as a shortened
     /// root set. The allocation is retained without copying the slot list.
@@ -78,34 +74,12 @@ impl<'a> Rootset<'a> {
         self.slots.push(Some(slot));
     }
 
-    /// Append every slot yielded by an iterator of `&mut Term`.
+    /// Append every slot yielded by an iterator of mutable execution words.
     pub fn extend<I>(&mut self, slots: I)
     where
         I: IntoIterator<Item = &'a mut RootWord>,
     {
         self.slots.extend(slots.into_iter().map(Some));
-    }
-
-    /// Append every heap-bearing slot from an examined iterator.
-    ///
-    /// Small integers, atoms, nil, and the internal non-value sentinel are
-    /// immediate words. A moving collection cannot trace or rewrite them, so
-    /// an owner that has already examined its complete storage may omit those
-    /// slots without weakening root completeness. Boxed terms remain roots
-    /// because their stable outer allocation can contain process-heap terms.
-    /// Returns the number of slots appended.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn extend_heap_bearing<I>(&mut self, slots: I) -> usize
-    where
-        I: IntoIterator<Item = &'a mut RootWord>,
-    {
-        slots
-            .into_iter()
-            .filter(|slot| !slot.is_immediate())
-            .map(|slot| {
-                self.slots.push(Some(slot));
-            })
-            .count()
     }
 
     /// Number of root slots.
@@ -120,9 +94,7 @@ impl<'a> Rootset<'a> {
 
     /// Iterate the roots as shared words.
     ///
-    /// The inverse-gated snapshot model reads roots through this and matches
-    /// each occurrence to at most one `=:=` candidate. Selected collection
-    /// uses [`slots_mut`][Rootset::slots_mut] to rewrite slots.
+    /// Collection uses [`slots_mut`][Rootset::slots_mut] to rewrite slots.
     ///
     /// # Panics
     ///
@@ -142,7 +114,6 @@ impl<'a> Rootset<'a> {
     /// This purpose-private indexed projection keeps repeated stopped
     /// descendant fulfillment O(1). The returned inert word grants no owner
     /// or root authority and is requalified by the term operation before use.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn copied_word(&self, ordinal: usize) -> Option<RootWord> {
         self.slots
@@ -152,7 +123,6 @@ impl<'a> Rootset<'a> {
     }
 
     /// Lend one selected mutable slot by its verified global ordinal.
-    #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn slot_mut(&mut self, ordinal: usize) -> Option<&mut RootWord> {
         self.slots
@@ -163,9 +133,7 @@ impl<'a> Rootset<'a> {
 
     /// Iterate the roots as mutable words.
     ///
-    /// Selected collection rewrites admitted slots after replacing the
-    /// RegionSet owner. The inverse-gated snapshot model reads roots through
-    /// [`iter`](Self::iter).
+    /// Collection rewrites admitted slots after replacing the RegionSet owner.
     ///
     /// # Panics
     ///
@@ -177,71 +145,5 @@ impl<'a> Rootset<'a> {
             slot.as_mut()
                 .expect("a collector rootset contains only complete slots")
         })
-    }
-}
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use dreamvm_term::{ReprView, Term};
-
-    #[test]
-    fn heap_bearing_extension_omits_only_immediate_words() {
-        let mut small = Term::int(42);
-        let mut atom = Term::atom("ok".parse().expect("valid atom"));
-        let mut nil = Term::nil();
-        let mut non_value = Term::NON_VALUE;
-        let mut float = Term::float(1.5);
-        let mut list = Term::cons(Term::int(1), Term::nil());
-
-        let mut roots = Rootset::with_capacity(2);
-        let appended = roots.extend_heap_bearing([
-            &mut small,
-            &mut atom,
-            &mut nil,
-            &mut non_value,
-            &mut float,
-            &mut list,
-        ]);
-
-        assert_eq!(appended, 2);
-        assert_eq!(roots.len(), 2);
-        assert!(matches!(
-            roots.iter().next().map(Term::view),
-            Some(ReprView::Float(1.5))
-        ));
-        assert!(matches!(
-            roots.iter().nth(1).map(Term::view),
-            Some(ReprView::Cons(_, _))
-        ));
-    }
-
-    #[test]
-    fn complete_slot_constructor_reuses_the_sealed_allocation() {
-        assert_eq!(
-            std::mem::size_of::<Option<&mut Term>>(),
-            std::mem::size_of::<&mut Term>(),
-            "the completeness marker must not widen each root slot"
-        );
-        let mut left = Term::int(1);
-        let mut right = Term::int(2);
-        let slots = vec![Some(&mut left), Some(&mut right)];
-        let allocation = slots.as_ptr();
-
-        let mut roots = Rootset::from_complete_slots(slots).expect("complete slots");
-
-        assert_eq!(roots.slots.as_ptr(), allocation);
-        **roots.slots_mut().next().expect("first slot") = Term::int(3);
-        drop(roots);
-        assert_eq!(left.as_int(), Some(3));
-    }
-
-    #[test]
-    fn incomplete_slot_constructor_fails_closed() {
-        let mut value = Term::int(1);
-        assert!(
-            Rootset::from_complete_slots(vec![Some(&mut value), None]).is_none(),
-            "a reserved hole cannot become a collector rootset"
-        );
     }
 }

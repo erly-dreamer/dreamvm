@@ -38,8 +38,6 @@
 //!   from.
 //! - [`GcStats`] and [`gc_cost`]: per-pass and VM-aggregate collection
 //!   accounting.
-//! - [`ResourceDropHook`] and [`ForceCloseResourceDropHook`]: resource cleanup
-//!   at collection time.
 //! - [`heap_sizes_slice`], [`next_bin_vheap_size`], and
 //!   [`next_bin_vheap_size_with_floor`]: OTP's heap-size growth table and
 //!   binary-vheap rounding.
@@ -53,12 +51,10 @@
 //!
 //! # Runtime stance and limitations
 //!
-//! Sans-I/O and runtime-neutral: the crate takes terms and yields collection
-//! results with no socket, scheduler, or async-runtime dependency.
+//! Sans-I/O and runtime-neutral: the crate collects process-owned execution
+//! words with no socket, scheduler, or async-runtime dependency.
 //!
-//! The default `term-heap-kernel-migration` feature selects the B5-backed
-//! [`ProcessHeap`]. The inverse-gated snapshot model remains for native-only
-//! tests pending their selected receive cutover.
+//! [`ProcessHeap`] owns the B5 RegionSet for every feature composition.
 //! `test-observability` exposes caller-thread reset/take operations for exact
 //! collection counters without changing collection policy.
 //!
@@ -67,11 +63,7 @@
 //! maps.
 
 #![forbid(unsafe_code)]
-#[cfg(all(
-    test,
-    feature = "term-heap-kernel-migration",
-    target_pointer_width = "64"
-))]
+#[cfg(all(test, target_pointer_width = "64"))]
 mod execution_word_proof;
 mod heap;
 mod hook;
@@ -81,14 +73,13 @@ mod observability;
 mod rootset;
 mod stats;
 
-#[cfg(all(feature = "term-heap-kernel-migration", feature = "test-observability"))]
+#[cfg(feature = "test-observability")]
 #[doc(hidden)]
 pub use heap::test_arm_process_region_term_build_retirement_incident;
 pub use heap::{
     BIN_VH_MIN_SIZE, DEFAULT_MAX_MINOR_GCS, INITIAL_HEAP_SIZE, ProcessHeap, ProcessHeapObservation,
     heap_sizes_slice, next_bin_vheap_size, next_bin_vheap_size_with_floor,
 };
-#[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use heap::{
     OffVmOwnedTermBuildFailure, OffVmRecoverableOwnedTermBuildFailure, OwnedTermFanout,
@@ -115,13 +106,12 @@ pub use heap::{
     ProcessRegionOwnedTermInstaller, ProcessRegionOwnedTermTermBuildInstaller,
     ProcessRegionOwnedTermTermBuildPreparationFailure, ProcessRegionPersistentMapPairFailure,
     ProcessRegionPersistentMapSnapshotStep, ProcessRegionPostCollection,
-    ProcessRegionResidentMapSnapshotFailure,
-    ProcessRegionRecoverableOwnedTermTermBuildInstaller, ProcessRegionRootAdmission,
-    ProcessRegionRootlessTermBuildPreparationFailure, ProcessRegionTermBuildCommit,
-    ProcessRegionTermBuildPreparationFailure, ProcessRegionTermBuilder,
-    ProcessRegionWritableAppendCommit, ProcessRegionWritableAppendFailure,
-    ProcessRegionWritableAppendInstaller, ProcessRegionWritableAppendPreparationFailure,
-    ProcessRegionYieldingMapSnapshotPostCollection,
+    ProcessRegionRecoverableOwnedTermTermBuildInstaller, ProcessRegionResidentMapSnapshotFailure,
+    ProcessRegionRootAdmission, ProcessRegionRootlessTermBuildPreparationFailure,
+    ProcessRegionTermBuildCommit, ProcessRegionTermBuildPreparationFailure,
+    ProcessRegionTermBuilder, ProcessRegionWritableAppendCommit,
+    ProcessRegionWritableAppendFailure, ProcessRegionWritableAppendInstaller,
+    ProcessRegionWritableAppendPreparationFailure, ProcessRegionYieldingMapSnapshotPostCollection,
     ProcessRegionYieldingSemanticPairPostCollection, ProcessTermScope, RegionSetGcCommit,
     ReplacementOwnerExitFanoutFailure, ReplacementOwnerExitFanoutRejection,
     fanout_replacement_owner_exit_reason,
@@ -139,8 +129,7 @@ pub fn clear_alloc_pressure_cap() {
 /// Arm the current process's young-generation allocation-pressure soft cap.
 ///
 /// The scheduler calls this after a collection changes the current heap's
-/// occupancy or limit. `occupied` seeds the selected physical word count or
-/// the inverse-gated snapshot count.
+/// occupancy or limit. `occupied` seeds the physical word count.
 #[inline]
 pub fn arm_alloc_pressure_cap(young_limit: usize, occupied: usize) {
     dreamvm_term::set_young_alloc_cap(young_limit, occupied);

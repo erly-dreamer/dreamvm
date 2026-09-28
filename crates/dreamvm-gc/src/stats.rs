@@ -49,11 +49,9 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 /// - `young_kept` / `old_kept`: machine words that survived, attributed to the
 ///   generation which owned them before collection.
 /// - `young_dropped` / `old_dropped`: machine words that were not reachable
-///   from the root set and were freed (their `Drop` impl runs).
-///   `ResourceRef` terms among these trigger the registered drop hook
-///   before their `Term` is dropped.
+///   from the root set and were reclaimed by the RegionSet owner.
 /// - `elapsed`: wall-clock time for the entire collection pass,
-///   including root-set scanning, copying, and drop-hook invocations.
+///   including root-set scanning, copying, and owner retirement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GcStats {
     /// Young-generation machine words that survived the collection.
@@ -100,8 +98,7 @@ impl GcStats {
     /// most `size_after/100` and never changes the dominant `size_after/10`
     /// component (e.g. `gc_cost(50, 50) == gc_cost(50, 0) == 5`).
     ///
-    /// Both the selected RegionSet and inverse-gated snapshot model charge
-    /// the same BEAM-word unit.
+    /// RegionSet collection charges physical BEAM words.
     pub fn reduction_cost(&self) -> usize {
         gc_cost(self.total_kept(), 0)
     }

@@ -2,17 +2,15 @@
 
 Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
-ADR 0049 selects the C1 heap authority. The default `ProcessHeap` owns one B5
+ADR 0049 selects the C1 heap authority. Every `ProcessHeap` owns one B5
 `RegionSetOwner`; stopped collection consumes complete `ExecutionWord` root
-inventories. The retired arena collector and its feature are deleted. An
-inverse-gated snapshot model remains for native-only tests until their feature
-closure uses the selected process heap. Attachment remains a separate schema
-opening.
+inventories. The arena and snapshot collectors are deleted. Attachment remains
+a separate schema opening.
 
 ## Purpose
 
 `dreamvm-gc` owns the per-process heap, generational collection policy, mutable
-root contract, resource cleanup hook, and GC accounting. Collection is
+root contract, and GC accounting. Collection is
 synchronous for one process; it does not stop sibling processes or scheduler
 threads. The crate performs no I/O and has no async runtime dependency.
 
@@ -41,7 +39,7 @@ Root completeness and exclusive process access are safety invariants, not a
 sandbox. DREAM trusts validated bytecode and complete runtime bookkeeping.
 Hostile workloads require a separate process or OS boundary.
 
-## Selected migration contract
+## Process heap contract
 
 [ADR 0041](../decisions/0041-separate-execution-words-from-term-ownership.md)
 assigns this crate the collection-policy and exclusive-mutation side of the
@@ -49,18 +47,17 @@ selected RegionSet and root-inventory boundary. `dreamvm-term` owns the
 backend-neutral storage and projection core, so lower-layer native borrowing
 does not depend upward on this crate.
 
-With `term-heap-kernel-migration`, `ProcessHeap` contains one
-`RegionSetOwner` instead of the legacy young and old `Term` vectors. There is
-no parallel authority sidecar. A lexical `ProcessTermScope` borrows the exact
-current `ProcessHeap`; it can project, build, transfer, account, and collect
-without returning a raw word, storage owner, or second heap capability.
+`ProcessHeap` contains one `RegionSetOwner` and no young or old `Term`
+vectors. A lexical `ProcessTermScope` borrows the exact current
+`ProcessHeap`; it can project, build, transfer, account, and collect without
+returning a raw word, storage owner, or second heap capability.
 
 The selected `Rootset` stores mutable `ExecutionWord` slots. The scheduler's
 typed `RootInventory` is the sole classification authority and supplies the
 complete category-major inventory to the stopped heap transaction. An
 `ExecutionWord` is inert storage, not graph ownership or projection authority.
-The complete all-holder inventory and every upper scheduler publication route
-are still part of the open integrated cutover.
+Upper scheduler publication and native-only integration remain part of the
+workspace cutover.
 
 The lower transaction boundary is current for these typed inputs:
 
@@ -201,8 +198,8 @@ Direct and cold descriptor references remain qualified by their owning
 RegionSet and generation state. Full retirement and reuse require a trace of
 every selected root, reachable interior, descriptor child, and retained lease.
 The current lower coordinators prove those transactions for their admitted
-inputs. The default collector is selected, while the final all-holder
-collection graph still requires upper-layer integration. Module-literal
+inputs. The collector is selected in every crate composition, while the final
+all-holder graph still requires upper-layer integration. Module-literal
 activation and import are implemented for the selected lower boundary.
 Attachment remains a separate 5c selection.
 
@@ -221,16 +218,11 @@ lands while those documents or the `dreamvm-term` scope disagree.
 
 ## Collector configurations
 
-The default collector uses the process's B5 RegionSet. Its root transaction
+The sole collector uses the process's B5 RegionSet. Its root transaction
 prepares the complete inventory before replacing the owner, then rewrites the
 admitted slots and publishes collection statistics. The retired Cheney arena
 collector, its thread-local guard, diagnostics, benchmark, and feature are
 deleted. Git retains their historical evidence.
-
-With default features disabled, the inverse-gated snapshot model still stores
-top-level `Term` occurrences in young and old vectors. It exists for native-only
-feature closure and is not a second authority in the default runtime. Its
-remaining removal depends on those callers moving to selected C1.
 
 ### Historical migration collector evidence
 
@@ -325,8 +317,7 @@ words, and limit on context-in, then clears them on context-out. DREAM keeps the
 Y stack in separate Rust storage, but capacity checks still charge its slots,
 one saved continuation word per Allocate frame, and OTP's one-word heap/stack
 guard against the same logical block. The counter changes only at frame
-boundaries; term allocation reads it in O(1). The selected heap seeds occupancy
-from physical words. The inverse-gated snapshot model uses its reference heap.
+boundaries; term allocation reads it in O(1). The heap seeds occupancy from physical words.
 A combined request that ends exactly at the limit fits.
 Crossing the limit requests an early yield so collection can run at the slot
 boundary. The check cannot interrupt one Rust BIF while it builds a large
@@ -379,9 +370,9 @@ the retained set on every collection.
 
 ## Resource cleanup
 
-Before a dead boxed resource is released, the collector calls the optional
-`ResourceDropHook`. Hooks must not allocate into the heap being collected and
-must not panic. Invocation order is unspecified.
+The selected RegionSet retires unreachable resource ownership as part of its
+collection transaction. The exported `ResourceDropHook` remains for external
+legacy callers during the workspace cutover; `ProcessHeap` never invokes it.
 
 Production uses `ForceCloseResourceDropHook`. It closes a resource only when
 both the shared boxed term and its inner `ResourceRef` are on their final
@@ -406,27 +397,21 @@ take operations for exact collection counters, forwards the term crate's
 separate physical-storage observer, and can make the next committed
 RegionSet-replacing process term build report one retirement incident. That
 one-shot seam changes only the postcommit observation returned to an upper
-consumer. Request counts are recorded at
-the public minor, major, and hibernate entries. Pass counts are recorded only
-by the collector cores, after policy has selected the pass, so a minor request
-that escalates reports one minor request, one escalation, and one major/full
-sweep pass without double-counting wrapper calls. Root slots are the
-heap-bearing mutable slots in a runtime `Rootset`, or the value occurrences in
-a snapshot entry's root slice. Immediate slots examined and rejected by the
-scheduler never enter the runtime `Rootset`. Slots are counted once at the
-request boundary, including when a minor request escalates, and are not the
-terms reached recursively from those slots.
+consumer. Collection counts are recorded after the RegionSet transaction
+commits. They reflect the selected collection kind passed to that transaction;
+policy escalation before this boundary is not counted by the GC observer.
+Root slots are the heap-bearing
+mutable slots in a runtime `Rootset`. Immediate slots examined and rejected by
+the scheduler never enter the rootset. Slots are counted once at the request
+boundary and are not the terms reached recursively from those slots.
 
 Young and old kept and dropped words have exactly the source-generation and
 shallow BEAM-word meaning of `GcStats`. Minor promoted words are the surviving
 young words transferred to old by a completed minor pass. Major evacuated
 words are all surviving young and old words transferred to the fresh young
-generation by a completed full sweep. In the selected RegionSet, these are
-physical region words moved by collection. In the inverse-gated snapshot model there
-are no tagged pointers or physical evacuation: the same counters describe the
-BEAM-word claims of survivor occurrences moved between the model's generation
-vectors. Taking a snapshot resets the calling thread's counters; no term
-contents or addresses are retained.
+generation by a completed full sweep. These are physical RegionSet words moved by collection. Taking a snapshot
+resets the calling thread's counters; no term contents or addresses are
+retained.
 
 Builds without `test-observability` contain neither the caller-thread storage
 nor its recording and injection calls. The observation surface does not change
@@ -480,10 +465,6 @@ cargo test -p dreamvm-gc
 cargo test -p dreamvm-gc --doc
 cargo test -p dreamvm-gc --test process_heap_region_set_authority
 ```
-
-The inverse-gated snapshot model can be exercised directly with
-`cargo test -p dreamvm-gc --no-default-features` while native-only feature
-closure still needs it.
 
 Use `just gate` for runtime integration changes. Relevant references:
 

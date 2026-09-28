@@ -6,15 +6,15 @@
 
 use std::cell::Cell;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::RegionSetCollectionKind;
+
 use crate::GcStats;
 
 /// Exact caller-thread counts for garbage-collection requests and passes.
 ///
-/// Request counters describe public collection entry points. Pass counters
-/// describe the collector core that actually ran, so a minor request that
-/// escalates contributes one minor request, one escalation, and one major/full
-/// sweep pass.
+/// Request counters describe the selected collection kind admitted to the
+/// RegionSet. Policy escalation occurs before this boundary, so
+/// `minor_escalations` is reserved for a future scheduler observation join.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcObservationSnapshot {
     /// Calls to a minor-collection entry point.
@@ -43,10 +43,7 @@ pub struct GcObservationSnapshot {
     pub minor_promoted_words: u64,
     /// Survivor words evacuated by completed major/full-sweep passes.
     ///
-    /// The selected RegionSet physically moves these words into fresh young
-    /// space. The inverse-gated snapshot model records the corresponding BEAM-word
-    /// claims moved into its fresh young-generation vector; it has no physical
-    /// tagged-pointer evacuation.
+    /// The RegionSet physically moves these words into fresh young space.
     pub major_evacuated_words: u64,
 }
 
@@ -108,82 +105,47 @@ thread_local! {
         }) };
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone, Copy)]
-pub(crate) enum GcRequestKind {
-    Minor,
-    Major,
-    Hibernate,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[derive(Clone, Copy)]
-pub(crate) enum GcPassKind {
-    Minor,
-    MajorFullSweep,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn count_from_usize(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn record_request(kind: GcRequestKind, root_slots: usize) {
+pub(crate) fn record_completed_collection(
+    kind: RegionSetCollectionKind,
+    root_slots: usize,
+    stats: &GcStats,
+) {
+    let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
     GC_OBSERVATION.with(|cell| {
         let mut counts = cell.get();
-        let request = match kind {
-            GcRequestKind::Minor => &mut counts.minor_requests,
-            GcRequestKind::Major => &mut counts.major_requests,
-            GcRequestKind::Hibernate => &mut counts.hibernate_requests,
-        };
-        *request = request.saturating_add(1);
-        counts.root_slots_presented = counts
-            .root_slots_presented
-            .saturating_add(count_from_usize(root_slots));
-        cell.set(counts);
-    });
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn record_minor_escalation() {
-    GC_OBSERVATION.with(|cell| {
-        let mut counts = cell.get();
-        counts.minor_escalations = counts.minor_escalations.saturating_add(1);
-        cell.set(counts);
-    });
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn record_completed_pass(kind: GcPassKind, stats: &GcStats) {
-    GC_OBSERVATION.with(|cell| {
-        let mut counts = cell.get();
-        counts.young_kept_words = counts
-            .young_kept_words
-            .saturating_add(count_from_usize(stats.young_kept));
-        counts.young_dropped_words = counts
-            .young_dropped_words
-            .saturating_add(count_from_usize(stats.young_dropped));
-        counts.old_kept_words = counts
-            .old_kept_words
-            .saturating_add(count_from_usize(stats.old_kept));
-        counts.old_dropped_words = counts
-            .old_dropped_words
-            .saturating_add(count_from_usize(stats.old_dropped));
         match kind {
-            GcPassKind::Minor => {
+            RegionSetCollectionKind::Minor => {
+                counts.minor_requests = counts.minor_requests.saturating_add(1);
                 counts.minor_passes = counts.minor_passes.saturating_add(1);
                 counts.minor_promoted_words = counts
                     .minor_promoted_words
-                    .saturating_add(count_from_usize(stats.young_kept));
+                    .saturating_add(count(stats.young_kept));
             }
-            GcPassKind::MajorFullSweep => {
+            RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
+                if kind == RegionSetCollectionKind::Hibernate {
+                    counts.hibernate_requests = counts.hibernate_requests.saturating_add(1);
+                } else {
+                    counts.major_requests = counts.major_requests.saturating_add(1);
+                }
                 counts.major_full_sweep_passes = counts.major_full_sweep_passes.saturating_add(1);
                 counts.major_evacuated_words = counts
                     .major_evacuated_words
-                    .saturating_add(count_from_usize(stats.total_kept()));
+                    .saturating_add(count(stats.total_kept()));
             }
         }
+        counts.root_slots_presented = counts
+            .root_slots_presented
+            .saturating_add(count(root_slots));
+        counts.young_kept_words = counts
+            .young_kept_words
+            .saturating_add(count(stats.young_kept));
+        counts.young_dropped_words = counts
+            .young_dropped_words
+            .saturating_add(count(stats.young_dropped));
+        counts.old_kept_words = counts.old_kept_words.saturating_add(count(stats.old_kept));
+        counts.old_dropped_words = counts
+            .old_dropped_words
+            .saturating_add(count(stats.old_dropped));
         cell.set(counts);
     });
 }
@@ -203,9 +165,6 @@ pub fn take_gc_observation() -> GcObservationSnapshot {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    use std::time::Duration;
-
     use super::*;
 
     fn sample_snapshot(scale: u64) -> GcObservationSnapshot {
@@ -267,63 +226,5 @@ mod tests {
             .into_iter()
             .all(|count| count == u64::MAX)
         );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn observation_arithmetic_saturates() {
-        GC_OBSERVATION.with(|cell| {
-            cell.set(GcObservationSnapshot {
-                minor_requests: u64::MAX,
-                major_requests: u64::MAX,
-                hibernate_requests: u64::MAX,
-                minor_escalations: u64::MAX,
-                minor_passes: u64::MAX,
-                major_full_sweep_passes: u64::MAX,
-                root_slots_presented: u64::MAX,
-                young_kept_words: u64::MAX,
-                young_dropped_words: u64::MAX,
-                old_kept_words: u64::MAX,
-                old_dropped_words: u64::MAX,
-                minor_promoted_words: u64::MAX,
-                major_evacuated_words: u64::MAX,
-            });
-        });
-
-        record_request(GcRequestKind::Minor, usize::MAX);
-        record_request(GcRequestKind::Major, usize::MAX);
-        record_request(GcRequestKind::Hibernate, usize::MAX);
-        record_minor_escalation();
-        let stats = GcStats {
-            young_kept: usize::MAX,
-            young_dropped: usize::MAX,
-            old_kept: usize::MAX,
-            old_dropped: usize::MAX,
-            elapsed: Duration::ZERO,
-        };
-        record_completed_pass(GcPassKind::Minor, &stats);
-        record_completed_pass(GcPassKind::MajorFullSweep, &stats);
-
-        let counts = take_gc_observation();
-        assert!(
-            [
-                counts.minor_requests,
-                counts.major_requests,
-                counts.hibernate_requests,
-                counts.minor_escalations,
-                counts.minor_passes,
-                counts.major_full_sweep_passes,
-                counts.root_slots_presented,
-                counts.young_kept_words,
-                counts.young_dropped_words,
-                counts.old_kept_words,
-                counts.old_dropped_words,
-                counts.minor_promoted_words,
-                counts.major_evacuated_words,
-            ]
-            .into_iter()
-            .all(|count| count == u64::MAX)
-        );
-        assert_eq!(take_gc_observation(), GcObservationSnapshot::default());
     }
 }

@@ -1,7 +1,5 @@
 //! Exact source contract for guarded independently backed imports.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use std::fs;
 use std::path::Path;
 

@@ -1,7 +1,5 @@
 //! Process-heap transaction coverage for activated module literals.
 
-#![cfg(feature = "term-heap-kernel-migration")]
-
 use core::{convert::Infallible, num::NonZeroU64};
 
 use dreamvm_gc::{ProcessHeap, Rootset};
