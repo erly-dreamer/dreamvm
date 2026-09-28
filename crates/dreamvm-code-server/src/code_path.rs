@@ -695,6 +695,33 @@ impl CodePath {
         self.embedded_archives().find_map(|e| e.list_dir(path))
     }
 
+    /// List a directory owned by an embedded, primary, or `.ez` archive.
+    ///
+    /// The outer option distinguishes a host path from a virtual archive
+    /// path. The inner option distinguishes an archive directory from a path
+    /// with no directory entry, which the primitive loader reports as `error`.
+    pub fn loader_virtual_list_dir(&self, path: &Path) -> Option<Option<Vec<String>>> {
+        if self.embedded_owns(path) {
+            return Some(self.embedded_list_dir(path));
+        }
+        if let Some((archive_path, bytes)) = &self.primary_archive
+            && let Ok(suffix) = path.strip_prefix(archive_path)
+        {
+            let start = find_zip_start(bytes).unwrap_or(0);
+            let names = zip::ZipArchive::new(Cursor::new(&bytes[start..]))
+                .ok()
+                .and_then(|zip| {
+                    archive_list_dir_from_names(
+                        zip.file_names(),
+                        suffix.to_string_lossy().as_ref(),
+                    )
+                });
+            return Some(names);
+        }
+        ez_archive::archive_split(path)
+            .map(|_| ez_archive::archive_list_dir(&self.archives, path))
+    }
+
     /// Read the exact metadata available for a virtual file or directory from
     /// whichever embedded archive owns `path`.
     pub fn embedded_metadata(&self, path: &std::path::Path) -> Option<crate::EmbeddedFileMetadata> {
@@ -1490,6 +1517,43 @@ where
         out.extend(app_ebins);
     }
     out
+}
+
+/// Reproduce `erl_prim_loader:prim_list_dir/2`'s archive fold.
+///
+/// For an interior path, OTP requires an explicit directory entry before it
+/// reports success. Immediate files and directory entries are prepended in
+/// central-directory order, while deeper descendants are ignored.
+pub(crate) fn archive_list_dir_from_names<'a>(
+    names: impl Iterator<Item = &'a str>,
+    directory: &str,
+) -> Option<Vec<String>> {
+    let directory = directory.trim_end_matches('/');
+    let prefix = if directory.is_empty() {
+        String::new()
+    } else {
+        format!("{directory}/")
+    };
+    let mut found = false;
+    let mut children = Vec::new();
+    for entry in names {
+        let Some(child) = entry.strip_prefix(&prefix) else {
+            continue;
+        };
+        if child.is_empty() {
+            found = true;
+        } else if let Some(name) = child.strip_suffix('/') {
+            if !name.is_empty() && !name.contains('/') {
+                children.push(name.to_owned());
+                found |= directory.is_empty();
+            }
+        } else if !child.contains('/') {
+            children.push(child.to_owned());
+            found |= directory.is_empty();
+        }
+    }
+    children.reverse();
+    found.then_some(children)
 }
 
 /// Enumerate unique `<app>/ebin` directory names inside a ZIP archive.
@@ -2571,6 +2635,39 @@ mod tests {
             )),
             "resolve_module must return archive bytes"
         );
+    }
+
+    #[test]
+    fn loader_lists_primary_and_ez_directories_in_archive_fold_order() {
+        let zip = make_zip_with_files(&[
+            ("app/", b""),
+            ("app/ebin/", b""),
+            ("app/ebin/first.beam", b"a"),
+            ("app/ebin/second.beam", b"b"),
+            ("empty/", b""),
+        ]);
+        let mut path = CodePath::new();
+        let primary = PathBuf::from("/__dream_loader_primary__");
+        path.set_primary_archive(primary.clone(), zip.clone());
+        let expected = Some(Some(vec!["second.beam".into(), "first.beam".into()]));
+        assert_eq!(
+            path.loader_virtual_list_dir(&primary.join("app/ebin")),
+            expected
+        );
+        assert_eq!(
+            path.loader_virtual_list_dir(&primary.join("empty")),
+            Some(Some(Vec::new()))
+        );
+        assert_eq!(
+            path.loader_virtual_list_dir(&primary.join("missing")),
+            Some(None)
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let ez = temp.path().join("app.ez");
+        fs::write(&ez, zip).unwrap();
+        assert_eq!(path.loader_virtual_list_dir(&ez.join("app/ebin")), expected);
+        assert_eq!(path.loader_virtual_list_dir(temp.path()), None);
     }
 
     #[test]

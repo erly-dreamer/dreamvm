@@ -61567,12 +61567,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_deref()
                     .and_then(|code_path| code_path.read().ok());
                 code_path
-                    .filter(|code_path| code_path.embedded_owns(virtual_path))
-                    .map(|code_path| {
+                    .filter(|code_path| {
+                        code_path.embedded_owns(virtual_path)
+                            || code_path
+                                .primary_archive_path()
+                                .is_some_and(|archive| virtual_path.starts_with(archive))
+                    })
+                    .and_then(|code_path| code_path.loader_virtual_list_dir(virtual_path))
+                    .map(|names| {
                         ResidentCompatibilityBuildAnswer::LoaderStringList(
-                            code_path
-                                .embedded_list_dir(virtual_path)
-                                .map(Arc::<[String]>::from),
+                            names.map(Arc::<[String]>::from),
                         )
                     })
             }
@@ -71795,10 +71799,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .term_context
                 .ok_or(ResidentStatelessBifFailure::Dispatch)?;
             let table = ctx.process_bif_table;
-            let loader_file_source = if table
-                .lookup("erl_prim_loader", "get_file", 1)
-                .and_then(|index| table.selected_index(index))
-                == Some(call.bif())
+            let loader_file_source = if ["get_file", "list_dir"].into_iter().any(|function| {
+                table
+                    .lookup("erl_prim_loader", function, 1)
+                    .and_then(|index| table.selected_index(index))
+                    == Some(call.bif())
+            })
             {
                 let source = ctx.code_path.as_ref().map(|handle| {
                     handle
@@ -71810,9 +71816,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Some(source) => {
                         let paths = Arc::from(source.get_path().to_vec());
                         let source = Arc::new(source);
-                        dreamvm_process::SelectedLoaderFileSource::new(paths, move |path| {
-                            source.read_loader_virtual_file(path)
-                        })
+                        let reader = Arc::clone(&source);
+                        dreamvm_process::SelectedLoaderFileSource::new(
+                            paths,
+                            move |path| reader.read_loader_virtual_file(path),
+                            move |path| source.loader_virtual_list_dir(path),
+                        )
                     }
                     None => dreamvm_process::SelectedLoaderFileSource::host_only(),
                 })

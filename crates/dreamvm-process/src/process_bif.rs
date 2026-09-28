@@ -714,6 +714,7 @@ fn selected_intern_atom_name(
 pub struct SelectedLoaderFileSource {
     paths: Arc<[PathBuf]>,
     read_virtual: Arc<dyn Fn(&Path) -> Option<Vec<u8>> + Send + Sync>,
+    list_virtual: Arc<dyn Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -723,17 +724,19 @@ impl SelectedLoaderFileSource {
     pub fn new(
         paths: Arc<[PathBuf]>,
         read_virtual: impl Fn(&Path) -> Option<Vec<u8>> + Send + Sync + 'static,
+        list_virtual: impl Fn(&Path) -> Option<Option<Vec<String>>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             paths,
             read_virtual: Arc::new(read_virtual),
+            list_virtual: Arc::new(list_virtual),
         }
     }
 
     /// One direct host path when a VM has no code path.
     #[must_use]
     pub fn host_only() -> Self {
-        Self::new(Arc::from([]), |_| None)
+        Self::new(Arc::from([]), |_| None, |_| None)
     }
 
     /// The exact front-to-back path snapshot at call admission.
@@ -746,6 +749,13 @@ impl SelectedLoaderFileSource {
     #[must_use]
     pub fn read_virtual_file(&self, path: &Path) -> Option<Vec<u8>> {
         (self.read_virtual)(path)
+    }
+
+    /// List an archive-owned directory on the dirty worker. The outer option
+    /// distinguishes an ordinary host path from an archive-owned path.
+    #[must_use]
+    pub fn list_virtual_dir(&self, path: &Path) -> Option<Option<Vec<String>>> {
+        (self.list_virtual)(path)
     }
 }
 

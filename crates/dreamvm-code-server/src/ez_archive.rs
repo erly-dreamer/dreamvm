@@ -316,6 +316,21 @@ pub(crate) fn archive_dir_exists(cache: &ArchiveCache, dir: &Path) -> bool {
     matches!(found, Ok(Some(true)))
 }
 
+/// Return the primitive loader's directory result for one `.ez` path.
+pub(crate) fn archive_list_dir(cache: &ArchiveCache, dir: &Path) -> Option<Vec<String>> {
+    let (archive, prefix) = archive_split(dir)?;
+    cache
+        .with_container(&archive, |zip| {
+            Ok(crate::code_path::archive_list_dir_from_names(
+                zip.file_names(),
+                &prefix,
+            ))
+        })
+        .ok()
+        .flatten()
+        .flatten()
+}
+
 fn read_entry_typed(
     cache: &ArchiveCache,
     archive_path: &Path,

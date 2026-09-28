@@ -390,6 +390,12 @@ and reads virtual files from that fixed state on its worker. Primary escript
 bytes are shared across clones, as embedded and `.ez` archives already are.
 `read_loader_virtual_file` covers all three virtual sources without probing
 the host filesystem in the interpreter.
+The selected loader directory intercept likewise distinguishes a host path
+from an embedded, primary escript, or `.ez` archive path. For ZIP archives it
+folds immediate entries in OTP's primitive-loader order and requires an
+explicit interior directory entry before returning a successful listing.
+Missing archive directories return the loader's bare `error` without trying
+the host filesystem.
 
 Every entry inflated from an embedded runtime, primary escript, or `.ez`
 archive is bounded by `MAX_ARCHIVE_ENTRY_BYTES` (128 MiB). DREAM checks both
