@@ -7968,6 +7968,7 @@ pub fn bif_signature_algs_2(description_term: Term, version_term: Term) -> Resul
 /// # Errors
 ///
 /// Raises `error:function_clause` when an argument does not match the shape `ssl.erl`'s own clause head accepts.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "ssl", name = "tls_version", arity = 1, cost = 3)]
 pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
     let ReprView::Tuple(elems) = version_term.view() else {
@@ -7988,6 +7989,99 @@ pub fn bif_tls_version_1(version_term: Term) -> Result<Term, Exception> {
         (254, 253) => Ok(tuple(3, 3)),
         (254, 255) => Ok(tuple(3, 2)),
         _ => Err(function_clause()),
+    }
+}
+
+/// Convert a DTLS record or return any tuple beginning with major version 3.
+///
+/// OTP's `?TLS_1_X(Version)` guard tests only `element(1, Version) == 3`.
+/// Thus even `{3}` and `{3, Other, Extra}` return unchanged. The DTLS branch
+/// delegates to `dtls_v1:corresponding_tls_version/1`, which has two clauses.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "ssl", name = "tls_version", arity = 1, cost = 3)]
+pub fn bif_tls_version_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    enum Version {
+        Original,
+        Dtls12,
+        Dtls10,
+        Invalid,
+    }
+    let version = match args.with_term_ref(0, |value| {
+        let Some(arity) = value.tuple_arity()? else {
+            return Ok(Version::Invalid);
+        };
+        if arity == 0 {
+            return Ok(Version::Invalid);
+        }
+        let major = value
+            .with_tuple_element(0, |field| field.as_small())?
+            .flatten();
+        if major == Some(3) {
+            return Ok(Version::Original);
+        }
+        if major != Some(254) || arity != 2 {
+            return Ok(Version::Invalid);
+        }
+        let minor = value
+            .with_tuple_element(1, |field| field.as_small())?
+            .flatten();
+        Ok(match minor {
+            Some(253) => Version::Dtls12,
+            Some(255) => Version::Dtls10,
+            _ => Version::Invalid,
+        })
+    }) {
+        Ok(Ok(version)) => version,
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return call
+                .raise(ExceptionSpec::SystemLimit)
+                .expect("a rejected TLS version leaves the exception terminal available");
+        }
+        Ok(Err(_)) | Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected TLS version leaves the exception terminal available");
+        }
+    };
+    match version {
+        Version::Original => call.return_argument(args, 0).unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::RustPanic)
+                .expect("a rejected TLS version leaves the exception terminal available")
+        }),
+        Version::Dtls12 | Version::Dtls10 => {
+            let minor = if matches!(version, Version::Dtls12) {
+                3
+            } else {
+                2
+            };
+            match call.return_built(args, &[], |builder| {
+                let major = builder.small(3)?;
+                let minor = builder.small(minor)?;
+                let version = builder.tuple(&[major, minor])?;
+                builder.select(version)
+            }) {
+                Ok(outcome) => outcome,
+                Err(failure) => {
+                    let exception = match failure {
+                        NativeCallInstallRejection::Allocation
+                        | NativeCallInstallRejection::Build(
+                            RegionSetTermBuildRejection::Allocation
+                            | RegionSetTermBuildRejection::Capacity,
+                        ) => ExceptionSpec::SystemLimit,
+                        _ => ExceptionSpec::RustPanic,
+                    };
+                    call.raise(exception)
+                        .expect("a rejected TLS version leaves the exception terminal available")
+                }
+            }
+        }
+        Version::Invalid => call
+            .raise(ExceptionSpec::FunctionClause)
+            .expect("a rejected TLS version leaves the exception terminal available"),
     }
 }
 

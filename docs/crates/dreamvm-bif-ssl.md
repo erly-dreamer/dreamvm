@@ -159,12 +159,15 @@ apply path.
 files for every TLS configuration, so it returns `ok` without retaining or
 building an owning term. `ssl:groups/0,1` builds its fixed provider group list
 in the destination process and validates the `default` argument lexically.
-Other selected TLS callbacks still use old owning-term BIF signatures. The
-live higher-order `filter_cipher_suites/2` entry and its interpreter
-continuation require a process-owned selected apply contract before their raw
-`Term` carrier can be removed. The selected SSL crate remains a structural
-dependency gap until those complete producer and consumer boundaries move
-together.
+`ssl:tls_version/1` returns an already rooted TLS version tuple unchanged or
+builds the corresponding DTLS result in the destination process. Its selected
+guard follows OTP's first-element test, including unusual tuples that begin
+with `3`. Other selected TLS callbacks still use old owning-term BIF
+signatures. The live higher-order `filter_cipher_suites/2` entry and its
+interpreter continuation require a process-owned selected apply contract
+before their raw `Term` carrier can be removed. The selected SSL crate remains
+a structural dependency gap until those complete producer and consumer
+boundaries move together.
 
 ## TLS configuration
 
