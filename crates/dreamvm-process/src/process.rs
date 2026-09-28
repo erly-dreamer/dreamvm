@@ -9482,7 +9482,10 @@ impl Process {
             self.try_reserve_selected_monitor_tag()?;
         }
         if priority_link {
-            self.rare_mut().priority_links.try_reserve(1).map_err(|_| ())?;
+            self.rare_mut()
+                .priority_links
+                .try_reserve(1)
+                .map_err(|_| ())?;
         }
         if priority_monitor {
             self.rare_mut()

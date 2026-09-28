@@ -1015,7 +1015,9 @@ impl<'resident> ProcessBifContext<'resident> {
     #[must_use]
     pub fn effective_local_spawn_min_heap_size(&self, requested: Option<usize>) -> usize {
         dreamvm_gc::next_bin_vheap_size_with_floor(
-            requested.unwrap_or(0).max(self.residents.default_min_heap_size()),
+            requested
+                .unwrap_or(0)
+                .max(self.residents.default_min_heap_size()),
             0,
         )
     }

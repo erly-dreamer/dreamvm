@@ -4994,6 +4994,12 @@ impl PendingBeamIntentClaim<'_, '_> {
             TasklessResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> R {
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!(
+                "pending-spawn claim heap scope enter pid={:?}",
+                self.lease.process().pid
+            );
+        }
         self.lease
             .with_taskless_gc_scope(run)
             .expect("a pending-spawn claim installs the exact zero-task shape")
@@ -5654,7 +5660,13 @@ impl<'store> RunLease<'store> {
             TasklessResidentStoreRootAuthority<'scope>,
         ) -> R,
     ) -> Result<R, ResidentRootAuthorityBlock> {
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!("taskless GC scope validate pid={:?}", self.process().pid);
+        }
         self.validate_gc_root_authority()?;
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!("taskless GC scope validated pid={:?}", self.process().pid);
+        }
         if self.body().execution.kind() != ResidentExecutionKind::Taskless {
             return Err(ResidentRootAuthorityBlock::Execution(
                 self.body().execution.kind(),
@@ -5664,6 +5676,9 @@ impl<'store> RunLease<'store> {
             .body
             .as_deref_mut()
             .expect("an armed lease owns its body");
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!("taskless GC scope entering heap pid={:?}", body.process.pid);
+        }
         Ok(body.heap.with_term_scope(|heap_scope| {
             run(
                 &mut body.process,
@@ -7984,16 +7999,16 @@ impl ActiveBeamResidentScope<'_> {
             alias_mode,
         );
         if !publication.try_publish() {
-            self.process.rollback_selected_local_spawn_parent(
-                &child,
-                linked,
-                monitor_ref.as_ref(),
-            );
+            self.process
+                .rollback_selected_local_spawn_parent(&child, linked, monitor_ref.as_ref());
             return Err(SpawnLimitError);
         }
         let _ = resident.commit();
         if let Some(alias) = alias_reservation {
-            assert!(alias.commit(), "a leased local spawn retains its alias reservation");
+            assert!(
+                alias.commit(),
+                "a leased local spawn retains its alias reservation"
+            );
         }
         Ok(child)
     }

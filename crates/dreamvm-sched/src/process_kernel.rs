@@ -2243,6 +2243,79 @@ fn selected_existing_build_root<'build>(
     )
 }
 
+/// Split one already-detached proper Args list into independently retained
+/// roots without revisiting the caller heap. The lexical BIF supplied its
+/// length, so every path is a validated cons head at this boundary.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_local_spawn_arguments(
+    source: dreamvm_term::OwnedTerm,
+    arity: usize,
+) -> Result<Vec<dreamvm_term::OwnedTerm>, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure;
+    if arity == 0 {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    paths
+        .try_reserve_exact(arity)
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    let mut cursor = dreamvm_term::OwnedTermRolePath::root();
+    for ordinal in 0..arity {
+        paths.push(
+            cursor
+                .cons_head()
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+        );
+        if ordinal + 1 < arity {
+            cursor = cursor
+                .cons_tail()
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+    }
+    source
+        .select_same_backing_roles(paths.into_boxed_slice())
+        .map(|selected| selected.into_roles())
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+}
+
+/// Select one arbitrary custom DOWN tag by the path the lexical option parser
+/// validated. The detached Opts owner retires after its tag role is retained.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_local_spawn_monitor_tag(
+    source: dreamvm_term::OwnedTerm,
+    path: dreamvm_process::SelectedSpawnTagPath,
+) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+    use dreamvm_interp::ResidentStatelessBifFailure;
+    let mut selected = dreamvm_term::OwnedTermRolePath::root();
+    for _ in 0..path.option_index {
+        selected = selected
+            .cons_tail()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    }
+    selected = selected
+        .cons_head()
+        .and_then(|path| path.tuple_field(1))
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    for _ in 0..path.monitor_option_index {
+        selected = selected
+            .cons_tail()
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    }
+    selected = selected
+        .cons_head()
+        .and_then(|path| path.tuple_field(1))
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    source
+        .select_same_backing_roles(vec![selected].into_boxed_slice())
+        .map(|roles| {
+            roles
+                .into_roles()
+                .pop()
+                .expect("one tag path selects one role")
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_port_info_value<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
@@ -27200,6 +27273,172 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Replace the lexical local-spawn placeholder with one exact private
+    /// child, caller result, and parent relationship transaction.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_local_spawn(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        request: dreamvm_process::SelectedLocalSpawnRequest,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure;
+
+        let dreamvm_process::SelectedLocalSpawnRequest {
+            module,
+            function,
+            args_argument,
+            arity,
+            opts,
+            scheduler,
+            link,
+            monitor,
+        } = request;
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!(
+                "local-spawn begin parent={:?} {}:{}/{} link={} monitor={}",
+                self.process().pid,
+                module,
+                function,
+                arity,
+                link.is_some(),
+                monitor.is_some()
+            );
+        }
+        let home = self
+            .context
+            .state
+            .resident_home()
+            .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+        if scheduler.is_some_and(|requested| requested != 0 && requested != home + 1) {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
+        let reserved = self
+            .context
+            .state
+            .reserve_child_process(opts, home)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let child = reserved.pid().clone();
+        let monitor_ref = if monitor.is_some() {
+            Some(
+                self.context
+                    .state
+                    .identity_domain()
+                    .mint_ref(dreamvm_term::ref_counter_words(
+                        dreamvm_term::next_ref_counter(),
+                    ))
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            )
+        } else {
+            None
+        };
+        let source = {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            self.with_running_root_inventory(
+                task,
+                x_extent,
+                y_extent,
+                root_plan,
+                |term_lease, inventory| {
+                    inventory.detach_direct_process_bif_argument(
+                        heap_scope,
+                        term_lease,
+                        &call,
+                        args_argument,
+                    )
+                },
+            )
+            .map_err(|_| ResidentStatelessBifFailure::RootInventory)??
+        };
+        let arguments = selected_local_spawn_arguments(source, arity)?;
+        let monitor_tag = if let Some(path) = monitor.and_then(|monitor| monitor.tag_path) {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+            let root_plan =
+                RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
+            let source = self
+                .with_running_root_inventory(
+                    task,
+                    x_extent,
+                    y_extent,
+                    root_plan,
+                    |term_lease, inventory| {
+                        inventory
+                            .detach_direct_process_bif_argument(heap_scope, term_lease, &call, 3)
+                    },
+                )
+                .map_err(|_| ResidentStatelessBifFailure::RootInventory)??;
+            Some(selected_local_spawn_monitor_tag(source, path)?)
+        } else {
+            None
+        };
+        let module = self
+            .context
+            .state
+            .arc_atom_table()
+            .intern(module.as_str())
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let function = self
+            .context
+            .state
+            .arc_atom_table()
+            .intern(function.as_str())
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let intent = dreamvm_process::SpawnIntent::resident_mfa(module, function, arguments);
+        let result_pid = child.clone();
+        let result_ref = monitor_ref.clone();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
+            if !roots.is_empty() {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let pid = builder.pid(result_pid.clone())?;
+            let result = if let Some(reference) = result_ref.as_ref() {
+                let reference = builder.reference(reference.clone())?;
+                builder.tuple(&[pid, reference])?
+            } else {
+                pid
+            };
+            builder.select_result(result)
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        let RunningResidentStatelessBuild {
+            built,
+            retirement_incident,
+        } = self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+        let ResidentAccess::Current(parent) = &mut self.context.residents else {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        };
+        let published = parent
+            .admit_selected_local_beam_child(
+                self.context.state,
+                reserved,
+                intent,
+                link,
+                monitor,
+                monitor_ref,
+                monitor_tag,
+            )
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        assert_eq!(
+            published, child,
+            "one reserved local child publishes its exact PID"
+        );
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!("local-spawn published child={published:?}");
+        }
+        task.interp
+            .finish_direct_process_bif_return_build(call, built)
+            .expect("a leased local-spawn call retains its prepared return destination");
+        if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+            eprintln!("local-spawn returned child={published:?}");
+        }
+        report_running_resident_stateless_build_retirement(retirement_incident, "local-spawn");
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
@@ -27218,6 +27457,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::LocalSpawn(request)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_local_spawn(task, heap_scope, call, request);
+            }
             (
                 ResidentStatelessBifInvocation::Yielding(start),
                 Some(dreamvm_process::SelectedProcessBifEffect::DistSpawnRequest(ticket)),
@@ -51649,16 +51897,27 @@ impl ProcessKernel {
             ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure,
         };
 
+        let trace_spawn = std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some();
+        if trace_spawn {
+            eprintln!("pending-spawn activate begin child={pid:?} arity={expected_arity}");
+        }
+
         let (state, residents, absence) = match self.split_resident_gc_owner(pid) {
             Ok(parts) => parts,
             Err(_) => return SelectedPendingBeamActivation::Stale,
         };
+        if trace_spawn {
+            eprintln!("pending-spawn split owner child={pid:?}");
+        }
         let term_lease = state.term_domain_lease();
         let state_roots = state.gc_root_authorities();
         let atom_table = state.arc_atom_table();
         let Some(mut lease) = residents.lease_pid(pid).ok().flatten() else {
             return SelectedPendingBeamActivation::Stale;
         };
+        if trace_spawn {
+            eprintln!("pending-spawn leased child={pid:?}");
+        }
         if lease.execution_kind() != ResidentExecutionKind::PendingSpawn {
             let _ = lease.restore_origin();
             return SelectedPendingBeamActivation::Stale;
@@ -51666,6 +51925,9 @@ impl ProcessKernel {
         let mut claim = lease
             .claim_pending_beam_intent()
             .expect("an exact pending-spawn lease claims its current FIFO front");
+        if trace_spawn {
+            eprintln!("pending-spawn claimed intent child={pid:?}");
+        }
         let intent = claim.take_intent();
         let dreamvm_process::SpawnIntent::Mfa {
             module: intent_module,
@@ -51709,7 +51971,13 @@ impl ProcessKernel {
 
         let mut owned = Some(args);
         let mut plan = Some(plan);
+        if trace_spawn {
+            eprintln!("pending-spawn start import child={pid:?}");
+        }
         let build = claim.with_heap_scope(|process, mut heap_scope, store| {
+            if trace_spawn {
+                eprintln!("pending-spawn heap scope child={pid:?}");
+            }
             let Some(mut interp) =
                 dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
@@ -51719,6 +51987,9 @@ impl ProcessKernel {
             else {
                 return SelectedPendingBeamBuild::Retry;
             };
+            if trace_spawn {
+                eprintln!("pending-spawn prepared interp child={pid:?}");
+            }
             let root_plan = RootCountPlan::taskless(process);
             let authorities = TasklessResidentRootAuthorities {
                 state: state_roots,
@@ -51743,6 +52014,9 @@ impl ProcessKernel {
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                 },
             );
+            if trace_spawn {
+                eprintln!("pending-spawn prepared installer child={pid:?}");
+            }
             let installer = match installer {
                 Ok(installer) => installer,
                 Err(
@@ -51765,12 +52039,18 @@ impl ProcessKernel {
                     return SelectedPendingBeamBuild::Retry;
                 }
             };
+            if trace_spawn {
+                eprintln!("pending-spawn installed arguments child={pid:?}");
+            }
             let (built, _objects, _words, retirement_incident) = commit.into_parts();
             let projection = interp
                 .with_selected_spawn_argument_slots(expected_arity, |slots| {
                     heap_scope.unpack_built_tuple_into_slice(built, slots)
                 })
                 .expect("selected spawn register capacity was reserved before source transit");
+            if trace_spawn {
+                eprintln!("pending-spawn projected arguments child={pid:?}");
+            }
             drop(retained_zero_roots);
             if projection.is_err() {
                 return SelectedPendingBeamBuild::Fatal;
@@ -51784,6 +52064,9 @@ impl ProcessKernel {
 
         match build {
             SelectedPendingBeamBuild::Retry => {
+                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+                    eprintln!("pending-spawn activate retry child={pid:?}");
+                }
                 let args = owned.expect("a retry retains every selected spawn argument");
                 drop(plan);
                 claim.restore_intent(dreamvm_process::SpawnIntent::Mfa {
@@ -51796,6 +52079,9 @@ impl ProcessKernel {
                 SelectedPendingBeamActivation::Retry
             }
             SelectedPendingBeamBuild::Fatal => {
+                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+                    eprintln!("pending-spawn activate fatal child={pid:?}");
+                }
                 drop(owned);
                 drop(plan);
                 claim.commit_taskless();
@@ -51806,6 +52092,9 @@ impl ProcessKernel {
                 interp,
                 retirement_incident,
             } => {
+                if std::env::var_os("DREAM_LOCAL_SPAWN_TRACE").is_some() {
+                    eprintln!("pending-spawn activate ready child={pid:?}");
+                }
                 debug_assert!(owned.is_none());
                 debug_assert!(plan.is_none());
                 let arity = u32::try_from(expected_arity)
