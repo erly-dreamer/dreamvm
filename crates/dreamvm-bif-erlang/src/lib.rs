@@ -327,6 +327,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_os_getenv_1_selected_shim as *const (),
         stdlib::bif_or_selected_shim as *const (),
         stdlib::bif_raise_3_selected_shim as *const (),
+        stdlib::bif_size_selected_shim as *const (),
         stdlib::bif_tl_selected_shim as *const (),
         stdlib::bif_tuple_size_selected_shim as *const (),
         stdlib::bif_erlang_posixtime_to_universaltime_1_selected_shim as *const (),

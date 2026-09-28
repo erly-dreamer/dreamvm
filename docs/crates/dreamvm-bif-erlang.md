@@ -296,6 +296,10 @@ projecting or copying its fields. Empty and nonempty tuple classes return
 `true`; every other class, including OTP native records, returns `false`. The
 value-producing `Bif1` in OTP's `qlc_pt:is_bindable/1` uses this stateless row,
 while guard lowering retains the interpreter's separate `IsTuple` test opcode.
+Selected `erlang:size/1` returns a tuple's arity or the whole-byte count of a
+bitstring. It floors partial bytes, following OTP's `BYTE_SIZE` operation;
+`byte_size/1` retains its separate ceiling rule. The result is constructed as
+an exact destination integer, and other term classes raise `badarg`.
 
 Selected `erlang:is_reference/1` uses the same borrowed lexical classification.
 Ordinary and magic references and DREAM's BEAM-visible resource references

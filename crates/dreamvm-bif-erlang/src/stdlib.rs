@@ -5449,6 +5449,7 @@ fn selected_list_to_tuple_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c` `size_1`
 /// (`BYTE_SIZE(bitstring_size(BIF_ARG_1))` where `BYTE_SIZE(x) = x >> 3`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
 pub fn bif_size(term: Term) -> Result<Term, Exception> {
     match term.view() {
@@ -5459,6 +5460,56 @@ pub fn bif_size(term: Term) -> Result<Term, Exception> {
         ReprView::BitBinary(bb) => Ok(Term::from((bb.bit_len() / 8) as i64)),
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Selected lexical `erlang:size/1` returns tuple arity or whole bytes in a
+/// bitstring. OTP floors a partial final byte for this legacy combined BIF.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "size", arity = 1, cost = 1)]
+pub fn bif_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let size = match args.with_term_ref(0, |term| {
+        if let Some(arity) = term.tuple_arity()? {
+            return Ok(Some(arity as i64));
+        }
+        // A u64 bit extent divided by eight always fits i64.
+        Ok(term.bitstring_bit_len()?.map(|bits| (bits / 8) as i64))
+    }) {
+        Ok(Ok(Some(size))) => size,
+        Ok(Ok(None)) => return selected_size_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_size_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_size_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.signed_integer(size)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_size_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_size_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("rejected size result leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
@@ -15394,6 +15445,7 @@ mod bitstring_size_bif_tests {
     // size/1 -- legacy BIF, floor division for sub-byte
     // ---------------------------------------------------------------------------
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn size_sub_byte_3_floor() {
         // size(<<5:3>>) = 0 (floor(3/8) = 0).
@@ -15402,6 +15454,7 @@ mod bitstring_size_bif_tests {
         assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(0));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn size_sub_byte_9_floor() {
         // size(<<0:9>>) = 1 (floor(9/8) = 1).
@@ -15410,6 +15463,7 @@ mod bitstring_size_bif_tests {
         assert_eq!(super::bif_size_inner(t).unwrap(), Term::int(1));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn size_byte_aligned_unchanged() {
         // size(<<"ab">>) = 2. Byte-aligned Binary path unchanged.
