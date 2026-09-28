@@ -2748,9 +2748,9 @@ fn apply_udp_receive_options(
 //
 // DREAM owns a real in-VM UDP socket (`gen_udp:open`), so the probe can succeed:
 // `inet_udp:open` routes to the same UDP open path, the boot takes the
-// `{ok, U}` clause, `inet:gethostname(U)` (already intercepted, ignores the
-// socket) reads the real OS hostname, and on a dotless hostname `set_hostname`
-// takes the `{ok, Name}` clause with `Domain = []` -> domain stays `[]`.
+// `{ok, U}` clause, `inet:gethostname(U)` (already intercepted, validates the
+// retained socket) reads the real OS hostname. On a dotless hostname,
+// `set_hostname` takes `{ok, Name}` with `Domain = []` -> domain stays `[]`.
 //
 // Routing is safe and narrow: the ONLY callers of `inet_udp:open`/`close` in
 // OTP are `inet.erl` (the `gen_udp` backend, which DREAM shadows wholesale via

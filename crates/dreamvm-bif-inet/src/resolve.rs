@@ -42,9 +42,13 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{
+    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, TermRef,
+};
 use dreamvm_error::{Exception, NativeOutcome};
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_term::{RegionSetTermBuildRejection, TermBuilder};
+use dreamvm_term::{RegionSetTermBuildRejection, RegionSetTermProjectionRejection, TermBuilder};
 use dreamvm_term::{ReprView, Term};
 
 use crate::atoms::{
@@ -534,10 +538,13 @@ fn hosts_file_name_for(ip: IpAddr) -> Option<String> {
 /// shortened to the part before the first `.` (`do_gethostname/1`). DREAM has
 /// no port driver, so the bytecode path returns the `"nohost.nodomain"`
 /// fallback; this intercept reads the real OS hostname.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 0, cost = 3)]
-pub fn bif_gethostname_0() -> Result<Term, Exception> {
-    let name = os_hostname().unwrap_or_else(|| "nohost.nodomain".to_string());
-    Ok(ok_tuple(charlist(&name)))
+pub fn bif_gethostname_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_hostname_terminal(call, args, os_hostname())
 }
 
 /// `inet:gethostname(Socket) -> {ok, Hostname}`
@@ -554,15 +561,123 @@ pub fn bif_gethostname_0() -> Result<Term, Exception> {
 /// the real OS hostname so `set_hostname` splits it into `{Host, []}` and
 /// leaves the domain empty, matching OTP on a box whose hostname has no dot.
 ///
-/// The `Socket` argument is ignored: DREAM resolves the hostname from the OS
-/// directly rather than over a port. Returns the full hostname (NOT shortened);
-/// OTP's `do_gethostname/1` does the `splitwith($.)` shortening at the
-/// `gethostname/0` layer, and `set_hostname` does its own split on the full
-/// name, so `/1` must hand back the un-shortened string.
+/// OTP accepts either a classic socket port or `{'$inet', Module, Handle}`
+/// with an atom module. DREAM's classic sockets are retained resources, while
+/// the module-socket clause requires only its outer tuple and module atom.
+/// Returns the full hostname (NOT shortened); `gethostname/0` shortens it.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostname", arity = 1, cost = 3)]
-pub fn bif_gethostname_1(_socket: Term) -> Result<Term, Exception> {
-    let name = os_hostname_full().unwrap_or_else(|| "nohost.nodomain".to_string());
-    Ok(ok_tuple(charlist(&name)))
+pub fn bif_gethostname_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, selected_hostname_socket) {
+        Ok(Ok(SelectedHostnameSocket::Classic(resource))) => resource,
+        Ok(Ok(SelectedHostnameSocket::Module)) => {
+            return selected_hostname_terminal(call, args, os_hostname_full());
+        }
+        Ok(Ok(SelectedHostnameSocket::Invalid)) => {
+            return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_hostname_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_hostname_raise(call, ExceptionSpec::RustPanic),
+    };
+    if crate::tcp::lookup_socket(&resource).is_none()
+        && crate::tcp::lookup_listener(&resource).is_none()
+        && !crate::udp::is_live_udp_socket(&resource)
+    {
+        if crate::tcp::is_closed_handle_pub(&resource) {
+            return call
+                .return_built(args, &[], |builder| {
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let einval = builder.atom(erly_symbols::Atom::known("einval"))?;
+                    let result = builder.tuple(&[error, einval])?;
+                    builder.select(result)
+                })
+                .unwrap_or_else(|failure| {
+                    selected_hostname_raise(call, selected_hostname_install_exception(failure))
+                });
+        }
+        return selected_hostname_raise(call, ExceptionSpec::FunctionClause);
+    }
+    selected_hostname_terminal(call, args, os_hostname_full())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedHostnameSocket {
+    Classic(dreamvm_term::ResourceRef),
+    Module,
+    Invalid,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_socket(
+    socket: TermRef<'_>,
+) -> Result<SelectedHostnameSocket, RegionSetTermProjectionRejection> {
+    if let Some(resource) = socket.retain_resource()? {
+        return Ok(SelectedHostnameSocket::Classic(resource));
+    }
+    if socket.tuple_arity()? != Some(3) {
+        return Ok(SelectedHostnameSocket::Invalid);
+    }
+    let tag = socket
+        .with_tuple_element(0, |part| part.as_atom())?
+        .transpose()?
+        .flatten();
+    let module = socket
+        .with_tuple_element(1, |part| part.as_atom())?
+        .transpose()?
+        .flatten();
+    if tag.is_some_and(|tag| tag.as_str() == "$inet") && module.is_some() {
+        Ok(SelectedHostnameSocket::Module)
+    } else {
+        Ok(SelectedHostnameSocket::Invalid)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    name: Option<String>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name = name.unwrap_or_else(|| "nohost.nodomain".to_string());
+    call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+        let mut chars = builder.nil()?;
+        for byte in name.as_bytes().iter().rev().copied() {
+            let head = builder.small(i64::from(byte))?;
+            chars = builder.cons(head, chars)?;
+        }
+        let result = builder.tuple(&[ok, chars])?;
+        builder.select(result)
+    })
+    .unwrap_or_else(|failure| {
+        selected_hostname_raise(call, selected_hostname_install_exception(failure))
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_install_exception(failure: NativeCallInstallRejection) -> ExceptionSpec {
+    match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_hostname_raise<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("one selected hostname BIF installs at most one terminal")
 }
 
 /// The OS hostname, shortened to the part before the first `.` (OTP's
@@ -1055,51 +1170,6 @@ mod tests {
         };
         assert_eq!(rec.len(), 6);
         assert!(matches!(rec[3].view(), ReprView::Atom(a) if a.atom().as_str() == "inet"));
-    }
-
-    #[test]
-    fn gethostname_returns_short_name() {
-        // OTP: inet:gethostname() => {ok, ShortName} (part before first '.').
-        // The exact name is host-specific, but the shape is {ok, NonEmptyList}
-        // and the name carries no '.' (do_gethostname shortens).
-        let inner = ok_inner(&bif_gethostname_0_inner().unwrap());
-        let ReprView::Cons(_, _) = inner.view() else {
-            panic!("expected a non-empty char list, got {inner:?}");
-        };
-        let bytes = crate::tcp::collect_list_bytes_pub(&inner).unwrap();
-        assert!(!bytes.is_empty());
-        assert!(
-            !bytes.contains(&b'.'),
-            "gethostname must return the short name (no '.')"
-        );
-    }
-
-    /// `inet:gethostname/1` (the socket-arg form) returns `{ok, FullName}`. The
-    /// argument is ignored; without the intercept it raises `function_clause`
-    /// on a DREAM UDP resource, which breaks `inet_config:set_hostname/0`. The
-    /// `/1` form returns the FULL hostname (un-shortened) so `set_hostname` can
-    /// split it; `/0` does the `splitwith($.)` shortening. OTP: the `/1` result
-    /// is `prim_inet:gethostname/1`'s full name, the `/0` result its short part.
-    #[test]
-    fn gethostname_1_returns_full_name_and_ignores_socket() {
-        let dummy_socket = Term::atom(erly_symbols::Atom::from_utf8(b"ignored").unwrap());
-        let inner = ok_inner(&bif_gethostname_1_inner(dummy_socket).unwrap());
-        let ReprView::Cons(_, _) = inner.view() else {
-            panic!("expected a non-empty char list, got {inner:?}");
-        };
-        let full = crate::tcp::collect_list_bytes_pub(&inner).unwrap();
-        assert!(!full.is_empty());
-
-        // The /0 short name must be a prefix of the /1 full name (the part
-        // before the first '.'), i.e. /1 hands back the un-shortened string.
-        let short =
-            crate::tcp::collect_list_bytes_pub(&ok_inner(&bif_gethostname_0_inner().unwrap()))
-                .unwrap();
-        let full_short: Vec<u8> = full.iter().copied().take_while(|&b| b != b'.').collect();
-        assert_eq!(
-            full_short, short,
-            "gethostname/1 full name's leading label must equal gethostname/0"
-        );
     }
 
     /// The `_tm` variants are the timer-bearing resolver entry points

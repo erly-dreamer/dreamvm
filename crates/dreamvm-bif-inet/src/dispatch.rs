@@ -22,7 +22,6 @@ use crate::net_nif::{
 use crate::resolve::{
     bif_getaddr_2_shim, bif_getaddr_tm_3_shim, bif_getaddrs_2_shim, bif_getaddrs_tm_3_shim,
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
-    bif_gethostname_0_shim, bif_gethostname_1_shim,
 };
 use crate::sctp::{
     bif_sctp_abort_2_shim, bif_sctp_close_1_shim, bif_sctp_connect_3_shim, bif_sctp_connect_4_shim,
@@ -567,25 +566,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 30,
         func: bif_gethostbyaddr_2_shim,
-    },
-    BifEntry {
-        module: "inet",
-        function: "gethostname",
-        arity: 0,
-        cost: 3,
-        func: bif_gethostname_0_shim,
-    },
-    // The socket-arg form. `inet_config:set_hostname/0` (`inet_config.erl:226`)
-    // calls it at boot; without the intercept it raises `function_clause` on a
-    // DREAM UDP resource and the boot path sets the resolver domain to
-    // `"nodomain"`, which made `net_adm:localhost/0` append a spurious
-    // `.nodomain`. Returns the full (un-shortened) OS hostname. See `resolve.rs`.
-    BifEntry {
-        module: "inet",
-        function: "gethostname",
-        arity: 1,
-        cost: 3,
-        func: bif_gethostname_1_shim,
     },
     // The timer-bearing `_tm` internal entry points. These are the resolver
     // functions `gen_tcp:connect1/4` / `inet_tcp:getaddr{,s}/2` /
