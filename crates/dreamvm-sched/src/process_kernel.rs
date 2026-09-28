@@ -143,11 +143,12 @@ use dreamvm_node_substrate::{
 };
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 use dreamvm_node_substrate::{
-    OffVmCallSource, SelectedNativeExitSource, SelectedOffVmCallSealFailure,
+    OffVmCallSource, SelectedOffVmCallSealFailure,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_node_substrate::{
-    ProcessEffectAck, SelectedHostSendSource, SelectedNativeTimerDestination,
+    ProcessEffectAck, SelectedHostSendSource, SelectedNativeExitSource,
+    SelectedNativeTimerDestination,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::MsgToken;
@@ -314,7 +315,6 @@ enum PendingSelectedHostPublicationPurpose {
         generation: DirectoryGeneration,
         ack: Option<ProcessEffectAck>,
     },
-    #[cfg(feature = "beam")]
     NativeExit {
         generation: DirectoryGeneration,
         disposition: SelectedNativeExitDisposition,
@@ -331,7 +331,7 @@ enum PendingSelectedHostPublicationPurpose {
     },
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedNativeExitDisposition {
     Normal,
@@ -340,7 +340,7 @@ enum SelectedNativeExitDisposition {
     Owned,
 }
 
-#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 struct PendingSelectedNativeStartup {
     kind: Option<crate::spawn_child::ChildExecutionKind>,
     ticket: Arc<crate::spawn_child::StartupCloseTicket>,
@@ -32326,7 +32326,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 work_charged,
                 equal,
             } => {
-                if purpose == dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder {
+                if matches!(
+                    purpose,
+                    dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
+                        | dreamvm_error::YieldingSemanticPurpose::TotalOrder
+                ) {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
                 self.task.interp.finish_resident_yielding_semantic_pair()?;
@@ -32339,7 +32343,11 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 work_charged,
                 order,
             } => {
-                if purpose != dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder {
+                if !matches!(
+                    purpose,
+                    dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
+                        | dreamvm_error::YieldingSemanticPurpose::TotalOrder
+                ) {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
                 self.task.interp.finish_resident_yielding_semantic_pair()?;
@@ -34310,9 +34318,7 @@ impl ProcessKernel {
                 purpose,
                 state,
             } = pending;
-            #[cfg(feature = "beam")]
             let startup = match purpose {
-                #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::NativeExit { startup, .. } => startup,
                 #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
@@ -34322,6 +34328,8 @@ impl ProcessKernel {
                 #[cfg(feature = "beam")]
                 PendingSelectedHostPublicationPurpose::Send { .. }
                 | PendingSelectedHostPublicationPurpose::Exit { ack: None, .. } => None,
+                #[cfg(not(feature = "beam"))]
+                PendingSelectedHostPublicationPurpose::NativeSend { .. } => None,
                 PendingSelectedHostPublicationPurpose::NativeTimer { ack, .. } => {
                     if let Some(ack) = ack {
                         ack.complete(Err(ProcessEffectError::VmStopped));
@@ -34329,12 +34337,6 @@ impl ProcessKernel {
                     None
                 }
             };
-            #[cfg(not(feature = "beam"))]
-            if let PendingSelectedHostPublicationPurpose::NativeTimer { ack: Some(ack), .. } =
-                purpose
-            {
-                ack.complete(Err(ProcessEffectError::VmStopped));
-            }
             let exact_reason = match state {
                 PendingSelectedOffVmSendState::Owned(reason) => Some(reason),
                 PendingSelectedOffVmSendState::Semantic(source) => {
@@ -34348,17 +34350,17 @@ impl ProcessKernel {
                     plan,
                     retirement_incident: _,
                 } => {
-                    if let Err(incident) =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            drop((owned, plan))
-                        }))
-                    {
+                    for role in owned {
+                        if let Some(incident) = retire_selected_send_values(role) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                    }
+                    if let Some(incident) = retire_selected_send_values(plan) {
                         crate::host_attachment::retire_panic_contained(incident);
                     }
                     None
                 }
             };
-            #[cfg(feature = "beam")]
             if let Some(startup) = startup {
                 match exact_reason {
                     Some(reason) => startup.ticket.store_selected_reason(reason),
@@ -34370,13 +34372,6 @@ impl ProcessKernel {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(reason);
                     }))
-            {
-                crate::host_attachment::retire_panic_contained(incident);
-            }
-            #[cfg(not(feature = "beam"))]
-            if let Some(reason) = exact_reason
-                && let Err(incident) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
             {
                 crate::host_attachment::retire_panic_contained(incident);
             }
@@ -45028,7 +45023,7 @@ impl ProcessKernel {
     /// Retain one rootless native-process terminal at the external-ingress
     /// FIFO cutoff. A startup close keeps the exact ticket in the same
     /// transaction until the scheduler has built and selected its reason.
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn accept_selected_native_exit_source(
         &mut self,
         pid: DreamPid,
@@ -45203,7 +45198,6 @@ impl ProcessKernel {
                         generation,
                         ack,
                     } => self.settle_selected_host_exit(pending.from, generation, to, message, ack),
-                    #[cfg(feature = "beam")]
                     PendingSelectedHostPublicationPurpose::NativeExit {
                         generation,
                         disposition,
@@ -45253,7 +45247,6 @@ impl ProcessKernel {
             PendingSelectedHostPublicationPurpose::Exit { ack: Some(ack), .. } => {
                 ack.complete(Err(failure));
             }
-            #[cfg(feature = "beam")]
             PendingSelectedHostPublicationPurpose::NativeExit {
                 generation,
                 startup,
@@ -45964,7 +45957,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_native_exit(
         &mut self,
         pid: DreamPid,
@@ -46001,7 +45994,7 @@ impl ProcessKernel {
         true
     }
 
-    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_selected_native_startup_exit(
         &mut self,
         pid: DreamPid,
@@ -65470,6 +65463,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+#[path = "process_kernel/selected_native_host_tests.rs"]
+mod selected_native_host_tests;
 
 #[cfg(not(feature = "beam"))]
 /// The native-only scheduler is the process kernel itself.

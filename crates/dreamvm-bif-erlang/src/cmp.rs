@@ -232,12 +232,14 @@ enum ComparisonOperator {
     GreaterOrEqual,
     Maximum,
     Minimum,
+    ExactOrder,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum ComparisonTerminal {
     Boolean(bool),
     Root(YieldingRootId),
+    Integer(i64),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -252,6 +254,7 @@ impl ComparisonOperator {
             | Self::GreaterOrEqual
             | Self::Maximum
             | Self::Minimum => YieldingSemanticPurpose::ArithmeticOrder,
+            Self::ExactOrder => YieldingSemanticPurpose::TotalOrder,
         }
     }
 
@@ -286,6 +289,13 @@ impl ComparisonOperator {
             }
             (Self::Maximum | Self::Minimum, YieldingSemanticResult::Ordering(_)) => {
                 Some(ComparisonTerminal::Root(left))
+            }
+            (Self::ExactOrder, YieldingSemanticResult::Ordering(order)) => {
+                Some(ComparisonTerminal::Integer(match order {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }))
             }
             _ => None,
         }
@@ -366,6 +376,13 @@ impl YieldingBifContinuation for ComparisonContinuation {
                         })?;
                     }
                     ComparisonTerminal::Root(root) => context.return_root(root)?,
+                    ComparisonTerminal::Integer(value) => {
+                        context.return_term(&[], move |builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            let value = builder.small(value)?;
+                            builder.select_result(value)
+                        })?;
+                    }
                 }
                 Ok(YieldingBifStep::Complete { reductions })
             }
@@ -386,6 +403,11 @@ pub(crate) fn start_maximum() -> YieldingBifStart {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn start_minimum() -> YieldingBifStart {
     start_comparison(ComparisonOperator::Minimum)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) fn start_exact_order() -> YieldingBifStart {
+    start_comparison(ComparisonOperator::ExactOrder)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

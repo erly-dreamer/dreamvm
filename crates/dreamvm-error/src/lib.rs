@@ -2825,6 +2825,8 @@ pub enum YieldingSemanticPurpose {
     EquivalentEquality,
     /// Arithmetic term order used by `<`, `>`, `=<`, and `>=`.
     ArithmeticOrder,
+    /// Exact total term order used by `erts_internal:cmp_term/2`.
+    TotalOrder,
 }
 
 /// Completed result of one yielding semantic pair operation.

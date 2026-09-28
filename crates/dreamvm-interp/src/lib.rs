@@ -43338,6 +43338,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
                 PreparedLexicalSemanticPurpose::ArithmeticOrder
             }
+            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
+                PreparedLexicalSemanticPurpose::TotalOrder
+            }
         };
         let progress = terms.start_or_resume_map_update_semantic_pair(
             lease,

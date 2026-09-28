@@ -53,6 +53,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_bif_traits::EnvOps;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
 use erly_symbols::Atom;
@@ -718,6 +720,7 @@ fn str_to_charlist(s: &str) -> Term {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `cmp_term_2`; pure comparison,
 /// no side effects.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "cmp_term", arity = 2, cost = 1)]
 pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
     use std::cmp::Ordering as CmpOrd;
@@ -727,6 +730,26 @@ pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
         CmpOrd::Greater => 1,
     };
     Ok(Term::int(result))
+}
+
+/// Compare resident terms and return -1, 0, or 1.
+///
+/// The yielding comparison retains both arguments across bounded semantic work.
+/// Map order follows the comparison operators. Pinned OTP's exact-mode
+/// flat-map shortcut can instead depend on atom intern order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "cmp_term",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
+pub fn bif_erts_internal_cmp_term_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(crate::cmp::start_exact_order())
 }
 
 // ---------------------------------------------------------------------------

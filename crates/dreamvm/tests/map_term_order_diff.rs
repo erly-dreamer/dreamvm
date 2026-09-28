@@ -29,10 +29,10 @@ mod selected_value;
 
 /// Boot a VM with the ordered containers the differential drives.
 ///
-/// `ets` needs no preload: `ets:new/2` and friends are native BIFs.
+/// `ets` provides the Erlang `tab2list/1` wrapper around its native BIFs.
 fn build_vm() -> Vm {
     let mut vm = Vm::new();
-    for module in ["lists", "maps", "ordsets", "gb_trees", "gb_sets"] {
+    for module in ["lists", "maps", "ordsets", "gb_trees", "gb_sets", "ets"] {
         let bytes = dreamvm_test_fixtures::otp_fixture_bytes(module)
             .unwrap_or_else(|| panic!("otp/{module} fixture present"));
         vm.load_bytes(bytes)

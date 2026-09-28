@@ -229,6 +229,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         binary_mod::bif_binary_longest_common_prefix_1_selected_shim as *const (),
         checksum::bif_crc32_1_selected_shim as *const (),
         cmp::bif_eq_selected_shim as *const (),
+        erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         counters::bif_counters_new_selected_shim as *const (),
         phash2::bif_phash2_1_selected_shim as *const (),
         stdlib::bif_and_selected_shim as *const (),

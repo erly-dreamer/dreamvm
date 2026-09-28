@@ -1092,6 +1092,13 @@ The entry never projects a raw `Term`. `crc32/2` is the sole scalar preflight:
 it projects the previous unsigned checksum from argument zero before the
 iodata root is admitted, preserving the up-front `badarg` contract.
 
+The selected `erts_internal:cmp_term/2` row uses the same bounded comparison
+continuation as the ordinary comparison BIFs, retaining both arguments as
+resident roots and returning a signed scalar. It requests the selected exact
+total-order relation. For maps, that relation follows the comparison-operator
+order rather than pinned OTP's atom-index-dependent exact FlatMap shortcut;
+the term scope and upstream footgun record the deliberate exception.
+
 The selected `binary:longest_common_prefix/1`,
 `binary:longest_common_suffix/1`, and `binary:join/2` continuations retain only
 opaque resident root IDs and host-owned lengths, offsets, or output bytes.
