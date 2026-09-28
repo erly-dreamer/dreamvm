@@ -46,10 +46,9 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
-use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, EntryPoint, RunResult, Scheduler, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
+use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::Term as EtfTerm;
 
 fn preload_bytes(
     sched: &mut Scheduler,
@@ -69,12 +68,12 @@ fn preload_bytes(
 /// `{system, From, Msg}` round-trip park the driver in selective receives, so
 /// tolerate transient `Drained` (sleeping so any backing timers advance) and
 /// turn sustained no-progress into a failure rather than a wedge.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -113,7 +112,7 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
 
     let otp_ebins = otp.ebin_dirs().unwrap_or_else(|error| panic!("{error}"));
 
-    let result: Result<OffHeapTerm, String> = std::thread::scope(|s| {
+    let result: Result<EtfTerm, String> = std::thread::scope(|s| {
         std::thread::Builder::new()
             .name("fs2-probe".into())
             .stack_size(BEAM_INTERP_STACK_SIZE)
@@ -135,36 +134,31 @@ fn gen_server_legacy_format_status_2_customizes_get_status() {
                     dreamvm_test_fixtures::fixture_bytes("gss_fs2_worker"),
                 );
                 let run_fn = sched.atom_table().intern("run").expect("intern run");
-                let entry = sched.spawn_activated_module(
-                    driver_mod,
-                    EntryPoint {
-                        function: run_fn,
-                        args: vec![],
-                    },
-                    SpawnOpts::default(),
-                );
-                drive_to_exit(&mut sched, &entry).map(|term| OffHeapTerm::detach(&term))
+                let entry_point = sched
+                    .prepare_selected_direct_entry(run_fn, &[])
+                    .expect("prepare format_status entry");
+                let entry =
+                    sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
+                drive_to_exit(&mut sched, &entry)
             })
             .expect("spawn fs2-probe thread")
             .join()
             .expect("fs2-probe thread panicked")
     });
 
-    let value = result
-        .unwrap_or_else(|e| {
-            panic!(
-                "gen_server_format_status_2_probe: the driver did not return cleanly.\n\
+    let value = result.unwrap_or_else(|e| {
+        panic!(
+            "gen_server_format_status_2_probe: the driver did not return cleanly.\n\
              It crashes with a badmatch naming the failed step on ANY divergence \
              from OTP 29.0.5: the legacy format_status/2 callback not invoked, a \
              wrong sys:get_status status-tuple shape, or an unscrubbed secret in \
              the reported state.\n\
              First failure:\n  {e}"
-            )
-        })
-        .into_term();
+        )
+    });
 
-    match value.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "pass" => {}
+    match value {
+        EtfTerm::Atom(ref a) if a.as_str() == "pass" => {}
         other => panic!(
             "driver must return `pass` (format_status/2 customized get_status to \
              match OTP 29.0.5); got {other:?}"

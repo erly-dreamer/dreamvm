@@ -78,12 +78,10 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::DreamModule;
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -108,14 +106,15 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
     p
 }
 
-/// Build an Erlang charlist `Term` (a proper list of byte-valued small ints)
+/// Build an Erlang charlist (a proper list of byte-valued small ints)
 /// from a filesystem path, for passing as the `Dir` argument to
 /// `fprof_driver:run/1` (`filename:join(Dir, _)` accepts a charlist).
-fn charlist_from_path(p: &Path) -> Term {
+fn charlist_from_path(p: &Path) -> EtfTerm {
     let bytes = p.to_string_lossy();
-    bytes.bytes().rev().fold(Term::nil(), |acc, b| {
-        Term::cons(Term::int(i64::from(b)), acc)
-    })
+    EtfTerm::List {
+        elements: bytes.bytes().map(EtfTerm::SmallInteger).collect(),
+        tail: Box::new(EtfTerm::Nil),
+    }
 }
 
 fn preload_bytes(
@@ -140,12 +139,12 @@ fn preload_bytes(
 /// posts a wakeup when the syscall completes. We sleep briefly on each drain so
 /// the worker can make progress, and only treat a long unbroken drain streak as
 /// a true deadlock (mirrors `file_io_server_probe.rs::drive_to_exit`).
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..5_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("driver exited abnormally: {reason:?}"));
@@ -176,23 +175,20 @@ fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Ter
 // Term-decoding helpers
 // ---------------------------------------------------------------------------
 
-fn atom_text(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+fn atom_text(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Atom(a) => Some(a.as_str().to_string()),
         _ => None,
     }
 }
 
-fn small_int(t: &Term) -> Option<i64> {
-    match t.view() {
-        ReprView::Int(n) => Some(n),
-        _ => None,
-    }
+fn small_int(t: &EtfTerm) -> Option<i64> {
+    erly_etf::term_to_i64(t)
 }
 
-fn tuple_to_vec(t: &Term) -> Option<Vec<Term>> {
-    match t.view() {
-        ReprView::Tuple(elems) => Some(elems.to_vec()),
+fn tuple_to_vec(t: &EtfTerm) -> Option<&[EtfTerm]> {
+    match t {
+        EtfTerm::Tuple(elems) => Some(elems),
         _ => None,
     }
 }
@@ -307,15 +303,11 @@ fn fprof_call_graph_counts_match_otp_inner(rt_handle: tokio::runtime::Handle) {
     // `file_io_server_probe.rs`, which drives directly inside `block_on`.
     let _enter = rt_handle.enter();
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        driver_mod,
-        EntryPoint {
-            function: run_fn,
-            args: vec![dir_arg],
-        },
-        SpawnOpts::default(),
-    );
-    let result: Result<Term, String> = drive_to_exit(&mut sched, &entry);
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_fn, &[dir_arg])
+        .expect("prepare fprof entry");
+    let entry = sched.spawn_activated_module(driver_mod, entry_point, SpawnOpts::default());
+    let result: Result<EtfTerm, String> = drive_to_exit(&mut sched, &entry);
 
     let _ = std::fs::remove_dir_all(&tmpdir);
 

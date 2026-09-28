@@ -53,10 +53,10 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::{ExitReason, SpawnOpts};
-use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_process::SpawnOpts;
+use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use dreamvm_test_toolchain::OtpInstallation;
+use erly_etf::{Term as EtfTerm, term_to_i64};
 
 // Map size and iteration horizons. Deliberately MODEST -- enough to observe a
 // flat-vs-growing heap signal, not a millions-of-ops stress run (the goal is
@@ -101,14 +101,14 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 }
 
 /// Drive the scheduler until `entry` exits, returning its exit value.
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     // Generous slot budget: a correct run is linear, but we want the O(n^2)
     // regression to manifest as "did not finish in budget" rather than a hang.
     let mut parked_ms = 0u32;
     for _ in 0..50_000_000u64 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -154,35 +154,27 @@ fn build_sched(
 fn run_probe(dir: &Path, map_size: i64, iters: i64) -> Result<(i64, i64), String> {
     let (mut sched, module) = build_sched(dir);
     let f = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: f,
-            args: vec![Term::int(map_size), Term::int(iters)],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(
+            f,
+            &[
+                EtfTerm::Integer(i32::try_from(map_size).expect("bounded map size")),
+                EtfTerm::Integer(i32::try_from(iters).expect("bounded iteration count")),
+            ],
+        )
+        .expect("prepare churn entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
     let value = drive_to_exit(&mut sched, &entry)?;
     as_pair(&value).ok_or_else(|| format!("expected {{Sum, PeakHeap}} tuple, got {value:?}"))
 }
 
-fn as_pair(value: &Term) -> Option<(i64, i64)> {
-    match value.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => {
-            let a = as_int(&elems[0])?;
-            let b = as_int(&elems[1])?;
+fn as_pair(value: &EtfTerm) -> Option<(i64, i64)> {
+    match value {
+        EtfTerm::Tuple(elems) if elems.len() == 2 => {
+            let a = term_to_i64(&elems[0])?;
+            let b = term_to_i64(&elems[1])?;
             Some((a, b))
         }
-        _ => None,
-    }
-}
-
-fn as_int(value: &Term) -> Option<i64> {
-    match value.view() {
-        ReprView::Int(n) => Some(n),
-        // The fold sums fit comfortably in i64 for this map size; if a value
-        // ever demotes to a bignum, parse it via its decimal repr (no extra dep).
-        ReprView::BigInt(b) => b.to_string().parse().ok(),
         _ => None,
     }
 }

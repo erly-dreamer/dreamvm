@@ -41,12 +41,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use dreamvm_test_toolchain::OtpInstallation;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
@@ -199,14 +197,10 @@ fn rotation_smoke_inner() {
         .expect("portable test module activates");
 
     let run_atom = sched.atom_table().intern("run").expect("intern run");
-    let entry = sched.spawn_activated_module(
-        module,
-        EntryPoint {
-            function: run_atom,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    );
+    let entry_point = sched
+        .prepare_selected_direct_entry(run_atom, &[])
+        .expect("prepare rotation entry");
+    let entry = sched.spawn_activated_module(module, entry_point, SpawnOpts::default());
 
     let result = drive_to_exit(&mut sched, &entry);
 
@@ -222,7 +216,7 @@ fn rotation_smoke_inner() {
         )
     });
     assert!(
-        matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        matches!(&value, EtfTerm::Atom(a) if a.as_str() == "ok"),
         "rotation probe must return ok; got {value:?}"
     );
 
@@ -272,14 +266,14 @@ fn list_dir(dir: &Path) -> Vec<String> {
 /// drain counter would falsely declare deadlock before the worker thread
 /// finishes, so this drives against a wall-clock deadline and pauses briefly on each
 /// drain (the scheduler's own `park_for_io(10)` idle-poll idiom).
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     use std::time::{Duration, Instant};
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
