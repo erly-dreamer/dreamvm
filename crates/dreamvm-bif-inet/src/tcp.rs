@@ -1021,7 +1021,6 @@ fn connect_kernel_opts_from_opts(opts: &Term) -> Vec<ConnectKernelOpt> {
     effective
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_connect_kernel_opts(
     plan: &[ConnectKernelOpt],
     fd: impl std::os::fd::AsFd + Copy,
@@ -2036,7 +2035,7 @@ fn selected_tcp_listen_option(
             _ => return Err(ExceptionSpec::ExitBadarg),
         }
         Ok(())
-    })?
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2234,6 +2233,7 @@ struct SelectedTcpAcceptMeta {
     owner: Option<dreamvm_term::Pid>,
     soft: crate::resource::SoftOpts,
     active: ActiveMode,
+    notify_passive: bool,
     accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     handle: tokio::runtime::Handle,
 }
@@ -2246,6 +2246,7 @@ struct PreparedSelectedTcpAccept {
     delivery: Option<u64>,
     owner: Option<dreamvm_term::Pid>,
     active: ActiveMode,
+    notify_passive: bool,
     handle: tokio::runtime::Handle,
 }
 
@@ -2272,6 +2273,11 @@ impl PreparedSelectedTcpAccept {
             resource
                 .with_value(|state| state.set_delivery_id(delivery))
                 .expect("fresh selected TCP resource is open");
+        }
+        if self.notify_passive
+            && let Some(owner) = self.owner.take()
+        {
+            socket_delivery::notify_passive(owner, self.socket.clone(), SocketKind::Tcp);
         }
     }
 }
@@ -2327,6 +2333,7 @@ fn selected_tcp_accept_completion(
         delivery,
         owner: meta.owner,
         active: meta.active,
+        notify_passive: meta.notify_passive,
         handle: meta.handle,
     })
 }
@@ -2456,6 +2463,7 @@ fn selected_tcp_accept<'call>(
         owner: async_bif::owning_pid_attribution(),
         soft,
         active,
+        notify_passive: false,
         accounting,
         handle,
     };
@@ -3091,13 +3099,14 @@ pub fn bif_connect_3(
                     connect_tcp(
                         netns.as_deref(),
                         SocketAddr::new(ip, port),
+                        None,
                         &connect_kernel_opts,
                     )
                     .await
                     .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io)
                 }
-                ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
+                ConnectHost::Unix(path) => connect_unix(&path, None, &connect_kernel_opts).await,
                 ConnectHost::Name(name) => {
                     // Resolve the hostname, then try each address in order until one
                     // connects -- OTP's `gen_tcp` connect loop tries the full
@@ -3115,8 +3124,13 @@ pub fn bif_connect_3(
                                 let mut last_err = None;
                                 let mut connected = None;
                                 for addr in addrs {
-                                    match connect_tcp(netns.as_deref(), addr, &connect_kernel_opts)
-                                        .await
+                                    match connect_tcp(
+                                        netns.as_deref(),
+                                        addr,
+                                        None,
+                                        &connect_kernel_opts,
+                                    )
+                                    .await
                                     {
                                         Ok(s) => {
                                             connected = Some(s);
@@ -3226,12 +3240,15 @@ pub fn bif_connect_4(
                     ConnectHost::Ip(ip) => connect_tcp(
                         netns.as_deref(),
                         SocketAddr::new(ip, port),
+                        None,
                         &connect_kernel_opts,
                     )
                     .await
                     .map(AcceptedStream::Tcp)
                     .map_err(ConnectError::Io),
-                    ConnectHost::Unix(path) => connect_unix(&path, &connect_kernel_opts).await,
+                    ConnectHost::Unix(path) => {
+                        connect_unix(&path, None, &connect_kernel_opts).await
+                    }
                     ConnectHost::Name(name) => {
                         match tokio::net::lookup_host((name.as_str(), port)).await {
                             Ok(it) => {
@@ -3245,6 +3262,7 @@ pub fn bif_connect_4(
                                         match connect_tcp(
                                             netns.as_deref(),
                                             addr,
+                                            None,
                                             &connect_kernel_opts,
                                         )
                                         .await
@@ -3304,16 +3322,254 @@ pub fn bif_connect_4(
     )
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTcpConnectReply {
+    Stream(AcceptedStream),
+    Error(erly_symbols::Atom),
+    ExitBadarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect_reply(io: Result<AcceptedStream, ConnectError>) -> SelectedTcpConnectReply {
+    match io {
+        Ok(stream) => SelectedTcpConnectReply::Stream(stream),
+        Err(ConnectError::NxDomain) => {
+            SelectedTcpConnectReply::Error(crate::atoms::atom_nxdomain())
+        }
+        Err(ConnectError::Timeout) => SelectedTcpConnectReply::Error(atom_timeout()),
+        Err(ConnectError::Io(error)) => {
+            let reason = io_error_atom(&error);
+            if reason == atom_einval() {
+                SelectedTcpConnectReply::ExitBadarg
+            } else {
+                SelectedTcpConnectReply::Error(reason)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTcpConnectResume {
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, ConnectError>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SelectedTcpConnectResume {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        match selected_tcp_connect_reply(self.io) {
+            SelectedTcpConnectReply::Error(reason) => context.return_term(|builder, roots| {
+                debug_assert!(roots.is_empty());
+                crate::selected_build::error_result(builder, reason)
+            }),
+            SelectedTcpConnectReply::ExitBadarg => {
+                context.raise_term(dreamvm_error::Class::Exit, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(atom_badarg())?;
+                    builder.select_result(reason)
+                })
+            }
+            SelectedTcpConnectReply::Stream(stream) => {
+                match selected_tcp_accept_completion(self.meta, Ok(stream)) {
+                    SelectedTcpAcceptCompletion::Error(reason) if reason == atom_einval() => {
+                        context.raise_term(dreamvm_error::Class::Exit, |builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            let reason = builder.atom(atom_badarg())?;
+                            builder.select_result(reason)
+                        })
+                    }
+                    SelectedTcpAcceptCompletion::Error(reason) => {
+                        context.return_term(|builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            crate::selected_build::error_result(builder, reason)
+                        })
+                    }
+                    SelectedTcpAcceptCompletion::Ready(prepared) => {
+                        let socket = prepared.socket.clone();
+                        let disposition = context.return_term(move |builder, roots| {
+                            debug_assert!(roots.is_empty());
+                            crate::selected_build::resource_result(builder, socket)
+                        })?;
+                        if disposition.returned() {
+                            prepared.commit();
+                        }
+                        Ok(disposition)
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect_resume(
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, ConnectError>,
+) -> Box<dyn ResumeRecipe + Send> {
+    Box::new(SelectedTcpConnectResume { meta, io })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect_terminal<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    meta: SelectedTcpAcceptMeta,
+    io: Result<AcceptedStream, ConnectError>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match selected_tcp_connect_reply(io) {
+        SelectedTcpConnectReply::Error(reason) => selected_tcp_error(call, args, reason),
+        SelectedTcpConnectReply::ExitBadarg => selected_tcp_raise(call, ExceptionSpec::ExitBadarg),
+        SelectedTcpConnectReply::Stream(stream) => {
+            let completion = selected_tcp_accept_completion(meta, Ok(stream));
+            match completion {
+                SelectedTcpAcceptCompletion::Error(reason) if reason == atom_einval() => {
+                    selected_tcp_raise(call, ExceptionSpec::ExitBadarg)
+                }
+                SelectedTcpAcceptCompletion::Error(reason) => {
+                    selected_tcp_error(call, args, reason)
+                }
+                SelectedTcpAcceptCompletion::Ready(prepared) => {
+                    let socket = prepared.socket.clone();
+                    let outcome = match call.return_built(args, &[], move |builder| {
+                        let ok = builder.atom(atom_ok())?;
+                        let socket = builder.resource(socket)?;
+                        let result = builder.tuple(&[ok, socket])?;
+                        builder.select(result)
+                    }) {
+                        Ok(outcome) => outcome,
+                        Err(failure) => {
+                            return selected_tcp_raise(
+                                call,
+                                selected_tcp_install_exception(failure),
+                            );
+                        }
+                    };
+                    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+                        prepared.commit();
+                    }
+                    outcome
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    timeout: Option<u64>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let host = match args.with_term_ref(0, selected_tcp_connect_host) {
+        Ok(Ok(host)) => host,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let port = match args.with_term_ref(1, selected_tcp_listen_port) {
+        Ok(Ok(port)) => port,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let options = match args.with_term_ref(2, |value| selected_tcp_listen_options(value, 0)) {
+        Ok(Ok(options)) => options,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle,
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::NoRuntime),
+    };
+    let meta = SelectedTcpAcceptMeta {
+        registry: current_or_standalone_tcp_registry(),
+        owner: async_bif::owning_pid_attribution(),
+        soft: options.soft.clone(),
+        active: options.active,
+        notify_passive: options.notify_passive,
+        accounting: dreamvm_resources::io_accounting::current_or_standalone(),
+        handle,
+    };
+    let dead_meta = meta.clone();
+    let task_meta = meta.clone();
+    match trap_io_build(
+        async move {
+            let connect = selected_tcp_connect_attempt(host, port, &options);
+            match timeout {
+                None => connect.await,
+                Some(ms) => {
+                    match tokio::time::timeout(std::time::Duration::from_millis(ms), connect).await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(ConnectError::Timeout),
+                    }
+                }
+            }
+        },
+        || {
+            Err(ConnectError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connect cancelled",
+            )))
+        },
+        move |io| selected_tcp_connect_resume(task_meta, io),
+        move || {
+            selected_tcp_connect_resume(
+                dead_meta,
+                Err(ConnectError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "connect cancelled",
+                ))),
+            )
+        },
+    ) {
+        Ok(InetTrapAdmission::Immediate(io)) => selected_tcp_connect_terminal(call, args, meta, io),
+        Ok(InetTrapAdmission::Trap(future)) => {
+            dreamvm_bif_traits::NativeOutcome::TrapFuture(future)
+        }
+        Err(InetTrapAdmissionError::NoRuntime) => {
+            selected_tcp_raise(call, ExceptionSpec::NoRuntime)
+        }
+        Err(InetTrapAdmissionError::Storage) => {
+            selected_tcp_raise(call, ExceptionSpec::SystemLimit)
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
+pub fn bif_connect_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_tcp_connect(call, args, None)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 4, cost = 30)]
+pub fn bif_connect_4_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let timeout = match args.with_term_ref(3, selected_tcp_accept_timeout) {
+        Ok(Ok(timeout)) => timeout,
+        Ok(Err(reason)) => return selected_tcp_raise(call, reason),
+        Err(_) => return selected_tcp_raise(call, ExceptionSpec::RustPanic),
+    };
+    selected_tcp_connect(call, args, timeout)
+}
+
 /// Connect a TCP stream, honouring a `{netns, Path}` open option.
 ///
 /// Without `netns` this is `tokio::net::TcpStream::connect`. With it the
 /// descriptor must be created inside the named namespace before the connect --
 /// the namespace is fixed at `socket(2)` -- so the socket comes from
 /// `namespace_socket` and the connect is driven on the reactor here.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn connect_tcp(
     netns: Option<&[u8]>,
     addr: SocketAddr,
+    local_bind: Option<SocketAddr>,
     kernel_opts: &[ConnectKernelOpt],
 ) -> Result<tokio::net::TcpStream, std::io::Error> {
     let socket = match netns {
@@ -3330,6 +3586,9 @@ async fn connect_tcp(
         )?,
     };
     apply_connect_kernel_opts(kernel_opts, &socket)?;
+    if let Some(local_bind) = local_bind {
+        socket.bind(&local_bind.into())?;
+    }
     socket.set_nonblocking(true)?;
     let pending = match socket.connect(&addr.into()) {
         Ok(()) => false,
@@ -3349,7 +3608,6 @@ async fn connect_tcp(
 }
 
 /// Whether a `connect(2)` errno means "still running on the reactor".
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock
         || matches!(
@@ -3367,13 +3625,14 @@ fn tcp_connect_in_progress(error: &std::io::Error) -> bool {
 /// than `tokio::net::UnixStream::connect`, whose `Path` argument cannot express
 /// the leading NUL of a Linux abstract address. The connecting end stays
 /// unbound, which is what OTP reports as `{local, <<>>}` from `sockname`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 async fn connect_unix(
     path: &[u8],
+    local_path: Option<&[u8]>,
     kernel_opts: &[ConnectKernelOpt],
 ) -> Result<AcceptedStream, ConnectError> {
     let socket =
-        crate::resource::bound_unix_socket(&[], socket2::Type::STREAM).map_err(ConnectError::Io)?;
+        crate::resource::bound_unix_socket(local_path.unwrap_or(&[]), socket2::Type::STREAM)
+            .map_err(ConnectError::Io)?;
     apply_connect_kernel_opts(kernel_opts, &socket).map_err(ConnectError::Io)?;
     let address = crate::resource::classic_unix_sockaddr(path).map_err(ConnectError::Io)?;
     let pending = match rustix::net::connect(&socket, &address) {
@@ -3396,7 +3655,6 @@ async fn connect_unix(
 }
 
 /// Whether a `connect(2)` errno means "still running on the reactor".
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn connect_in_progress(e: rustix::io::Errno) -> bool {
     matches!(
         e,
@@ -3405,7 +3663,6 @@ fn connect_in_progress(e: rustix::io::Errno) -> bool {
 }
 
 /// Outcome of a `connect/3,4` attempt.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum ConnectError {
     /// OS-level I/O error.
     Io(std::io::Error),
@@ -3422,6 +3679,128 @@ pub(crate) enum ConnectHost {
     Name(String),
     /// A Unix-domain address `{local, Path}` -- the path bytes to `connect(2)`.
     Unix(Vec<u8>),
+}
+
+/// Detach a selected connect host before any DNS or descriptor work begins.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_connect_host(value: TermRef<'_>) -> Result<ConnectHost, ExceptionSpec> {
+    if let Some(arity) = selected_tcp_projection(value.tuple_arity())? {
+        return match arity {
+            2 | 4 | 8 => match selected_tcp_ip(value)? {
+                SelectedTcpListenAddress::Ip(ip) => Ok(ConnectHost::Ip(ip)),
+                SelectedTcpListenAddress::Unix(path) => Ok(ConnectHost::Unix(path)),
+                SelectedTcpListenAddress::Any | SelectedTcpListenAddress::Loopback => {
+                    Err(ExceptionSpec::Badarg)
+                }
+            },
+            _ => Err(ExceptionSpec::Badarg),
+        };
+    }
+    let text = if let Some(atom) = selected_tcp_atom(value)? {
+        match atom.as_str() {
+            "any" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            "loopback" => return Ok(ConnectHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            name => {
+                let mut text = String::new();
+                text.try_reserve(name.len())
+                    .map_err(|_| ExceptionSpec::SystemLimit)?;
+                text.push_str(name);
+                text
+            }
+        }
+    } else {
+        String::from_utf8(selected_tcp_bytes(value)?).map_err(|_| ExceptionSpec::Badarg)?
+    };
+    Ok(match text.parse::<IpAddr>() {
+        Ok(ip) => ConnectHost::Ip(ip),
+        Err(_) => ConnectHost::Name(text),
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tcp_local_bind(
+    config: &SelectedTcpListenOptions,
+    remote: SocketAddr,
+) -> std::io::Result<Option<SocketAddr>> {
+    let remote_v6 = remote.is_ipv6();
+    if config.family.is_some_and(|inet6| inet6 != remote_v6) {
+        return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+    }
+    let ip = match &config.address {
+        SelectedTcpListenAddress::Any if config.port == 0 => return Ok(None),
+        SelectedTcpListenAddress::Any if remote_v6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        SelectedTcpListenAddress::Any => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        SelectedTcpListenAddress::Loopback if remote_v6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        SelectedTcpListenAddress::Loopback => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        SelectedTcpListenAddress::Ip(ip) if ip.is_ipv6() == remote_v6 => *ip,
+        SelectedTcpListenAddress::Ip(_) | SelectedTcpListenAddress::Unix(_) => {
+            return Err(std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT));
+        }
+    };
+    Ok(Some(SocketAddr::new(ip, config.port)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+async fn selected_tcp_connect_attempt(
+    host: ConnectHost,
+    port: u16,
+    config: &SelectedTcpListenOptions,
+) -> Result<AcceptedStream, ConnectError> {
+    match host {
+        ConnectHost::Ip(ip) => {
+            let address = SocketAddr::new(ip, port);
+            let local = selected_tcp_local_bind(config, address).map_err(ConnectError::Io)?;
+            connect_tcp(config.netns.as_deref(), address, local, &config.kernel)
+                .await
+                .map(AcceptedStream::Tcp)
+                .map_err(ConnectError::Io)
+        }
+        ConnectHost::Unix(path) => {
+            let local = match &config.address {
+                SelectedTcpListenAddress::Any => None,
+                SelectedTcpListenAddress::Unix(path) => Some(path.as_slice()),
+                _ => {
+                    return Err(ConnectError::Io(std::io::Error::from_raw_os_error(
+                        libc::EAFNOSUPPORT,
+                    )));
+                }
+            };
+            connect_unix(&path, local, &config.kernel).await
+        }
+        ConnectHost::Name(name) => {
+            let addresses = tokio::net::lookup_host((name.as_str(), port))
+                .await
+                .map_err(|_| ConnectError::NxDomain)?;
+            let mut last_error = None;
+            let mut attempted = false;
+            for address in addresses {
+                if config
+                    .family
+                    .is_some_and(|inet6| inet6 != address.is_ipv6())
+                {
+                    continue;
+                }
+                attempted = true;
+                let local = match selected_tcp_local_bind(config, address) {
+                    Ok(local) => local,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                };
+                match connect_tcp(config.netns.as_deref(), address, local, &config.kernel).await {
+                    Ok(stream) => return Ok(AcceptedStream::Tcp(stream)),
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if !attempted {
+                return Err(ConnectError::NxDomain);
+            }
+            Err(ConnectError::Io(
+                last_error.expect("attempted connect has a result"),
+            ))
+        }
+    }
 }
 
 /// Resolve a `connect/3` `Host` argument to a [`ConnectHost`].
@@ -7016,7 +7395,7 @@ pub fn bif_inet_cancel_monitor_1_selected<'call>(
     };
     let watcher = async_bif::owning_pid_attribution();
     let registry = crate::monitor::current_or_standalone_monitor_registry();
-    let terminal = |cancelled| call.return_bool(args, cancelled);
+    let mut terminal = |cancelled| call.return_bool(args, cancelled);
     let result = if let Some(watcher) = watcher {
         registry.cancel_owned_with_terminal(&reference, &watcher, terminal)
     } else {
@@ -8201,7 +8580,7 @@ mod tests {
         let accept = std::thread::spawn(move || listener.accept().expect("accept option peer").0);
         let runtime = rt();
         let stream = runtime
-            .block_on(connect_tcp(None, address, &plan))
+            .block_on(connect_tcp(None, address, None, &plan))
             .expect("connect with kernel plan");
         let snapshot = crate::resource::read_kernel_opts(&stream);
         assert_eq!(snapshot.nodelay, Some(true));

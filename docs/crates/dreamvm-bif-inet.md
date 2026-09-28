@@ -185,6 +185,11 @@ trap and publishes it when the resumed destination build succeeds. The current
 selected parser covers explicit kernel and soft listen options; the kernel
 application default-listen environment and descriptor adoption still need a
 typed projection before the inverse callback can be deleted.
+The selected `connect/3,4` path detaches host, port, options, and an optional
+local bind before its DNS and connect trap. It publishes the connected typed
+resource after the destination accepts `{ok, Socket}`. The default-connect
+environment and overloaded sockaddr-map form still need the same typed
+admission work before the inverse route is removed.
 
 The native path covers the ordinary `gen_tcp` and `gen_udp` lifecycle:
 listen/open, connect, accept, send, receive, shutdown, close, endpoint queries,
