@@ -6806,6 +6806,12 @@ impl Process {
     /// validation later drops it; a dead direct PID and a missing local name
     /// do not.
     #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn has_selected_seq_trace_token(&self) -> bool {
+        self.flags.seq_trace_token.is_some()
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn with_prepared_resident_seq_trace_for_send<R, E>(
         &mut self,
         use_token: impl for<'token> FnOnce(Option<&'token ResidentSeqTraceToken>) -> Result<R, E>,

@@ -11693,6 +11693,8 @@ enum NativeFiberPark {
         deadline: Option<u64>,
     },
     #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    GenCallAdmission(PendingNativeGenCallAdmission),
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
     GenCallMatched {
         reply_ref: DreamRef,
         server: DreamPid,
@@ -11715,6 +11717,38 @@ enum NativeFiberPark {
         timed_out: Vec<usize>,
         deadline: Option<u64>,
     },
+}
+
+/// The native fiber keeps the same reply identity through every prepublication
+/// refusal. A prepared message is never rebuilt from an already consumed
+/// request, and no monitor is visible while this source can still refuse.
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+struct PendingNativeGenCallAdmission {
+    server: DreamPid,
+    reply_ref: DreamRef,
+    deadline: Option<u64>,
+    source: PendingNativeGenCallSource,
+}
+
+#[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+enum PendingNativeGenCallSource {
+    Empty,
+    Request(dreamvm_nif::SelectedEncodeRecipe),
+    RequestBuild {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
+    RequestOwned(OwnedTerm),
+    EnvelopeBuild {
+        owned: Vec<OwnedTerm>,
+        plan: PreparedTermBuildPlan,
+    },
+    EnvelopeOwned(OwnedTerm),
+    Staged {
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        message: dreamvm_process::ResidentStagedMessage,
+    },
+    Prepared(dreamvm_process::PreparedResidentSignalDelivery),
 }
 
 #[cfg(not(feature = "beam"))]
@@ -11882,6 +11916,13 @@ impl NativeFiberPark {
                 let _: &DreamRef = reply_ref;
                 let _: &DreamPid = server;
                 let _: &Option<u64> = deadline;
+            }
+            #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+            Self::GenCallAdmission(pending) => {
+                let _: &DreamPid = &pending.server;
+                let _: &DreamRef = &pending.reply_ref;
+                let _: &Option<u64> = &pending.deadline;
+                let _: &PendingNativeGenCallSource = &pending.source;
             }
             #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
             Self::GenCallMatched {
@@ -55459,6 +55500,10 @@ impl ProcessKernel {
                 }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
+            NativeFiberPark::GenCallAdmission(pending) => {
+                self.advance_selected_native_gen_call_admission(pid, pending, progressed)
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             NativeFiberPark::GenCall {
                 reply_ref,
                 server,
@@ -55655,7 +55700,7 @@ impl ProcessKernel {
         }
     }
 
-    #[cfg(not(feature = "beam"))]
+    #[cfg(all(not(feature = "beam"), not(feature = "term-heap-kernel-migration")))]
     fn start_fiber_gen_call(
         &mut self,
         caller: &DreamPid,
@@ -55685,6 +55730,391 @@ impl ProcessKernel {
             #[cfg(feature = "term-heap-kernel-migration")]
             deadline: deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms)),
         }
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn start_fiber_gen_call(
+        &mut self,
+        caller: &DreamPid,
+        server: dreamvm_messaging::Dest,
+        request: dreamvm_nif::SelectedEncodeRecipe,
+        deadline_ms: Option<u64>,
+    ) -> NativeFiberPark {
+        use dreamvm_messaging::Dest;
+
+        let server = match server {
+            Dest::Pid(pid) if self.local_pid_key(&pid).is_some() => Some(pid),
+            Dest::Pid(_) => {
+                self.fibers.get_mut(caller).expect("fiber exists").resume = Resume::CallUnroutable;
+                return NativeFiberPark::Ready;
+            }
+            Dest::Name(name) => self
+                .state
+                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                .and_then(|entry| match entry {
+                    RegName::Pid(pid) => Some(pid),
+                    _ => None,
+                }),
+            Dest::NameOnNode(name, node) if self.state.is_local_node(node.as_atom()) => self
+                .state
+                .whereis_name(&AtomIndex::pack(name, 0, 0))
+                .and_then(|entry| match entry {
+                    RegName::Pid(pid) => Some(pid),
+                    _ => None,
+                }),
+            Dest::NameOnNode(_, _) | Dest::Global(_) | Dest::Via(_, _) | Dest::Alias(_) => {
+                self.fibers.get_mut(caller).expect("fiber exists").resume = Resume::CallUnroutable;
+                return NativeFiberPark::Ready;
+            }
+        };
+        let Some(server) = server else {
+            self.fibers.get_mut(caller).expect("fiber exists").resume =
+                Resume::CallFailed(OwnedTerm::portable_atom(erly_symbols::Atom::known("noproc")));
+            return NativeFiberPark::Ready;
+        };
+        NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
+            server,
+            reply_ref: self.state.mint_ref(),
+            deadline: deadline_ms.map(|ms| dreamvm_timer::now_ms().saturating_add(ms)),
+            source: PendingNativeGenCallSource::Request(request),
+        })
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn advance_selected_native_gen_call_admission(
+        &mut self,
+        caller: &DreamPid,
+        mut pending: PendingNativeGenCallAdmission,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        use dreamvm_gc::OffVmRecoverableOwnedTermBuildFailure;
+        use dreamvm_nif::SelectedEncodeRejection;
+
+        loop {
+            let source = std::mem::replace(&mut pending.source, PendingNativeGenCallSource::Empty);
+            let next = match source {
+                PendingNativeGenCallSource::Empty => {
+                    unreachable!("the native call source is restored before suspension")
+                }
+                PendingNativeGenCallSource::Request(recipe) => {
+                    let (owned, plan) = recipe.into_parts();
+                    PendingNativeGenCallSource::RequestBuild { owned, plan }
+                }
+                PendingNativeGenCallSource::RequestBuild { owned, plan } => {
+                    match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                        self.state.term_domain_lease(),
+                        owned,
+                        plan,
+                        |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                    ) {
+                        Ok((request, false)) => PendingNativeGenCallSource::RequestOwned(request),
+                        Ok((request, true)) => {
+                            if let Some(incident) = retire_selected_send_values(request) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                            pending.source = PendingNativeGenCallSource::RequestBuild { owned, plan };
+                            *progressed = true;
+                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                    }
+                }
+                PendingNativeGenCallSource::RequestOwned(request) => {
+                    let encoded = dreamvm_nif::SelectedEncodeRecipe::try_from_borrowed(&(
+                        erly_symbols::Atom::known("$gen_call"),
+                        (caller.clone(), pending.reply_ref.clone()),
+                        &request,
+                    ));
+                    match encoded {
+                        Ok(recipe) => {
+                            let (owned, plan) = recipe.into_parts();
+                            if let Some(incident) = retire_selected_send_values(request) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                                if let Some(later) = retire_selected_send_values(owned) {
+                                    crate::host_attachment::retire_panic_contained(later);
+                                }
+                                self.terminate_process(caller, ExitReason::SystemLimit);
+                                return None;
+                            }
+                            PendingNativeGenCallSource::EnvelopeBuild { owned, plan }
+                        }
+                        Err(failure) => {
+                            let (roles, rejection, incident) = failure.into_parts();
+                            let retirement = retire_selected_send_values(roles);
+                            let retry = matches!(rejection, Some(SelectedEncodeRejection::Storage))
+                                && incident.is_none()
+                                && retirement.is_none();
+                            if let Some(incident) = incident {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if let Some(incident) = retirement {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            if retry {
+                                pending.source = PendingNativeGenCallSource::RequestOwned(request);
+                                *progressed = true;
+                                self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            } else {
+                                if let Some(incident) = retire_selected_send_values(request) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                self.terminate_process(caller, ExitReason::SystemLimit);
+                            }
+                            return None;
+                        }
+                    }
+                }
+                PendingNativeGenCallSource::EnvelopeBuild { owned, plan } => {
+                    match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+                        self.state.term_domain_lease(),
+                        owned,
+                        plan,
+                        |atom: erly_symbols::Atom| self.atom_table.intern(atom.as_str()),
+                    ) {
+                        Ok((message, false)) => PendingNativeGenCallSource::EnvelopeOwned(message),
+                        Ok((message, true)) => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Retry { owned, plan }) => {
+                            pending.source = PendingNativeGenCallSource::EnvelopeBuild { owned, plan };
+                            *progressed = true;
+                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            return None;
+                        }
+                        Err(OffVmRecoverableOwnedTermBuildFailure::Fatal { .. }) => {
+                            self.terminate_process(caller, ExitReason::SystemLimit);
+                            return None;
+                        }
+                    }
+                }
+                PendingNativeGenCallSource::EnvelopeOwned(message) => {
+                    let route = match self.state.prepare_resident_delivery_route(&pending.server) {
+                        Ok(Some(route)) => route,
+                        Ok(None) => {
+                            if let Some(incident) = retire_selected_send_values(message) {
+                                crate::host_attachment::retire_panic_contained(incident);
+                            }
+                            return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
+                                erly_symbols::Atom::known("noproc"),
+                            ))));
+                        }
+                        Err(()) => {
+                            pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
+                            *progressed = true;
+                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            return None;
+                        }
+                    };
+                    // Native-only does not assemble BEAM trace providers. Keep
+                    // that exceptional graph explicit before advancing a
+                    // sender sequence clock or exposing a monitor.
+                    if self.with_resident_mut(caller, |process| process.has_selected_seq_trace_token())
+                        != Some(false)
+                    {
+                        if let Some(incident) = retire_selected_send_values(message) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.terminate_process(caller, ExitReason::SystemLimit);
+                        return None;
+                    }
+                    let mut roles = Vec::new();
+                    if roles.try_reserve_exact(2).is_err() {
+                        pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
+                        *progressed = true;
+                        self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                        return None;
+                    }
+                    self.residents.claim_current_thread().expect("native call sender is on its Store home");
+                    let Some(mut lease) = self.residents.lease_pid(caller)
+                        .expect("an installed native caller retains Store identity") else {
+                        if let Some(incident) = retire_selected_send_values(message) {
+                            crate::host_attachment::retire_panic_contained(incident);
+                        }
+                        self.terminate_process(caller, ExitReason::SystemLimit);
+                        return None;
+                    };
+                    let source = lease.with_exact_resident(|mut resident, mut heap_scope| {
+                        let terms = dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                        terms.prepare_owned_resident_send_sources(
+                            resident.process_mut(), self.state.term_domain_lease(), message, 0,
+                        )
+                    });
+                    lease.finish_parked();
+                    let source = match source {
+                        Ok(source) => source,
+                        Err(failure) => {
+                            let (message, reason) = failure.into_parts();
+                            if reason.is_allocation_retry() {
+                                pending.source = PendingNativeGenCallSource::EnvelopeOwned(message);
+                                *progressed = true;
+                                self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            } else {
+                                if let Some(incident) = retire_selected_send_values(message) {
+                                    crate::host_attachment::retire_panic_contained(incident);
+                                }
+                                self.terminate_process(caller, ExitReason::SystemLimit);
+                            }
+                            return None;
+                        }
+                    };
+                    let (payload, ordinary, sequential, authored) = source.into_parts();
+                    assert!(ordinary.is_empty() && sequential.is_none() && authored.is_empty(),
+                        "native-only GenCall has no BEAM trace provider");
+                    PendingNativeGenCallSource::Staged {
+                        route,
+                        message: payload.into_local_message_with_storage(false, roles),
+                    }
+                }
+                PendingNativeGenCallSource::Staged { route, message } => {
+                    match route.prepare_user_message_recover(message) {
+                        Ok(delivery) => PendingNativeGenCallSource::Prepared(delivery),
+                        Err((route, message)) => {
+                            pending.source = PendingNativeGenCallSource::Staged { route, message };
+                            *progressed = true;
+                            self.restore_fiber_park(caller, NativeFiberPark::GenCallAdmission(pending));
+                            return None;
+                        }
+                    }
+                }
+                PendingNativeGenCallSource::Prepared(delivery) => {
+                    return self.commit_selected_native_gen_call_admission(caller, pending.server,
+                        pending.reply_ref, pending.deadline, delivery, progressed);
+                }
+            };
+            pending.source = next;
+        }
+    }
+
+    #[cfg(all(not(feature = "beam"), feature = "term-heap-kernel-migration"))]
+    fn commit_selected_native_gen_call_admission(
+        &mut self,
+        caller: &DreamPid,
+        server: DreamPid,
+        reply_ref: DreamRef,
+        deadline: Option<u64>,
+        delivery: dreamvm_process::PreparedResidentSignalDelivery,
+        progressed: &mut bool,
+    ) -> Option<Option<Resume>> {
+        let retry = |this: &mut Self, delivery, progressed: &mut bool| {
+            *progressed = true;
+            this.restore_fiber_park(
+                caller,
+                NativeFiberPark::GenCallAdmission(PendingNativeGenCallAdmission {
+                    server: server.clone(),
+                    reply_ref: reply_ref.clone(),
+                    deadline,
+                    source: PendingNativeGenCallSource::Prepared(delivery),
+                }),
+            );
+            None
+        };
+        let origin = self.with_resident_mut(caller, |process| {
+            process.try_reserve_selected_process_monitor_origin()
+        });
+        if !matches!(origin, Some(Ok(()))) {
+            return retry(self, delivery, progressed);
+        }
+
+        // A co-resident monitor uses the same two-process SignalDispatch as
+        // BEAM. A sibling-home target gets a prepared monitor signal and a
+        // reserved origin; neither half is exposed before message admission.
+        let target_reservation = self.with_resident_mut(&server, |process| {
+            process.try_reserve_selected_process_monitor_target(false)
+        });
+        let routed_monitor = match target_reservation {
+            Some(Ok(())) => None,
+            Some(Err(_)) => return retry(self, delivery, progressed),
+            None => {
+                let route = match self.state.prepare_resident_delivery_route(&server) {
+                    Ok(Some(route)) => route,
+                    Ok(None) => {
+                        drop(delivery);
+                        return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
+                            erly_symbols::Atom::known("noproc"),
+                        ))));
+                    }
+                    Err(()) => return retry(self, delivery, progressed),
+                };
+                match route.prepare_process_monitor(reply_ref.clone(), caller.clone()) {
+                    Ok(monitor) => Some(monitor),
+                    Err(()) => return retry(self, delivery, progressed),
+                }
+            }
+        };
+        if routed_monitor.is_some() {
+            self.with_resident_mut(caller, |process| {
+                process.commit_selected_process_monitor_origin(reply_ref.clone(), server.clone());
+            })
+            .expect("native caller retains its resident during monitor publication");
+        }
+        let mut context = ResidentCallbackContext {
+            state: &mut self.state,
+            residents: ResidentAccess::Unleased(&mut self.residents),
+            current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
+        };
+        let established = if let Some(monitor) = routed_monitor {
+            match dreamvm_process::commit_prepared_resident_signal_delivery(&mut context, monitor) {
+                Ok(established) => established,
+                Err(incident) => {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    drop(context);
+                    self.terminate_process(caller, ExitReason::SystemLimit);
+                    return None;
+                }
+            }
+        } else {
+            ResidentCallbackContext::monitor(
+                &mut context, caller, &server, reply_ref.clone(), None,
+            ).is_some()
+        };
+        if !established {
+            drop(context);
+            let _ = self.with_resident_mut(caller, |process| {
+                process.take_selected_process_monitor_origin(&reply_ref)
+            });
+            drop(delivery);
+            return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("noproc"),
+            ))));
+        }
+        let publication = dreamvm_process::commit_prepared_resident_signal_delivery(
+            &mut context, delivery,
+        );
+        drop(context);
+        match publication {
+            Ok(true) => {}
+            Ok(false) => {
+                self.commit_selected_native_gen_call_demonitor(
+                    caller, &server, &reply_ref, true,
+                );
+                return Some(Some(Resume::CallFailed(OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known("noproc"),
+                ))));
+            }
+            Err(incident) => {
+                crate::host_attachment::retire_panic_contained(incident);
+                self.terminate_process(caller, ExitReason::SystemLimit);
+                return None;
+            }
+        }
+        self.restore_fiber_park(caller, NativeFiberPark::GenCall {
+            reply_ref,
+            server,
+            deadline,
+        });
+        None
     }
 
     #[cfg(not(feature = "beam"))]

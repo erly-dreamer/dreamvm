@@ -8,7 +8,7 @@ description = "BEAM process scheduling, runtime coordination, and reduction acco
 
 [features]
 default = ["beam", "term-heap-kernel-migration"]
-native-processes = ["dep:dreamvm-gc", "term-heap-kernel-migration"]
+native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "term-heap-kernel-migration"]
 beam = [
     "native-processes",
     "dep:core_affinity",
@@ -29,7 +29,6 @@ beam = [
     "dep:dreamvm-logging",
     "dep:dreamvm-messaging",
     "dep:dreamvm-native-code",
-    "dep:dreamvm-nif",
     "dep:dreamvm-persistent-term",
     "dep:dreamvm-port",
     "dep:erly-app-resource",
@@ -85,6 +84,7 @@ term-heap-kernel-migration = [
     "dreamvm-process/term-heap-kernel-migration",
     "dreamvm-rust-process/term-heap-kernel-migration",
     "dreamvm-messaging/term-heap-kernel-migration",
+    "dreamvm-nif/term-heap-kernel-migration",
     "dreamvm-node-substrate/term-heap-kernel-migration",
     "dreamvm-timer/term-heap-kernel-migration",
 ]

@@ -694,7 +694,12 @@ retains the reply reference and absolute deadline, selects a bare reply or
 DOWN reason from the owned matched message, and removes the local monitor
 after the selected role is ready. A failed owned-role allocation keeps the
 whole matched message in the fiber park for retry; timeout clears the scan and
-monitor. The request-send admission remains a separate native-only cut.
+monitor. The request park retains one reply reference, deadline, and selected
+encoding source across request, envelope, staged message, and route refusals.
+It prepares the destination-owned message before publishing the local monitor
+and send in order, then enters the reply park. The native-only graph has no
+BEAM trace provider: an unexpectedly active sequential trace token fails
+visibly before its clock or monitor changes.
 
 Runtime assembly also installs the erased native-child spawner through one
 doc-hidden `Scheduler` method. The common process kernel delegates that
