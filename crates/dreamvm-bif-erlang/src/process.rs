@@ -7603,23 +7603,7 @@ pub(crate) fn is_builtin_atoms(
 }
 
 // ---------------------------------------------------------------------------
-// Timer ref normalization (cross-node cancel fix)
-// ---------------------------------------------------------------------------
-
-/// Return the canonical timer-wheel key only for a ref minted by this VM
-/// identity domain. Wire imports remain external even when their displayed
-/// node text resembles the local node, so they cannot gain local timer
-/// authority through a node-name heuristic.
-fn normalize_timer_ref_for_lookup(
-    r: &Ref,
-    table: &dreamvm_process::ResidentOps<'_>,
-) -> Option<Ref> {
-    r.local_parts(table.identity_domain())?;
-    Some(r.clone())
-}
-
-// ---------------------------------------------------------------------------
-// erlang:cancel_timer/2
+// erlang:read_timer/{1,2} and erlang:cancel_timer/{1,2}
 // ---------------------------------------------------------------------------
 
 /// Access one selected timer using OTP's synchronous `/1` contract.
@@ -7922,302 +7906,22 @@ fn bif_read_timer_2_selected<'call>(
 /// `{info, Bool}`; `read_timer/2` accepts only `{async, Bool}`. OTP defaults:
 /// `async=false`, `info=true`
 /// (`erl_hl_timer.c` `parse_bif_timer_options`).
+#[cfg(feature = "term-heap-kernel-migration")]
 struct TimerInfoOpts {
     async_mode: bool,
     info: bool,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 impl Default for TimerInfoOpts {
     /// OTP defaults: `async = false`, `info = true`
-    /// (`erl_hl_timer.c` `parse_bif_timer_options`). The `/1` arities use these.
+    /// (`erl_hl_timer.c` `parse_bif_timer_options`).
     fn default() -> Self {
         Self {
             async_mode: false,
             info: true,
         }
     }
-}
-
-/// Parse the option list for `cancel_timer/2` or `read_timer/2`.
-///
-/// Both accept `{async, Bool}`. `{info, Bool}` is accepted only when
-/// `allow_info` is true (`cancel_timer/2`); OTP passes a null `info` slot from
-/// `read_timer/2`, so the same option is `badarg` there. Any other option, a
-/// non-bool value, or a non-proper list also raises `badarg`.
-fn parse_timer_info_opts(opts: &Term, allow_info: bool) -> Result<TimerInfoOpts, Exception> {
-    let mut cur = opts;
-    let mut o = TimerInfoOpts::default();
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(o),
-            ReprView::Cons(cell_h, cell_t) => {
-                let ReprView::Tuple(elems) = cell_h.view() else {
-                    return Err(Exception::badarg_no_interner());
-                };
-                if elems.len() != 2 {
-                    return Err(Exception::badarg_no_interner());
-                }
-                let val = parse_bool(&elems[1])?;
-                if is_atom_named(&elems[0], "async") {
-                    o.async_mode = val;
-                } else if allow_info && is_atom_named(&elems[0], "info") {
-                    o.info = val;
-                } else {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
-/// Parse a `true`/`false` atom; any other term is badarg
-/// (OTP `bool_arg`).
-fn parse_bool(t: &Term) -> Result<bool, Exception> {
-    if is_atom_named(t, "true") {
-        Ok(true)
-    } else if is_atom_named(t, "false") {
-        Ok(false)
-    } else {
-        Err(Exception::badarg_no_interner())
-    }
-}
-
-/// Build a remaining-ms result term: a non-negative integer, or `false` when
-/// `remaining` is `None` (timer already fired / cancelled / never existed).
-///
-/// OTP `return_info` (`erl_hl_timer.c:1975`): `time_left < 0 -> am_false`,
-/// else the integer.
-fn timer_remaining_term(remaining: Option<u64>) -> Term {
-    match remaining {
-        Some(ms) => Term::int(ms as i64),
-        None => cached_atom!("false"),
-    }
-}
-
-/// Apply the OTP cancel/read result decision table for the *self-targeted*
-/// case (the calling process owns the BIF result).
-///
-/// OTP `access_sched_local_btm` (`erl_hl_timer.c:2077`) with `c_p` set, plus
-/// `no_timer_result` (`:2208`):
-///
-/// - `!async`: `!info -> ok`; else the remaining-ms / `false` value returned.
-/// - `async`: `!info -> ok`; else `ok` is returned synchronously and a
-///   `{Tag, Ref, Result}` info message is delivered to the caller, where
-///   `Tag` is `cancel_timer` or `read_timer`.
-///
-/// `tag` is `"cancel_timer"` or `"read_timer"`. Returns the synchronous BIF
-/// result; pushes any info message into the caller's mailbox + wakeups.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn timer_access_result(
-    caller: &Pid,
-    timer_ref: &Term,
-    remaining: Option<u64>,
-    o: &TimerInfoOpts,
-    tag: &str,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Term {
-    if !o.async_mode {
-        if !o.info {
-            return cached_atom!("ok");
-        }
-        return timer_remaining_term(remaining);
-    }
-    // async:
-    if !o.info {
-        return cached_atom!("ok");
-    }
-    // async + info: deliver {Tag, Ref, Result} to the caller, return ok.
-    let tag_atom = if tag == "cancel_timer" {
-        cached_atom!("cancel_timer")
-    } else {
-        cached_atom!("read_timer")
-    };
-    let result = timer_remaining_term(remaining);
-    let msg = Term::tuple(vec![tag_atom, timer_ref.clone(), result]);
-    let caller_pid =
-        local_pid_key(caller, table).expect("timer result caller must belong to the active VM");
-    if table.send(&caller_pid, msg)
-        && let Some(caller) = table.resident_pid(caller)
-    {
-        table.queue_wakeup(caller);
-    }
-    cached_atom!("ok")
-}
-
-/// Shared cross-scheduler-aware core of `cancel_timer/1,2` and `read_timer/1,2`
-/// (#126).
-///
-/// LOCAL fast path -- the timer is in THIS scheduler's own wheel (N=1, the ref
-/// carries no arming home, or it names this scheduler): byte-identical to the
-/// pre-#126 path (validate the ref, cancel/read the local wheel, apply the OTP
-/// result table in [`timer_access_result`]).
-///
-/// CROSS-SCHEDULER path: the ref names a sibling arming scheduler. A process on
-/// another scheduler may receive and use that ref, but the wheel that holds the
-/// timer remains single-owner on the arming scheduler. Route the access there by
-/// the ref-encoded home through [`ResidentOps::route_sibling_timer_access`] and
-/// let its drain consult its wheel and reply. SYNC (`!async`) traps on the
-/// owner's ack via [`trap_on_sibling_timer_ack`]; ASYNC returns `ok` immediately
-/// and the owner delivers the `{Tag, Ref, Result}` info message (unless
-/// `{info, false}`).
-///
-/// OTP `access_bif_timer` (`erl_hl_timer.c:2236`): `erts_get_ref_numbers_thr_id`
-/// picks the arming scheduler out of the ref; a match runs local, a mismatch
-/// schedules the access on that scheduler (`erts_schedule_misc_aux_work`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn access_timer(
-    caller: &Pid,
-    timer_ref: Term,
-    o: TimerInfoOpts,
-    cancel: bool,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let ReprView::Ref(r) = timer_ref.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let now = dreamvm_timer::now_ms();
-    let lookup_ref = normalize_timer_ref_for_lookup(r, table);
-    let tag = if cancel { "cancel_timer" } else { "read_timer" };
-
-    // Cross-scheduler: the ref names a SIBLING arming scheduler.
-    if let Some(lr) = &lookup_ref
-        && let Some(arming_home) = dreamvm_timer::arming_home_of_ref(lr)
-        && table.timer_is_sibling_owned(arming_home)
-    {
-        let signal_ref = r.clone();
-        if o.async_mode {
-            // OTP `access_bif_timer` async arm: return `am_ok` immediately and
-            // schedule the remote access; the owner delivers the info message.
-            let request_ref = fresh_ref(table);
-            table.route_sibling_timer_access(
-                arming_home,
-                signal_ref,
-                caller.clone(),
-                request_ref,
-                cancel,
-                true,
-                o.info,
-            );
-            return Ok(NativeOutcome::Return(cached_atom!("ok")));
-        }
-        // Sync: trap on the owner's ack (its reply carries the final result term).
-        let info = o.info;
-        return match trap_on_sibling_timer_ack(caller, table, arming_home, signal_ref, cancel, info)
-        {
-            Some(outcome) => Ok(outcome),
-            // Routing failed (no outbox -- unreachable here, `my_home` is `Some`):
-            // fall back to a local miss (OTP `no_timer_result`).
-            None => Ok(NativeOutcome::Return(timer_access_result(
-                caller, &timer_ref, None, &o, tag, table,
-            ))),
-        };
-    }
-
-    // LOCAL fast path (byte-identical to the pre-#126 path).
-    let remaining = lookup_ref.and_then(|lr| {
-        if cancel {
-            table.access_local_timer(&lr, now, true)
-        } else {
-            table.access_local_timer(&lr, now, false)
-        }
-    });
-    Ok(NativeOutcome::Return(timer_access_result(
-        caller, &timer_ref, remaining, &o, tag, table,
-    )))
-}
-
-/// `erlang:cancel_timer/2` -- cancel a timer started with `erlang:start_timer`.
-///
-/// Returns the remaining milliseconds if the timer was still active, or
-/// `false` if it had already fired / been cancelled (synchronous, default
-/// options). The `{async, true}` / `{info, false}` options follow the OTP
-/// decision table in [`timer_access_result`]. A timer armed on a sibling
-/// scheduler is routed there via [`access_timer`].
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`;
-/// result table in `access_sched_local_btm` / `no_timer_result`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "cancel_timer",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_cancel_timer(
-    caller: &Pid,
-    timer_ref: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let o = parse_timer_info_opts(&opts, true)?;
-    access_timer(caller, timer_ref, o, true, table)
-}
-
-/// `erlang:cancel_timer/1` -- cancel with default options (synchronous,
-/// `info=true`). Returns remaining ms or `false`.
-///
-/// OTP source: `erl_hl_timer.c` `cancel_timer_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "cancel_timer",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_cancel_timer_1(
-    caller: &Pid,
-    timer_ref: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    access_timer(caller, timer_ref, TimerInfoOpts::default(), true, table)
-}
-
-/// `erlang:read_timer/2` -- read the remaining time on a timer without
-/// cancelling it. Only `{async, Bool}` is accepted; `{info, Bool}` is specific
-/// to `cancel_timer/2` and raises `badarg` here. Async reads still deliver the
-/// standard `{read_timer, Ref, Result}` message.
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `read_timer_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "read_timer",
-    arity = 2,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_read_timer(
-    caller: &Pid,
-    timer_ref: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    let o = parse_timer_info_opts(&opts, false)?;
-    access_timer(caller, timer_ref, o, false, table)
-}
-
-/// `erlang:read_timer/1` -- read remaining time with default options. Returns
-/// remaining ms or `false`.
-///
-/// OTP source: `erl_hl_timer.c` `read_timer_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "read_timer",
-    arity = 1,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_read_timer_1(
-    caller: &Pid,
-    timer_ref: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<NativeOutcome, Exception> {
-    access_timer(caller, timer_ref, TimerInfoOpts::default(), false, table)
 }
 
 /// Validate a timer `Dest` against OTP's `setup_bif_timer` arm-time guard.
@@ -10951,41 +10655,6 @@ fn trap_on_sibling_suspend_ack(
         return None;
     }
     Some(sibling_ack_trap(slot, kind))
-}
-
-/// Trap the caller on a cross-scheduler `cancel_timer` / `read_timer` ack (#126),
-/// routing the request BY HOME INDEX to the scheduler that armed the timer.
-///
-/// The reply machinery is identical to [`trap_on_sibling_suspend_ack`] -- the
-/// same per-`req_ref` `introspect_reply_waiters` slot the owner fills via a
-/// `CrossSchedSignal::IntrospectReply`. Only the OUTBOUND routing differs: a
-/// timer's owner is the scheduler that armed it (the `home` the ref encodes), not
-/// the home of any target pid, so the request uses
-/// [`ResidentOps::route_sibling_timer_access`] and its by-home control router
-/// rather than the by-target-pid routing path.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trap_on_sibling_timer_ack(
-    caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    home: usize,
-    timer_ref: Ref,
-    cancel: bool,
-    info: bool,
-) -> Option<NativeOutcome> {
-    let (req_ref, slot) = register_sibling_ack_slot(caller, table)?;
-    if !table.route_sibling_timer_access(
-        home,
-        timer_ref,
-        caller.clone(),
-        req_ref.clone(),
-        cancel,
-        false,
-        info,
-    ) {
-        deregister_sibling_ack_slot(caller, table, &req_ref);
-        return None;
-    }
-    Some(sibling_ack_trap(slot, SiblingAckKind::Verbatim))
 }
 
 /// Record on the SUSPENDER side that it is now suspending a SIBLING-owned target

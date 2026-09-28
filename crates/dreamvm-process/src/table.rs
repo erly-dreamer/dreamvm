@@ -12865,7 +12865,7 @@ impl ProcessTable {
     ///
     /// Unlike [`Self::try_route_cross_sched`], which resolves the destination
     /// from a signal's target pid, scheduler-local controls such as
-    /// `AccessTimer` name the owning home directly. Returns `false` when no
+    /// selected timer access names the owning home directly. Returns `false` when no
     /// outbox is installed or the home is out of range.
     ///
     /// Pokes the destination's `wake_home` waker after enqueuing through the same

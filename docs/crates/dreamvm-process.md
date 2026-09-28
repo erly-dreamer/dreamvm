@@ -270,6 +270,9 @@ Selected `/2` access retains async mode and info selection in that same
 process-BIF effect. A no-timer reference keeps its original lexical root in
 the caller until the local info message is built; an ordinary sibling-home
 reference carries only canonical identity to its arming scheduler.
+The retired owning-Term `AccessTimer` scheduler control and its raw mailbox
+reply consumer are removed from the timer BIF route. Native fiber
+`Desire::AccessTimer` remains a distinct additive Rust process request.
 
 The interpreter's `ProcessImpl` owns execution registers, control flow,
 higher-order-call continuations, and bounded CPU BIF continuations that resume

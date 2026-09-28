@@ -547,7 +547,9 @@ OTP's file layout exactly:
   even when the wheel has no entry; a non-local or invalid reference returns
   `false` under the same option. Async forms return `ok` immediately and
   enqueue `{cancel_timer | read_timer, OriginalRef, Result}` when `info` is
-  true. `read_timer/2` rejects every `{info, Bool}` option.
+  true. `read_timer/2` rejects every `{info, Bool}` option. The replaced
+  owning-Term timer BIF rows and sibling-ack helper are deleted; the selected
+  lexical rows are the timer BIF authority.
   A source-erased external pid whose node atom equals the current wire node,
   but whose creation differs, is a stale local incarnation. `monitor/2`
   returns its reference and immediately delivers a `noproc` DOWN; `monitor/3`

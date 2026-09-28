@@ -3544,17 +3544,10 @@ impl Scheduler {
     }
 
     /// Whether a cross-scheduler signal targets a process and can be reposted.
-    /// `AccessTimer` is routed by the arming scheduler's home to consult its
-    /// wheel, so its requester pid must not redirect it.
+    /// Timer access is routed by the arming scheduler's home, so its
+    /// requester pid must not redirect it.
     pub(super) fn is_forwardable_cross_sched(signal: &CrossSchedSignal) -> bool {
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            !matches!(signal, CrossSchedSignal::AccessTimer { .. })
-        }
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            !matches!(signal, CrossSchedSignal::SelectedTimerAccess { .. })
-        }
+        !matches!(signal, CrossSchedSignal::SelectedTimerAccess { .. })
     }
 
     /// Validate an in-VM pid before using it as a scheduler-local resident
@@ -4324,69 +4317,7 @@ impl Scheduler {
                 });
             }
 
-            // For cross-scheduler `cancel_timer` and `read_timer`, the caller
-            // routes access to the scheduler that armed the timer, resolved
-            // from the ref's word-one thread-id field. Consult that scheduler's
-            // wheel using the same operation as the local BIF path.
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            CrossSchedSignal::AccessTimer {
-                arming_home: _,
-                timer_ref,
-                requester,
-                req_ref,
-                cancel,
-                async_mode,
-                info,
-            } => {
-                let atom =
-                    |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
-                let now = dreamvm_timer::now_ms();
-                // `cancel` removes the entry; `read` peeks it. `None` = already
-                // fired / cancelled / never here (OTP `time_left < 0 -> false`).
-                let remaining = if cancel {
-                    self.kernel.state_mut().timers_mut().cancel(&timer_ref, now)
-                } else {
-                    self.kernel.state_mut().timers_mut().read(&timer_ref, now)
-                };
-                // OTP `return_info` / `send_async_info`: remaining ms, or `false`.
-                let remaining_term = match remaining {
-                    Some(ms) => Term::int(ms as i64),
-                    None => atom(b"false"),
-                };
-                if async_mode {
-                    // The caller already returned `ok` on its own scheduler. When
-                    // `info`, deliver the `{cancel_timer | read_timer, Ref, Result}`
-                    // info message to it (routed cross-scheduler by `send`); when
-                    // `!info`, nothing more to do (OTP `async && !info -> ok`).
-                    if info {
-                        let tag = if cancel {
-                            atom(b"cancel_timer")
-                        } else {
-                            atom(b"read_timer")
-                        };
-                        let msg = Term::tuple(vec![
-                            tag,
-                            Term::reference(timer_ref.clone()),
-                            remaining_term,
-                        ]);
-                        // Route to the caller wherever it lives (it is on another
-                        // scheduler): `deliver_routed` is the cross-scheduler seam
-                        // + wakeup the timer-fire path uses. A dead caller drops
-                        // the message (BEAM's silent drop).
-                        if self.local_pid_key(&requester).is_some() {
-                            self.kernel.with_resident_ops(|residents| {
-                                residents.deliver_routed(&requester, msg)
-                            });
-                        }
-                    }
-                } else {
-                    // Sync: reply through the shared introspect-reply leg so the
-                    // trapped caller resumes. `!info -> ok`, else the remaining ms /
-                    // `false` (OTP `access_sched_local_btm` with `return_res`).
-                    let result = if info { remaining_term } else { atom(b"ok") };
-                    self.route_introspect_reply_back(&requester, &req_ref, result);
-                }
-            }
+
         }
     }
 
