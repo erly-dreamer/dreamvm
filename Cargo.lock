@@ -2590,6 +2590,7 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-term",
  "dreamvm-test-fixtures",
+ "erly-etf",
  "erly-symbols",
  "num-bigint",
  "serde",

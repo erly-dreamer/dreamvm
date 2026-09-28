@@ -44,6 +44,8 @@
 //!   one [`CallResult`] against one [`OracleEntry`].
 //! - [`parse_term_notation`] / [`parse_term_with_bindings`] parse the term
 //!   notation stored in oracle files.
+//! - `parse_etf_term_notation` gives selected VM calls a portable ETF input
+//!   from that same notation.
 //!
 //! # Related crates
 //!
@@ -236,9 +238,36 @@ impl Harness {
     /// and process table (e.g. `wait_timeout` or `recv_marker` fixtures).
     ///
     /// The module must already be loaded via [`Harness::load_fixture`].
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn run_scheduled(&self, module: &str, function: &str, args: &[Term]) -> CallResult {
         let result = self.vm.run_scheduled(module, function, args);
         CallResult { result }
+    }
+
+    /// Run a selected scheduler entry from heap-independent owner arguments.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn run_scheduled(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[dreamvm::OwnedTerm],
+    ) -> CallResult {
+        CallResult {
+            result: self.vm.run_scheduled(module, function, args),
+        }
+    }
+
+    /// Run a selected scheduler entry from portable ETF arguments.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn run_scheduled_etf(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[erly_etf::Term],
+    ) -> CallResult {
+        CallResult {
+            result: self.vm.run_scheduled_etf(module, function, args),
+        }
     }
 
     /// Snapshot the recent rendered log events owned by this harness's VM.
@@ -757,7 +786,8 @@ pub fn assert_matches_oracle(
 // Term-notation parser
 // ---------------------------------------------------------------------------
 
-/// Parse error from [`parse_term_notation`] or [`parse_term_with_bindings`].
+/// Parse error from term-notation parsing, including
+/// [`parse_term_notation`] and [`parse_term_with_bindings`].
 ///
 /// Contains a human-readable message; callers may format it directly or wrap
 /// it in a panic message.
@@ -857,7 +887,35 @@ pub fn parse_term_notation(s: &str) -> Result<Term, ParseError> {
 /// Returns [`ParseError`] for the same reasons as [`parse_term_notation`],
 /// and when a `Pid(N)` or `Ref(N)` index is out of range for `bindings`.
 pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term, ParseError> {
-    let mut parser = Parser::new(s, bindings);
+    let mut parser: Parser<'_, Term> = Parser::new(s, bindings);
+    let term = parser.parse_term()?;
+    parser.skip_ws();
+    if parser.pos < parser.input.len() {
+        return Err(ParseError(format!(
+            "trailing input after term at column {}: {:?}",
+            parser.pos,
+            &parser.input[parser.pos..]
+        )));
+    }
+    Ok(term)
+}
+
+/// Parse oracle term notation directly into a portable ETF value.
+///
+/// This accepts the same notation as [`parse_term_notation`], including map
+/// duplicate-key resolution and partial-bit binaries. `Pid(N)` and `Ref(N)`
+/// placeholders require bindings and are rejected by this entry point.
+/// The result can be passed to a selected VM call without constructing a
+/// legacy owning [`Term`].
+///
+/// # Errors
+///
+/// Returns [`ParseError`] at the same syntax position as
+/// [`parse_term_notation`]. Non-finite floats cannot be represented in ETF.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn parse_etf_term_notation(s: &str) -> Result<erly_etf::Term, ParseError> {
+    let empty = TermBindings::new();
+    let mut parser: Parser<'_, erly_etf::Term> = Parser::new(s, &empty);
     let term = parser.parse_term()?;
     parser.skip_ws();
     if parser.pos < parser.input.len() {
@@ -879,18 +937,218 @@ pub fn parse_term_with_bindings(s: &str, bindings: &TermBindings) -> Result<Term
 /// Operates on a `&str` with a byte-position cursor.  All methods advance
 /// `self.pos` on success; they leave `self.pos` unchanged on error (the
 /// caller decides whether to propagate or try another branch).
-struct Parser<'a> {
+trait NotationTerm: Sized {
+    fn integer(value: i64) -> Self;
+    fn bigint(value: num_bigint::BigInt) -> Self;
+    fn float(value: f64) -> Result<Self, ParseError>;
+    fn atom(name: &str) -> Result<Self, ParseError>;
+    fn nil() -> Self;
+    fn list(elements: Vec<Self>, tail: Self) -> Self;
+    fn tuple(elements: Vec<Self>) -> Self;
+    fn map(pairs: Vec<(Self, Self)>) -> Self;
+    fn binary(bytes: Vec<u8>) -> Self;
+    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self;
+    fn pid(value: dreamvm_term::Pid) -> Self;
+    fn reference(value: dreamvm_term::Ref) -> Self;
+}
+
+impl NotationTerm for Term {
+    fn integer(value: i64) -> Self {
+        Self::from(value)
+    }
+    fn bigint(value: num_bigint::BigInt) -> Self {
+        Self::bigint(value)
+    }
+    fn float(value: f64) -> Result<Self, ParseError> {
+        Ok(Self::float(value))
+    }
+    fn atom(name: &str) -> Result<Self, ParseError> {
+        make_atom_term(name)
+    }
+    fn nil() -> Self {
+        Self::nil()
+    }
+    fn list(elements: Vec<Self>, tail: Self) -> Self {
+        elements
+            .into_iter()
+            .rev()
+            .fold(tail, |tail, head| Self::cons(head, tail))
+    }
+    fn tuple(elements: Vec<Self>) -> Self {
+        Self::tuple(elements)
+    }
+    fn map(pairs: Vec<(Self, Self)>) -> Self {
+        Self::map_from_pairs(pairs)
+    }
+    fn binary(bytes: Vec<u8>) -> Self {
+        Self::binary(bytes)
+    }
+    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self {
+        let bit_len = ((bytes.len() - 1) * 8 + usize::from(bits)) as u64;
+        Self::bitstring(bytes.into(), 0, bit_len)
+    }
+    fn pid(value: dreamvm_term::Pid) -> Self {
+        Self::from(value)
+    }
+    fn reference(value: dreamvm_term::Ref) -> Self {
+        Self::from(value)
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl NotationTerm for erly_etf::Term {
+    fn integer(value: i64) -> Self {
+        if let Ok(small) = u8::try_from(value) {
+            Self::SmallInteger(small)
+        } else if let Ok(integer) = i32::try_from(value) {
+            Self::Integer(integer)
+        } else {
+            Self::bigint(value.into())
+        }
+    }
+    fn bigint(value: num_bigint::BigInt) -> Self {
+        use num_bigint::Sign;
+        let (sign, digits) = value.to_bytes_le();
+        Self::BigInt(erly_etf::BigInt {
+            sign: if sign == Sign::Minus {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits,
+        })
+    }
+    fn float(value: f64) -> Result<Self, ParseError> {
+        erly_etf::EtfFloat::try_from(value)
+            .map(Self::Float)
+            .map_err(|_| ParseError("non-finite float literal".to_string()))
+    }
+    fn atom(name: &str) -> Result<Self, ParseError> {
+        parse_atom(name).map(Self::Atom)
+    }
+    fn nil() -> Self {
+        Self::Nil
+    }
+    fn list(mut elements: Vec<Self>, mut tail: Self) -> Self {
+        if let Self::List {
+            elements: rest,
+            tail: rest_tail,
+        } = &mut tail
+        {
+            elements.append(rest);
+            let terminal = std::mem::replace(rest_tail, Box::new(Self::Nil));
+            Self::List {
+                elements,
+                tail: terminal,
+            }
+        } else {
+            Self::List {
+                elements,
+                tail: Box::new(tail),
+            }
+        }
+    }
+    fn tuple(elements: Vec<Self>) -> Self {
+        Self::Tuple(elements)
+    }
+    fn map(pairs: Vec<(Self, Self)>) -> Self {
+        Self::Map(canonical_etf_map(pairs))
+    }
+    fn binary(bytes: Vec<u8>) -> Self {
+        Self::Binary(bytes)
+    }
+    fn bit_binary(bytes: Vec<u8>, bits: u8) -> Self {
+        Self::BitBinary(
+            erly_etf::BitBinary::new(bytes, bits).expect("parser validates partial-bit tail"),
+        )
+    }
+    fn pid(value: dreamvm_term::Pid) -> Self {
+        Self::Pid(value.to_erly())
+    }
+    fn reference(value: dreamvm_term::Ref) -> Self {
+        Self::Reference(value.to_erly())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn canonical_etf_map(
+    mut pairs: Vec<(erly_etf::Term, erly_etf::Term)>,
+) -> Vec<(erly_etf::Term, erly_etf::Term)> {
+    pairs.sort_by(|left, right| compare_etf_map_keys(&left.0, &right.0));
+    pairs.dedup_by(|later, earlier| {
+        if later.0 == earlier.0 {
+            std::mem::swap(&mut later.1, &mut earlier.1);
+            true
+        } else {
+            false
+        }
+    });
+    pairs
+}
+
+/// Resolve numeric ties in the portable standard-order comparison using the
+/// exact key order that DREAM's `Term::map_from_pairs` uses. The notation
+/// parser emits only these ETF shapes, so identity and fun cases cannot occur.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn compare_etf_map_keys(left: &erly_etf::Term, right: &erly_etf::Term) -> std::cmp::Ordering {
+    use erly_etf::Term as E;
+    use std::cmp::Ordering;
+
+    let standard = erly_etf::compare_terms(left, right);
+    if standard != Ordering::Equal {
+        return standard;
+    }
+    match (left, right) {
+        (E::Float(_), E::SmallInteger(_) | E::Integer(_) | E::BigInt(_)) => Ordering::Greater,
+        (E::SmallInteger(_) | E::Integer(_) | E::BigInt(_), E::Float(_)) => Ordering::Less,
+        (E::Tuple(left), E::Tuple(right)) => left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| compare_etf_map_keys(a, b))
+            .find(|order| *order != Ordering::Equal)
+            .unwrap_or(Ordering::Equal),
+        (
+            E::List {
+                elements: left,
+                tail: left_tail,
+            },
+            E::List {
+                elements: right,
+                tail: right_tail,
+            },
+        ) => left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| compare_etf_map_keys(a, b))
+            .find(|order| *order != Ordering::Equal)
+            .unwrap_or_else(|| compare_etf_map_keys(left_tail, right_tail)),
+        (E::Map(left), E::Map(right)) => left
+            .iter()
+            .zip(right)
+            .map(|((left_key, left_value), (right_key, right_value))| {
+                compare_etf_map_keys(left_key, right_key)
+                    .then_with(|| compare_etf_map_keys(left_value, right_value))
+            })
+            .find(|order| *order != Ordering::Equal)
+            .unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    }
+}
+
+struct Parser<'a, T: NotationTerm> {
     input: &'a str,
     pos: usize,
     bindings: &'a TermBindings,
+    output: std::marker::PhantomData<T>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, T: NotationTerm> Parser<'a, T> {
     fn new(input: &'a str, bindings: &'a TermBindings) -> Self {
         Self {
             input: input.trim(),
             pos: 0,
             bindings,
+            output: std::marker::PhantomData,
         }
     }
 
@@ -933,7 +1191,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse the next term (dispatches on the first non-whitespace character).
-    fn parse_term(&mut self) -> Result<Term, ParseError> {
+    fn parse_term(&mut self) -> Result<T, ParseError> {
         self.skip_ws();
         match self.peek() {
             None => Err(ParseError("unexpected end of input".to_string())),
@@ -978,7 +1236,7 @@ impl<'a> Parser<'a> {
     // Integer
     // -----------------------------------------------------------------------
 
-    fn parse_integer(&mut self) -> Result<Term, ParseError> {
+    fn parse_integer(&mut self) -> Result<T, ParseError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -1023,10 +1281,10 @@ impl<'a> Parser<'a> {
                 }
             }
             let s = &self.input[start..self.pos];
-            return s
+            let value = s
                 .parse::<f64>()
-                .map(Term::float)
-                .map_err(|_| ParseError(format!("malformed float literal {s:?}")));
+                .map_err(|_| ParseError(format!("malformed float literal {s:?}")))?;
+            return T::float(value);
         }
 
         let s = &self.input[start..self.pos];
@@ -1035,10 +1293,10 @@ impl<'a> Parser<'a> {
         // demote-when-fits invariant, matching what an arithmetic BIF would
         // produce for the same value.
         if let Ok(i) = s.parse::<i64>() {
-            return Ok(Term::from(i));
+            return Ok(T::integer(i));
         }
         s.parse::<num_bigint::BigInt>()
-            .map(Term::bigint)
+            .map(T::bigint)
             .map_err(|_| ParseError(format!("malformed integer literal {s:?}")))
     }
 
@@ -1047,7 +1305,7 @@ impl<'a> Parser<'a> {
     // -----------------------------------------------------------------------
 
     /// Parse a bare atom: `[a-z_][a-zA-Z0-9_@]*`.
-    fn parse_bare_atom(&mut self) -> Result<Term, ParseError> {
+    fn parse_bare_atom(&mut self) -> Result<T, ParseError> {
         let start = self.pos;
         while self.pos < self.input.len() && is_atom_char(self.input.as_bytes()[self.pos]) {
             self.pos += 1;
@@ -1056,7 +1314,7 @@ impl<'a> Parser<'a> {
             return Err(ParseError(format!("expected atom at column {start}")));
         }
         let name = &self.input[start..self.pos];
-        make_atom_term(name)
+        T::atom(name)
     }
 
     /// Parse a single-quoted atom: `'...'`.
@@ -1067,7 +1325,7 @@ impl<'a> Parser<'a> {
     /// UTF-8 multi-byte sequences are decoded correctly: the parser operates
     /// over `char`s for the body of the quoted atom so that e.g. `'café'`
     /// produces a 4-character atom name, not 5 Latin-1 surrogates.
-    fn parse_quoted_atom(&mut self) -> Result<Term, ParseError> {
+    fn parse_quoted_atom(&mut self) -> Result<T, ParseError> {
         // consume the opening quote (ASCII, so one byte)
         self.advance(); // b'\''
         let mut name = String::new();
@@ -1094,7 +1352,7 @@ impl<'a> Parser<'a> {
                 other => name.push(other),
             }
         }
-        make_atom_term(&name)
+        T::atom(&name)
     }
 
     // -----------------------------------------------------------------------
@@ -1218,7 +1476,7 @@ impl<'a> Parser<'a> {
     // Placeholders: Pid(N) and Ref(N)
     // -----------------------------------------------------------------------
 
-    fn parse_placeholder(&mut self) -> Result<Term, ParseError> {
+    fn parse_placeholder(&mut self) -> Result<T, ParseError> {
         // Read the identifier (all ASCII alphanumeric).
         let start = self.pos;
         while self.pos < self.input.len() && self.input.as_bytes()[self.pos].is_ascii_alphanumeric()
@@ -1255,7 +1513,7 @@ impl<'a> Parser<'a> {
                         self.bindings.pids.len()
                     ))
                 })?;
-                Ok(Term::from(pid.clone()))
+                Ok(T::pid(pid.clone()))
             }
             "Ref" => {
                 let r = self.bindings.refs.get(idx).ok_or_else(|| {
@@ -1264,7 +1522,7 @@ impl<'a> Parser<'a> {
                         self.bindings.refs.len()
                     ))
                 })?;
-                Ok(Term::from(r.clone()))
+                Ok(T::reference(r.clone()))
             }
             other => Err(ParseError(format!(
                 "unknown placeholder type {other:?} at column {start}"
@@ -1276,16 +1534,16 @@ impl<'a> Parser<'a> {
     // List: `[elem, elem, ...]`, `[elem | tail]`, or `[]`
     // -----------------------------------------------------------------------
 
-    fn parse_list(&mut self) -> Result<Term, ParseError> {
+    fn parse_list(&mut self) -> Result<T, ParseError> {
         self.expect_byte(b'[')?;
         self.skip_ws();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Term::nil());
+            return Ok(T::nil());
         }
         // Parse a comma-separated sequence of heads and an optional explicit
         // tail, then build the cons cells from back to front.
-        let mut elems: Vec<Term> = Vec::new();
+        let mut elems: Vec<T> = Vec::new();
         let tail = loop {
             elems.push(self.parse_term()?);
             self.skip_ws();
@@ -1302,7 +1560,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
-                    break Term::nil();
+                    break T::nil();
                 }
                 Some(b) => {
                     return Err(ParseError(format!(
@@ -1313,26 +1571,21 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError("unterminated list: expected ']'".to_string())),
             }
         };
-        // Build from the tail forward.
-        let mut list = tail;
-        for elem in elems.into_iter().rev() {
-            list = Term::cons(elem, list);
-        }
-        Ok(list)
+        Ok(T::list(elems, tail))
     }
 
     // -----------------------------------------------------------------------
     // Tuple: `{elem, elem, ...}` or `{}`
     // -----------------------------------------------------------------------
 
-    fn parse_tuple(&mut self) -> Result<Term, ParseError> {
+    fn parse_tuple(&mut self) -> Result<T, ParseError> {
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Term::tuple(Vec::new()));
+            return Ok(T::tuple(Vec::new()));
         }
-        let mut elems: Vec<Term> = Vec::new();
+        let mut elems: Vec<T> = Vec::new();
         loop {
             elems.push(self.parse_term()?);
             self.skip_ws();
@@ -1353,7 +1606,7 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError("unterminated tuple: expected '}'".to_string())),
             }
         }
-        Ok(Term::tuple(elems))
+        Ok(T::tuple(elems))
     }
 
     // -----------------------------------------------------------------------
@@ -1364,15 +1617,15 @@ impl<'a> Parser<'a> {
     ///
     /// Keys go through [`Term::map_from_pairs`], which sorts into BEAM term
     /// order and lets a later duplicate key win, matching `maps:from_list/1`.
-    fn parse_map(&mut self) -> Result<Term, ParseError> {
+    fn parse_map(&mut self) -> Result<T, ParseError> {
         self.expect_byte(b'#')?;
         self.expect_byte(b'{')?;
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Term::map_from_pairs(Vec::new()));
+            return Ok(T::map(Vec::new()));
         }
-        let mut pairs: Vec<(Term, Term)> = Vec::new();
+        let mut pairs: Vec<(T, T)> = Vec::new();
         loop {
             let key = self.parse_term()?;
             self.skip_ws();
@@ -1400,7 +1653,7 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError("unterminated map: expected '}'".to_string())),
             }
         }
-        Ok(Term::map_from_pairs(pairs))
+        Ok(T::map(pairs))
     }
 
     // -----------------------------------------------------------------------
@@ -1413,7 +1666,7 @@ impl<'a> Parser<'a> {
     /// double-quoted string literals (each character contributing its UTF-8
     /// bytes). The final segment may use the canonical formatter's partial-bit
     /// form `Value:Bits`, where `Bits` is `1..=7` and `Value` fits that width.
-    fn parse_binary(&mut self) -> Result<Term, ParseError> {
+    fn parse_binary(&mut self) -> Result<T, ParseError> {
         // Consume the opening `<<`.
         self.expect_byte(b'<')?;
         self.expect_byte(b'<')?;
@@ -1426,7 +1679,7 @@ impl<'a> Parser<'a> {
         if self.peek() == Some(b'>') {
             self.expect_byte(b'>')?;
             self.expect_byte(b'>')?;
-            return Ok(Term::binary(bytes));
+            return Ok(T::binary(bytes));
         }
 
         loop {
@@ -1558,11 +1811,8 @@ impl<'a> Parser<'a> {
             }
         }
         match partial_bits {
-            Some(bits) => {
-                let bit_len = ((bytes.len() - 1) * 8 + usize::from(bits)) as u64;
-                Ok(Term::bitstring(bytes.into(), 0, bit_len))
-            }
-            None => Ok(Term::binary(bytes)),
+            Some(bits) => Ok(T::bit_binary(bytes, bits)),
+            None => Ok(T::binary(bytes)),
         }
     }
 }
@@ -1589,11 +1839,14 @@ fn is_atom_char(b: u8) -> bool {
 /// (`erly_symbols::AtomError::TooLong`).  A `str` is always valid UTF-8, so
 /// `AtomError::InvalidUtf8` is never returned from this path.
 fn make_atom_term(name: &str) -> Result<Term, ParseError> {
-    let atom: erly_symbols::Atom = name
-        .parse()
-        .map_err(|e| ParseError(format!("invalid atom {name:?}: {e}")))?;
+    let atom = parse_atom(name)?;
     let idx = dreamvm_term::AtomIndex::pack(atom, 0, 0);
     Ok(Term::from(idx))
+}
+
+fn parse_atom(name: &str) -> Result<erly_symbols::Atom, ParseError> {
+    name.parse()
+        .map_err(|error| ParseError(format!("invalid atom {name:?}: {error}")))
 }
 
 /// The byte one character of a binary string segment contributes.
@@ -2733,6 +2986,52 @@ expected_exception = "error"
         let result = parse_term_notation("#{a => 1, a => 2}").unwrap();
         let expected = Term::map_from_pairs(vec![(make_atom_term("a").unwrap(), Term::from(2i64))]);
         assert_eq!(result, expected);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn portable_notation_parser_preserves_nested_values_and_exact_map_keys() {
+        use erly_etf::{EtfFloat, Term as E};
+
+        let got = parse_etf_term_notation(
+            "#{b => [1 | [2]], 1.0 => <<255, 5:3>>, c => -4294967296, a => 1, 1 => ok, a => 3}",
+        )
+        .unwrap();
+        let expected = E::Map(vec![
+            (E::SmallInteger(1), E::Atom(erly_symbols::Atom::known("ok"))),
+            (
+                E::Float(EtfFloat::try_from(1.0).unwrap()),
+                E::BitBinary(erly_etf::BitBinary::new(vec![255, 160], 3).unwrap()),
+            ),
+            (E::Atom(erly_symbols::Atom::known("a")), E::SmallInteger(3)),
+            (
+                E::Atom(erly_symbols::Atom::known("b")),
+                E::List {
+                    elements: vec![E::SmallInteger(1), E::SmallInteger(2)],
+                    tail: Box::new(E::Nil),
+                },
+            ),
+            (
+                E::Atom(erly_symbols::Atom::known("c")),
+                E::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Negative,
+                    digits: vec![0, 0, 0, 0, 1],
+                }),
+            ),
+        ]);
+        assert_eq!(got, expected);
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn portable_notation_parser_preserves_syntax_errors() {
+        for source in ["[1, ]", "#{a : 1}", "<<\"a\u{263A}b\">>", "Pid(0)", "{a, }"] {
+            assert_eq!(
+                parse_etf_term_notation(source).unwrap_err(),
+                parse_term_notation(source).unwrap_err(),
+                "error location or wording changed for {source:?}"
+            );
+        }
     }
 
     #[test]

@@ -23,6 +23,7 @@ runtime = [
 unsafe-arena = ["runtime", "dreamvm/unsafe-arena"]
 term-heap-kernel-migration = [
     "runtime",
+    "dep:erly-etf",
     "dreamvm/term-heap-kernel-migration",
     "dreamvm-error/term-heap-kernel-migration",
     "dreamvm-etf/term-heap-kernel-migration",
@@ -38,6 +39,7 @@ dreamvm-interp = { path = "../dreamvm-interp", optional = true }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures", optional = true }
 erly-symbols = { workspace = true }
+erly-etf = { workspace = true, optional = true }
 num-bigint = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }

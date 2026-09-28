@@ -14,11 +14,9 @@ an embedded VM.
 
 ## Feature selection
 
-The default `runtime` feature provides the VM-driving harness, fixture loader,
-call assertions, and tracing support. The default `unsafe-arena` feature
-preserves the historical standalone and workspace test composition by
-forwarding to `dreamvm/unsafe-arena`. The underlying `dreamvm` dependency has
-implicit defaults disabled.
+The default features select `runtime` and the C1 term-heap kernel. `runtime`
+provides the VM-driving harness, fixture loader, call assertions, and tracing
+support. The underlying `dreamvm` dependency has implicit defaults disabled.
 
 Leaf BIF crates whose direct tests need only oracle decoding and term notation
 depend on the harness with `default-features = false`. That graph retains the
@@ -28,8 +26,8 @@ needs `Harness` without the arena enables `features = ["runtime"]` explicitly.
 This is test composition only; the harness does not select a collector at
 runtime.
 
-The `term-heap-kernel-migration` feature is the mutually exclusive selected
-runtime composition. It enables `runtime` and forwards the same selection
+The `term-heap-kernel-migration` feature is the selected runtime composition.
+It enables `runtime` and forwards the same selection
 through `dreamvm`, `dreamvm-error`, `dreamvm-etf`, `dreamvm-interp`, and
 `dreamvm-term`. The direct `dreamvm-etf` dependency projects selected result
 and exception owners for semantic assertions. A scheduler selected test
@@ -46,7 +44,8 @@ There are two call paths:
 
 - `Harness::call` uses the VM's direct call path for straight-line bytecode.
 - `Harness::run_scheduled` uses the scheduler for code that needs processes,
-  mailboxes, or receive.
+  mailboxes, or receive. The selected build accepts exact `OwnedTerm`
+  arguments; `Harness::run_scheduled_etf` accepts portable ETF trees.
 
 Both return `CallResult`. Tests can extract a value with `expect_ok`, inspect
 an exception with `expect_exception`, or compare a value with `expect_value`.
@@ -101,7 +100,10 @@ selection with the crate whose oracle uses it.
 ## Term notation
 
 `parse_term_notation` converts the stable, human-readable notation stored in
-oracle files into `Term` values. It supports:
+oracle files into `Term` values. Selected consumers can use
+`parse_etf_term_notation` to obtain a portable `erly_etf::Term` directly for
+`Vm::run_scheduled_etf`, without constructing a legacy owning term. Both
+entry points share one grammar and error positions. They support:
 
 - decimal integers and bignums;
 - floats with a fractional part and optional exponent;
@@ -203,7 +205,7 @@ The important workspace dependencies are:
 - `dreamvm-etf` for selected owned-result and exception projection;
 - `dreamvm-error` and `dreamvm-interp` for exception inspection;
 - `dreamvm-test-fixtures` for committed fixture bytes;
-- `dreamvm-term`, `erly-symbols`, and `num-bigint` for notation parsing;
+- `dreamvm-term`, `erly-etf`, `erly-symbols`, and `num-bigint` for notation parsing;
 - `serde` and `toml` for oracle files;
 - `tracing` and `tracing-subscriber` for opt-in test diagnostics.
 
