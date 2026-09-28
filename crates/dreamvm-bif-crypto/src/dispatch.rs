@@ -25,9 +25,8 @@ use crate::mac::bif_mac_4_shim;
 use crate::mlkem::{bif_decapsulate_key_3_shim, bif_encapsulate_key_2_shim};
 use crate::pbkdf2::bif_pbkdf2_hmac_5_shim;
 use crate::pki::{
-    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_encode_1_shim,
-    bif_pem_entry_decode_1_shim, bif_pem_entry_decode_2_shim, bif_pem_entry_encode_2_shim,
-    bif_pem_entry_encode_3_shim,
+    bif_der_decode_2_shim, bif_der_encode_2_shim, bif_pem_entry_decode_1_shim,
+    bif_pem_entry_decode_2_shim,
 };
 use crate::pubkey::{
     bif_private_decrypt_4_shim, bif_private_encrypt_4_shim, bif_public_decrypt_4_shim,
@@ -112,9 +111,6 @@ const PK_DER_DECODE_COST: u32 = 50;
 
 /// DER encode: ASN.1 serialise of a single record; same class as decode.
 const PK_DER_ENCODE_COST: u32 = 50;
-
-/// PEM encode / pem_entry_encode: base64 + framing; same class as decode.
-const PK_PEM_ENCODE_COST: u32 = 80;
 
 // ---------------------------------------------------------------------------
 // BifEntry
@@ -371,30 +367,6 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         cost: PK_DER_ENCODE_COST,
         func: bif_der_encode_2_shim,
     },
-    // ---------------------------------------------------------------------------
-    // public_key:pem_entry_encode/2,3 + pem_encode/1 -- PEM/DER serialise.
-    // ---------------------------------------------------------------------------
-    BifEntry {
-        module: "public_key",
-        function: "pem_entry_encode",
-        arity: 2,
-        cost: PK_PEM_ENCODE_COST,
-        func: bif_pem_entry_encode_2_shim,
-    },
-    BifEntry {
-        module: "public_key",
-        function: "pem_entry_encode",
-        arity: 3,
-        cost: PK_PEM_ENCODE_COST,
-        func: bif_pem_entry_encode_3_shim,
-    },
-    BifEntry {
-        module: "public_key",
-        function: "pem_encode",
-        arity: 1,
-        cost: PK_PEM_ENCODE_COST,
-        func: bif_pem_encode_1_shim,
-    },
 ];
 
 /// Streaming hash NIF leaves reachable only from `crypto.beam`'s local stubs.
@@ -538,15 +510,7 @@ mod tests {
     #[test]
     fn public_key_encode_sign_bifs_are_registered() {
         let table = BifTable::new();
-        for (func, arity) in [
-            ("der_encode", 2),
-            ("pem_entry_encode", 2),
-            ("pem_entry_encode", 3),
-            ("pem_encode", 1),
-            ("sign", 3),
-            ("sign", 4),
-            ("verify", 5),
-        ] {
+        for (func, arity) in [("der_encode", 2), ("sign", 3), ("sign", 4), ("verify", 5)] {
             assert!(
                 table.lookup("public_key", func, arity).is_some(),
                 "public_key:{func}/{arity} must resolve"

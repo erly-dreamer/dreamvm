@@ -3,7 +3,7 @@
 //!
 //! Supply the native leaves behind OTP's `crypto` and `public_key` modules:
 //! hash functions and MACs, random generation, symmetric and AEAD ciphers, key
-//! derivation, public-key and post-quantum operations, PEM/DER conversion,
+//! derivation, public-key and post-quantum operations, DER conversion,
 //! and certificate helpers. The pure Erlang halves of
 //! OTP's `crypto` and `public_key` modules remain part of the implementation;
 //! this crate fills the native role those modules normally delegate to OpenSSL

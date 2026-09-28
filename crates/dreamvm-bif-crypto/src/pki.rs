@@ -12,24 +12,16 @@
 //!   `'PrivateKeyInfo'` unwraps a PKCS#8 envelope and recurses: RSA into `'RSAPrivateKey'`,
 //!   EC into `'ECPrivateKey'` with curve params from the outer wrapper.
 //!
-//! - `public_key:der_encode/2`, `pem_entry_encode/2,3`, `pem_encode/1`
-//!   The encode direction for DER and PEM entries. DER encoders
+//! - `public_key:der_encode/2`
+//!   The encode direction for DER. DER encoders
 //!   are hand-written minimal-DER (definite length, minimal INTEGER, BIT STRING
 //!   unused-bits byte) so the wire bytes are byte-exact with OTP. Supported DER
 //!   types: `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
-//!   `'SubjectPublicKeyInfo'`. `pem_entry_encode/2` wraps both RSA
-//!   (`#'RSAPublicKey'{}`) and EC (`{#'ECPoint'{}, {namedCurve, OID}}`) public
-//!   keys into the SPKI envelope. `pem_entry_encode/3` (encrypted) implements
-//!   two encrypted-PEM forms: the legacy OpenSSL "DEK-Info" form
-//!   (`Proc-Type: 4,ENCRYPTED` / `DEK-Info: AES-{128,256}-CBC,<HexSalt>`,
-//!   EVP_BytesToKey/MD5 KDF), and the PBES2 PKCS#8 `EncryptedPrivateKeyInfo`
-//!   form (RFC 8018; encode: AES-{128,256}-CBC + PBKDF2-HMAC-SHA{1,224,256,384,
-//!   512}, byte-exact EPKI DER with OTP, over a `'PrivateKeyInfo'` DER entity).
-//!   Decode-side PBES2 (`pem_entry_decode/2`) additionally covers AES-192-CBC
+//!   `'SubjectPublicKeyInfo'`. OTP BEAM owns `pem_entry_encode/2,3` and
+//!   `pem_encode/1`. Decode-side PBES2 (`pem_entry_decode/2`) covers AES-CBC
 //!   and DES-EDE3-CBC. The legacy PBES1 (PKCS#5 v1.5, PBKDF1) envelope
 //!   decrypts on the decode side (`pbeWithMD5AndDES-CBC` and `-AndRC2-CBC`,
-//!   `pbeWithSHA1AndDES-CBC` and `-AndRC2-CBC`, cross-verified against OTP 29);
-//!   the PBES1 encode direction returns `notsup`.
+//!   `pbeWithSHA1AndDES-CBC` and `-AndRC2-CBC`, cross-verified against OTP 29).
 //!
 //! ## OTP record shapes produced
 //!
@@ -42,7 +34,7 @@
 //!
 //! - Sans-io; pure data transformation. No async, no I/O.
 //! - `x509-parser` provides DER parsing for X.509 types.
-//! - OTP's `pubkey_pem` BEAM module owns `pem_decode/1` and its scanner.
+//! - OTP's `public_key` and `pubkey_pem` BEAM modules own PEM decode and encode.
 //! - `rsa` provides PKCS#1 RSA key DER decoding.
 //! - `pkcs8` provides PKCS#8 PrivateKeyInfo / OneAsymmetricKey wrapper parsing.
 //! - EC private key DER (SEC1) is decoded with a hand-coded minimal parser because
@@ -94,17 +86,6 @@ fn atom_false_a() -> &'static Atom {
     static A: OnceLock<Atom> = OnceLock::new();
     A.get_or_init(|| Atom::from_utf8(b"false").expect("ascii"))
 }
-/// Internal marker for a PBES2 `pem_entry_encode/3` result whose third field
-/// carries the pre-built `EncryptedPrivateKeyInfo` DER, so `pem_encode/1` can
-/// emit the `ENCRYPTED PRIVATE KEY` body without rebuilding it. This is a
-/// DREAM-internal entry shape (`{'PrivateKeyInfo', EncData, {pbes2_epki, Der}}`)
-/// that round-trips through `pem_encode/1`; OTP keeps the `#'PBES2-params'{}`
-/// record there and rebuilds the EPKI inside `pem_encode/1`.
-fn atom_pbes2_epki() -> &'static Atom {
-    static A: OnceLock<Atom> = OnceLock::new();
-    A.get_or_init(|| Atom::from_utf8(b"pbes2_epki").expect("ascii"))
-}
-
 // ---------------------------------------------------------------------------
 // Term helpers
 // ---------------------------------------------------------------------------
@@ -3786,293 +3767,6 @@ pub fn bif_der_encode_2(asn1_type: Term, record: Term) -> Result<Term, Exception
     Ok(Term::binary(der))
 }
 
-// ---------------------------------------------------------------------------
-// BIF: public_key:pem_entry_encode/2,3 and public_key:pem_encode/1
-// ---------------------------------------------------------------------------
-
-/// Map an ASN.1 type atom to its PEM header string (`-----BEGIN <X>-----`).
-///
-/// OTP source: `lib/public_key/src/pubkey_pem.erl:pem_start/1` /
-/// `pem_end/1` (the `'SubjectPublicKeyInfo'`/`'RSAPublicKey'` etc. mapping).
-fn pem_header_for_tag(tag: &str) -> Option<&'static str> {
-    Some(match tag {
-        "Certificate" => "CERTIFICATE",
-        "RSAPrivateKey" => "RSA PRIVATE KEY",
-        "RSAPublicKey" => "RSA PUBLIC KEY",
-        "SubjectPublicKeyInfo" => "PUBLIC KEY",
-        "PrivateKeyInfo" => "PRIVATE KEY",
-        "ECPrivateKey" => "EC PRIVATE KEY",
-        "DSAPrivateKey" => "DSA PRIVATE KEY",
-        "CertificateList" => "X509 CRL",
-        "CertificationRequest" => "CERTIFICATE REQUEST",
-        "EcpkParameters" => "EC PARAMETERS",
-        "DHParameter" => "DH PARAMETERS",
-        _ => return None,
-    })
-}
-
-/// `pem_entry_encode(Asn1Type, Entity) -> {Asn1Type, DerBin, not_encrypted}`.
-///
-/// For `'SubjectPublicKeyInfo'` OTP accepts the concrete public-key record
-/// (`#'RSAPublicKey'{}` / `{#'ECPoint'{}, Params}`) and wraps it into the SPKI
-/// envelope before DER-encoding. For all other types it `der_encode`s the
-/// record directly.
-///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/2`,
-/// `encode_supported_key/2`.
-///
-/// # Errors
-///
-/// Raises `error:badarg` when `Asn1Type` is not an atom or `Entity` is not the
-/// record shape that type expects, and `error:notsup` for an ASN.1 type this
-/// encoder does not carry.
-#[bif(module = "public_key", name = "pem_entry_encode", arity = 2, cost = 80)]
-pub fn bif_pem_entry_encode_2(asn1_type: Term, entity: Term) -> Result<Term, Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let type_str = match asn1_type.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(bad()),
-    };
-    let der = if type_str == "SubjectPublicKeyInfo" {
-        encode_spki_from_pubkey(&entity)?
-    } else {
-        match bif_der_encode_2_inner(asn1_type.clone(), entity)?.view() {
-            ReprView::Binary(b) => b.to_vec(),
-            _ => return Err(bad()),
-        }
-    };
-    Ok(Term::tuple(vec![
-        asn1_type,
-        Term::binary(der),
-        Term::atom(atom_not_encrypted().clone()),
-    ]))
-}
-
-/// `pem_entry_encode('SubjectPublicKeyInfo', PubKeyRecord)` wraps a concrete
-/// public-key record into the SPKI envelope and DER-encodes it. Supports:
-///   - RSA: `{'RSAPublicKey', N, E}` -- inner key DER is PKCS#1 RSAPublicKey,
-///     AlgorithmIdentifier `{rsaEncryption, NULL}`.
-///   - EC:  `{#'ECPoint'{point = Point}, ECParam}` -- inner key bytes are the
-///     raw uncompressed EC point, AlgorithmIdentifier
-///     `{id-ecPublicKey, ECParam}` where `ECParam` is `{namedCurve, OID}`.
-///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/2`
-/// (`#'RSAPublicKey'{}` and `{#'ECPoint'{}, ECParam}` clauses). The latter
-/// builds `subject_public_key_info(#'AlgorithmIdentifier'{algorithm =
-/// ?'id-ecPublicKey', parameters = ECParam}, Key)`.
-fn encode_spki_from_pubkey(entity: &Term) -> Result<Vec<u8>, Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let ReprView::Tuple(f) = entity.view() else {
-        return Err(bad());
-    };
-    if !f.is_empty()
-        && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey")
-    {
-        // Inner key DER = PKCS#1 RSAPublicKey.
-        let key_der = encode_rsa_pub_key(entity)?;
-        // AlgorithmIdentifier = {rsaEncryption, NULL}.
-        let alg = record(
-            "AlgorithmIdentifier",
-            vec![
-                oid_bytes_to_term(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]),
-                Term::atom(atom_null().clone()),
-            ],
-        );
-        let spki = record("SubjectPublicKeyInfo", vec![alg, Term::binary(key_der)]);
-        return encode_spki_raw(&spki);
-    }
-
-    // EC public key: `{#'ECPoint'{point = Point}, ECParam}` where the outer is
-    // a 2-tuple `{ECPointTuple, ECParam}` and `ECPointTuple` is
-    // `{'ECPoint', <<Point>>}`.
-    if f.len() == 2
-        && let ReprView::Tuple(inner) = f[0].view()
-        && inner.len() == 2
-        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPoint")
-        && let ReprView::Binary(point) = inner[1].view()
-    {
-        // ECParam must be `{namedCurve, OID}` (the only shape DREAM models on
-        // both directions; an Ed25519/Ed448 OID would key off id-EdXXX, which
-        // is not in the EC-public scope here).
-        let ec_param = &f[1];
-        if !matches!(ec_param.view(), ReprView::Tuple(p)
-            if p.len() == 2
-                && matches!(p[0].view(), ReprView::Atom(a) if a.atom().as_str() == "namedCurve"))
-        {
-            return Err(Exception::error(Term::atom(atom_notsup().clone())));
-        }
-        // AlgorithmIdentifier = {id-ecPublicKey, ECParam}.
-        // id-ecPublicKey = 1.2.840.10045.2.1.
-        let alg = record(
-            "AlgorithmIdentifier",
-            vec![
-                oid_bytes_to_term(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]),
-                ec_param.clone(),
-            ],
-        );
-        // The subjectPublicKey BIT STRING content is the raw EC point bytes.
-        let spki = record(
-            "SubjectPublicKeyInfo",
-            vec![alg, Term::binary(point.to_vec())],
-        );
-        return encode_spki_raw(&spki);
-    }
-
-    // Other public-key SPKI encodes (DSA, ML-DSA, ...) are not yet modelled on
-    // the encode side; raise notsup rather than fabricate.
-    Err(Exception::error(Term::atom(atom_notsup().clone())))
-}
-
-/// `pem_entry_encode(Asn1Type, Entity, {CipherInfo, Password})` -- encrypted
-/// PEM entries.
-///
-/// OTP's `pem_entry_encode/3` accepts three CipherInfo shapes
-/// (`lib/public_key/src/public_key.erl:586-608`):
-///   1. `{Cipher, #'PBES2-params'{}}`        -> PKCS#8 ENCRYPTED PRIVATE KEY
-///   2. `{Cipher, {#'PBEParameter'{}, Hash}}` -> legacy PBES1 (PKCS#5)
-///   3. `{Cipher, Salt}` (Salt 8|16 bytes)    -> the OpenSSL "DEK-Info" form
-///
-/// DREAM implements:
-///
-/// - **Form 3** (legacy DEK-Info / `Proc-Type: 4,ENCRYPTED` /
-///   `DEK-Info: <Cipher>,<HexSalt>` envelope) for AES-128-CBC / AES-256-CBC.
-///   The key is derived with OpenSSL's `EVP_BytesToKey` (MD5, no iteration),
-///   exactly as OTP's `pubkey_pbe:password_to_key_and_iv/3` does for this case,
-///   and the IV is the salt itself. The produced entry's third field is the
-///   `{Cipher, Salt}` tuple OTP's `pem_encode/1` / `pem_decode/1` round-trip.
-///
-/// - **Form 1** (PBES2 / PKCS#8 `EncryptedPrivateKeyInfo`, RFC 8018) for
-///   AES-128-CBC / AES-256-CBC with PBKDF2 (HMAC-SHA1/224/256/384/512). OTP
-///   models PBES2 only over a `'PrivateKeyInfo'` entity, so DREAM requires the
-///   `Asn1Type` to be `'PrivateKeyInfo'` and the entity to be the raw PKCS#8
-///   `PrivateKeyInfo` DER binary (DREAM has no `#'PrivateKeyInfo'{}` record
-///   encoder; the binary is the same bytes OTP's
-///   `der_encode('PrivateKeyInfo', Record)` would yield). The resulting
-///   `EncryptedPrivateKeyInfo` DER is byte-exact with OTP's. The produced
-///   entry is `{'PrivateKeyInfo', EncData, {pbes2_epki, EpkiDer}}`, a
-///   DREAM-internal shape `pem_encode/1` recognises to emit the
-///   `ENCRYPTED PRIVATE KEY` body.
-///
-/// Form 2 (legacy PBES1, `{#'PBEParameter'{}, _}`) is SCOPED OUT and raises
-/// `notsup`: it is an obsolete scheme (RC2/DES, no PBKDF2) not used by
-/// Phoenix/OTP/openssl defaults, and DREAM does not implement RC2/DES ciphers.
-///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_entry_encode/3`,
-/// `do_pem_entry_encode/4`, `lib/public_key/src/pubkey_pem.erl:cipher/3` +
-/// `encode_pem_entry/1` (the `{Type, Decrypted, {Cipher, Salt}}` clause),
-/// `lib/public_key/src/pubkey_pbe.erl:encode/4` +
-/// `password_to_key_and_iv/3` (the `KeyDevParams` binary-salt clause).
-///
-/// # Errors
-///
-/// The same faults as `pem_entry_encode/2`, plus `error:badarg` for a malformed
-/// cipher-info term or a password that is neither a binary nor a charlist, and
-/// `error:notsup` for the legacy PBES1 form `{#'PBEParameter'{}, _}`, which is
-/// scoped out (RC2/DES, no PBKDF2).
-#[bif(
-    module = "public_key",
-    name = "pem_entry_encode",
-    arity = 3,
-    cost = 200
-)]
-pub fn bif_pem_entry_encode_3(
-    asn1_type: Term,
-    entity: Term,
-    info: Term,
-) -> Result<Term, Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let notsup = || Exception::error(Term::atom(atom_notsup().clone()));
-
-    let asn1_type_str = match asn1_type.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(bad()),
-    };
-
-    // `info` = `{CipherInfo, Password}`.
-    let ReprView::Tuple(info_f) = info.view() else {
-        return Err(bad());
-    };
-    if info_f.len() != 2 {
-        return Err(bad());
-    }
-    let cipher_info = &info_f[0];
-    let password = flatten_password(&info_f[1])?;
-
-    // `CipherInfo` = `{Cipher, Salt | #'PBES2-params'{} | {#'PBEParameter'{}, _}}`.
-    let ReprView::Tuple(ci) = cipher_info.view() else {
-        return Err(bad());
-    };
-    if ci.len() != 2 {
-        return Err(bad());
-    }
-    // Cipher is a charlist (string) like "AES-256-CBC".
-    let cipher_name = flatten_password(&ci[0])?;
-
-    // The second CipherInfo element selects the envelope form:
-    //   - binary (8|16 bytes) -> Form 3, legacy DEK-Info;
-    //   - `#'PBES2-params'{}` record -> Form 1, PKCS#8 EncryptedPrivateKeyInfo.
-    //   - Form 2 (`{#'PBEParameter'{}, _}`, legacy PBES1) is scoped out.
-    match ci[1].view() {
-        // Form 3: legacy DEK-Info -- Salt is a binary (8 or 16 bytes).
-        ReprView::Binary(s) => {
-            let salt = s.to_vec();
-            // DER-encode the entity (`do_pem_entry_encode`: Der = der_encode/2).
-            let der = match bif_der_encode_2_inner(asn1_type.clone(), entity)?.view() {
-                ReprView::Binary(b) => b.to_vec(),
-                _ => return Err(bad()),
-            };
-            let encrypted = pem_legacy_encrypt(&cipher_name, &salt, &password, &der)?;
-            // The PEM entry third field is the `{Cipher, Salt}` tuple (OTP keeps
-            // the ORIGINAL string + binary salt so pem_encode/1 emits DEK-Info).
-            let cipher_term = ci[0].clone();
-            let salt_term = Term::binary(salt);
-            Ok(Term::tuple(vec![
-                asn1_type,
-                Term::binary(encrypted),
-                Term::tuple(vec![cipher_term, salt_term]),
-            ]))
-        }
-        // Form 1: PBES2. The second CipherInfo element is a `#'PBES2-params'{}`
-        // record tuple. OTP requires the Asn1Type to be `'PrivateKeyInfo'`
-        // (the entry's `pem_encode/1` clause keys off that tag to emit the
-        // `ENCRYPTED PRIVATE KEY` label); we match that contract.
-        ReprView::Tuple(p2) if is_pbes2_params(p2) => {
-            if asn1_type_str != "PrivateKeyInfo" {
-                // OTP only models PBES2 over a PKCS#8 PrivateKeyInfo entity.
-                return Err(notsup());
-            }
-            // DREAM has no `#'PrivateKeyInfo'{}` record DER encoder; the entity
-            // is supplied as the raw PKCS#8 PrivateKeyInfo DER binary (the same
-            // bytes OTP's `der_encode('PrivateKeyInfo', Record)` would yield).
-            // This keeps the EPKI byte-exact without re-implementing the whole
-            // PrivateKeyInfo record encoder for one BIF.
-            let ReprView::Binary(pk8_der) = entity.view() else {
-                return Err(bad());
-            };
-            let parsed = parse_pbes2_params_record(p2)?;
-            let (encrypted, epki_der) = pbes2_encode(&cipher_name, &parsed, &password, pk8_der)?;
-            // The PEM entry's third field is the original `#'PBES2-params'{}`
-            // record (OTP round-trips it through `pem_encode/1`). DREAM stores
-            // it verbatim; `encode_pem_entry` recognises the PBES2 shape and
-            // re-emits the EPKI DER for the body.
-            //
-            // We stash the already-built EPKI DER under the entry so the PEM
-            // writer does not need to rebuild it. The shape DREAM emits is
-            // `{'PrivateKeyInfo', EncryptedData, {pbes2_epki, EpkiDer}}`.
-            Ok(Term::tuple(vec![
-                asn1_type,
-                Term::binary(encrypted),
-                Term::tuple(vec![
-                    Term::atom(atom_pbes2_epki().clone()),
-                    Term::binary(epki_der),
-                ]),
-            ]))
-        }
-        // Form 2 (legacy PBES1) is scoped out on the encode side.
-        _ => Err(notsup()),
-    }
-}
-
 /// `true` if `fields` is an OTP `#'PBES2-params'{}` record tuple
 /// (`{'PBES2-params', KeyDerivationFunc, EncryptionScheme}`).
 fn is_pbes2_params(fields: &[Term]) -> bool {
@@ -4168,38 +3862,6 @@ fn pem_legacy_derive_key(key_len: usize, password: &[u8], kdf_salt: &[u8]) -> Ve
 /// DEK-Info salt (PKCS5_SALT_LEN). The full 16-byte salt remains the IV.
 fn legacy_kdf_salt(salt: &[u8]) -> &[u8] {
     &salt[..salt.len().min(8)]
-}
-
-/// Encrypt `der` with the legacy DEK-Info AES-CBC scheme. PKCS#7-pads to the
-/// 16-byte block, derives the key from the password+salt, and CBC-encrypts
-/// with the salt as IV. Returns the ciphertext.
-///
-/// OTP source: `lib/public_key/src/pubkey_pbe.erl:encode/4` (AES arms) +
-/// `pbe_pad/2`.
-fn pem_legacy_encrypt(
-    cipher: &[u8],
-    salt: &[u8],
-    password: &[u8],
-    der: &[u8],
-) -> Result<Vec<u8>, Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let key_len = legacy_cipher_keylen(cipher)?;
-    // AES-CBC IV is 16 bytes; the salt doubles as the IV (OTP returns
-    // `{Key, KeyDevParams}` where KeyDevParams is the salt itself).
-    if salt.len() != 16 {
-        return Err(bad());
-    }
-    let key = pem_legacy_derive_key(key_len, password, legacy_kdf_salt(salt));
-
-    // PKCS#7 pad to the AES block size (16). OTP always appends a full block of
-    // padding when the input is already block-aligned.
-    let mut padded = der.to_vec();
-    let pad = 16 - (padded.len() % 16);
-    padded.extend(std::iter::repeat_n(pad as u8, pad));
-
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(salt);
-    crate::cipher::cbc_encrypt(&key, &mut iv, &padded)
 }
 
 /// Decrypt a legacy DEK-Info entry: derive the key, CBC-decrypt with the salt
@@ -4385,282 +4047,6 @@ fn oid_term_to_bytes(t: &Term) -> Result<Vec<u8>, Exception> {
     let content =
         der_oid_bytes(&tlv).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
     Ok(content.to_vec())
-}
-
-/// Encrypt `pk8_der` with PBES2 and assemble the `EncryptedPrivateKeyInfo` DER.
-///
-/// Returns `(encrypted_data, epki_der)`. The encrypted data is
-/// AES-CBC(PBKDF2(password, salt, iter, prf), IV, PKCS#7-pad(pk8_der)); the
-/// EPKI DER is byte-exact with OTP's `der_encode('EncryptedPrivateKeyInfo', ..)`.
-///
-/// OTP source: `lib/public_key/src/pubkey_pbe.erl:encode/4` (AES arms),
-/// `encrypt_parameters/2`, and the `PBES2-params` ASN.1 layout in
-/// `lib/public_key/asn1/PKCS5v2-0.asn1`.
-fn pbes2_encode(
-    cipher_name: &[u8],
-    params: &Pbes2EncodeParams,
-    password: &[u8],
-    pk8_der: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-
-    // The cipher name string and the encryptionScheme OID must agree.
-    let (_, oid_key_len) = enc_oid_to_cipher(&params.enc_oid)
-        .map_err(|_| Exception::error(Term::atom(atom_notsup().clone())))?;
-    let name_key_len = legacy_cipher_keylen(cipher_name)?;
-    if oid_key_len != name_key_len || oid_key_len != params.key_len {
-        return Err(bad());
-    }
-    if params.iv.len() != 16 {
-        return Err(bad());
-    }
-
-    // Derive the key with PBKDF2.
-    let key = crate::pbkdf2::pbkdf2_hmac(
-        &params.prf_algo,
-        password,
-        &params.salt,
-        params.iter,
-        params.key_len,
-    )?;
-
-    // PKCS#7 pad (always a full block when already aligned) then AES-CBC encrypt.
-    let mut padded = pk8_der.to_vec();
-    let pad = 16 - (padded.len() % 16);
-    padded.extend(std::iter::repeat_n(pad as u8, pad));
-    let mut iv = [0u8; 16];
-    iv.copy_from_slice(&params.iv);
-    let encrypted = crate::cipher::cbc_encrypt(&key, &mut iv, &padded)?;
-
-    let epki = build_epki_der(params, &encrypted);
-    Ok((encrypted, epki))
-}
-
-/// Assemble the `EncryptedPrivateKeyInfo` DER for a PBES2 encryption.
-///
-/// ```text
-/// EncryptedPrivateKeyInfo ::= SEQUENCE {
-///   encryptionAlgorithm AlgorithmIdentifier {
-///     algorithm  id-PBES2,
-///     parameters PBES2-params SEQUENCE {
-///       keyDerivationFunc AlgorithmIdentifier {
-///         algorithm  id-PBKDF2,
-///         parameters PBKDF2-params SEQUENCE {
-///           salt           OCTET STRING,
-///           iterationCount INTEGER,
-///           prf            AlgorithmIdentifier { prfOid, NULL } } },
-///       encryptionScheme  AlgorithmIdentifier {
-///         algorithm  encOid,
-///         parameters OCTET STRING (IV) } } },
-///   encryptedData OCTET STRING }
-/// ```
-///
-/// `keyLength` is omitted to match OTP's default-PBES2 output (the key length
-/// is implied by the encryption scheme). OTP emits the `prf` even when it is
-/// the SHA-1 default, so DREAM always emits it too.
-fn build_epki_der(params: &Pbes2EncodeParams, encrypted: &[u8]) -> Vec<u8> {
-    // PBKDF2-params SEQUENCE.
-    let mut pbkdf2 = Vec::new();
-    enc_tlv(0x04, &params.salt, &mut pbkdf2); // salt OCTET STRING
-    enc_int_u32(params.iter, &mut pbkdf2); // iterationCount INTEGER
-    // prf AlgorithmIdentifier = SEQUENCE { OID, NULL }.
-    let mut prf = Vec::new();
-    enc_tlv(0x06, &params.prf_oid, &mut prf);
-    enc_null(&mut prf);
-    enc_tlv(0x30, &prf, &mut pbkdf2);
-
-    // keyDerivationFunc AlgorithmIdentifier = SEQUENCE { id-PBKDF2, PBKDF2-params }.
-    let mut kdf = Vec::new();
-    enc_tlv(
-        0x06,
-        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c],
-        &mut kdf,
-    );
-    enc_tlv(0x30, &pbkdf2, &mut kdf);
-    let mut kdf_seq = Vec::new();
-    enc_tlv(0x30, &kdf, &mut kdf_seq);
-
-    // encryptionScheme AlgorithmIdentifier = SEQUENCE { encOid, OCTET STRING(IV) }.
-    let mut enc_scheme = Vec::new();
-    enc_tlv(0x06, &params.enc_oid, &mut enc_scheme);
-    enc_tlv(0x04, &params.iv, &mut enc_scheme);
-    let mut enc_seq = Vec::new();
-    enc_tlv(0x30, &enc_scheme, &mut enc_seq);
-
-    // PBES2-params SEQUENCE { keyDerivationFunc, encryptionScheme }.
-    let mut pbes2 = Vec::new();
-    pbes2.extend_from_slice(&kdf_seq);
-    pbes2.extend_from_slice(&enc_seq);
-
-    // encryptionAlgorithm AlgorithmIdentifier = SEQUENCE { id-PBES2, PBES2-params }.
-    let mut alg = Vec::new();
-    enc_tlv(
-        0x06,
-        &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d],
-        &mut alg,
-    );
-    enc_tlv(0x30, &pbes2, &mut alg);
-    let mut alg_seq = Vec::new();
-    enc_tlv(0x30, &alg, &mut alg_seq);
-
-    // EncryptedPrivateKeyInfo SEQUENCE { encryptionAlgorithm, encryptedData }.
-    let mut body = Vec::new();
-    body.extend_from_slice(&alg_seq);
-    enc_tlv(0x04, encrypted, &mut body);
-    let mut out = Vec::new();
-    enc_tlv(0x30, &body, &mut out);
-    out
-}
-
-/// Encode a `u32` as a DER INTEGER TLV (minimal, non-negative).
-fn enc_int_u32(n: u32, out: &mut Vec<u8>) {
-    let mag = n.to_be_bytes();
-    out.push(0x02);
-    let body = enc_uint_body(&mag);
-    enc_len(body.len(), out);
-    out.extend_from_slice(&body);
-}
-
-/// `pem_encode([{Asn1Type, DerBin, not_encrypted}]) -> PemBin`.
-///
-/// Wraps each DER entry in the `-----BEGIN X-----` / base64 (64-column) /
-/// `-----END X-----` framing. Matches OTP's exact output: LF line endings,
-/// 64-character base64 lines, and a trailing blank line after each entry.
-///
-/// OTP source: `lib/public_key/src/public_key.erl:pem_encode/1`,
-/// `pubkey_pem:encode/1`, `encode_pem_entries/1`.
-///
-/// # Errors
-///
-/// Raises `error:badarg` when the argument is not a proper list of
-/// `{Asn1Type, DerBin, not_encrypted}` entries with an atom type and a binary
-/// body.
-#[bif(module = "public_key", name = "pem_encode", arity = 1, cost = 80)]
-pub fn bif_pem_encode_1(entries: Term) -> Result<Term, Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let mut out: Vec<u8> = Vec::new();
-    let mut cur = entries.clone();
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                encode_pem_entry(head, &mut out)?;
-                cur = tail.clone();
-            }
-            _ => return Err(bad()),
-        }
-    }
-    Ok(Term::binary(out))
-}
-
-/// Append a single `{Tag, Der, not_encrypted}` PEM entry to `out`.
-fn encode_pem_entry(entry: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
-    let ReprView::Tuple(f) = entry.view() else {
-        return Err(bad());
-    };
-    if f.len() != 3 {
-        return Err(bad());
-    }
-    let tag = match f[0].view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(bad()),
-    };
-
-    // PBES2 entry shape: `{'PrivateKeyInfo', EncData, {pbes2_epki, EpkiDer}}`.
-    // The body is the pre-built `EncryptedPrivateKeyInfo` DER and the label is
-    // `ENCRYPTED PRIVATE KEY` (OTP `pubkey_pem:pem_start/1` maps the
-    // PBES2 entry to that header). Handle before the generic path.
-    if tag == "PrivateKeyInfo"
-        && let ReprView::Tuple(ci) = f[2].view()
-        && ci.len() == 2
-        && matches!(ci[0].view(), ReprView::Atom(a) if a.atom().as_str() == "pbes2_epki")
-        && let ReprView::Binary(epki) = ci[1].view()
-    {
-        out.extend_from_slice(b"-----BEGIN ENCRYPTED PRIVATE KEY-----\n");
-        let b64 = base64_encode(epki);
-        for chunk in b64.as_bytes().chunks(64) {
-            out.extend_from_slice(chunk);
-            out.push(b'\n');
-        }
-        out.extend_from_slice(b"-----END ENCRYPTED PRIVATE KEY-----\n\n");
-        return Ok(());
-    }
-
-    let header = pem_header_for_tag(&tag).ok_or_else(bad)?;
-    let ReprView::Binary(der) = f[1].view() else {
-        return Err(bad());
-    };
-
-    // Third field: `not_encrypted` (plain) or `{Cipher, Salt}` (legacy
-    // DEK-Info).
-    let dek_info = match f[2].view() {
-        ReprView::Atom(a) if a.atom().as_str() == "not_encrypted" => None,
-        // `{Cipher, Salt}`: Cipher is a string (charlist), Salt a binary.
-        ReprView::Tuple(ci) if ci.len() == 2 => {
-            let cipher = flatten_password(&ci[0])?;
-            let ReprView::Binary(salt) = ci[1].view() else {
-                return Err(Exception::error(Term::atom(atom_notsup().clone())));
-            };
-            Some((cipher, salt.to_vec()))
-        }
-        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
-    };
-
-    out.extend_from_slice(b"-----BEGIN ");
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(b"-----\n");
-    // Legacy DEK-Info header block (OTP `pubkey_pem:pem_decrypt/0` +
-    // `pem_decrypt_info/2`): `Proc-Type: 4,ENCRYPTED` then
-    // `DEK-Info: <Cipher>,<HEXSALT>` then a blank line, all before the body.
-    if let Some((cipher, salt)) = &dek_info {
-        out.extend_from_slice(b"Proc-Type: 4,ENCRYPTED\n");
-        out.extend_from_slice(b"DEK-Info: ");
-        out.extend_from_slice(cipher);
-        out.push(b',');
-        for b in salt {
-            // OTP `hexify/1` renders salt bytes as UPPERCASE hex.
-            out.extend_from_slice(format!("{b:02X}").as_bytes());
-        }
-        out.extend_from_slice(b"\n\n");
-    }
-    let b64 = base64_encode(der);
-    for chunk in b64.as_bytes().chunks(64) {
-        out.extend_from_slice(chunk);
-        out.push(b'\n');
-    }
-    out.extend_from_slice(b"-----END ");
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(b"-----\n");
-    // OTP appends a trailing blank line after each entry.
-    out.push(b'\n');
-    Ok(())
-}
-
-/// Standard base64 (RFC 4648, no line wrapping). Local impl to avoid pulling a
-/// base64 crate just for PEM framing; the wrapping is applied by the caller.
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(n >> 18 & 0x3f) as usize] as char);
-        out.push(ALPHABET[(n >> 12 & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 /// Read one DER INTEGER as a non-negative `BigUint` Term, returning the value
@@ -6632,7 +6018,7 @@ TPItBW4w2ADCqsgL/raANqpzdsg3HBGSwQWv
     }
 
     // ========================================================================
-    // ENCODE + SIGN tests (der_encode/2, pem_entry_encode/2, pem_encode/1,
+    // ENCODE + SIGN tests (der_encode/2,
     // sign/3,4). All goldens captured against the mise-pinned OTP 29.0.5.
     //
     // Test key material (committed as fixtures, provenance noted): a throwaway
@@ -6795,22 +6181,13 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     /// with the 'NULL' params + BIT STRING wrap).
     #[test]
     fn der_encode_spki_raw_round_trips_otp() {
-        // Build the SPKI DER via pem_entry_encode from the RSA public key.
-        let priv_der = fixture_rsa_priv_der();
-        let priv_rec =
-            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
-        let ReprView::Tuple(f) = priv_rec.view() else {
-            panic!()
+        let Some((Item::SubjectPublicKeyInfo(der), _)) = read_one_from_slice(include_bytes!(
+            "../tests/fixtures/pubkey_sweep/rsa_public_spki.pem"
+        ))
+        .expect("RSA SPKI fixture PEM") else {
+            panic!("RSA fixture must contain an SPKI key")
         };
-        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
-        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!("pem_entry_encode must return a 3-tuple")
-        };
-        let ReprView::Binary(spki_der) = ef[1].view() else {
-            panic!("entry der must be binary")
-        };
-        let spki_der = spki_der.to_vec();
+        let spki_der = der.as_ref().to_vec();
         // Now round-trip the raw SPKI record.
         let raw = bif_der_decode_2_inner(
             t_atom("SubjectPublicKeyInfo"),
@@ -6915,248 +6292,15 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         .expect_err("trailing garbage must be badarg");
     }
 
-    /// `pem_entry_encode('SubjectPublicKeyInfo', {'RSAPublicKey', N, E})`
-    /// produces the `{'SubjectPublicKeyInfo', SpkiDer, not_encrypted}` entry,
-    /// and that SpkiDer decodes back to the same SPKI record (OTP shape).
-    #[test]
-    fn pem_entry_encode_spki_from_rsa_pubkey_matches_otp() {
-        let priv_der = fixture_rsa_priv_der();
-        let priv_rec =
-            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
-        let ReprView::Tuple(f) = priv_rec.view() else {
-            panic!()
-        };
-        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
-        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!("entry must be a 3-tuple")
-        };
-        assert_eq!(ef.len(), 3);
-        assert!(
-            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
-        );
-        assert!(matches!(ef[2].view(), ReprView::Atom(a) if a.atom().as_str() == "not_encrypted"));
-        // SpkiDer must decode to a SubjectPublicKeyInfo record with the RSA OID.
-        let ReprView::Binary(spki_der) = ef[1].view() else {
-            panic!()
-        };
-        let raw = bif_der_decode_2_inner(
-            t_atom("SubjectPublicKeyInfo"),
-            Term::binary(spki_der.to_vec()),
-        )
-        .unwrap();
-        let ReprView::Tuple(rf) = raw.view() else {
-            panic!()
-        };
-        assert!(
-            matches!(rf[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
-        );
-        let ReprView::Tuple(alg) = rf[1].view() else {
-            panic!()
-        };
-        // params must be the atom 'NULL' (RSA SPKI) -- the encode-side default.
-        assert!(matches!(alg[2].view(), ReprView::Atom(a) if a.atom().as_str() == "NULL"));
-    }
-
-    /// `pem_entry_encode/2` for a non-SPKI type delegates to der_encode and
-    /// wraps the result. RSAPrivateKey round-trips through pem_entry_encode.
-    #[test]
-    fn pem_entry_encode_rsa_priv_key_round_trips() {
-        let der = fixture_rsa_priv_der();
-        let rec =
-            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(der.clone())).unwrap();
-        let entry = bif_pem_entry_encode_2_inner(t_atom("RSAPrivateKey"), rec).unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!()
-        };
-        assert_eq!(ef.len(), 3);
-        let ReprView::Binary(out_der) = ef[1].view() else {
-            panic!()
-        };
-        assert_eq!(out_der.to_vec(), der, "pem_entry_encode der must match OTP");
-    }
-
-    /// `pem_entry_encode/3` with a malformed `Info` (not a `{CipherInfo,
-    /// Password}` tuple) raises `badarg`. (The DEK-Info success path and the
-    /// PBES2 `notsup` path are covered by the dedicated tests below.)
-    #[test]
-    fn pem_entry_encode_3_malformed_info_errors() {
-        let ex = bif_pem_entry_encode_3_inner(t_atom("RSAPrivateKey"), Term::nil(), Term::nil())
-            .expect_err("malformed pem_entry_encode/3 info must raise");
-        assert_error_reason(&ex, "badarg");
-    }
-
-    /// `pem_encode([{'RSAPrivateKey', Der, not_encrypted}])` must match OTP
-    /// 29.0.5's PEM output byte-for-byte (header strings, 64-col wrapping, LF
-    /// line endings, trailing blank line).
-    #[test]
-    fn pem_encode_rsa_priv_key_byte_exact_otp() {
-        let der = fixture_rsa_priv_der();
-        let entry = Term::tuple(vec![
-            t_atom("RSAPrivateKey"),
-            Term::binary(der),
-            t_atom("not_encrypted"),
-        ]);
-        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        // OTP golden PEM bytes captured against 29.0.5.
-        let golden = mise_golden_pem_rsa();
-        match out.view() {
-            ReprView::Binary(b) => assert_eq!(
-                String::from_utf8_lossy(b),
-                String::from_utf8_lossy(&golden),
-                "RSA private key PEM must match OTP byte-for-byte"
-            ),
-            _ => panic!(),
-        }
-    }
-
-    /// `pem_encode([{'SubjectPublicKeyInfo', Der, not_encrypted}])` byte-exact.
-    #[test]
-    fn pem_encode_spki_byte_exact_otp() {
-        let priv_der = fixture_rsa_priv_der();
-        let priv_rec =
-            bif_der_decode_2_inner(t_atom("RSAPrivateKey"), Term::binary(priv_der)).unwrap();
-        let ReprView::Tuple(f) = priv_rec.view() else {
-            panic!()
-        };
-        let pub_rec = Term::tuple(vec![t_atom("RSAPublicKey"), f[2].clone(), f[3].clone()]);
-        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), pub_rec).unwrap();
-        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let golden = mise_golden_pem_spki();
-        match out.view() {
-            ReprView::Binary(b) => assert_eq!(
-                String::from_utf8_lossy(b),
-                String::from_utf8_lossy(&golden),
-                "SPKI PEM must match OTP byte-for-byte"
-            ),
-            _ => panic!(),
-        }
-    }
-
-    /// `pem_encode([{'ECPrivateKey', Der, not_encrypted}])` byte-exact.
-    #[test]
-    fn pem_encode_ec_priv_key_byte_exact_otp() {
-        let der = fixture_ec_priv_der();
-        let entry = Term::tuple(vec![
-            t_atom("ECPrivateKey"),
-            Term::binary(der),
-            t_atom("not_encrypted"),
-        ]);
-        let out = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let golden = mise_golden_pem_ec();
-        match out.view() {
-            ReprView::Binary(b) => assert_eq!(
-                String::from_utf8_lossy(b),
-                String::from_utf8_lossy(&golden),
-                "EC private key PEM must match OTP byte-for-byte"
-            ),
-            _ => panic!(),
-        }
-    }
-
-    /// `pem_encode` on an unsupported tag errors.
-    #[test]
-    fn pem_encode_unknown_tag_errors() {
-        let entry = Term::tuple(vec![
-            t_atom("NoSuchTag"),
-            Term::binary(vec![0x30, 0x00]),
-            t_atom("not_encrypted"),
-        ]);
-        bif_pem_encode_1_inner(t_list(vec![entry])).expect_err("unknown tag must error");
-    }
-
     fn bytes_to_hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
-
-    // OTP 29.0.5 golden PEM outputs (hex of the exact bytes pem_encode/1
-    // produced), decoded back to bytes for the byte-exact comparisons above.
-    fn mise_golden_pem_rsa() -> Vec<u8> {
-        hex_to_bytes(GOLDEN_PEM_RSA_HEX)
-    }
-    fn mise_golden_pem_spki() -> Vec<u8> {
-        hex_to_bytes(GOLDEN_PEM_SPKI_HEX)
-    }
-    fn mise_golden_pem_ec() -> Vec<u8> {
-        hex_to_bytes(GOLDEN_PEM_EC_HEX)
-    }
-
-    const GOLDEN_PEM_RSA_HEX: &str = "2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d0a4d4949457041494241414b43415145416d77317139314552386762364f70484252434733315854527a725178534a4877456846726276513544436d454462692b0a2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e66763031316c3879627337626f335257736b69775633313873496f6c630a6a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f557564324470684d35306d784c574534697448547736766d756655506c680a52523944746d505070544a53326331735877476634435065777042494d6c7a39663243664643357871755836784458326a2f642b6b7a79366e78334c557258420a54326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e3531627a64306e705a796d51456b43514575487559412b4f564f44350a596276586272326a69685178464367694141713658624c2b757273447736656f365357446177494441514142416f4942414578523066567a573678776e386d6c0a68655a6c33476c2b71326b64792b5a6e4979365a6b584b58567438304c6a4a6333664a7257516d4e765051624c3339683258486c49426f2b487959385a49424b0a6a48676556386f2f732b4b6f7a586b727a727049475634487769706c573847534d46504664746d794d30426549526a76466562366b58456a6332424f34464f770a5875365477496631565778502f526835734a4d44347759785a38376a51546b42597230654d6773645354556a4a625752674c39785973316e616371594f585a640a6e357177417879566567687a675478613451745a74635070514d797a307a6845357a31326f436a723466642b473053386b32497346777a4772627744355230660a4e4750494a504a483055447945563470375144742b363867496b4279474d583375595778664c46707248564842534c6c654458454967724d587061554d4562450a575a536c694e304367594541304f515173564d353932695a563950446774424a756c76317a32486376534c6734467650497461676b336a6f73766477786e6f750a3538493755576c373237317633647050673854656a776246793464682b5173546a3254654552594d335838335438537042585669376b6b3556416f6b6a65524d0a58784c3134337933594f5a523969746f4c6869574f2b54433861797332596e4d637251737538554a7a3453323747727578356f695556554367594541766755570a4e616766794d696f346e3833325a45446e3566573041666256434379364b73754345335132656338386e4b54332f2f4c5746486e7848477549754e337a436d680a645479416a59346837793938494e39656d656a315548326c304a61767434534632313334692f4b36356d55627549616b705a6172514d6e63734d7371414475580a376a3532446675347458665949617357776265346e6a51634876425a4f6f58554c454254676238436759417a36616e59563857644863715745424f54692b33320a75576e6953774450704435636f35526270526b73375378765a5a304b526b306e335a5a655369653032575257727931356f74426f6e5264453248565a726734440a5964377151682b615945592f746245486f542b66316d532f3550466d72656a6f36383564355a327849437759554874496b57577370744a6e757a454e7376677a0a505747736e484175755632346257362f2f6963764c514b42675143354871324863705963667469426146305a7558776c4d38445542494e356a79326448482b4a0a4758355a657a7a57476966554e7868386e3762436d396d424a63666b2f37334c51446b684c7849434f6d6d63674f4268347946793343583563345157727158560a6b3950375332736e332b4c4576322b52337070535552614f716937743853445075737736545479696c66486177786f3165573444756c4b5846614a6f4d4538480a4756674263774b4267514348753341734446587131743542364956794779347a727245797031714e62696e3968776174636a695a7335596444673263662f69790a4e35476c776876456362314931776f6f39396b7a32684839476958792b454d4e702f76554f58324a55792f76454276366878552b544f4966444d5638644e526a0a6c567a723850626b6454373850626b342b3247334b726b444c7a3848735a4c73634867664f6e393849436c43567879784439425454673d3d0a2d2d2d2d2d454e44205253412050524956415445204b45592d2d2d2d2d0a0a";
-    const GOLDEN_PEM_SPKI_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d494942496a414e42676b71686b6947397730424151454641414f43415138414d49494243674b43415145416d77317139314552386762364f704842524347330a315854527a725178534a4877456846726276513544436d454462692b2f744c6f6250644a564a507745626b2b4155784f76434e545a617a4d536f725144344e660a763031316c3879627337626f335257736b69775633313873496f6c636a316f785146314e5237395a6c37396b6753386e6963744649376d31656f4141774f55750a64324470684d35306d784c574534697448547736766d756655506c6852523944746d505070544a53326331735877476634435065777042494d6c7a39663243660a4643357871755836784458326a2f642b6b7a79366e78334c5572584254326c37476a794a447662714e54754a473671722b70577370705171747a36636555486e0a3531627a64306e705a796d51456b43514575487559412b4f564f4435596276586272326a69685178464367694141713658624c2b757273447736656f365357440a61774944415141420a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
-    const GOLDEN_PEM_EC_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a4d48634341514545494d6a474f64495634613444596d3576445631595550573964747973386a2b5669414b395146436d776b55436f416f4743437147534d34390a417745486f555144516741455361412b303737344e6a3441574b436e664c726b6f703037624f7076496f676c635144793476324b5a2f487747472b37727871740a49654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
-
-    // ========================================================================
-    // #pk: EC-public SPKI encode + pem_entry_encode/3 (legacy DEK-Info).
-    // Goldens captured against the mise-pinned OTP 29.0.5 over the throwaway
-    // P-256 fixture key (FIXTURE_EC_SEC1_PEM). Provenance: /tmp/golden2.escript
-    // run on `mise exec erlang -- escript`.
-    // ========================================================================
 
     /// OTP 29.0.5 golden: the `SubjectPublicKeyInfo` DER for the EC fixture
     /// key's public point, produced by
     /// `public_key:pem_entry_encode('SubjectPublicKeyInfo',
     ///   {#'ECPoint'{point=Pub}, {namedCurve, secp256r1}})`.
     const EC_FIXTURE_SPKI_DER_HEX: &str = "3059301306072a8648ce3d020106082a8648ce3d0301070342000449a03ed3bef8363e0058a0a77cbae4a29d3b6cea6f2288257100f2e2fd8a67f1f0186fbbaf1aad21e291e60a9176f037fc97e70f44b34d8026e36a32a283c74b";
-
-    /// OTP 29.0.5 golden: `pem_encode([pem_entry_encode('SubjectPublicKeyInfo',
-    /// PubEntity)])` over the same EC fixture public key.
-    const EC_FIXTURE_SPKI_PEM_HEX: &str = "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741455361412b303737344e6a3441574b436e664c726b6f703037624f70760a496f676c635144793476324b5a2f487747472b377278717449654b5235677152647641332f4a666e4430537a5459416d34326f796f6f504853773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a";
-
-    /// The fixed 16-byte salt used by the encrypted-PEM goldens.
-    const ENC_SALT16: [u8; 16] = [
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
-        0xff,
-    ];
-    const ENC_PASSWORD: &str = "hunter2";
-
-    /// OTP 29.0.5 golden: `pem_encode([pem_entry_encode('ECPrivateKey', Rec,
-    /// {{"AES-256-CBC", ENC_SALT16}, "hunter2"})])` over the EC fixture key.
-    const ENC_PEM_AES256_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3235362d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a586d594b6b33734e6d2f79624b68574d58382b794b3834344d434e65312b6f48484152335a5a566a67496b7731706449344a65344c3633323054516a586854550a4e3843614c6863372f4c6c3474645a47685a6f694761486c464a4b634f4946744861306d777737324c4c5a4138636e782b4a467744374e584876654271346f6a0a792f692f7450526a366b6b7730594d566451597047704c53494f657968616f326e58624672647a574344773d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
-
-    /// OTP 29.0.5 golden: the same with `"AES-128-CBC"`.
-    const ENC_PEM_AES128_HEX: &str = "2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a50726f632d547970653a20342c454e435259505445440a44454b2d496e666f3a204145532d3132382d4342432c30303131323233333434353536363737383839394141424243434444454546460a0a45706877636d48506f6b30614b64646e304b564b7a674e68726656736e637a6e6c4b6c4a494f7843474e6e364259517a7731466d3545713848304b38444f43380a6634756e51306c4d66467a484f6f4978336f6f4c3645386f714e51624366593944624671706c3855614646583032386b6137302b52626e775745424570324e410a6f4d6335556748564c512f69445a7476726e436d62745976577a475a714234326a647532715453586352383d0a2d2d2d2d2d454e442045432050524956415445204b45592d2d2d2d2d0a0a";
-
-    /// Build the EC fixture's `#'ECPrivateKey'{}` record (the encode-test
-    /// starting point), via the existing SEC1 decode path.
-    fn fixture_ec_priv_rec() -> Term {
-        let der = fixture_ec_priv_der();
-        bif_der_decode_2_inner(t_atom("ECPrivateKey"), Term::binary(der)).unwrap()
-    }
-
-    /// Build the EC fixture's public key entity `{{'ECPoint', Point}, Curve}`
-    /// from the decoded `#'ECPrivateKey'{}` record's public-point + params.
-    fn fixture_ec_pub_entity() -> Term {
-        let rec = fixture_ec_priv_rec();
-        let ReprView::Tuple(f) = rec.view() else {
-            panic!("ec rec not a tuple")
-        };
-        // {'ECPrivateKey', ver, Priv, Params, Pub, Attrs}
-        let ec_point = Term::tuple(vec![t_atom("ECPoint"), f[4].clone()]);
-        Term::tuple(vec![ec_point, f[3].clone()])
-    }
-
-    /// (#1) `pem_entry_encode('SubjectPublicKeyInfo', {#'ECPoint'{}, Curve})`
-    /// wraps an EC public key into the SPKI envelope byte-exact with OTP.
-    /// Red-before-green: the EC arm previously raised `notsup`.
-    #[test]
-    fn pem_entry_encode_ec_spki_byte_exact_otp() {
-        let entity = fixture_ec_pub_entity();
-        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity).unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!("entry not a tuple")
-        };
-        assert!(
-            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
-        );
-        let ReprView::Binary(spki_der) = ef[1].view() else {
-            panic!("der not binary")
-        };
-        assert_eq!(
-            bytes_to_hex(spki_der),
-            EC_FIXTURE_SPKI_DER_HEX,
-            "EC SPKI DER must match OTP byte-for-byte"
-        );
-    }
 
     /// (#1) `der_encode('SubjectPublicKeyInfo', RawRec)` over the raw EC SPKI
     /// record (the shape `der_decode` returns) round-trips byte-exact.
@@ -7172,107 +6316,44 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         assert_eq!(b.to_vec(), der, "EC raw-SPKI der_encode must round-trip");
     }
 
-    /// (#1) `pem_encode([EC SPKI entry])` byte-exact with OTP.
-    #[test]
-    fn pem_encode_ec_spki_byte_exact_otp() {
-        let entity = fixture_ec_pub_entity();
-        let entry = bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity).unwrap();
-        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let ReprView::Binary(b) = pem.view() else {
-            panic!()
-        };
-        assert_eq!(bytes_to_hex(b), EC_FIXTURE_SPKI_PEM_HEX);
-    }
-
     // ========================================================================
-    // EC-public SPKI encode -- P-256/P-384/P-521 differential goldens.
+    // EC-public SPKI DER -- P-256/P-384/P-521 differential goldens.
     //
     // The fixture-key tests above pin P-256 only. These pin all three NIST
-    // prime curves byte-for-byte against OTP 29.0.5, covering the residual (b)
-    // in the `public_key` encode-direction backlog entry (EC-public-key SPKI
-    // encode). The encoder is curve-generic -- it threads the `{namedCurve, OID}`
-    // tuple straight into the AlgorithmIdentifier and emits the raw uncompressed
-    // EC point as the subjectPublicKey BIT STRING -- so these confirm P-384's
+    // prime curves byte-for-byte against OTP 29.0.5. They confirm P-384's
     // 5-byte OID encoding (`06052b81040022`) and P-521's larger point/length
-    // bytes land exactly like OTP.
+    // bytes through the retained DER codec.
     //
-    // Provenance: each (point, OID, SPKI DER, PEM) quad was produced on the
+    // Provenance: each SPKI DER was produced on the
     // mise-pinned OTP 29.0.5 (`mise exec erlang -- escript`) via
     //   Priv   = public_key:generate_key({namedCurve, NamedCurveOID}),
     //   Entity = {#'ECPoint'{point = Pub}, {namedCurve, OID}},
     //   {_, Der, not_encrypted} =
     //     public_key:pem_entry_encode('SubjectPublicKeyInfo', Entity),
-    //   Pem = public_key:pem_encode([{'SubjectPublicKeyInfo', Der, not_encrypted}]).
     // OTP's `der_encode('SubjectPublicKeyInfo', RawRec)` round-trips Der exactly
     // (verified `ReEnc =:= Der` on the OTP side for all three curves), so the
     // raw-record round-trip below is a true byte-for-byte OTP equivalence.
     // ========================================================================
 
-    /// OTP 29.0.5 EC-public-key SPKI golden: the uncompressed point, the
-    /// namedCurve OID arcs, the SPKI DER, and the wrapped PEM, for one curve.
+    /// OTP 29.0.5 EC-public-key SPKI DER golden for one curve.
     struct EcSpkiGolden {
-        oid_arcs: &'static [i64],
-        point_hex: &'static str,
         spki_der_hex: &'static str,
-        pem_hex: &'static str,
     }
 
     const EC_SPKI_GOLDEN_P256: EcSpkiGolden = EcSpkiGolden {
-        oid_arcs: &[1, 2, 840, 10045, 3, 1, 7],
-        point_hex: "04fa8fda73acb57912404989e5be92a77048acce9bcd49a80df8d0e8045432d2df968261e7f45c923ec19e8eb1b3f0884653d6ad22fe6bd7c6d5f7549aa999d377",
         spki_der_hex: "3059301306072a8648ce3d020106082a8648ce3d03010703420004fa8fda73acb57912404989e5be92a77048acce9bcd49a80df8d0e8045432d2df968261e7f45c923ec19e8eb1b3f0884653d6ad22fe6bd7c6d5f7549aa999d377",
-        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d466b77457759484b6f5a497a6a3043415159494b6f5a497a6a304441516344516741452b6f2f616336793165524a4153596e6c76704b6e634569737a70764e0a5361674e2b4e446f4246517930742b57676d486e39467953507347656a72477a3849684755396174497635723138625639315361715a6e5464773d3d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
     };
 
     const EC_SPKI_GOLDEN_P384: EcSpkiGolden = EcSpkiGolden {
-        oid_arcs: &[1, 3, 132, 0, 34],
-        point_hex: "0471b2f5ef820b96a06002c478aeed6ea3e74f5b6bdd40ef5f4987b5b8b1a24dd38ed51b8190bde269ef4b89d185c5a049b850f4098471581d756e6f7f44bdba3a6131669b15e79955eb5f063cddd36ef161a6cb67b09cbd578d2a928ea5ac0c19",
         spki_der_hex: "3076301006072a8648ce3d020106052b810400220362000471b2f5ef820b96a06002c478aeed6ea3e74f5b6bdd40ef5f4987b5b8b1a24dd38ed51b8190bde269ef4b89d185c5a049b850f4098471581d756e6f7f44bdba3a6131669b15e79955eb5f063cddd36ef161a6cb67b09cbd578d2a928ea5ac0c19",
-        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d485977454159484b6f5a497a6a3043415159464b344545414349445967414563624c313734494c6c71426741735234727531756f2b645057327664514f39660a53596531754c476954644f4f315275426b4c33696165394c696447467861424a754644304359527857423131626d392f524c32364f6d45785a70735635356c560a36313847504e3354627646687073746e734a7939563430716b6f366c7241775a0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
     };
 
     const EC_SPKI_GOLDEN_P521: EcSpkiGolden = EcSpkiGolden {
-        oid_arcs: &[1, 3, 132, 0, 35],
-        point_hex: "04007f823ad10fc4f841319c0f29e24127a91b449cb0e2de390e65c2e5c4b6fbe5f895971aee323ba5383f7b253712181e1590484f9d5c318d1d57f9fbe023b59b8ec500755d2296f0a13773150e7d745481d1b9e2471aecc4b287b3a00143fc4d8d1cd4fed43c0e4640e7c0853973e4931074e34fa93b43f314886ab6d7f04c4081ae2c08",
         spki_der_hex: "30819b301006072a8648ce3d020106052b810400230381860004007f823ad10fc4f841319c0f29e24127a91b449cb0e2de390e65c2e5c4b6fbe5f895971aee323ba5383f7b253712181e1590484f9d5c318d1d57f9fbe023b59b8ec500755d2296f0a13773150e7d745481d1b9e2471aecc4b287b3a00143fc4d8d1cd4fed43c0e4640e7c0853973e4931074e34fa93b43f314886ab6d7f04c4081ae2c08",
-        pem_hex: "2d2d2d2d2d424547494e205055424c4943204b45592d2d2d2d2d0a4d4947624d42414742797147534d343941674547425375424241416a41344747414151416634493630512f452b4545786e413870346b456e715274456e4c44690a336a6b4f5a634c6c784c6237356669566c7872754d6a756c4f4439374a546353474234566b4568506e5677786a5231582b667667493757626a735541645630690a6c7643684e334d56446e31305649485275654a4847757a45736f657a6f4146442f45324e484e542b3144774f526b446e77495535632b53544548546a54366b370a512f4d5569477132312f424d514947754c41673d0a2d2d2d2d2d454e44205055424c4943204b45592d2d2d2d2d0a0a",
     };
 
-    /// Build the EC public-key entity `{{'ECPoint', <<Point>>}, {namedCurve,
-    /// OID}}` from a golden's raw point and OID arcs -- the concrete record
-    /// shape `pem_entry_encode('SubjectPublicKeyInfo', _)` accepts.
-    fn ec_pub_entity_from_golden(g: &EcSpkiGolden) -> Term {
-        let oid = Term::tuple(g.oid_arcs.iter().map(|&a| Term::int(a)).collect());
-        let named_curve = Term::tuple(vec![t_atom("namedCurve"), oid]);
-        let point = Term::binary(hex_to_bytes(g.point_hex));
-        let ec_point = Term::tuple(vec![t_atom("ECPoint"), point]);
-        Term::tuple(vec![ec_point, named_curve])
-    }
-
-    /// Assert all three encode legs (`pem_entry_encode/2`, the raw-record
-    /// `der_encode/2` round-trip, and `pem_encode/1`) match the OTP golden
-    /// byte-for-byte for one curve.
+    /// Assert raw SPKI DER decode and encode match the OTP golden for one curve.
     fn assert_ec_spki_golden(g: &EcSpkiGolden) {
-        let entity = ec_pub_entity_from_golden(g);
-
-        // pem_entry_encode/2 -> {'SubjectPublicKeyInfo', SpkiDer, not_encrypted}.
-        let entry =
-            bif_pem_entry_encode_2_inner(t_atom("SubjectPublicKeyInfo"), entity.clone()).unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!("entry not a tuple")
-        };
-        assert!(
-            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "SubjectPublicKeyInfo")
-        );
-        let ReprView::Binary(spki_der) = ef[1].view() else {
-            panic!("der not binary")
-        };
-        assert_eq!(
-            bytes_to_hex(spki_der),
-            g.spki_der_hex,
-            "EC SPKI DER must match OTP byte-for-byte"
-        );
-
         // der_decode -> raw SPKI record -> der_encode must reproduce the DER.
         let raw = bif_der_decode_2_inner(
             t_atom("SubjectPublicKeyInfo"),
@@ -7287,17 +6368,6 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
             bytes_to_hex(reenc_b),
             g.spki_der_hex,
             "raw EC SPKI der_encode must round-trip OTP"
-        );
-
-        // pem_encode/1 over the entry -> the exact OTP PEM framing.
-        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let ReprView::Binary(pem_b) = pem.view() else {
-            panic!("pem not binary")
-        };
-        assert_eq!(
-            bytes_to_hex(pem_b),
-            g.pem_hex,
-            "EC SPKI PEM must match OTP byte-for-byte"
         );
     }
 
@@ -7317,231 +6387,5 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     #[test]
     fn ec_spki_encode_p521_byte_exact_otp() {
         assert_ec_spki_golden(&EC_SPKI_GOLDEN_P521);
-    }
-
-    /// (#2) `pem_entry_encode/3` legacy DEK-Info AES-256-CBC + `pem_encode/1`
-    /// produces the exact `Proc-Type/DEK-Info` PEM OTP emits.
-    /// Red-before-green: `pem_entry_encode/3` previously raised `notsup`.
-    #[test]
-    fn pem_entry_encode_3_dek_info_aes256_byte_exact_otp() {
-        let rec = fixture_ec_priv_rec();
-        let info = Term::tuple(vec![
-            Term::tuple(vec![
-                t_charlist("AES-256-CBC"),
-                Term::binary(ENC_SALT16.to_vec()),
-            ]),
-            t_charlist(ENC_PASSWORD),
-        ]);
-        let entry = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info).unwrap();
-        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let ReprView::Binary(b) = pem.view() else {
-            panic!()
-        };
-        assert_eq!(
-            bytes_to_hex(b),
-            ENC_PEM_AES256_HEX,
-            "AES-256-CBC DEK-Info PEM must match OTP byte-for-byte"
-        );
-    }
-
-    /// (#2) Same for AES-128-CBC.
-    #[test]
-    fn pem_entry_encode_3_dek_info_aes128_byte_exact_otp() {
-        let rec = fixture_ec_priv_rec();
-        let info = Term::tuple(vec![
-            Term::tuple(vec![
-                t_charlist("AES-128-CBC"),
-                Term::binary(ENC_SALT16.to_vec()),
-            ]),
-            t_charlist(ENC_PASSWORD),
-        ]);
-        let entry = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, info).unwrap();
-        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let ReprView::Binary(b) = pem.view() else {
-            panic!()
-        };
-        assert_eq!(bytes_to_hex(b), ENC_PEM_AES128_HEX);
-    }
-
-    // -- PBES2 (PKCS#8 EncryptedPrivateKeyInfo, RFC 8018) encode goldens ------
-    //
-    // Captured from OTP 29.0.5 (mise-pinned) via `mise exec erlang -- escript`.
-    // The inputs are fully pinned (fixed PKCS#8 DER, salt, IV, iteration count,
-    // PRF, cipher, password) so the encrypted blob and the EncryptedPrivateKey-
-    // Info DER are deterministic and can be compared byte-for-byte.
-
-    /// Fixed 150-byte PKCS#8 `PrivateKeyInfo` DER (EC P-256, private scalar
-    /// 0x01..0x20). This is the entity DREAM's PBES2 encode takes as a binary.
-    const PBES2_PK8_DER_HEX: &str = "308193020100301306072a8648ce3d020106082a8648ce3d0301070479307702010104200102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20a00a06082a8648ce3d030107a14403420004962c2ad257c425e2f9eeaf821a1e9c3ad32cff07e9ea8cd6ca8abff17b3c5a39b46a3c596754749b83f50fd96ffc3836619b1b4766fdbcfa0272ecdc727eb7ec";
-
-    /// Pinned PBKDF2 salt (16 bytes 0x01..0x10).
-    const PBES2_SALT: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-    /// Pinned AES-CBC IV (16 bytes 0x10..0x01, descending).
-    const PBES2_IV: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
-    const PBES2_ITER: i64 = 2048;
-    const PBES2_PASSWORD: &str = "secretpassword";
-
-    /// OTP 29.0.5 golden `EncryptedPrivateKeyInfo` DER for the pinned inputs
-    /// (AES-256-CBC + PBKDF2-HMAC-SHA256, iter 2048).
-    const PBES2_EPKI_HEX: &str = "30820104305f06092a864886f70d01050d3052303106092a864886f70d01050c302404100102030405060708090a0b0c0d0e0f1002020800300c06082a864886f70d02090500301d060960864801650304012a0410100f0e0d0c0b0a0908070605040302010481a09353a81c46ed3e31b39fa3dfb54639ecd69ab2a8e5cc48ee23e02faddb7b9f9195204c6aa7f83ee9af3b21740e6ce3fda7040a7f843e6bcd6a58c366bd0982cefa3faca369d8b3aff74adebfc620455ccb5253e09dd20368c3a82a8f8a381e62818a9aac24fe71fe0daf2ff7aa27ca6f1318385a2a5108ee8f49d45fcd4c9411a1173d6936ac8aba4f2ba4ee304fb94ceaafe23b86ccdfe7d8454527efc4709a";
-
-    /// Build an OID arc tuple Term from a slash-free dotted string like
-    /// `"1.2.840.113549.1.5.13"`.
-    fn t_oid(dotted: &str) -> Term {
-        let arcs: Vec<Term> = dotted
-            .split('.')
-            .map(|s| Term::int(s.parse::<i64>().unwrap()))
-            .collect();
-        Term::tuple(arcs)
-    }
-
-    /// Build an OCTET STRING DER TLV (`<<0x04, Len, Bytes>>`) as a binary Term.
-    fn t_octet_string(bytes: &[u8]) -> Term {
-        let mut der = Vec::new();
-        enc_tlv(0x04, bytes, &mut der);
-        Term::binary(der)
-    }
-
-    /// Build the OTP `#'PBES2-params'{}` record Term for PBKDF2 + AES-CBC with
-    /// the given prf OID + encryption-scheme OID, salt, IV and iteration count.
-    fn build_pbes2_params(salt: &[u8], iter: i64, prf_oid: &str, enc_oid: &str, iv: &[u8]) -> Term {
-        // prf = {'PBKDF2-params_prf', PrfOid, {asn1_OPENTYPE, <<5,0>>}}
-        let prf = Term::tuple(vec![
-            t_atom("PBKDF2-params_prf"),
-            t_oid(prf_oid),
-            Term::tuple(vec![
-                t_atom("asn1_OPENTYPE"),
-                Term::binary(vec![0x05, 0x00]),
-            ]),
-        ]);
-        // PBKDF2-params = {'PBKDF2-params', {specified, <<Salt>>}, Iter,
-        //                  asn1_NOVALUE, Prf}
-        let pbkdf2 = Term::tuple(vec![
-            t_atom("PBKDF2-params"),
-            Term::tuple(vec![t_atom("specified"), Term::binary(salt.to_vec())]),
-            Term::int(iter),
-            t_atom("asn1_NOVALUE"),
-            prf,
-        ]);
-        // keyDerivationFunc = {'PBES2-params_keyDerivationFunc', id-PBKDF2, PBKDF2-params}
-        let kdf = Term::tuple(vec![
-            t_atom("PBES2-params_keyDerivationFunc"),
-            t_oid("1.2.840.113549.1.5.12"),
-            pbkdf2,
-        ]);
-        // encryptionScheme = {'PBES2-params_encryptionScheme', EncOid,
-        //                     {asn1_OPENTYPE, <<OctetString(IV)>>}}
-        let enc = Term::tuple(vec![
-            t_atom("PBES2-params_encryptionScheme"),
-            t_oid(enc_oid),
-            Term::tuple(vec![t_atom("asn1_OPENTYPE"), t_octet_string(iv)]),
-        ]);
-        Term::tuple(vec![t_atom("PBES2-params"), kdf, enc])
-    }
-
-    /// `{{"AES-256-CBC", PBES2params}, Password}` info Term for the pinned case.
-    fn pbes2_info_aes256() -> Term {
-        let p2 = build_pbes2_params(
-            &PBES2_SALT,
-            PBES2_ITER,
-            "1.2.840.113549.2.9",      // id-hmacWithSHA256
-            "2.16.840.1.101.3.4.1.42", // id-aes256-CBC
-            &PBES2_IV,
-        );
-        Term::tuple(vec![
-            Term::tuple(vec![t_charlist("AES-256-CBC"), p2]),
-            t_charlist(PBES2_PASSWORD),
-        ])
-    }
-
-    /// (#3) PBES2 `pem_entry_encode/3` over `'PrivateKeyInfo'` produces the
-    /// exact OTP `EncryptedPrivateKeyInfo` DER for fully-pinned inputs.
-    /// Red-before-green: this path previously raised `notsup`.
-    #[test]
-    fn pem_entry_encode_3_pbes2_aes256_epki_byte_exact_otp() {
-        let pk8 = Term::binary(hex_to_bytes(PBES2_PK8_DER_HEX));
-        let entry =
-            bif_pem_entry_encode_3_inner(t_atom("PrivateKeyInfo"), pk8, pbes2_info_aes256())
-                .unwrap();
-        let ReprView::Tuple(ef) = entry.view() else {
-            panic!("entry not a tuple")
-        };
-        // Third field: {pbes2_epki, EpkiDer}.
-        let ReprView::Tuple(ci) = ef[2].view() else {
-            panic!("third field not a tuple")
-        };
-        assert!(matches!(ci[0].view(), ReprView::Atom(a) if a.atom().as_str() == "pbes2_epki"));
-        let ReprView::Binary(epki) = ci[1].view() else {
-            panic!("epki not binary")
-        };
-        assert_eq!(
-            bytes_to_hex(epki),
-            PBES2_EPKI_HEX,
-            "PBES2 EncryptedPrivateKeyInfo DER must match OTP byte-for-byte"
-        );
-    }
-
-    /// (#3) `pem_encode([pbes2 entry])` emits the `ENCRYPTED PRIVATE KEY` PEM.
-    #[test]
-    fn pem_encode_pbes2_emits_encrypted_private_key_label() {
-        let pk8 = Term::binary(hex_to_bytes(PBES2_PK8_DER_HEX));
-        let entry =
-            bif_pem_entry_encode_3_inner(t_atom("PrivateKeyInfo"), pk8, pbes2_info_aes256())
-                .unwrap();
-        let pem = bif_pem_encode_1_inner(t_list(vec![entry])).unwrap();
-        let ReprView::Binary(pem_bytes) = pem.view() else {
-            panic!("pem not binary")
-        };
-        let pem_str = String::from_utf8(pem_bytes.to_vec()).unwrap();
-        assert!(
-            pem_str.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----\n"),
-            "PBES2 PEM must use the ENCRYPTED PRIVATE KEY label, got:\n{pem_str}"
-        );
-        assert!(pem_str.contains("-----END ENCRYPTED PRIVATE KEY-----\n"));
-    }
-
-    /// (#3) Cross-direction: DREAM's PBES2 PEM decodes back through DREAM's
-    /// `pem_entry_decode/2` to the original key (the inner ECPrivateKey).
-
-    /// (#3) A wrong password fails the PBES2 PKCS#7 unpad (no silent garbage).
-
-    /// (#3) AES-128-CBC + PBKDF2-HMAC-SHA1 PBES2 also round-trips through DREAM
-    /// (exercises the 16-byte key path and the SHA-1 PRF arm).
-
-    /// (#3) PBES2 over a non-`'PrivateKeyInfo'` type raises `notsup` (OTP only
-    /// models PBES2 over a PKCS#8 PrivateKeyInfo entity).
-    #[test]
-    fn pem_entry_encode_3_pbes2_wrong_type_is_notsup() {
-        let rec = fixture_ec_priv_rec();
-        let ex = bif_pem_entry_encode_3_inner(t_atom("ECPrivateKey"), rec, pbes2_info_aes256())
-            .expect_err("PBES2 over ECPrivateKey must raise");
-        assert_error_reason(&ex, "notsup");
-    }
-
-    /// (#3) Legacy PBES1 (`{#'PBEParameter'{}, _}`) on the encode side is
-    /// SCOPED OUT and raises `notsup` (obsolete RC2/DES schemes; documented).
-    #[test]
-    fn pem_entry_encode_3_pbes1_is_notsup() {
-        let rec = fixture_ec_priv_rec();
-        // CipherInfo second element is `{#'PBEParameter'{}, sha}` (PBES1 form).
-        let pbe_param = Term::tuple(vec![
-            t_atom("PBEParameter"),
-            Term::binary(vec![0; 8]),
-            Term::int(2048),
-        ]);
-        let pbes1 = Term::tuple(vec![pbe_param, t_atom("sha")]);
-        let info = Term::tuple(vec![
-            Term::tuple(vec![t_charlist("DES-CBC"), pbes1]),
-            t_charlist(ENC_PASSWORD),
-        ]);
-        let ex = bif_pem_entry_encode_3_inner(t_atom("PrivateKeyInfo"), rec, info)
-            .expect_err("PBES1 encode must raise");
-        assert_error_reason(&ex, "notsup");
-    }
-
-    /// Build an Erlang charlist Term from an ASCII string (for cipher names and
-    /// passwords, which OTP passes as strings).
-    fn t_charlist(s: &str) -> Term {
-        t_list(s.bytes().map(|b| Term::int(b as i64)).collect())
     }
 }
