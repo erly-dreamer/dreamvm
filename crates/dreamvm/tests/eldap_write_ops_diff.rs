@@ -71,12 +71,10 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
 use dreamvm_ir::{DreamModule, lower};
-use dreamvm_process::ExitReason;
 use dreamvm_sched::{
-    BootExecutor, EntryPoint, RunResult, Scheduler, SpawnOpts, kernel_app_keys_from_code_path,
-    pack_app_descriptor_etf,
+    BootExecutor, RunResult, Scheduler, SchedulerExitReason, SpawnOpts,
+    kernel_app_keys_from_code_path, pack_app_descriptor_etf,
 };
-use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
@@ -479,12 +477,12 @@ fn make_kernel_boot_script(packed_kernel: EtfTerm) -> BootScript {
     }
 }
 
-fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<Term, String> {
+fn drive_to_exit(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Result<EtfTerm, String> {
     let mut consecutive_drains = 0;
     for _ in 0..2_000_000 {
         match sched.run_one() {
-            RunResult::Exited(pid, ExitReason::Normal, value) if &pid == entry => {
-                return Ok(value);
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if &pid == entry => {
+                return dreamvm_etf::owned_to_etf(value).map_err(|error| error.to_string());
             }
             RunResult::Exited(pid, reason, _) if &pid == entry => {
                 return Err(format!("entry exited abnormally: {reason:?}"));
@@ -511,21 +509,13 @@ fn encode_pdu(
     selector: &str,
 ) -> Result<Vec<u8>, String> {
     let run_fn = sched.atom_table().intern("run").expect("intern run");
-    let sel_atom = sched
-        .atom_table()
-        .intern(selector)
-        .expect("intern selector");
-    let entry = sched.spawn_activated_module(
-        module.clone(),
-        EntryPoint {
-            function: run_fn,
-            args: vec![Term::atom_indexed(sel_atom)],
-        },
-        SpawnOpts::default(),
-    );
+    let selected_entry = sched
+        .prepare_selected_direct_entry(run_fn, &[EtfTerm::Atom(atom(selector))])
+        .map_err(|error| error.to_string())?;
+    let entry = sched.spawn_activated_module(module.clone(), selected_entry, SpawnOpts::default());
     let result = drive_to_exit(sched, &entry)?;
-    match result.view() {
-        ReprView::Binary(bytes) => Ok(bytes.to_vec()),
+    match &result {
+        EtfTerm::Binary(bytes) => Ok(bytes.clone()),
         other => Err(format!(
             "eldap_write_probe:run({selector}) must return a binary; got {other:?}"
         )),
