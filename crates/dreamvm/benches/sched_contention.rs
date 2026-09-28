@@ -23,12 +23,10 @@
 //                 with N (each thread is a core doing independent BEAM work). If
 //                 it does NOT, the owner-local run queue is the bottleneck.
 //
-//   msg_storm: every scheduler hosts receivers AND sends a storm of messages
-//                 to receivers owned by OTHER schedulers, so every send takes the
-//                 cross-scheduler arm (routes onto a sibling's MPSC inbox, which
-//                 the sibling drains at slot entry). This is the inbox + routing
-//                 contention case. The per-scheduler inbox is the structure
-//                 that would thrash if cross-scheduler delivery does not scale.
+//   msg_storm: every scheduler hosts receivers. Setup routes a storm of messages
+//                 from siblings into their MPSC inboxes; the timed slots drain
+//                 those inboxes and publish into resident mailboxes. This is
+//                 the inbox-drain contention case.
 //
 // # What is timed
 //
@@ -53,10 +51,9 @@
 
 #![allow(missing_docs)]
 
-use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -65,14 +62,10 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
     DreamModule, FunctionIr, Instruction, Label, LabelOffsets, PortableModuleAtomImage, Register,
 };
-use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
-use dreamvm_term::{OffHeapTerm, Pid as DreamPid, Term, VmIdentityDomain};
+use dreamvm_resources::OwnedMessageEnvelope;
+use dreamvm_sched::{CrossSchedSignal, RunResult, Scheduler, SchedulerSet, SpawnOpts, StagedToken};
+use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 use erly_symbols::Atom;
-
-fn local_pid_key(pid: &DreamPid, domain: &VmIdentityDomain) -> (u32, u32) {
-    pid.local_parts(domain)
-        .expect("placement only tracks pids owned by this VM")
-}
 
 // ---------------------------------------------------------------------------
 // Tunables: kept modest so the bench COMPILES + runs fast (inner-loop cost
@@ -177,14 +170,13 @@ fn spawn_one(
     module: DreamModule,
     func: dreamvm_term::AtomIndex,
 ) -> DreamPid {
-    sched.spawn(
-        module,
-        EntryPoint {
-            function: func,
-            args: vec![],
-        },
-        SpawnOpts::default(),
-    )
+    let module = sched
+        .activate_portable_module(Arc::new(module))
+        .expect("activate benchmark module");
+    let entry = sched
+        .prepare_selected_direct_entry(func, &[])
+        .expect("prepare empty selected entry");
+    sched.spawn_activated_module(module, entry, SpawnOpts::default())
 }
 
 // ---------------------------------------------------------------------------
@@ -240,31 +232,13 @@ fn drive_fixed_slots(schedulers: Vec<Scheduler>, slots: usize) {
 /// Fixed residency keeps every loop on the scheduler where the benchmark
 /// admitted it.
 fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
-    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let domain = primary.vm_identity_domain().clone();
-    let resolver_domain = domain.clone();
-    let set = SchedulerSet::build_with_home_of(
-        primary,
-        n,
-        Arc::new(move |pid: &DreamPid| {
-            *resolver_map
-                .lock()
-                .expect("placement poisoned")
-                .get(&local_pid_key(pid, &resolver_domain))
-                .unwrap_or(&0)
-        }),
-    );
+    let set = SchedulerSet::build(primary, n);
     let mut schedulers = set.into_schedulers();
     for (k, sched) in schedulers.iter_mut().enumerate() {
         for i in 0..BUSY_LOOPS_PER_SCHED {
             let (m, f) = busy_loop_module(sched.atom_table(), &format!("s{k}_{i}"));
-            let pid = spawn_one(sched, m, f);
-            placement
-                .lock()
-                .expect("placement poisoned")
-                .insert(local_pid_key(&pid, &domain), k);
+            let _pid = spawn_one(sched, m, f);
         }
     }
     schedulers
@@ -275,24 +249,10 @@ fn setup_cpu_storm(n: usize) -> Vec<Scheduler> {
 /// OTHER scheduler's receivers, so the inbox is primed full and each `run_one`
 /// drains a batch, measuring cross-scheduler inbox throughput under load. A
 /// receiver stays on its admission scheduler, so a sibling's send always takes
-/// the cross-scheduler arm measured here.
+/// the production cross-scheduler route before the timed drain.
 fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
-    let placement: Arc<Mutex<HashMap<(u32, u32), usize>>> = Arc::new(Mutex::new(HashMap::new()));
-    let resolver_map = Arc::clone(&placement);
     let primary = Scheduler::new(AtomTable::default(), BifTable::new());
-    let domain = primary.vm_identity_domain().clone();
-    let resolver_domain = domain.clone();
-    let set = SchedulerSet::build_with_home_of(
-        primary,
-        n,
-        Arc::new(move |pid: &DreamPid| {
-            *resolver_map
-                .lock()
-                .expect("placement poisoned")
-                .get(&local_pid_key(pid, &resolver_domain))
-                .unwrap_or(&0)
-        }),
-    );
+    let set = SchedulerSet::build(primary, n);
 
     let mut schedulers = set.into_schedulers();
 
@@ -303,10 +263,6 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
         for i in 0..RECEIVERS_PER_SCHED {
             let (m, f) = recv_loop_module(sched.atom_table(), &format!("s{k}_{i}"));
             let pid = spawn_one(sched, m, f);
-            placement
-                .lock()
-                .expect("placement poisoned")
-                .insert(local_pid_key(&pid, &domain), k);
             pids.push(pid);
         }
         // Drive until parked (run queue drains).
@@ -338,11 +294,13 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
             for m in 0..MSGS_PER_PAIR {
                 let routed = sched.test_try_route_cross_sched(CrossSchedSignal::Send {
                     target: target.clone(),
-                    msg: OffHeapTerm::detach(&Term::int(m as i64)),
-                    token: dreamvm_sched::StagedToken::Preserve,
-                    priority: false,
+                    message: OwnedMessageEnvelope::new(
+                        OwnedTerm::portable_small(m as i64).expect("benchmark small integer"),
+                        StagedToken::Preserve,
+                        false,
+                    ),
                 });
-                debug_assert!(routed, "a sibling-owned send must route through the inbox");
+                assert!(routed, "a sibling-owned send must route through the inbox");
             }
         }
     }
