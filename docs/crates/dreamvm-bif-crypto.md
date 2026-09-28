@@ -244,14 +244,11 @@ threshold with its bounded blocking-trap pool. The worker fills one output
 allocation through RustCrypto's PBKDF2 implementation, and the resumed process
 constructs the BEAM binary; no digest-sized heap allocation occurs per round.
 
-The selected leaf preserves OTP's error class and validation order, but exact
-EEP-54 reasons remain an acceptance blocker. The pinned
-`lib/crypto/c_src/pbkdf2_hmac.c` uses `EXCP_BADARG_N` for indexed argument
-failures and `EXCP_ERROR` for allocation or low-level failures. The selected
-`NativeCall` currently offers `ExceptionSpec::Badarg` and
-`ExceptionSpec::ErrorName("error")`, while the blocking resume recipe raises
-the `error` atom. A later error-installer cut must carry OTP's location and
-message fields through both direct and worker terminals.
+The selected leaf preserves OTP's validation order and EEP-54 indexed error
+reasons from `lib/crypto/c_src/pbkdf2_hmac.c`. Direct invalid arguments and
+worker-side low-level failures install the source location, argument number,
+and diagnostic message under the destination owner. A real BEAM fixture
+compares these public exception reasons with pinned OTP.
 
 `hash_equals/2` delegates through OTP's private `hash_equals_nif/2` stub. The
 selected leaf requires equal-length binaries and compares the full payload

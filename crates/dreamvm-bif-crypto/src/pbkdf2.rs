@@ -39,10 +39,10 @@
 //! OTP's `pbkdf2_hmac` NIF gates the digest on the `PBKDF2_ELIGIBLE_DIGEST`
 //! flag, which is set on exactly the SHA-1 + SHA-2 family:
 //! `sha, sha224, sha256, sha384, sha512, sha512_224, sha512_256`.
-//! Every other digest (`sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`,
-//! `blake2b`, `blake2s`, the SHAKE XOFs) raises `error:badarg` ("Not
-//! eligible digest type"). The `sha1` alias is also rejected: OTP's C digest
-//! decoder only registers the atom `sha`, so `sha1` raises `error:badarg`
+//! Every other registered digest (`sha3_*`, `md5`, `md4`, `ripemd160`, `sm3`,
+//! `blake2b`, `blake2s`, the SHAKE XOFs) raises the structured `badarg`
+//! reason "Not eligible digest type". The `sha1` alias is also rejected:
+//! OTP's C digest decoder only registers the atom `sha`, so `sha1` raises
 //! "Bad digest type". DREAM is restricted to OTP's eligible set, probed
 //! live against OTP 29.0.5.
 //!
@@ -76,10 +76,10 @@ use dreamvm_bif_traits::{
     NativeOutcome, TermNumber,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::{ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
-use dreamvm_resources::CancelToken;
+use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::native_trap::trap_blocking_resume_future_with;
+use dreamvm_resources::CancelToken;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     OwnedBinaryBytes, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
@@ -96,6 +96,28 @@ fn raise<'call>(call: &mut NativeCall<'call>, reason: ExceptionSpec) -> NativeOu
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn nif_badarg(line: i64, argument: i64, message: &'static str) -> ExceptionSpec {
+    ExceptionSpec::CryptoNifError {
+        file: "pbkdf2_hmac.c",
+        kind: "badarg",
+        line,
+        argument,
+        message,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn nif_error(line: i64, message: &'static str) -> ExceptionSpec {
+    ExceptionSpec::CryptoNifError {
+        file: "pbkdf2_hmac.c",
+        kind: "error",
+        line,
+        argument: -1,
+        message,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
     match error {
         BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation) => {
@@ -106,10 +128,19 @@ fn projection_error(error: BifArgAccessRejection) -> ExceptionSpec {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn read_positive_u64(args: BifArgs<'_>, index: usize) -> Result<Option<u64>, ExceptionSpec> {
+fn read_positive_u64(
+    args: BifArgs<'_>,
+    index: usize,
+    not_integer_line: i64,
+    zero_line: i64,
+) -> Result<u64, ExceptionSpec> {
     match args.with_term_ref(index, |value| value.as_number()) {
-        Ok(Ok(Some(TermNumber::Integer(value)))) => Ok(value.to_u64().filter(|value| *value > 0)),
-        Ok(Ok(_)) => Ok(None),
+        Ok(Ok(Some(TermNumber::Integer(value)))) => match value.to_u64() {
+            Some(0) => Err(nif_badarg(zero_line, index as i64, "Must be > 0")),
+            Some(value) => Ok(value),
+            None => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
+        },
+        Ok(Ok(_)) => Err(nif_badarg(not_integer_line, index as i64, "Not integer")),
         Ok(Err(RegionSetTermProjectionRejection::Allocation)) => Err(ExceptionSpec::SystemLimit),
         Ok(Err(_)) => Err(ExceptionSpec::RustPanic),
         Err(error) => Err(projection_error(error)),
@@ -161,22 +192,23 @@ pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
     // chooses the direct or dirty-CPU path. OTP's native body then validates
     // digest, password, and salt in that order; DREAM preserves the observable
     // order before scheduling so invalid calls never consume worker capacity.
-    let iter_count = match read_positive_u64(args, 3) {
-        Ok(Some(value)) => value,
-        Ok(None) => return raise(call, ExceptionSpec::Badarg),
+    let iter_count = match read_positive_u64(args, 3, 77, 79) {
+        Ok(value) => value,
         Err(reason) => return raise(call, reason),
     };
-    let out_len = match read_positive_u64(args, 4) {
-        Ok(Some(value)) => value,
-        Ok(None) => return raise(call, ExceptionSpec::Badarg),
+    let out_len = match read_positive_u64(args, 4, 82, 84) {
+        Ok(value) => value,
         Err(reason) => return raise(call, reason),
     };
     let digest = match args.with_term_ref(0, |value| value.as_atom()) {
         Ok(Ok(Some(atom))) => match Digest::public(atom.as_str()) {
             Some(digest) => digest,
-            None => return raise(call, ExceptionSpec::Badarg),
+            None if Digest::registered_but_ineligible(atom.as_str()) => {
+                return raise(call, nif_badarg(40, 0, "Not eligible digest type"));
+            }
+            None => return raise(call, nif_badarg(36, 0, "Bad digest type")),
         },
-        Ok(Ok(None)) => return raise(call, ExceptionSpec::Badarg),
+        Ok(Ok(None)) => return raise(call, nif_badarg(36, 0, "Bad digest type")),
         Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
             return raise(call, ExceptionSpec::SystemLimit);
         }
@@ -185,12 +217,12 @@ pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
     };
     let pw = match read_binary(args, 1) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return raise(call, ExceptionSpec::Badarg),
+        Ok(None) => return raise(call, nif_badarg(43, 1, "Not binary")),
         Err(reason) => return raise(call, reason),
     };
     let salt_bytes = match read_binary(args, 2) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return raise(call, ExceptionSpec::Badarg),
+        Ok(None) => return raise(call, nif_badarg(46, 2, "Not binary")),
         Err(reason) => return raise(call, reason),
     };
     // The worker needs owned bytes after this call frame returns. Passwords and
@@ -208,9 +240,8 @@ pub fn bif_pbkdf2_hmac_nif_5_selected<'call>(
             &CancelToken::never(),
         ) {
             Ok(bytes) => return_binary(call, args, bytes),
-            Err(WorkError::LowLevel | WorkError::Allocation) => {
-                raise(call, ExceptionSpec::ErrorName("error"))
-            }
+            Err(WorkError::LowLevel) => raise(call, nif_error(63, "Low-level call failed")),
+            Err(WorkError::Allocation) => raise(call, nif_error(56, "Can't allocate binary")),
             Err(WorkError::Cancelled) => raise(call, ExceptionSpec::RustPanic),
         };
     }
@@ -255,6 +286,25 @@ impl Digest {
             _ => None,
         }
     }
+
+    /// Registered by `digest.c`, but excluded by its PBKDF2 eligibility flag.
+    fn registered_but_ineligible(name: &str) -> bool {
+        matches!(
+            name,
+            "md4"
+                | "md5"
+                | "ripemd160"
+                | "sha3_224"
+                | "sha3_256"
+                | "sha3_384"
+                | "sha3_512"
+                | "shake128"
+                | "shake256"
+                | "sm3"
+                | "blake2b"
+                | "blake2s"
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -297,14 +347,52 @@ impl ResumeRecipe for Pbkdf2ResumeRecipe {
                 let binary = builder.binary(OwnedBinaryBytes::from_vec(bytes))?;
                 builder.select_result(binary)
             }),
-            Err(WorkError::LowLevel | WorkError::Allocation) => {
-                crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("error"))
+            Err(WorkError::LowLevel) => {
+                raise_nif_error_on_resume(context, 63, "Low-level call failed")
+            }
+            Err(WorkError::Allocation) => {
+                raise_nif_error_on_resume(context, 56, "Can't allocate binary")
             }
             Err(WorkError::Cancelled) => {
                 crate::trap_resume::raise_atom(context, erly_symbols::Atom::known("rust_panic"))
             }
         }
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn raise_nif_error_on_resume(
+    context: &mut ResumeContext<'_>,
+    line: i64,
+    message: &'static str,
+) -> Result<ResumeDisposition, ResumeFailure> {
+    fn charlist<'build>(
+        builder: &mut dreamvm_term::TermBuilder<'build>,
+        text: &'static str,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let mut list = builder.nil()?;
+        for byte in text.bytes().rev() {
+            let byte = builder.small(i64::from(byte))?;
+            list = builder.cons(byte, list)?;
+        }
+        Ok(list)
+    }
+
+    context.raise_term(Class::Error, move |builder, roots| {
+        debug_assert!(roots.is_empty());
+        let kind = builder.atom(erly_symbols::Atom::known("error"))?;
+        let file = charlist(builder, "pbkdf2_hmac.c")?;
+        let line = builder.small(line)?;
+        let argument = builder.small(-1)?;
+        let details = builder.ordered_atom_map(&[
+            (erly_symbols::Atom::known("c_file_line_num"), line),
+            (erly_symbols::Atom::known("c_file_name"), file),
+            (erly_symbols::Atom::known("c_function_arg_num"), argument),
+        ])?;
+        let message = charlist(builder, message)?;
+        let reason = builder.tuple(&[kind, details, message])?;
+        builder.select_result(reason)
+    })
 }
 
 /// Fill the derived key in one allocation.

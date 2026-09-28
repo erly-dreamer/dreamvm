@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-09-28T20:43:16Z"
-git_commit       = "b4b8633fe47623861ad1180b8f00be593dec7e54"
+generated_at     = "2026-09-28T20:53:41Z"
+git_commit       = "49924ee26f3280dd2259e28d5fc014e2f0e64308"
 
 [sources]
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
@@ -72,6 +72,7 @@ crypto = "a71a479a0bf8936fee05921d5cd92fff2cf3bd40f0c411cf7d40880d69a4140b"
 crypto_aead_selected = "c5e06c114b81c084079a153d6f074f10917f27144cabb4bc1c7913ca2fc1a8c2"
 crypto_info_completeness = "55d6bfa7aafc9d74e1d6dde4d61026427fe5dcfa99f33fb72848e1e226de2605"
 crypto_negative_key_integer = "b8c1eb504f9537bbc7949b0a549b7e655f84f3facf3acf25c2683f2733e81ef9"
+crypto_pbkdf2_errors = "1867d9bb06b9c1f514d3d56b2da733625effb42735e6c5af0870133957306173"
 crypto_streaming_oracle = "0606d498f81ba5e7b5c915df8eef1e84faa80701b49d66a08ad5f88dd808a1a0"
 crypto_wrapper_taxonomy = "826a00dc6cf383f4fe6e1536678af10b8e8ace22c79d15fc363152b32be28f89"
 ct_hooks_cth = "1e8a81444df89486116ab1cb894cebcfe95e49b9894f76e0196403a1c6bb8f5e"
