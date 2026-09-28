@@ -1196,7 +1196,6 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-toolchain",
- "dreamvm-tokenboard",
  "erly-etf",
  "erly-file-host-core",
  "erly-release",
@@ -2102,25 +2101,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-liveview"
-version = "0.8.0-dev"
-dependencies = [
- "dreamvm-liveview-macro",
- "dreamvm-native",
- "inventory",
- "stats_alloc",
-]
-
-[[package]]
-name = "dreamvm-liveview-macro"
-version = "0.8.0-dev"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "dreamvm-loader"
 version = "0.8.0-dev"
 dependencies = [
@@ -2623,22 +2603,6 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
-]
-
-[[package]]
-name = "dreamvm-tokenboard"
-version = "0.1.0"
-dependencies = [
- "dreamvm-native",
- "stats_alloc",
-]
-
-[[package]]
-name = "dreamvm-tokenboard-liveview"
-version = "0.1.0"
-dependencies = [
- "dreamvm-liveview",
- "dreamvm-native",
 ]
 
 [[package]]

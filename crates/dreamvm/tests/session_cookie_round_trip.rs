@@ -388,15 +388,6 @@ fn session_cookie_round_trip_returns_200() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let handle = runtime.handle().clone();
-
-    // The acceptance app supervises a native child (`:pool_manager`, v0.8 E5
-    // element 2), so this in-process harness installs the same native-spawn seam
-    // the daemon does -- otherwise `spawn_native` answers `notsup` and
-    // `dream_acceptance` never boots. See `phase6_endpoint_bind.rs`.
-    use dreamvm_tokenboard as _;
-    dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
-
     let _guard = runtime.enter();
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_drive = stop.clone();

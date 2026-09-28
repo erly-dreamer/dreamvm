@@ -156,9 +156,6 @@ fn phase5_application_ensure_all_started_phoenix() {
         .expect("tokio runtime for phase5 probe");
     let handle = runtime.handle().clone();
 
-    use dreamvm_tokenboard as _;
-    dreamvm_host_runtime::install_native_spawner(&mut sched, &handle);
-
     // Move the complete unclaimed scheduler to its permanent owner before the
     // first run entry. Boot, native-fiber polling, observation, shutdown, and
     // destruction all remain on that one thread.

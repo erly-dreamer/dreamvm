@@ -54,12 +54,6 @@ members = [
     "crates/dreamvm-port",
     "crates/dreamvm-bif-crypto",
     "crates/dreamvm-bif-zstd",
-    "crates/dreamvm-liveview",
-    "crates/dreamvm-liveview-macro",
-    # Application examples are workspace members for test and lint ownership,
-    # but excluded from the runtime layer inventory.
-    "examples/tokenboard/native/services",
-    "examples/tokenboard/native/liveview",
     "crates/dreamvm-bif-jiffy",
     "crates/dreamvm-distribution",
     "crates/dreamvm-etf",
@@ -131,11 +125,9 @@ exclude = [
 ]
 
 [patch.crates-io]
-# Tokenboard is a standalone example that names the public SDK exactly as an
-# external application would. This patch lets workspace dev tests link that
-# example until DREAM's SDK crates are published.
+# Standalone SDK examples name the published crate; this patch resolves the
+# local implementation while the SDK is unpublished.
 dreamvm-native = { path = "crates/dreamvm-native" }
-dreamvm-liveview = { path = "crates/dreamvm-liveview" }
 
 [workspace.package]
 version = "0.8.0-dev"

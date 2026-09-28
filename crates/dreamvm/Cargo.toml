@@ -116,10 +116,8 @@ dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
 # Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process
 # to verify the real OTP `register/2` wired the AC pid into the registry.
 dreamvm-process = { path = "../dreamvm-process" }
-# Selected dev-test compositions reach the real distributed node through
-# dreamvm-tokenboard's native facade. Name the same node directly, without
-# default features, so this facade can keep that transitive test graph on the
-# selected term boundary without adding a production dependency.
+# Selected dev-test compositions reach the real distributed node directly,
+# without adding a production dependency.
 dreamvm-node = { path = "../dreamvm-node", default-features = false }
 # R3 install_release probe (crates/dreamvm/tests/r3_install_release_probe.rs):
 # observe the committed RELEASES registry transition via erly-release's reader
@@ -140,13 +138,6 @@ tokio-rustls = { workspace = true }
 # A dev-only edge (check-layers exempts dev-deps; the production graph is
 # unchanged -- only `dreamvm-cli` boots the host in production).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-# The acceptance Phoenix app supervises a NATIVE child (`:pool_manager`, the
-# Tokenboard demo's Rust gen_server -- v0.8 E5 element 2), so the in-process
-# harnesses that boot that app must link the crate registering the child type
-# and install the same native-spawn seam the daemon installs. Dev-only: in
-# production this crate is linked by `dreamvm-cli`, the assembly layer, and
-# `dreamvm` does not name it (it cannot -- see `dreamvm_cli::build_bif_table`).
-dreamvm-tokenboard = { path = "../../examples/tokenboard/native/services" }
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 erly-file-host-core = { workspace = true }
 

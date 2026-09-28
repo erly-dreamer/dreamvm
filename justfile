@@ -46,10 +46,7 @@
 # `just check-sdk-consumer` -- compile the standalone Rust consumer fixtures.
 # `just term-heap-kernel-matrix` -- the default-off term-kernel migration
 #                     composition, which no other recipe compiles.
-# `just supervised-counter` -- assemble and test the Elixir supervision example.
-# `just native-extension` -- assemble and run the BIF/resource/config example.
-# `just ported-nif` -- compare a Rustler NIF with its DREAM-native port.
-# `just gleam-interop` -- assemble, run, and recompile the Gleam and Rust example.
+# `just rustler-oracle` checks the retained stock OTP/Rustler NIF oracle.
 # `just compat-cli` -- compare launcher help, version, status, and streams with
 #                     the OTP and Elixir tools selected by mise.
 # `just native-boundary-bench` -- release-profile codec and process-home
@@ -211,7 +208,7 @@ gate: _guard-cargo-target
     sweep_step "rustler serde tests" 'cargo test -p rustler --features serde --no-fail-fast'
     sweep_step "SDK consumers" 'cargo xtask check-sdk-consumer'
     sweep_step "native boundary bench smoke" 'cargo test --benches -p dreamvm-native --no-fail-fast'
-    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/erlang-interop/native/counter/src examples/gleam-interop/native/counter/src examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-extension/native/extension/src examples/native-supervision/src examples/ported-nif/native/dream/src examples/process-homes/src examples/supervised-counter/native/counter/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
+    sweep_step "native SDK lints" 'cargo run --quiet -p dreamvm-cli -- lint --deny-lints examples/calling-beam/src examples/calling-beam/tests examples/embedded-elixir/src examples/embedded-elixir/tests examples/embedded-rules/src examples/embedded-rules/tests examples/interop-testing/src examples/interop-testing/tests examples/native-counter/src examples/native-supervision/src examples/process-homes/src examples/tokio-host/src tests/external-consumers/native-sdk/src'
     # Last because that is the honest reading order. It is expected to fail
     # until every corpus suite has a baseline, and it no longer has to be last
     # to avoid masking: the sweep reports it alongside whatever else broke.
@@ -294,28 +291,9 @@ lint: _guard-cargo-target
 check-sdk-consumer: _guard-cargo-target
     cargo xtask check-sdk-consumer
 
-# Assemble and test the Mix supervision example (slow; preflight only).
-supervised-counter: _guard-cargo-target
-    cargo xtask check-supervised-counter
-
-# Assemble the Erlang and Rust example, then check source-free execution and
-# two development recompiles through the assembled runtime (slow; preflight only).
-erlang-interop: _guard-cargo-target
-    cargo xtask check-erlang-interop
-
-# Assemble and test the BEAM-callable Rust BIF/resource example (slow; preflight only).
-native-extension: _guard-cargo-target
-    cargo xtask check-native-extension
-
-# Compare one NIF wrapper on stock BEAM/Rustler and DREAM (slow; preflight only).
-ported-nif: _guard-cargo-target
-    cargo xtask check-ported-nif
-
-# Assemble the Gleam and Rust example, then check source-free execution and two
-# development recompiles using the assembled executable's BEAM tools (slow;
-# preflight only).
-gleam-interop: _guard-cargo-target
-    cargo xtask check-gleam-interop
+# Run the retained stock OTP/Rustler NIF oracle (slow; preflight only).
+rustler-oracle: _guard-cargo-target
+    cargo xtask check-rustler-oracle
 
 # Strict launcher differentials. Unlike the embedded-runtime tests, these need
 # the pinned OTP, Elixir, and Gleam development tools installed through mise.
@@ -445,20 +423,14 @@ prune-worktrees-dry: _guard-cargo-target
 # and takes substantially longer than the normal edit loop.
 _acceptance-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix.dream.build.toml --locked --output "$target_dir/release/dreamvm-phoenix"
 
-# Assemble the changed native component used by the three-node rolling
-# replacement. It embeds the same locked Phoenix application, but compiles the
-# Tokenboard crate with its rule-1.3 feature.
-_acceptance-rollout-runtime: _acceptance-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard-v2.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard-v2"
-
-# Prepare the source-backed Tokenboard development runtime. Unlike the release
+# Prepare the source-backed Phoenix development runtime. Unlike the release
 # acceptance path above, this executable deliberately omits the Phoenix bundle
 # and loads the freshly compiled Mix tree from `[code].paths`.
 _acceptance-dev-runtime: _guard-cargo-target
     cargo build --release -p dreamvm-cli
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/tokenboard-dev.dream.build.toml --locked --output "$target_dir/release/dreamvm-tokenboard-dev"
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; "$target_dir/release/dreamvm" build --manifest acceptance/phoenix-dev.dream.build.toml --locked --output "$target_dir/release/dreamvm-phoenix-dev"
     # Recompile the acceptance app's prod ebin so the harness never boots a
     # stale `.beam` (deps are the one-time `acceptance-fixtures` prereq; this
     # `mix compile` is fast when up-to-date and needs no network). Without it,
@@ -470,27 +442,22 @@ _acceptance-dev-runtime: _guard-cargo-target
 # Run one acceptance test binary without risking stale release or Phoenix
 # artifacts. `filter` is optional; an empty filter runs the whole test binary.
 # Example:
-#   just acceptance-test tokenboard_native_gen_call
+#   just acceptance-test phoenix_features
 acceptance-test test filter="": _acceptance-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
 
-# Run one Tokenboard test against loose Mix output for a shorter Elixir source
+# Run one Phoenix test against loose Mix output for a shorter Elixir source
 # edit loop. Release acceptance uses `acceptance-test` and the embedded bundle.
 acceptance-test-dev test filter="": _acceptance-dev-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=filesystem DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test "{{ test }}" "{{ filter }}" -- --test-threads=1 --nocapture
 
-# Run the uninterrupted three-node native rollout against both assembled
-# Tokenboard artifacts.
-acceptance-tokenboard-rollout: _acceptance-rollout-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" DREAM_ACCEPTANCE_UPDATED_BIN="$target_dir/release/dreamvm-tokenboard-v2" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test tokenboard_rollout -- --test-threads=1 --nocapture
-
-acceptance: _acceptance-rollout-runtime _acceptance-dev-runtime
+acceptance: _acceptance-runtime _acceptance-dev-runtime
     DREAM_ACCEPTANCE_STRICT=1 bash scripts/strict-test.sh just _acceptance-suite
 
 # Prove that Phoenix.CodeReloader recompiles changed Elixir through the
 # assembled application's Mix command before serving the next request.
 acceptance-phoenix-reload: _acceptance-dev-runtime
-    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --test-threads=1 --nocapture
+    target_dir="$(bash scripts/cargo-target-dir.sh)"; DREAM_ACCEPTANCE_STRICT=1 DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" bash scripts/strict-test.sh cargo test -p dreamvm-acceptance --test phoenix_code_reload -- --test-threads=1 --nocapture
 
 _acceptance-suite:
     #!/usr/bin/env bash
@@ -506,7 +473,7 @@ _acceptance-suite:
     # `target_dir` is resolved ONCE here instead of per line: it shells out to
     # `cargo metadata`, and fourteen lines were each paying for it.
     export target_dir="$(bash scripts/cargo-target-dir.sh)"
-    sweep_step "phoenix code reload" 'DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload --no-fail-fast -- --show-output --test-threads=1'
+    sweep_step "phoenix code reload" 'DREAM_CLI_BIN="$target_dir/release/dreamvm-phoenix-dev" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_code_reload --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "cluster" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test cluster --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "multi-peer remote monitor" 'cargo test -p dreamvm-acceptance --test multi_peer_remote_monitor --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "channels" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test channels --no-fail-fast -- --show-output --test-threads=1'
@@ -515,34 +482,6 @@ _acceptance-suite:
     sweep_step "phoenix features" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test phoenix_features --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "http2" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test http2 --no-fail-fast -- --show-output --test-threads=1'
     sweep_step "live dashboard OS data" 'RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test live_dashboard_os_data --no-fail-fast -- --show-output --test-threads=1'
-    # Tokenboard drives each Rust/BEAM seam through real LiveView handlers. The
-    # release suite uses only the Phoenix application embedded in the binary.
-    sweep_step "tokenboard seams" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_seams --no-fail-fast -- --show-output --test-threads=1'
-    sweep_step "tokenboard native gen_server" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_server --no-fail-fast -- --show-output --test-threads=1'
-    # Scheduler-owned fiber call and timeout behavior.
-    sweep_step "tokenboard native gen_call" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_native_gen_call --no-fail-fast -- --show-output --test-threads=1'
-    # Typed inline import and suspend rejection.
-    sweep_step "tokenboard imports" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_imports --no-fail-fast -- --show-output --test-threads=1'
-    # Rust-armed send_after and gen-server receive timeout.
-    sweep_step "tokenboard timers" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_timers --no-fail-fast -- --show-output --test-threads=1'
-    # Native, resource, and build information rendered through LiveView.
-    sweep_step "tokenboard observability" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_observability --no-fail-fast -- --show-output --test-threads=1'
-    # The Rust LiveView vertical: the dreamvm-tokenboard-liveview counter view
-    # mounted at /counter through the DREAM-shipped adapter (mount, heex! diff,
-    # client event, server-push tick).
-    sweep_step "tokenboard rust liveview" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_rust_liveview --no-fail-fast -- --show-output --test-threads=1'
-    # Run fiber changes against a debug daemon at least once so hard scheduler
-    # thread-affinity checks remain active:
-    #
-    #   cargo build -p dreamvm-cli   # debug
-    #   DREAM_CLI_BIN=<target>/debug/dreamvm RUSTFLAGS="--cfg acceptance" \
-    #     cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier
-    #
-    sweep_step "tokenboard fiber tier" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_fiber_tier --no-fail-fast -- --show-output --test-threads=1'
-    # One uninterrupted three-node process rollout: crash a node, replace it
-    # with the separately assembled native rule, and prove survivor state plus
-    # cross-node service continuity.
-    sweep_step "tokenboard rollout" 'DREAM_ACCEPTANCE_APP_SOURCE=bundle DREAM_CLI_BIN="$target_dir/release/dreamvm-tokenboard" DREAM_ACCEPTANCE_UPDATED_BIN="$target_dir/release/dreamvm-tokenboard-v2" RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance --test tokenboard_rollout --no-fail-fast -- --show-output --test-threads=1'
     # Daemon-spawn / OTP-oracle tests are ignored in the default Cargo run to
     # avoid parallel-load flakes. Run them serially and expose their output so
     # the strict wrapper can reject an internal skip.
