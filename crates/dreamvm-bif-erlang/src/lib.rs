@@ -70,7 +70,9 @@
 //! `libz-sys` stream so `zlib:deflateParams/3` can change a stream mid-flight
 //! without breaking byte identity with OTP, and `wcwidth_ffi` calls the host
 //! libc `wcwidth(3)` used by OTP's terminal code. `math_libm_ffi` calls the host
-//! `erf` and `erfc` functions that OTP uses. The optional `c-pcre2`
+//! `erf` and `erfc` functions that OTP uses. `time_calendar_ffi` calls the
+//! host `mktime` and `gmtime_r` for OTP-compatible local-time conversion.
+//! The optional `c-pcre2`
 //! feature selects PCRE2 (via its safe Rust wrapper) for regex constructs the
 //! default backend cannot represent.
 //!
@@ -198,6 +200,8 @@ pub(crate) mod stdlib;
 pub mod system_profile;
 mod term_to_binary;
 pub(crate) mod time_calendar;
+#[cfg(unix)]
+mod time_calendar_ffi;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod time_units_selected;
 pub mod trace;

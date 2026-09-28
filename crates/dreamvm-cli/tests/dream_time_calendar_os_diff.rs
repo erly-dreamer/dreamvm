@@ -592,3 +592,44 @@ fn time_calendar_os_diff_matches_otp() {
         );
     }
 }
+
+const LOCALTIME_DST_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    p("spring_unknown", erlang:localtime_to_universaltime({{2024,3,10},{2,30,0}}, undefined)),
+    p("spring_true", erlang:localtime_to_universaltime({{2024,3,10},{2,30,0}}, true)),
+    p("spring_false", erlang:localtime_to_universaltime({{2024,3,10},{2,30,0}}, false)),
+    p("ramadan_true", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, true)),
+    p("ramadan_false", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, false)),
+    p("large_year", erlang:localtime_to_universaltime({{300000,1,1},{0,0,0}}, undefined)).
+p(Key, Value) -> io:format("~s=~0p~n", [Key, Value]).
+"#;
+
+/// Compare fixed-TZ `mktime(tm_isdst)` cases the shape sweep cannot cover.
+#[test]
+fn localtime_dst_and_large_year_match_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = tempfile("time-cal-dst-diff", ".escript", LOCALTIME_DST_DRIVER);
+    for zone in ["America/New_York", "Africa/Casablanca", "UTC"] {
+        let mut otp_cmd = Command::new(otp_escript(&otp_root));
+        otp_cmd.arg(&script).env("TZ", zone);
+        let (otp_stdout, otp_stderr) =
+            run(otp_cmd, Duration::from_secs(20)).expect("OTP localtime escript");
+        assert!(otp_stderr.is_empty(), "OTP {zone}: {otp_stderr}");
+
+        let mut dream_cmd = Command::new(dream_bin());
+        dream_cmd
+            .args(["escript", &script.to_string_lossy()])
+            .env("TZ", zone);
+        let (dream_stdout, dream_stderr) =
+            run(dream_cmd, Duration::from_secs(20)).expect("DREAM localtime escript");
+        assert!(dream_stderr.is_empty(), "DREAM {zone}: {dream_stderr}");
+        assert_eq!(
+            parse_lines(&dream_stdout),
+            parse_lines(&otp_stdout),
+            "localtime conversion differs in {zone}"
+        );
+    }
+}

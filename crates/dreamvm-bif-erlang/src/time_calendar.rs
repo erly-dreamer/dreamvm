@@ -19,12 +19,11 @@
 //! ## Timezone for local-time BIFs
 //!
 //! `erlang:date/0`, `erlang:time/0`, `erlang:localtime/0`, and
-//! `erlang:localtime_to_universaltime/{1,2}` use `chrono::Local` to read the
-//! host's timezone (via `iana-time-zone`, chrono's `clock` feature). A missing
-//! or unparseable `TZ` env var falls back to UTC, chrono's documented
-//! behaviour, and acceptable for the headless single-tenant daemon. A full
-//! libc `localtime_r` integration with proper DST offsets is not different for
-//! a headless server; chrono delivers the same semantics.
+//! `erlang:date/0`, `time/0`, and `localtime/0` read the host timezone through
+//! `chrono::Local`. On Unix, `localtime_to_universaltime/{1,2}` calls the host
+//! `mktime` and `gmtime_r` through the narrow `time_calendar_ffi` module, as
+//! OTP does. Explicit DST hints and nonexistent local times require libc's
+//! `tm_isdst` conversion rather than a timezone offset approximation.
 //!
 //! ## `erlang:is_builtin/3`
 //!
@@ -42,7 +41,9 @@
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
+#[cfg(not(unix))]
+use chrono::TimeZone;
+use chrono::{Datelike, Local, Timelike, Utc};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
 use dreamvm_error::Exception;
@@ -688,16 +689,29 @@ fn local_to_utc_seconds(
         return None;
     }
 
+    #[cfg(unix)]
+    {
+        let isdst = match hint {
+            DstHint::On => 1,
+            DstHint::Off => 0,
+            DstHint::Unknown => -1,
+        };
+        return crate::time_calendar_ffi::local_to_utc_seconds((y, mo, d, h, mi, s), isdst);
+    }
+
+    #[cfg(not(unix))]
     let naive =
         chrono::NaiveDate::from_ymd_opt(y as i32, mo, d).and_then(|nd| nd.and_hms_opt(h, mi, s))?;
 
-    // OTP `local_to_univ` forces the interpretation via `mktime(tm_isdst)`:
+    // On non-Unix hosts, chrono is the available fallback. OTP
+    // `local_to_univ` forces the interpretation via `mktime(tm_isdst)`:
     // `true` treats the wall clock as DST (summer-time offset), `false` as
     // standard time, `undefined` lets the OS pick per the date. chrono's
     // `LocalResult` only disambiguates the genuinely-ambiguous fold hour, so
     // for the common unambiguous case we must apply the offset ourselves to
     // mirror the forced interpretation. Derive the zone's standard and DST
     // offsets by probing two unambiguous instants in the same year.
+    #[cfg(not(unix))]
     let utc_secs = match hint {
         DstHint::Unknown => {
             // Natural offset for this instant (OS decides per the date).
@@ -714,12 +728,14 @@ fn local_to_utc_seconds(
         }
     };
 
+    #[cfg(not(unix))]
     Some(utc_secs)
 }
 
 /// UTC seconds for `naive` interpreted in `chrono::Local`, taking the OS's
 /// natural DST decision for the date. Falls back to the pure-UTC reading on a
 /// DST gap (non-existent local time) -- matching the prior behaviour.
+#[cfg(not(unix))]
 fn chrono_natural_utc_secs(
     naive: &chrono::NaiveDateTime,
     y: i64,
@@ -747,6 +763,7 @@ fn chrono_natural_utc_secs(
 /// the smaller offset as standard time and the larger as DST. In a zone
 /// without DST both probes agree and the pair is equal -- mirroring OTP's
 /// `!sys_daylight` path where the hint becomes a no-op.
+#[cfg(not(unix))]
 fn zone_offsets_for_year(year: i32) -> (i32, i32) {
     use chrono::Offset;
     let probe = |month: u32| -> i32 {
