@@ -11,20 +11,12 @@ default = []
 # Caller-thread counters for term storage, ownership, and graph-copy work.
 # Normal builds contain neither the counter storage nor recording calls.
 test-observability = []
-# Private RA-1 and RA-2 shadow kernels for comparing execution-word address,
-# collector/root authority, and message-fragment ownership. These never change
-# production `Term`, mailboxes, or GC.
-term-address-tournament = []
-# Temporary proof boundary for the selected non-owning term and heap kernel.
-# On 64-bit targets it adds the private ExecutionWord, FragmentStorageWord,
-# storage-coordinate, and object-header-v1 proofs plus private authority, the
-# term-only RegionSet owner, guarded append and projection core, and
-# family-transition scaffolding. It also compiles the selected private B5
-# storage, Fragment, and closed persistent-map precursors and their lifecycle
-# proofs without granting a production constructor. The owner does not enter
-# ProcessHeap until the atomic slice 5b replacement.
-# Constructors remain on the legacy representation until the atomic V1a
-# vertical crosses them.
+# Compile-time boundary for the selected non-owning term and heap kernel. On
+# 64-bit targets it provides the private ExecutionWord, FragmentStorageWord,
+# storage-coordinate, object-header-v1, Fragment, persistent-map, and B5
+# RegionSet authorities used by the selected ProcessHeap and converted runtime
+# holders. The default composition retains the legacy representation until the
+# complete C1 authority switch deletes it.
 term-heap-kernel-migration = ["dep:triomphe"]
 # Internal witness selected by every native entry that still consumes the
 # owning `Term` word ABI. The term crate is Cargo's feature-unification
@@ -118,24 +110,6 @@ harness = false
 [[bench]]
 name = "cons_registry"
 harness = false
-
-# Structural list and tuple traversal through the RA-1 shadow address modes.
-[[bench]]
-name = "term_address_tournament"
-harness = false
-required-features = ["term-address-tournament"]
-
-[[example]]
-name = "term_address_packet"
-required-features = ["term-address-tournament"]
-
-[[example]]
-name = "term_collector_packet"
-required-features = ["term-address-tournament"]
-
-[[example]]
-name = "term_fragment_packet"
-required-features = ["term-address-tournament"]
 
 # The crate keeps `unsafe` denied except in its audited representation and
 # allocation kernels, the lifetime-bound `Arena::for_region` constructor, and

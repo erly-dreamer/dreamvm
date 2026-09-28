@@ -17,7 +17,7 @@ than repeating those authorities.
 
 Detailed sequencing and completion gates live in [`docs/plans/`](../plans/).
 
-### Rust and BEAM process convergence - selected, implementation open
+### Rust and BEAM process convergence - selected, parked behind file 02
 
 ADR 0045 selects ordinary MFA and fun invocation from a live native process as
 an execution-mode transition of that same process. Rust and BEAM therefore
@@ -26,23 +26,13 @@ execution owner. A real call to another process and explicit isolated eval
 remain different operations.
 
 Production still routes native apply through fresh transient processes, and
-async and thread homes still use `TaskBridge` as a second message owner. The
-high-priority convergence program consumes C1 through C5 of the runtime
-architecture plan rather than creating temporary term, mailbox, root, or code
-lifetime authority. The semantic fixture spine and complete local and
-cross-owner selected counters BIF vertical are now in place. Counters use a
-canonical MagicRef identity with weak same-VM recovery in both heap
-compositions, including the selected inbound codec recipe. The selected BEAM
-ETF BIF routes now run through one continuation-bearing C1 boundary with
-bounded encode and decode work, scheduler-owned identity effects, complete
-rooting, and pinned-OTP real-BEAM evidence. Selected `dreamvm_native:get_state`
-now closes one real mailbox-await producer and consumer with a process-owned
-move-only recipe, and the selected BEAM send boundary covers opcode and
-`erlang:send/2,3` destinations without a second owning-term authority. The
-default callback and send paths remain deletion work. The remaining work joins
-the broader resident mailbox, exact-pid apply, parent publication, fun
-generation, and every native home. Public guides continue to describe current
-helper behavior until the activation and bridge-deletion gates pass. See the
+async and thread homes still use `TaskBridge` as a second message owner. That
+later convergence will consume C1 after its closeout and the already-production
+C3 base, plus file 03 `ProcessHome` and C5 work. It is not part of the file 02
+closeout and must not reopen C1 or pull parent publication, native homes, or
+generated execution into the default heap and root switch. Public guides
+continue to describe current helper behavior until its own activation and
+bridge-deletion gates pass. See the
 [process-convergence plan](../plans/rust-beam-process-convergence.md) and its
 [normative design](../design/process/rust-beam-process-convergence.md).
 
@@ -127,11 +117,11 @@ before quiet-host baselines, and keeps AOT private as a deterministic
 inspection surface shared with JIT. See the
 [OTP performance gap closure plan](../plans/otp-performance-gap-closure.md).
 
-### Runtime architecture ceiling removal - active
+### Runtime architecture ceiling removal - active C1 closeout
 
-The remaining C1/C3 work is a closeout, not another prototype program. C3's
-file-02 resident authority is in production: scheduler-local `ResidentStore`,
-exact `RunLease`, membership, terminal removal, and selected
+The remaining file 02 work is a C1 closeout, not another prototype program.
+C3's resident authority is already in production: scheduler-local
+`ResidentStore`, exact `RunLease`, membership, terminal removal, and selected
 `ArrivalIngress` own their live boundaries. Owner-granted movement,
 restamping, consuming transfer, and balancing policy are later work and do not
 belong to this closeout.
@@ -266,112 +256,6 @@ recorded budget. See the
   ADR 0048 direct-cutover arc, run workspace nextest after each production
   switch and one serialized preflight only after the integrated arc and bridge
   deletion are complete.
-
-## Last completed
-
-**The conformance corpus found the defects it was built to find.** The tier
-went from two suites to 43 OTP suites, 170 Elixir files and an ecosystem tier,
-and the parity work that followed came from what it reported rather than from a
-hand-authored list of suspicions.
-
-The one worth remembering is the cheapest to state and was the most expensive
-to reach. Twenty Elixir baselines could not be recorded because their suites
-wedged partway, at a case count that moved with the ExUnit seed. That variance
-was the finding: a specific test hung, and how much of the suite survived
-depended on when the shuffle reached it. It was `unused import`, and under it
-was a VM defect — `fun M:F/A` with a variable module compiles to `make_fun/3`,
-and that dispatch arm signalled autoload for any unresolved target instead of
-only an absent module. Autoload's guard is keyed on the module, so a module
-that loads fine but lacks the function never trips it: signal, load, re-run,
-miss, signal, forever. `elixir_import` asks a module for its macros with
-`fun Ref:'__info__'/1`, so **every `import :lists` in Elixir wedged the VM**.
-
-Two methodological notes that paid for themselves:
-
-- **A hang is a no-reply, not a wrong answer.** The first diagnosis blamed the
-  boot driver's slot budget, which was a real and separate defect worth fixing
-  on its own terms — it capped how much work a user program could do, and
-  `elixir`/`escript` hand a whole program to one `apply` directive. Removing it
-  changed only *which mechanism terminated the hung run*. The suite still
-  wedged. A fix that changes the symptom and not the outcome has not been
-  verified against the observable.
-- **The reduction has to keep the real shape.** `fun lists:'__info__'/1`
-  written literally does not reproduce it — the compiler folds a literal module
-  into a different path — and neither does `apply(F, Args)`, which routes
-  through an already-correct arm. Three probes passed before one failed, and
-  each passing probe was evidence about the shape rather than about the bug.
-
-Also closed here: the same arm raised `badfun` where OTP raises `undef` and
-skipped `'$handle_undefined_function'/2`, which OTP reaches from fun calls; and
-removing the slot ceiling unblocked `binary_module_SUITE` and `ref_SUITE`,
-both of which had been recorded as unbaselineable for a cause that did not
-exist.
-
-**Then the corpus caught the harness lying about the oracle.** `ref_SUITE`'s
-one remaining divergence ran the wrong way — C BEAM failed where DREAM passed
-— and that shape deserves more suspicion than an ordinary divergence, because
-a case the oracle itself fails is not evidence about DREAM in either
-direction. It was `-setcookie` arriving twice at every `?CT_PEER()` peer, once
-from the inherited `ERL_FLAGS` and once from `peer`'s own argv. OTP's
-`auth:init_setcookie/3` discards *any* duplicate — identical values included —
-and falls back to `$HOME/.erlang.cookie` without logging, so C BEAM's peers
-authenticated with the wrong cookie and were rejected at the handshake, across
-the whole distribution-capable tier rather than this one case. DREAM took the
-first occurrence instead, agreed with its peer, and "passed".
-
-Both halves were wrong and both are fixed: the driver clears `ERL_FLAGS` once
-the emulator has consumed it, and DREAM resolves its cookie under OTP's
-multiplicity rule rather than first-wins. DREAM completing a handshake C BEAM
-refuses is the wrong direction for a divergence to run.
-
-Landed alongside: **the classification discipline is enforced rather than
-merely documented.** `check-corpus-classification` fails on a divergence still
-carrying the placeholder a re-record writes and on any classification outside
-the register's taxonomy, and a whole suite that is off-target for one
-structural reason can be classified once — with a mandatory note, because that
-escape removes the entire suite from per-case review.
-
-**Before that: the audrey audit corpus, worked out.** 448 findings across 48
-files, in eleven chunks. What the pass was actually worth is not the count:
-roughly half of every file declined, and the declines were where the evidence
-lived. Three separate premise classes accounted for most of them, each
-killed once rather than thirteen times, and several findings were
-*backwards*, proposing rewrites that measured 2.3x and 4.1x slower than
-what they replaced: a "deep clone" that is a refcount bump, an
-"allocation" in a `Vec::new()` that does not allocate.
-
-The correctness results worth remembering, none of them the finding as
-filed:
-
-- `crypto:hash_xof/3` refused fixed-length digest atoms that OTP
-  accepts, so a working OTP program crashed here. Proving that turned up
-  an upstream information leak: past the digest length OTP returns
-  uninitialised heap memory, recorded in
-  [`upstream-issues.md`](upstream-issues.md) as `noted`.
-- `pg` group names went through a private converter that emitted
-  `INTEGER_EXT` where OTP emits `SMALL_INTEGER_EXT`, and the group table
-  hashes by variant, so the same join from DREAM and from a C BEAM peer
-  landed in two different groups.
-- A `.beam` naming a BIF this VM lacks aborted the node instead of
-  raising `undef`; `APPLY_FUN_MAX_DEPTH` counted levels rather than the
-  stack it was protecting, so in a debug build the guard never fired
-  before the segfault it exists to prevent.
-- `inet:parse_ipv4_address/1` returned `{10,0,0,1}` for `"010.0.0.1"`
-  where OTP's `inet_aton(3)` grammar gives `{8,0,0,1}`.
-- `safe_fixtable/2` was bookkeeping. It reported who held a fix and
-  changed nothing about how a traversal ran, which was defensible only
-  while the hash backend's erase happened to perturb nothing. Making
-  `next/2` O(1) (18.4 ms to 275 us over 5000 keys) required implementing
-  the guarantee for real.
-- The task-less signal drain, which is the whole signal path for a Rust
-  host or fiber, had drifted from the interpreter's: no EEP-76 priority,
-  no `unlinking` check, no seq-trace token.
-
-Method notes that paid for themselves: verify the citation before the
-claim (line numbers drift, and several cited functions did not exist);
-check a shared premise once; measure the proposal against the status quo
-rather than against the finding's description of it; and treat a comment
-that argues for the code as the tell rather than the reassurance.
 
 ## Later-wave research
 

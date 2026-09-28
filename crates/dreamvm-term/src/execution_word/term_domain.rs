@@ -1128,10 +1128,6 @@ impl SchedulerTermLease {
         control.term_scope_epoch = NonwrappingClock::starting_at(term_scope_epoch);
     }
 
-    #[allow(
-        dead_code,
-        reason = "the private RegionSet path is not embedded in production storage"
-    )]
     pub(super) fn mint_publication_target_marker(
         &self,
     ) -> Result<PublicationTargetMarker, TermDomainClockRejection> {
@@ -1245,10 +1241,6 @@ impl PublicationTargetReceipt {
 /// nonwrapping owner and scope values. Borrowing the marker mutably creates the
 /// only target witness accepted by a publication guard. The marker is
 /// coordination metadata, not itself a production publication target.
-#[allow(
-    dead_code,
-    reason = "the private RegionSet path is not embedded in production storage"
-)]
 pub(super) struct PublicationTargetMarker {
     domain: Weak<TermDomainState>,
     generation: RegionOwnerGeneration,
@@ -1322,10 +1314,6 @@ impl FragmentHeapCopyDestination {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "the private RegionSet path is not embedded in production storage"
-)]
 impl PublicationTargetMarker {
     pub(super) fn pin_receipt(&self) -> PublicationTargetReceipt {
         PublicationTargetReceipt {

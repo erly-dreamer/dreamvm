@@ -1,15 +1,13 @@
-//! Private proof encoding and structural seal for `execution-word-v1`,
+//! Private selected encoding and structural seal for `execution-word-v1`,
 //! `fragment-word-v1`, and `object-header-v1`.
 //!
 //! This module is available only under `term-heap-kernel-migration`. It fixes
-//! one representation contract and contains the private term-only RegionSet
-//! owner, guarded append, projection core, Slice 5a shallow root-admission
-//! identity, and an inactive safe empty-manifest Fragment-to-B5 copy precursor
-//! for the currently closed value, VM-local identity, and self-describing
-//! NativeRecord families. It does not
-//! change current
-//! [`crate::Term`] constructors, production ownership, root inventory, or
-//! collector paths. All minting and raw classification stays behind
+//! one representation contract and contains the private B5 RegionSet owner,
+//! guarded append and projection core, root-admission identity, Fragment
+//! lifecycle, and typed build and transfer authorities used by the selected
+//! `dreamvm-gc::ProcessHeap`. It does not change legacy [`crate::Term`]
+//! constructors or the default runtime composition. All minting and raw
+//! classification stays behind
 //! [`ExecutionWordProof`]. Decoding a direct word yields an address candidate
 //! only. A heap owner must validate that candidate
 //! against its live allocation and recover provenance from the allocation's

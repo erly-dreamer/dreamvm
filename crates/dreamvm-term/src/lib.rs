@@ -57,29 +57,17 @@
 //! - `test-observability` exposes caller-thread physical storage and ownership
 //!   counters for maintainer measurement packets. Normal builds contain no
 //!   observer storage or recording statements.
-//! - `term-address-tournament` exposes private maintainer shadow kernels for
-//!   address-mode, collector/root-authority, and fragment-ownership
-//!   experiments. It does not change the production `Term`, mailbox, or
-//!   collector.
-//! - `term-heap-kernel-migration` selects the proof-only authority boundary
-//!   for the non-owning kernel. It is mutually exclusive with the old arena
+//! - `term-heap-kernel-migration` selects the non-owning kernel used by the
+//!   selected runtime composition. It is mutually exclusive with the old arena
 //!   authority and every native entry that still consumes the owning `Term`
-//!   ABI. On 64-bit targets it exposes the private `ExecutionWord`,
-//!   `FragmentStorageWord`, storage-coordinate, and `object-header-v1` proof
-//!   facade, the canonical local Fragment lifecycle, and the private VM
-//!   term-publication lifetime, the private historical Slice-4 attachment
-//!   proof, and the selected B5 RegionSet owner.
-//!   The doc-hidden proof facade exposes structural word mints plus one
-//!   higher-ranked empty-owner callback used by the scheduler's Slice 5a
-//!   checks. That callback cannot return the owner. Its weak-only scan identity
-//!   retains no VM, term-domain, RegionSet, or backing ownership and grants
-//!   only shallow exact-locus validation, never field projection or mutation.
-//!   The higher-ranked callback now lends that exact eight-byte B5 owner to
-//!   the scheduler's root-admission proof. Construction and collection remain
-//!   private and the feature grants no production constructor.
-//!   The core is not embedded in `ProcessHeap`; that atomic replacement remains
-//!   slice 5b. The seam changes no production term path and grants no
-//!   attachment or production RegionSet authority.
+//!   ABI. On 64-bit targets it provides the private `ExecutionWord`,
+//!   `FragmentStorageWord`, storage-coordinate, `object-header-v1`, Fragment,
+//!   persistent-map, and B5 RegionSet authorities. The selected
+//!   `dreamvm-gc::ProcessHeap` embeds that RegionSet owner and exposes only
+//!   owner-scoped build, projection, transfer, root, and collection operations.
+//!   The default composition retains the legacy representation until the
+//!   complete C1 authority switch; the feature grants no attachment authority
+//!   and no raw owner or execution-word API.
 //!
 //! # BEAM term ordering
 //!
@@ -113,10 +101,6 @@ compile_error!(
 );
 
 // Copy destinations and the scheduler's thread-local process-arena context.
-#[cfg(feature = "term-address-tournament")]
-#[allow(unsafe_code)]
-#[doc(hidden)]
-pub mod address_tournament;
 mod arena;
 /// Raw cons-cell and region primitives used by the copying collector.
 ///
@@ -134,14 +118,8 @@ mod binary_data;
 mod binary_storage;
 pub mod bit_binary;
 mod cached_atom;
-#[cfg(feature = "term-address-tournament")]
-#[doc(hidden)]
-pub mod collector_tournament;
 #[doc(hidden)]
 pub mod external_manifest;
-#[cfg(feature = "term-address-tournament")]
-#[doc(hidden)]
-pub mod fragment_tournament;
 // Default slab-backed cons allocator. `safe-cons-box` selects the per-cell
 // `Box` implementation instead.
 #[cfg(all(not(feature = "safe-cons-box"), not(feature = "unsafe-arena")))]

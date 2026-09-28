@@ -8,7 +8,6 @@
 //!   `unsafe-jit` stages, the skewed-feature composition, and the full
 //!   `just gate` integrity set (check-layers, check-bif-duplicates,
 //!   check-shim-callers, check-runtime-shims, check-compat-matrix,
-//!   check-slice-5b-census,
 //!   check-doc-style, surface-inventory, fixture/oracle checks, external Rust
 //!   consumers, and native SDK lints).
 //! - `check-preflight-prerequisites`: run only the strict, read-only
@@ -286,7 +285,6 @@ mod check_feature_skew;
 mod check_process_exit_callers;
 mod check_runtime_shims;
 mod check_shim_callers;
-mod check_slice_5b_census;
 mod check_test_deadlines;
 mod check_toolchain_resolution;
 mod corpus;
@@ -407,10 +405,6 @@ fn main() {
         Some("check-doc-style") => exit_on_err(check_doc_style::cmd_check_doc_style()),
         Some("check-shim-callers") => exit_on_err(check_shim_callers::cmd_check_shim_callers()),
         Some("check-runtime-shims") => exit_on_err(check_runtime_shims::cmd_check_runtime_shims()),
-        Some("check-slice-5b-census") => {
-            let write = args.any(|arg| arg == "--write");
-            exit_on_err(check_slice_5b_census::cmd_check_slice_5b_census(write))
-        }
         Some("check-process-exit-callers") => {
             exit_on_err(check_process_exit_callers::cmd_check_process_exit_callers())
         }
@@ -622,10 +616,6 @@ fn usage() {
          fast-fail gate (use bif_X_inner for cross-BIF chaining)"
     );
     eprintln!("  check-runtime-shims   validate ADR 0048 runtime shim markers and ledger rows");
-    eprintln!(
-        "  check-slice-5b-census verify the generated legacy-authority profile censuses; \
-         --write regenerates them"
-    );
     eprintln!(
         "  check-facade-aliases  assert the Rustler shim's `__private` exports every name \
          the `#[bif]`, `#[nif]`, `init!`, and `#[resource_impl]` expansions emit through it"
@@ -1075,11 +1065,6 @@ fn cmd_preflight() -> Result<(), String> {
         (
             "xtask check-runtime-shims",
             &["xtask", "check-runtime-shims"],
-            None,
-        ),
-        (
-            "xtask check-slice-5b-census",
-            &["xtask", "check-slice-5b-census"],
             None,
         ),
         (

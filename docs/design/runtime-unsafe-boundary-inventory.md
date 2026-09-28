@@ -273,45 +273,16 @@ Flags: `PLANNED`, `FEATURE-OPEN`.
   `crates/dreamvm-term/Cargo.toml` (`term-heap-kernel-migration`), and
   `crates/dreamvm-gc/src/execution_word_proof.rs`.
 
-### U05A: shadow tagged-pointer address resolver
+### Retired U05A: shadow tagged-pointer address resolver
 
-Flags: `GATED`, `PLANNED`, `FEATURE-OPEN`.
-
-- Current operation and invariant: the address tournament reconstructs a raw
-  pointer from a shadow tagged word with `with_exposed_provenance`, then uses
-  pointer addition and `read` to load flat object words. Its private builder,
-  immutable fixed extents, owner lifetime, and index validation must keep every
-  load within one live shadow allocation. It changes no production `Term`.
-- Current gate and default: `dreamvm-term/term-address-tournament` is off by
-  default and gates the locally allowed unsafe module. This is an experiment
-  gate, not a production unsafe feature or an ADR 0009 adoption decision.
-- Present owner and evidence: `dreamvm-term::address_tournament` owns the
-  shadow resolver and compares tagged pointer, relative offset, and hybrid
-  candidates over identical logical graphs. Its packet is decision evidence
-  only.
-- Selected future owner or capability: ADR 0041 selects canonical direct
-  `ExecutionWord` values projected only through the owning `RegionSet`. The
-  exact production projection owner is known; whether its minimal provenance
-  kernel needs a distinct feature or remains part of the canonical tag kernel
-  must be recorded when C1 implements it.
-- Fresh evidence required: production storage must replace the private shadow
-  builder in provenance, bounds, stale-generation, wrong-space, movement, and
-  external-owner tests. A necessary canonical projection needs a direct
-  soundness audit; any swappable unsafe optimization needs fresh ADR 0009
-  comparison and benchmark evidence.
-- Deletion or recertification condition: delete the tournament after the
-  production `RegionSet` projection and its evidence land. Do not promote its
-  raw resolver or lifetime phantom as production authority.
-- Trust, multi-VM, and density risk: the shadow graph is internally generated
-  and cannot model hostile or stale runtime words by construction. Production
-  must reject another VM's region and dead generations without a global lookup
-  or per-word owner field.
-- Exact source evidence: `crates/dreamvm-term/src/lib.rs`
-  (`term-address-tournament` cfg and local unsafe allowance),
-  `crates/dreamvm-term/src/address_tournament.rs` (`PointerResolver`,
-  `PointerObject`, `with_exposed_provenance`, and `ObjectAccess::load`),
-  `crates/dreamvm-term/Cargo.toml`, and the
-  [term address tournament](../perf/experiments/term-address-tournament.md).
+The default-off address tournament, its raw tagged-pointer resolver, relative
+and hybrid controls, feature, examples, benchmark, and focused tests are
+deleted. Coallocated B5 is the sole selected RegionSet representation, and its
+owner-scoped projection kernel is recorded by U05B. The
+[historical tournament report](../perf/experiments/term-address-tournament.md)
+and Git history retain the comparison and exact source. They grant no reusable
+unsafe exception. Any later swappable projection optimization requires fresh
+ADR 0009 evidence rather than reviving this shadow resolver.
 
 ### U05B: selected RegionSet storage kernel
 

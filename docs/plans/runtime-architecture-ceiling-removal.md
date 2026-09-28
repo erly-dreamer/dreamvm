@@ -22,6 +22,12 @@ lives in the
 The continuation plan cannot be used to defer an authority split, bridge, or
 proof required by the checkpoint below.
 
+File 02 owns only the remaining C1 default-authority switch, deletion, and
+validation closeout on the production C3 resident base. Later C3 movement,
+file 03 process-home work, C2 policy, and C4 through C6 remain parts of this
+broader architecture program, but they do not block file 02. The
+[current plan](../process/plan.md) owns that active scope and priority.
+
 Detailed state machines remain in the
 [runtime authority protocols](../design/runtime-authority-protocols.md), the
 [term and heap migration](../design/term/term-heap-kernel-migration.md), the
@@ -47,39 +53,17 @@ compatibility backend. Comparison and rollback use repository history.
 | Term ownership | One coallocated B5 `RegionSetOwner` inside each `ProcessHeap`, plus literal owners, Fragments, and exact external manifests, owns storage. The owner has fixed direct spaces, lazy cold slots, and owner descriptors. A deferred family may use a family-specific owner-level descriptor, but its owner never enters execution-word storage. Slice 5b is heap-only; Fragment attachment is a later optional 5c schema opening. | Under the selected feature, `ProcessAdmission` carries Process plus ProcessHeap and the heap embeds B5. Exact Fragment, `OwnedTerm`, cohort, and direct-build coordinators are real consumers. The complete all-holder and default switch remains open, and no attachment capability is selected. | Complete one atomic Slice 5b cut across every running, stopped, public, detached, literal, metadata, and durable subsystem holder. Delete generic `OffHeapTerm` and owning-`Term` conversion authority while using heap-copy-only ingress. Zero-copy attachment remains closed until a continuation packet proves and opens 5c atomically. |
 | Heap and roots | One compacting generational process heap contract, one typed `RootInventory`, and one safe production backend share identical words, roots, manifests, and behavior. A feature-gated unsafe algorithm may compete later without changing those authorities. | The scheduler's selected `RootInventory` counts and visits opaque `ExecutionWord` holders and remains live through the ProcessHeap coordinators. Default collection, density, and complete holder conversion remain open. | Replace the old cons slab and stable-box ledger, prove minor, major, and full movement with the safe backend, pass the hard density gate, and delete the incompatible old arena. Unsafe backend and default-policy work belongs to continuation. |
 | Detached ownership | One canonical exact `Fragment` authority owns a self-contained graph, root offsets, typed external leases, and its exact external manifest. Heap copy is mandatory in 5b; attachment retention may open only after the independent 5c proof. Public owned Rust terms are explicit boundary values, not VM carriers. | Selected lower consumers install Fragment, `OwnedTerm`, and one-backing cohorts into ProcessHeap. Generic `OffHeapTerm` and other detached boundaries remain across unconverted subsystems. | Slice 5b replaces every reachable generic detached boundary and proves exact build, seal, transfer, copy, retirement, and manifest release. Continuation may optimize sharing, integration, adoption, chunking, and placement over that closed authority, but cannot retain a generic owner or conversion seam. |
-| Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, one-mutex `ArrivalIngress` cohort, scheduler-local indexed arena of boxed residents, whole-store-borrowing non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. ADR 0045 selects one logical execution matrix with lazy out-of-line BEAM state. ADRs 0048 and 0051 require direct, production-first authority cuts. | The selected PID lifecycle, lazy `ArrivalIngress`, N=1 owner-local batch, typed notice transport, scheduler-local `ResidentStore`, stable slot arena, boxed resident body, exhaustive membership, scoped `ResidentOps`, and whole-store-borrowing `RunLease` are production. The selected producer and delivery-wake authorities are deleted. Fixed residency remains; movement and consuming transfer are open. | Add consuming owner-granted movement over the existing ingress and lease authorities. Preserve full generation validation, real mailbox fold and OTP signal behavior, growth density, wake and park, transfer, and terminal close. |
-| Rust and BEAM process execution | ADR 0045 selects process-owned MFA and fun apply as an active-mode transition of one pid, resident, mailbox, lifecycle, and process-local state owner. Process call and explicit isolated eval remain distinct. | Native MFA and fun apply still create transient helper processes. Async and thread homes still remove mailbox terms through `TaskBridge`. The selected endpoint has no production adoption. | Publish and resume one native parent around interpreted or generated child execution, preserve exact roots, scheduling, cancellation, and code lifetime, then directly switch each complete process home and delete its helper and second-mailbox authority. |
-| Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. Entry consumes production `RunLease`; yield or suspension returns it before publication, and resume consumes a fresh lease. | A shared static schema and verifier precursor exist. C3 production `RunLease` is implemented, but no generated path consumes a runtime admission certificate and C1 keeps generated execution disabled. | After C1, close the minimum execution-word-safe local-region product, verifier, roots, reductions, `RunLease`, yield, resume, and typed exits required by ADR 0050. Then complete the broader real `gen_server` vertical. |
-| Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b first creates an interpreter-only era with a rejection-only legacy tag. Close P4 without opening production. After C1, completed C3, and minimum C5, prove the exact scheduled local-call surface under consumed `RunLease` and switch it on default-off. Route every other form to the interpreter and delete residual legacy lifetime scaffolding. |
-| Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. No integrated packet yet spans every holder, default collector, statepoint, producer, literal activation, and binding authority. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
-
-The selected interpreter now routes `erlang:trace_delivered/1` through a
-purpose-specific barrier over every physical scheduler, including workers
-above the reported online count. The caller receives its fresh reference
-immediately, while the `{trace_delivered, Tracee, Ref}` system marker waits
-behind call and send events admitted before each scheduler's next complete
-ingress pass. Current and former VM-local pids and `all` are accepted; foreign
-or malformed targets retain OTP's `badarg`. Caller exit and participant loss
-retire the unfinished marker without replay or partial publication.
-
-This closes the current selected process-tracer call and send consumer, not the
-whole OTP trace-delivery contract. Legacy module and IP tracer drains, selected
-sequence-trace and profile producers, node-wide trace installation, and any
-future producer whose admission occurs after the raw-control ingress cutoff
-still need their own complete authority before they can join this barrier.
-
-The selected boundary closes the former sibling `is_process_alive` blocker.
-Every non-self local query now publishes an owner-routed request behind the
-target's older signals and returns through the caller's arrival owner. Target
-exit and fatal ingress retirement preserve the prepared default-false reply;
-only the caller reply fold completes the parked BIF.
+| Process authority | ADR 0043 selects one joined generation-stamped admission transaction, stable `ArrivalCell`, one-mutex `ArrivalIngress` cohort, scheduler-local indexed arena of boxed residents, whole-store-borrowing non-cloneable `RunLease`, per-sender-target ordering, and consuming owner-granted transfer. ADR 0045 selects one logical execution matrix with lazy out-of-line BEAM state. ADRs 0048 and 0051 require direct, production-first authority cuts. | The selected PID lifecycle, lazy `ArrivalIngress`, N=1 owner-local batch, typed notice transport, scheduler-local `ResidentStore`, stable slot arena, boxed resident body, exhaustive membership, scoped `ResidentOps`, and whole-store-borrowing `RunLease` are production. The selected producer and delivery-wake authorities are deleted. Fixed residency remains; movement and consuming transfer are open. | Later, outside file 02, add consuming owner-granted movement over the existing ingress and lease authorities. Preserve full generation validation, real mailbox fold and OTP signal behavior, growth density, wake and park, transfer, and terminal close. |
+| Rust and BEAM process execution | ADR 0045 selects process-owned MFA and fun apply as an active-mode transition of one pid, resident, mailbox, lifecycle, and process-local state owner. Process call and explicit isolated eval remain distinct. | Native MFA and fun apply still create transient helper processes. Async and thread homes still remove mailbox terms through `TaskBridge`. The selected endpoint has no production adoption. | Later, outside file 02, publish and resume one native parent around interpreted or generated child execution, preserve exact roots, scheduling, cancellation, and code lifetime, then directly switch each complete process home and delete its helper and second-mailbox authority. |
+| Native statepoints | A scheduler-local running bank and compact process-owned spill use descriptor-verified explicit publication. Typed exits, effect phases, exact roots, reductions, exceptions, interrupts, and continuations reconstruct one process without replay. AOT and JIT consume one schema. Entry consumes production `RunLease`; yield or suspension returns it before publication, and resume consumes a fresh lease. | A shared static schema and verifier precursor exist. C3 production `RunLease` is implemented, but no generated path consumes a runtime admission certificate and C1 keeps generated execution disabled. | Later, outside file 02, close the minimum execution-word-safe local-region product, verifier, roots, reductions, `RunLease`, yield, resume, and typed exits required by ADR 0050. Then complete the broader real `gen_server` vertical. |
+| Native code lifetime | ADR 0050 selects one `NativeCodeService` per VM as the sole bounded P3 artifact-store and P4 binding-directory authority. The code server retains generation lifecycle and each exact module/literal owner, while activations and continuations own binding leases. P3 and P4 proof work may precede C1 and C3 while unreachable. Production follows both cutovers and the initial C5 packet; later AOT enters through the same service. | ADRs 0042 and 0044 close the product, ownership, and binding contract. P1, P2, and the bounded P3 store are inactive and production-unreachable. One opaque owner is rooted per exact VM, with separate stores and accounting across VMs. The code-server generation-record and seal half of P4 is implemented and unreachable from native code. The P4 binding directory remains absent. Current default-on `LegacyPerHookBindingV1` and `LegacyOwningAbi12` remain executable until 5b. | Slice 5b creates an interpreter-only era with a rejection-only legacy tag. Later C4 and C5 work may close P4 and open the exact default-off scheduled local-call surface; it does not block file 02. |
+| Evidence | Structural counters are the loaded-host feedback loop. Real fixtures, the independent interpreter, pinned OTP, Loom, fault injection, and density packets close correctness and representation gates. | The selected lower term, ProcessHeap, root, resident, and RunLease authorities now compose. File 02 still needs integrated C1 holder and default-collector evidence; later statepoint, literal-activation, and binding evidence belongs to its own work. | Run focused checks and `just gate` per coherent commit, workspace nextest after each production switch, then one final integrated preflight. Continuation begins by recording the first new quiet-host baseline. |
 
 The execution-word decision tightens the transitional contract described by
 the term migration design. An unmigrated family may retain an old payload only
 inside a `RegionSetOwner` or fragment-manifest descriptor. A copyable execution
-word refers to that descriptor. The old owning value itself cannot be stored in X,
-Y, a stack, a root, a message, a spill, or a stopped continuation. Wave 1 must
-amend the term design and governing ADRs before a constructor crosses.
+word refers to that descriptor. The old owning value itself cannot be stored in
+X, Y, a stack, a root, a message, a spill, or a stopped continuation.
 
 ## Non-negotiable core invariants
 
@@ -1519,6 +1503,11 @@ already the sole authority for that type or protocol.
 
 ## Exact checkpoint gate
 
+This is the completion gate for the broader C0 through C6 architecture
+program, not the file 02 acceptance gate. File 02 stops after the C1 default
+switch, deletion, and validation closeout described by the current plan; C2
+policy, later C3 movement, and C4 through C6 remain here for their own work.
+
 Core structural convergence passes only when all statements below are true at
 the same revision:
 
@@ -1570,11 +1559,11 @@ the same revision:
    by recording the quiet-host baseline and updating the active performance
    frontier.
 
-If any statement is false, work remains in this plan. Passing the checkpoint
-does not claim that a deferred term family, physical native engine, host-wide
-text store, placement policy, or public AOT product is complete. It makes
-those follow-on changes safe to pursue without preserving the discarded
-structural ceilings.
+If any statement is false, work remains in this broader plan, but that does not
+extend file 02 past its C1 boundary. Passing the checkpoint does not claim that
+a deferred term family, physical native engine, host-wide text store, placement
+policy, or public AOT product is complete. It makes those follow-on changes
+safe to pursue without preserving the discarded structural ceilings.
 
 ## Stop and revision conditions
 

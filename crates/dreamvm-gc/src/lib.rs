@@ -82,12 +82,11 @@
 //! API for focused tests and feature-matrix builds. The audited unsafe code is
 //! confined to the arena and collection boundary.
 //!
-//! `term-heap-kernel-migration` selects the proof-only authority boundary for
-//! the private execution word over the safe backend. `term-major-density-packet`
-//! depends on it and exposes one doc-hidden module for its example consumer.
+//! `term-heap-kernel-migration` selects the B5-backed [`ProcessHeap`] used by
+//! the selected runtime composition. The default composition retains the
+//! legacy collector until the complete C1 authority switch.
 //! `test-observability` exposes caller-thread reset/take operations for exact
-//! collection counters. None of these changes production collector policy, and
-//! all three are off by default.
+//! collection counters without changing collection policy.
 //!
 //! This crate does not own atom lifetime, cross-process message copying,
 //! VM-level resource caps, concurrent or incremental collection, or JIT stack
@@ -111,9 +110,6 @@ mod collector;
 mod execution_word_proof;
 mod heap;
 mod hook;
-#[cfg(feature = "term-major-density-packet")]
-#[doc(hidden)]
-pub mod migration_major_packet;
 mod node_accounting;
 #[cfg(feature = "test-observability")]
 mod observability;

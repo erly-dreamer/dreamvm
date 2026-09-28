@@ -1,6 +1,6 @@
 # Slice 5b production cutover inventory
 
-Status: in-flight design checkpoint, production authority unchanged
+Status: temporary file 02 cut map; the C1 default switch remains open
 
 ADR 0049 selects coallocated B5 and amends this inventory. The detailed holder
 names remain the 5b cut set. The rejected B4 implementation and tournament
@@ -31,11 +31,12 @@ escalates instead.
 
 ## Outcome
 
-C1 Slice 5b is not currently safe to land as a production cutover. The old
-heap, owning term, mailbox, signal, suspension, and public-call authorities
-form one connected implementation boundary. Replacing only one part would
-leave an owning `Term`, an `OffHeapTerm`, or a second heap authority reachable
-from an `ExecutionWord` process.
+C1 Slice 5b is complete only when the old heap, owning term, mailbox, signal,
+suspension, and public-call authorities no longer form a reachable mixed
+implementation boundary. Coherent inactive prerequisites and deletion commits
+may land separately, but the switching revision cannot leave an owning `Term`,
+an `OffHeapTerm`, or a second heap authority reachable from an
+`ExecutionWord` process.
 
 This inventory records the exact atomic cut from the current implementation.
 It supplements the broader
@@ -53,8 +54,9 @@ constructor, branch, or size cost. Before Slice 5c may select attachment, it
 must remeasure current main and close tracing, quiescence, cleanup, retirement,
 reuse, and density.
 
-The production cut remains closed until the selected B5 implementation and
-complete holder closure below are functional in one coherent train.
+The production switch remains closed until the selected B5 implementation and
+complete holder closure below are functional. Atomic authority means one
+authority at the switching revision, not one monolithic implementation commit.
 
 ## Exact heap and root replacement
 
@@ -84,8 +86,9 @@ fresh evidence; it cannot reinterpret the 5b clock as an attachment receipt.
 ## Exact resident execution holders
 
 These holders are all part of the same process authority. Every term-bearing
-field listed here must become an `ExecutionWord` slot or a typed owner in the
-same production commit.
+field listed here must be an `ExecutionWord` slot or a typed owner when the
+default authority switches. Coherent inactive prerequisites may land earlier,
+but no shipped revision may expose a mixed process authority.
 
 | Owner and source | Current term-bearing fields | Required classification |
 | --- | --- | --- |
@@ -436,10 +439,11 @@ None may retain `OffHeapTerm`, an owning `Term` carrier, a generic conversion,
 or an unconverted durable boundary. Missing family or scanner support blocks
 the 5b cut rather than rejecting a valid BEAM graph.
 
-## Atomic implementation order
+## Authority-switch dependencies
 
-The coherent production packet must close these dependencies before changing
-one holder:
+These dependencies must close before the default authority switches. They may
+land as coherent inactive prerequisites or deletion commits, but no switching
+revision may expose two live authorities:
 
 1. Implement ADR 0049's selected B5 coallocation with nonescaping owner-bound
    exact-domain qualification, fallible layout and initialization, provenance,
@@ -476,55 +480,3 @@ one holder:
 Until that closure is reviewable and functional, inactive prerequisites may
 land only when they remove one named blocker and have no production consumer.
 They must not add a second owner, holder, mailbox arm, or manifest table.
-
-## Historical layout evidence
-
-On the supported 64-bit target, the current safe build reports:
-
-| Type | Bytes |
-| --- | ---: |
-| `ProcessHeap` | 112 |
-| `Process` | 800 |
-| Private prototype `RegionSetOwner` | 128 |
-| `InboxEntry` | 32 |
-| `StagedEntry` | 32 |
-| `StagedSignal` | 104 |
-| `MsgToken` and `StagedMsgToken` | 16 |
-| Proof-only `AttachedFragmentRoot` layout | 16 |
-| Proof-only direct resident value | 16 |
-| Proof-only complete common resident entry | 32 |
-| `MailboxAwaitState` | 200 |
-| `FiberPark` | 160 |
-| `FiberDeliver` | 40 |
-
-The five binary virtual-heap policy words account for the 40-byte increase
-from the historical pre-vheap heap. The selected `ProcessHeap` owns them as
-one private value and publishes every usage transition by replacing that
-complete value. `ProcessFlags` carries no shadow floor. The owner values are
-reproduced by the
-[RegionSet layout packet](../../perf/experiments/term-region-set-layout.md).
-The current process carrier values can be inspected with:
-
-```console
-RUSTC_BOOTSTRAP=1 cargo rustc -p dreamvm-process --lib \
-  --no-default-features -- \
-  -Cmetadata=term_5b_layout -Zprint-type-sizes 2>&1 | \
-  rg 'InboxEntry|StagedEntry|StagedSignal|MailboxAwaitState|FiberPark|FiberDeliver'
-```
-
-The current-carrier rows are requested Rust layouts, not allocator-rounded
-residency or RSS. The proof-only 16-byte value and 32-byte entry rows are
-historical candidate observations. They establish no accepted current bound or
-schema and do not change production storage.
-
-The historical 5c candidate bound is reproduced separately with:
-
-```console
-cargo test -p dreamvm-process --no-default-features \
-  --features term-heap-kernel-migration \
-  --test resident_mailbox_layout_packet -- --nocapture
-```
-
-That packet measured actual queue capacity and requested backing at 10K, 100K,
-and one million occupied entries against its historical source state. It
-changes no production type and establishes no current 5b or optional 5c bound.

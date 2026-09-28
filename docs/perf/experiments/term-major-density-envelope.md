@@ -1,10 +1,13 @@
 # Major collection and density envelope
 
+Status: Historical selection evidence. The shadow feature, module, example,
+and focused tests were retired after B5 became the selected ProcessHeap owner.
+
 ## Outcome
 
-The selected execution word now has a safe, feature-gated evidence packet for
+The selected execution word had a safe, feature-gated evidence packet for
 repeated major collection, Rust structural borrows, and checked process-density
-envelopes. The packet compares two identical logical workloads:
+envelopes. The packet compared two identical logical workloads:
 
 - `moving_hybrid_freeze` copies all reachable old and young objects, rewrites
   roots and interior edges, and uses freeze, defer, call-fragment allocation,
@@ -51,18 +54,13 @@ effects. The default-flip packet still needs the current control, the safe
 production backend, the arena backend, pinned OTP where comparable, allocator
 and PSS measurements, and timed pause distributions.
 
-## Reproduce
+## Archived evidence provenance
 
-```bash
-cargo run -p dreamvm-gc --example term_major_density_packet \
-  --features term-major-density-packet
-cargo test -p dreamvm-gc --features term-major-density-packet \
-  --lib migration_major_packet
-```
-
-The example emits schema `dreamvm-term-major-density-v1`. The feature is a
-safe shadow packet. It does not change `ProcessHeap`, either production
-collector, the public `Term`, or the runtime feature default.
+The retired example emitted schema `dreamvm-term-major-density-v1`. Its source,
+focused tests, and exact invocation remain in repository history at the
+measurement revision. The current crate has no density-packet feature, module,
+or example. The report remains evidence only and defines neither current
+`ProcessHeap` behavior nor collector policy.
 
 ## Exact workload
 
@@ -217,7 +215,8 @@ The accounting includes:
 
 It excludes allocator headers, allocation size-class rounding, thread stacks,
 runtime process metadata outside the candidate heap, RSS, PSS, cache misses,
-and TLB misses. The example marks allocator-header and RSS availability false.
+and TLB misses. The retired example marked allocator-header and RSS
+availability false.
 
 ## Deterministic pause-work envelopes
 

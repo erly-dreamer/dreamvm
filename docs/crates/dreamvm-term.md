@@ -1596,32 +1596,6 @@ contains its audited tagged-pointer kernel.
 - `test-observability` exposes caller-thread counters for physical storage,
   ownership, graph-copy, and detach work. Normal builds contain neither the
   counter storage nor the recording statements.
-- `term-address-tournament` exposes maintainer-only shadow kernels for the
-  RA-1 execution-word address tournaments and the RA-2 fragment tournament.
-  It does not change `Term`, ordinary allocation, mailboxes, collection, or
-  projection. The
-  [maintained packet](../perf/experiments/term-address-tournament.md) compares
-  one identical process, literal, and attached-fragment graph through tagged
-  pointers, owner-relative offsets, and a process-pointer hybrid, including
-  relocation, exact literal retirement, and fragment detach and reattachment.
-  The follow-on
-  [collector and public-root packet](../perf/experiments/term-collector-root-tournament.md)
-  forces one generational moving or nonmoving collection over multiple roots,
-  two literal generations, fragment slack, and safe structural borrowing. The
-  follow-on repeats minor collection through explicit promotion ages and
-  remembered-edge densities, performs real post-sweep first-fit allocation
-  across clustered, alternating, and scattered holes, reuses the fragment
-  authority for a nested multi-root call result whose roots share one
-  call-result lifetime, and compile-fails invalid root and freeze capability
-  use. Generated-code root access remains an RA-6 dependency rather than a
-  term-layer experiment. The
-  [fragment ownership packet](../perf/experiments/term-fragment-tournament.md)
-  compares exact, chunked, and seal-time-swizzled construction with inline,
-  attached, shared, adopted, directly constructed, cross-VM-copied, and
-  collector-integrated delivery. It proves VM-bound owner transitions,
-  exactly-once binary/resource/literal manifest release, and bounded escaped
-  subterm retention. All packets remain shadow-only and make no production
-  representation selection.
 - `term-heap-kernel-migration` selects the maintainer-only C1 migration
   vertical. It provides the eight-byte `ExecutionWord`, B5 `RegionSetOwner`,
   `RegionSetTermRef`, Fragment lifecycle, `OwnedTerm`, `OwnedTermCohort`,
@@ -1636,6 +1610,14 @@ contains its audited tagged-pointer kernel.
 - If feature unification enables both `safe-cons-box` and `unsafe-arena`, the
   safe cons-box ownership path takes precedence. This combination is useful for
   compatibility checking, not as the normal runtime configuration.
+
+The former RA-1 address, collector/root, and RA-2 Fragment tournament feature
+and its shadow kernels are retired. Their
+[address](../perf/experiments/term-address-tournament.md),
+[collector/root](../perf/experiments/term-collector-root-tournament.md), and
+[Fragment](../perf/experiments/term-fragment-tournament.md) reports remain as
+historical selection evidence. Git history retains the exact packet source;
+the current crate exposes no tournament feature, module, example, or benchmark.
 
 The slab pool and arena kernel are separate unsafe mechanisms. The slab pool
 amortizes cons allocation while retaining RAII; the arena feature changes cons

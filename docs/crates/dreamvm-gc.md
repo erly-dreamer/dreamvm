@@ -314,38 +314,23 @@ state.
 The slice-taking `gc_minor`, `gc_major`, and `hibernate` methods operate on the
 snapshot model. Runtime code uses the corresponding `*_roots` methods.
 
-### Migration collector evidence
+### Historical migration collector evidence
 
-The term crate's feature-gated
+The retired
 [collector and public-root tournament](../perf/experiments/term-collector-root-tournament.md)
-compares one generational moving design with two root authorities against
-hybrid and fully safe nonmoving controls. It exercises a required remembered
-old-to-young edge, root rewriting, stable structural borrowing, page holes,
-literal generations, and fragment slack. Its follow-on repeats minor
-collection through explicit promotion ages and remembered-edge densities, then
-performs actual allocation and hole reuse after multi-page sweep at several
-live densities. It also compile-fails invalid public root and freeze authority
-and reuses the RA-2 fragment lifecycle for a nested multi-root call result
-whose roots share one call-result lifetime.
-That tournament established the bounded tradeoffs used by the selected
-[term and heap migration contract](../design/term/term-heap-kernel-migration.md).
-The contract now carries the moving hybrid plus process-local freeze direction
-into the production vertical and retains the safe nonmoving design as its
-algorithmic control. This is not a production default flip. The vertical can
-reopen the direction under its documented density, pause, or borrow stop
-conditions.
+compared moving and nonmoving collection, mutable and frozen root authority,
+remembered-edge density, page-hole reuse, and Fragment lifecycle. The retired
+[major collection and density envelope](../perf/experiments/term-major-density-envelope.md)
+then recorded repeated safe major collections, exact work, block and side-table
+capacity, simultaneous protocol phases, post-shrink storage, and checked 10K
+and 100K envelopes over identical demand.
 
-The maintainer-only `term-major-density-packet` feature depends on
-`term-heap-kernel-migration` and exposes one doc-hidden module for its example
-consumer. It runs repeated safe major collections over the selected migration
-word, comparing moving freeze and call-fragment authority with stable
-nonmoving borrowing under identical application demand. It reports exact work,
-concrete block and side-metadata capacity, simultaneous protocol phases,
-post-shrink storage, and checked 10K and 100K density envelopes. It explicitly
-does not report allocator headers, RSS, cache or TLB cost, or timed pause
-tails. The packet changes neither `ProcessHeap`, production collection policy,
-nor the `Rootset` contract. See the
-[major collection and density envelope](../perf/experiments/term-major-density-envelope.md).
+Those reports remain historical inputs to the selected
+[term and heap migration contract](../design/term/term-heap-kernel-migration.md).
+Their default-off features, shadow modules, example programs, and focused tests
+are deleted now that B5 is selected and consumed by `ProcessHeap`. Git history
+retains the exact packet source. Current verification uses the selected heap,
+root, collection, and integration tests rather than a parallel shadow model.
 
 ## Collection and sizing
 
@@ -638,8 +623,6 @@ cargo test -p dreamvm-gc --features unsafe-arena
 cargo test -p dreamvm-gc --features unsafe-arena --doc
 cargo test -p dreamvm-gc --features term-heap-kernel-migration \
   --test process_heap_region_set_authority
-cargo test -p dreamvm-gc --features term-major-density-packet \
-  --lib migration_major_packet
 ```
 
 Changes to pointer classification, forwarding, rewriting, or reclamation also

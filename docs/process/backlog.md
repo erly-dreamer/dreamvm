@@ -23,22 +23,6 @@ keep the standard-OTP-success/DREAM-failure count at zero. Coverage includes
 runtime behavior and the per-surface keys listed in
 [the OTP bump procedure](otp-bump-procedure.md), not only exported BIF names.
 
-## Verification status of recent pg / distribution work
-
-- **The pg nextest quarantine is gone and the tests are green.** All six
-  formerly-quarantined entries pass: three `dreamvm-bif-pg` tests, the whole
-  `dreamvm-host-runtime` `tests::` module, and both cross-node ones
-  (`two_dream_nodes_converge_pg_membership_over_the_wire`,
-  `dynamic_node_join_and_leave_delivers_nodeup_nodedown_and_pg_converges`).
-  Measured as 746/746 across `dreamvm-bif-pg`, `dreamvm-host-runtime`,
-  `dreamvm-node` and `dreamvm-acceptance`, with the cross-node pair run five
-  times over because both were historically intermittent.
-
-- **Still owed: a full `just preflight` on this shape**, in this repo and in
-  erly. Neither has been run since the pg substrate move, the spawn-options
-  item, and the `SpawnOptList` adaptation landed. `cargo check --workspace
-  --all-targets` passes in both.
-
 ## Current v0.8 priorities
 
 v0.8 finishes Rust and BEAM interoperability, correctness at runtime
@@ -945,13 +929,6 @@ flake means the isolation is incomplete.
   rebase artifact or a parity change — worth knowing before anyone re-derives
   it. They fail identically in debug and release, so preflight sees them.
 
-- **Cross-crate inventory pins live outside the crate that moves them.** The
-  facade registry census (`crates/dreamvm/tests/bif_cost_metadata.rs`) and the
-  BIF module allowlist (`crates/dreamvm-bif-erlang/tests/dispatch_table.rs`)
-  both break when another crate gains BIFs, and neither the owning crate's suite
-  nor `just gate` runs them, so the first signal is a full workspace run. Adding
-  a BIF family has tripped both. Either move each pin into the crate whose
-  change moves it, or add a cheap inventory-test selection to `just gate`.
 - **`build_cmd::tests::generated_*` fail under a parallel `--lib` run.** Roughly
   twenty-two of them, on unmodified code, because each shells out to a nested
   cargo build and they contend. Each passes in isolation. Either serialize them

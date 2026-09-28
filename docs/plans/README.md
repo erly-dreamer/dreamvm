@@ -13,11 +13,10 @@ do not belong in these plans.
 
 The current portfolio is:
 
-- [Rust and BEAM process convergence](rust-beam-process-convergence.md):
-  implement ordinary MFA and fun invocation as an execution-mode transition
-  of the live native process, with one pid, mailbox, resident, lifecycle, and
-  execution owner. Current helper-process behavior remains explicit until the
-  activation gate passes.
+- [Rust and BEAM process convergence](rust-beam-process-convergence.md): the
+  selected same-pid endpoint remains parked behind the file 02 C1 closeout and
+  later file 03 process-home work. Current helper-process behavior remains
+  explicit until that program's activation gate passes.
 - [Rustler compatibility](rustler-compatibility.md): preserve the certified
   high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
   foundation up to DREAM's permanent semantic boundaries. It owns *sequencing*
@@ -40,9 +39,9 @@ The current portfolio is:
   counter-first, self-expanding program that attributes and reduces the current
   emergency and Red performance gaps without weakening OTP behavior.
 - [Runtime architecture ceiling removal](runtime-architecture-ceiling-removal.md):
-  prototype and select the term, heap, process, scheduler, and native execution
-  contracts needed to remove structural ceilings while preserving process
-  density and Rust interop.
+  finish the file 02 C1 default-authority and deletion closeout on the
+  production C3 resident base. Later movement, process-home, and native
+  execution work remain outside that closeout.
 - [OTP parity closure](otp-parity-closure.md): run the impact-ordered program
   that closes the remaining pinned-OTP parity gaps, ordered so that silent wrong
   behaviour precedes loudly-missing capability, and bounded away from the
@@ -56,13 +55,13 @@ The current portfolio is:
   status and the user-facing support matrix from the baselines, and reach the
   ecosystem packages that decide whether real code has a good time on DREAM.
 
-The process-convergence plan is the high-priority Rust interop consumer of the
-runtime plan's term, resident, statepoint, and binding authorities. The AOT arc
-is closed and stays private under its completed product decision. Further
-NIF-cost automation remains paused. Performance gap closure remains the
-measurement and acceptance engine. Runtime architecture ceiling removal owns
-the structural prototype and migration program it exposed. Both may use AOT as
-an inspection surface without reopening its product or startup boundary.
+The process-convergence plan remains parked until the runtime closeout and its
+later process-home prerequisites are complete. The AOT arc is closed and stays
+private under its completed product decision. Further NIF-cost automation
+remains paused. Performance gap closure remains the measurement and acceptance
+engine. Runtime architecture ceiling removal currently owns the C1 production
+switch and deletion. These programs may use AOT as an inspection surface
+without reopening its product or startup boundary.
 
 These plans are intentionally not release diaries. Completed implementation
 belongs in crate scopes and public documentation, durable decisions in ADRs,

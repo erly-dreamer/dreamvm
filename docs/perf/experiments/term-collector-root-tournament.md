@@ -1,5 +1,8 @@
 # Integrated collector and public-root tournament
 
+Status: Historical selection evidence. The shadow feature and packet source
+were retired after the selected B5 heap and root boundary became active.
+
 ## Outcome
 
 The first stage of this packet keeps four collector and public-root
@@ -17,10 +20,10 @@ compile-fail public authority. Neither stage selects a production collector:
 - The same nonmoving collector with checked relative words is the fully safe
   representation control.
 
-All four are private shadow kernels under `term-address-tournament`. They do
-not change `Term`, the production arena collector, root enumeration, or public
-projection APIs. The new collector module contains no `unsafe` block or
-`allow(unsafe_code)` exemption. No host timing participates in this packet.
+All four were private shadow kernels. They changed neither `Term`, the
+production arena collector, root enumeration, nor public projection APIs. The
+collector module contained no `unsafe` block or `allow(unsafe_code)` exemption.
+No host timing participated in this packet.
 
 ## Production root-authority follow-through
 
@@ -93,17 +96,9 @@ traversal or collection. `Resume` has an exhaustive raw-term visitor, but an
 arbitrary host value or suspended coroutine stack is not falsely certified as
 detached.
 
-Reproduce the focused production checks with:
-
-```bash
-cargo check -p dreamvm-sched --lib --no-default-features --features beam
-cargo test -p dreamvm-sched --features unsafe-arena root_inventory --lib
-cargo test -p dreamvm-sched --features test-observability \
-  --test gc_root_observation
-cargo test -p dreamvm-sched --test root_inventory_ui
-cargo test -p dreamvm-sched native_owner --lib
-cargo test -p dreamvm-process --test offheap_msg_fragment
-```
+The focused production checks named by this packet have since moved with the
+selected heap and root boundary. Current commands live in the owning crate
+scope documents and workspace gate rather than in this historical report.
 
 The useful result is a sharper trade:
 
@@ -132,21 +127,14 @@ The useful result is a sharper trade:
 This evidence is sufficient to reject several cross-product combinations. It
 is not sufficient to choose moving or nonmoving storage for production.
 
-## Reproduce
+## Archived evidence provenance
 
-The packet uses deterministic counters and exact storage accounting:
-
-```bash
-cargo run -p dreamvm-term --example term_collector_packet \
-  --features term-address-tournament
-cargo test -p dreamvm-term --features term-address-tournament \
-  collector_tournament --lib
-```
-
-The example prints every counter used below. The tests assert exact graph,
-barrier, forwarding, promotion, mark, sweep, hole reuse, borrow, stale-ticket,
-fragment-release, and memory conservation. Feature-enabled doctests compile
-the invalid public-authority examples and require each one to fail.
+The retired example printed every counter used below. Its tests asserted exact
+graph, barrier, forwarding, promotion, mark, sweep, hole reuse, borrow,
+stale-ticket, Fragment-release, and memory conservation. The feature-enabled
+doctests also compiled the invalid public-authority examples and required each
+one to fail. Git history retains that exact source and invocation; the current
+crate has no collector-tournament feature or runner.
 
 ## Candidate reduction
 
@@ -552,10 +540,9 @@ lines only after a selected object and page layout makes their metadata real.
 
 ## Nested call fragment and public authority
 
-The call-fragment follow-on does not define another fragment state machine.
-The narrow helper inside `fragment_tournament` owns construction and returns a
-value-only summary through `collector_tournament`. It exercises the existing
-consuming sequence:
+The call-fragment follow-on did not define another fragment state machine.
+The retired narrow helper owned construction and returned a value-only summary
+through the collector packet. It exercised the consuming sequence:
 
 ```text
 MutableBuilder -> Unique -> Attached -> Integrated -> Retired
@@ -576,7 +563,7 @@ rejections. The combined provenance digest is
 `10630722549510659123` before and after integration. Manifest metadata is
 48 B.
 
-The public shadow authority has feature-enabled compile-fail coverage for the
+The public shadow authority had feature-enabled compile-fail coverage for the
 following exact contracts:
 
 - a structural borrow cannot cross the modeled DREAM suspension or trap

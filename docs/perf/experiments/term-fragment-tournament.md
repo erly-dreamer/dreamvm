@@ -1,6 +1,7 @@
 # Fragment ownership and retained-slack tournament
 
-Status: safe shadow packet, no production fragment or mailbox change
+Status: Historical selection evidence. The shadow feature and packet source
+were retired after the selected Fragment and B5 boundaries became active.
 
 Date: 2026-08-03
 
@@ -30,20 +31,16 @@ retained words and no slack. Segment adoption is the bounded-retention leader
 when construction proves a self-contained segment. Exact live-subgraph
 integration is the fallback when that partition does not exist.
 
-Every arm is a private safe kernel under `term-address-tournament`. It does not
-change `Term`, the mailbox, process storage, the collector, or the scheduler.
-It contains no unsafe Rust and records no host timing.
+Every arm was a private safe kernel. It changed neither `Term`, the mailbox,
+process storage, the collector, nor the scheduler. It contained no unsafe Rust
+and recorded no host timing.
 
-## Reproduce
+## Archived evidence provenance
 
-The executable packet prints every counter used below:
-
-```bash
-cargo run -p dreamvm-term --example term_fragment_packet \
-  --features term-address-tournament
-cargo test -p dreamvm-term --features term-address-tournament \
-  fragment_tournament --lib
-```
+The retired executable printed every counter used below, and its focused tests
+pinned the exact lifecycle and conservation identities. Git history retains
+the packet source and invocation; the current crate has no Fragment-tournament
+feature or executable.
 
 ## Exact graphs
 
@@ -291,14 +288,14 @@ from every payload and peak total.
 
 ## Production prerequisites
 
-The collector follow-on reuses this module's protocol through a narrow
-crate-internal helper rather than publishing another fragment entry point. A
-consuming exact builder creates a 29-word nested call fragment, attaches it,
-and integrates three roots whose reachable union is 25 words. The integration
-rewrites eleven references and three roots, preserves seven cross-root aliases
-and exact provenance, transfers all three manifest entries, and releases them
-once when the receiver retires. The maintained results and public value-only
-summary live in the
+The collector follow-on reused this packet's protocol through a narrow
+crate-internal helper rather than publishing another Fragment entry point. A
+consuming exact builder created a 29-word nested call fragment, attached it,
+and integrated three roots whose reachable union was 25 words. The integration
+rewrote eleven references and three roots, preserved seven cross-root aliases
+and exact provenance, transferred all three manifest entries, and released
+them once when the receiver retired. The recorded results and public value-only
+summary remain in the historical
 [collector packet](term-collector-root-tournament.md#nested-call-fragment-and-public-authority).
 
 The 200 B receiver-retained figure is observed after integration and before
@@ -323,9 +320,9 @@ No production integration should begin until these boundaries exist together:
 - load-tolerant production counters before allocator, locality, atomic, and
   latency timing on a controlled host.
 
-The current proof leaders are exact flat construction for known-size ordinary
+The packet's proof leaders were exact flat construction for known-size ordinary
 sends, attached unique ownership for an ordinary retained sender, direct
 receiver construction only for fresh or consumed builders, segment adoption
 for a proven self-contained escape, and exact integration as the bounded-slack
-fallback. These are integration candidates, not a production representation
+fallback. These were integration candidates, not a production representation
 selection.

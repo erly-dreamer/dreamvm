@@ -1,6 +1,7 @@
 # Term address tournament
 
-Status: access and lifecycle shadow packets, no production representation change
+Status: Historical selection evidence. The shadow feature and packet source
+were retired after B5 became the sole selected RegionSet representation.
 
 Date: 2026-08-03
 
@@ -20,9 +21,9 @@ collection policy, public root backing, fragment integration or retirement,
 generated-code access, or public Rust borrowing. No `Term`, collector, literal,
 or message representation changes in this experiment.
 
-## Current boundary
+## Boundary at measurement
 
-The shipped `Term` is one eight-byte tagged word. Its current common physical
+The measured `Term` was one eight-byte tagged word. Its common physical
 objects are not one uniform owner-level heap:
 
 - a process-region cons cell is a flat 16-byte pair of term words;
@@ -74,12 +75,9 @@ produces checksum `173684`, ordered digest `727723286510832073`, and 329
 decoded small values. Tests compare those results exactly and assert every
 work conservation identity.
 
-Run the load-tolerant packet with:
-
-```bash
-cargo run -p dreamvm-term --example term_address_packet \
-  --features term-address-tournament
-```
+The retired packet source, exact counter assertions, and load-tolerant runner
+remain available in repository history at the dated measurement revision. The
+current crate has no address-tournament feature or executable packet.
 
 ## Exact work
 
@@ -123,14 +121,10 @@ the reachable spaces.
 
 ## Directional access benchmark
 
-The Criterion benchmark times the complete structural fold above. It does not
-time a single synthetic pointer load, graph construction, allocation, or
-counter recording.
-
-```bash
-cargo bench -p dreamvm-term --bench term_address_tournament \
-  --features term-address-tournament -- --noplot
-```
+The retired Criterion benchmark timed the complete structural fold above. It
+did not time a single synthetic pointer load, graph construction, allocation,
+or counter recording. Its source and exact invocation remain in repository
+history rather than in the maintained crate.
 
 On the development host, the release build measured:
 
