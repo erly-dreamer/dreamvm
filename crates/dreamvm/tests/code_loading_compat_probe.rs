@@ -188,39 +188,45 @@ fn load_binary_installs_valid_module_like_pinned_otp() {
     let source = format!(
         "-module(clp_lb_valid).\n-export([f/1]).\n\
          f(load) -> {{code:load_binary(clp_lb_target, \"memory.beam\", <<{literal}>>), \
-         clp_lb_target:val()}}.\n"
+         clp_lb_target:val()}};\n\
+         f(integer_filename) -> {{code:load_binary(clp_lb_target, [-1], <<{literal}>>), \
+         code:which(clp_lb_target)}}.\n"
     );
     compile(&erlc, &dir, "clp_lb_valid", &source);
     std::fs::remove_file(dir.join("clp_lb_target.beam"))
         .expect("target must only be available through load_binary");
 
-    let eval = "Bin = term_to_binary(clp_lb_valid:f(load)), \
-                io:format(\"DREAM-CODE-ETF:~s~n\", [binary:encode_hex(Bin)]), halt().";
-    let output = Command::new(erl)
-        .arg("-noshell")
-        .arg("-boot")
-        .arg("no_dot_erlang")
-        .arg("-pz")
-        .arg(&dir)
-        .arg("-eval")
-        .arg(eval)
-        .output()
-        .expect("run pinned OTP code oracle");
-    assert!(
-        output.status.success(),
-        "pinned OTP code oracle failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("OTP output is UTF-8");
-    let hex = stdout
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("DREAM-CODE-ETF:"))
-        .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
-    let expected = erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP result");
+    for arm in ["load", "integer_filename"] {
+        let eval = format!(
+            "Bin = term_to_binary(clp_lb_valid:f({arm})), \
+             io:format(\"DREAM-CODE-ETF:~s~n\", [binary:encode_hex(Bin)]), halt()."
+        );
+        let output = Command::new(&erl)
+            .arg("-noshell")
+            .arg("-boot")
+            .arg("no_dot_erlang")
+            .arg("-pz")
+            .arg(&dir)
+            .arg("-eval")
+            .arg(eval)
+            .output()
+            .expect("run pinned OTP code oracle");
+        assert!(
+            output.status.success(),
+            "pinned OTP code oracle failed for {arm}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("OTP output is UTF-8");
+        let hex = stdout
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("DREAM-CODE-ETF:"))
+            .unwrap_or_else(|| panic!("OTP emitted no marked ETF: {stdout}"));
+        let expected = erly_etf::decode_with_prefix(&decode_hex(hex)).expect("decode OTP result");
 
-    let actual = run_arm_result(&dir, &[stdlib], "clp_lb_valid", "load");
-    assert_eq!(actual, expected, "valid code:load_binary/3 diverged");
+        let actual = run_arm_result(&dir, std::slice::from_ref(&stdlib), "clp_lb_valid", arm);
+        assert_eq!(actual, expected, "code:load_binary/3 diverged for {arm}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
