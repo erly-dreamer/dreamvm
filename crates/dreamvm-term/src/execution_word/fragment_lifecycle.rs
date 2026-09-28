@@ -53,7 +53,8 @@ use super::persistent_map_store::{
 };
 use super::structural_fragment::{
     FragmentBinaryProjection, FragmentManifestProjection, FragmentNumericProjection,
-    FragmentProjectionRejection, ResolvedFragmentRoot, ValidatedFragmentRootTable,
+    FragmentObjectShape, FragmentProjectionRejection, ResolvedFragmentRoot,
+    ValidatedFragmentRootTable,
 };
 use super::term_domain::{
     ActivatedModuleLiteralHamtCohort, FragmentHeapCopyBinding, FragmentHeapCopyBindingRejection,
@@ -3775,6 +3776,15 @@ pub struct OwnedTerm {
     pub(super) storage: OwnedTermStorage,
 }
 
+/// Why an owned resource root could not be projected from its exact manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnedTermResourceProjectionRejection {
+    /// The retained Fragment root no longer resolves to its sealed locus.
+    InvalidRoot,
+    /// A resource-shaped root did not join a matching manifest owner.
+    InvalidManifest,
+}
+
 /// One ordered, atomic owned-value cohort.
 ///
 /// Portable values may be mixed freely. Every compound value is validated to
@@ -4167,6 +4177,36 @@ impl DoubleEndedIterator for OwnedTermCohortIter {
 impl std::iter::FusedIterator for OwnedTermCohortIter {}
 
 impl OwnedTerm {
+    /// Clone the exact resource handle retained by a resource-shaped root.
+    ///
+    /// Portable immediates and other Fragment shapes return `None`. The
+    /// returned handle retains the same allocation and open or closed state;
+    /// this operation neither invokes close nor exposes a resident descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an invalid root or a resource shape without its matching
+    /// manifest owner before cloning any resource handle.
+    pub fn as_resource_ref(
+        &self,
+    ) -> Result<Option<ResourceRef>, OwnedTermResourceProjectionRejection> {
+        let OwnedTermStorage::FragmentRoot(root) = &self.storage else {
+            return Ok(None);
+        };
+        let resolved = root
+            .resolve()
+            .map_err(|_| OwnedTermResourceProjectionRejection::InvalidRoot)?;
+        if resolved.shape() != FragmentObjectShape::Resource {
+            return Ok(None);
+        }
+        let projection = root
+            .fragment
+            .backing
+            .joined_resource_projection(resolved)
+            .map_err(|_| OwnedTermResourceProjectionRejection::InvalidManifest)?;
+        Ok(Some(projection.owner.clone()))
+    }
+
     /// Return a retained portable small integer without exposing its word.
     #[doc(hidden)]
     #[must_use]

@@ -119,10 +119,11 @@ pub use fragment_lifecycle::{
     OwnedTermCohortAtomResolver, OwnedTermCohortIter, OwnedTermCohortPreparationRejection,
     OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
     OwnedTermInstallPreparationRejection, OwnedTermIter, OwnedTermPublicationRejection,
-    OwnedTermRootGroup, PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermImportBatch,
-    RootGroup, RootId, SealedUniqueFragment, SelectedUniqueFragmentRoot, SharedFragmentRoot,
-    SharedFragmentRootGroup, SharedImmutableFragment, SharedRootPublicationRejection,
-    UniqueFragmentIdentity, UniqueFragmentTransferRejection,
+    OwnedTermResourceProjectionRejection, OwnedTermRootGroup, PreparedOwnedTerm,
+    PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, RootGroup, RootId, SealedUniqueFragment,
+    SelectedUniqueFragmentRoot, SharedFragmentRoot, SharedFragmentRootGroup,
+    SharedImmutableFragment, SharedRootPublicationRejection, UniqueFragmentIdentity,
+    UniqueFragmentTransferRejection,
 };
 pub use fragment_storage::{
     DecodedFragmentStorageWord, FragmentReference, FragmentReferenceKind, FragmentStorageWord,

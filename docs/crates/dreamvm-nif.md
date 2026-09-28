@@ -78,6 +78,11 @@ cannot depend on the SDK facade.
   flattened buffer into the encodable binary type without copying it. It uses
   the same borrowed-slice collection lookup as the owned byte wrappers.
 - `Resource<T>` and the resource derives expose typed native resources.
+  Selected encoding stages the exact resource allocation in the destination
+  plan. Selected top-level decoding projects the same allocation from the
+  owned Fragment root in one bounded step, preserving type and closed state.
+  Nested resources cannot enter the source-free semantic decode document and
+  therefore do not yet decode through a containing struct or collection.
 - `decode_arg` and `encode_return` bridge synchronous BIF signatures to the
   typed codec. Application code normally imports them through `dreamvm-native`.
 - `#[beam_module]` declares typed calls from Rust into BEAM modules.
@@ -122,6 +127,10 @@ The selected boundary removes ambient arena construction and the doc-hidden
 source, an opaque bounded visit cursor, and generated decoder state. Every
 pending, capacity, or failure outcome returns the exact session or source, so
 a scheduler can retry without walking or rebuilding the graph again.
+For a top-level `Resource<T>`, the session uses a direct root projection
+before source-free visitation. It charges one work unit, returns the exact
+source on success or failure, and clones only the manifest-joined
+`ResourceRef` for the typed handle.
 
 An application that must keep an open-ended selected value as a Rust-side key
 uses `SelectedSemanticTermDocumentSession`. The completed document contains

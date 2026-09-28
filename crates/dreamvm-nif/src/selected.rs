@@ -53,6 +53,8 @@ impl std::error::Error for BeamException {}
 #[doc(hidden)]
 pub mod __private {
     pub use crate::__dreamvm_nif_codec_boundary;
+    /// Resource derives use the defining crate through this stable path.
+    pub use dreamvm_resources as resources;
     pub use dreamvm_term::{BuiltTerm, RegionSetTermBuildRejection};
     pub use erly_symbols::Atom;
 
@@ -1659,6 +1661,15 @@ pub trait Decode: Sized {
     /// Move-only resumable decoder state.
     type State;
 
+    /// Decode a purpose-specific owned root before source-free visitation.
+    ///
+    /// Most types use the semantic document below. A native resource is an
+    /// exact manifest owner and cannot enter that source-free document.
+    #[doc(hidden)]
+    fn decode_owned_root(_source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
+        None
+    }
+
     /// Start decoding one semantic node without source access.
     fn begin_decode(
         document: &SelectedTermDocument,
@@ -1671,6 +1682,55 @@ pub trait Decode: Sized {
         document: &SelectedTermDocument,
         work_budget: usize,
     ) -> SelectedDecodeProgress<Self>;
+}
+
+impl<T: ResourceState> Encode for Resource<T> {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut SelectedEncodeContext<'build, '_>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        context.builder.resource(self.as_resource_ref())
+    }
+}
+
+impl<T: ResourceState> Decode for Resource<T> {
+    type State = std::convert::Infallible;
+
+    fn decode_owned_root(source: &OwnedTerm) -> Option<Result<Self, OwnedDecodeRejection>> {
+        let projected = source
+            .as_resource_ref()
+            .map_err(|_| OwnedDecodeRejection::Projection)
+            .and_then(|resource| {
+                let resource = resource.ok_or_else(|| {
+                    OwnedDecodeRejection::Typed(ConvError::wrong_type(
+                        std::any::type_name::<T>(),
+                        "other",
+                    ))
+                })?;
+                Resource::from_resource_ref(&resource).map_err(|_| {
+                    OwnedDecodeRejection::Typed(ConvError::wrong_type(
+                        std::any::type_name::<T>(),
+                        "resource",
+                    ))
+                })
+            });
+        Some(projected)
+    }
+
+    fn begin_decode(
+        _document: &SelectedTermDocument,
+        _node: SelectedNodeId,
+    ) -> Result<Self::State, ConvError> {
+        Err(ConvError::wrong_type(std::any::type_name::<T>(), "other"))
+    }
+
+    fn resume_decode(
+        state: &mut Self::State,
+        _document: &SelectedTermDocument,
+        _work_budget: usize,
+    ) -> SelectedDecodeProgress<Self> {
+        match *state {}
+    }
 }
 
 /// One-shot scalar decoder state.
@@ -2677,7 +2737,8 @@ pub enum OwnedDecodeRejection {
     Storage,
     /// The immutable source failed its sealed projection contract.
     Projection,
-    /// A resource cannot be represented by the selected public codec yet.
+    /// A resource reached a source-free decoder rather than the exact
+    /// top-level resource decoder.
     Resource,
     /// An internal-only term family reached the public native boundary.
     PrivateTerm,
@@ -2790,6 +2851,21 @@ impl<T: Decode> OwnedDecodeSession<T> {
                 mut cursor,
                 mut document,
             } => {
+                if let Some(decoded) = T::decode_owned_root(cursor.source()) {
+                    let source = cursor.into_source();
+                    return match decoded {
+                        Ok(value) => OwnedDecodeProgress::Ready {
+                            source,
+                            value,
+                            work_charged: 1,
+                        },
+                        Err(rejection) => OwnedDecodeProgress::Failed {
+                            source,
+                            rejection,
+                            work_charged: 1,
+                        },
+                    };
+                }
                 if document.reserve_for_budget(work_budget).is_err() {
                     return OwnedDecodeProgress::NeedCapacity {
                         session: Self {
@@ -3159,6 +3235,67 @@ mod tests {
 
     fn materialize(plan: PreparedTermBuildPlan) -> (OwnedTerm, OwnedFixture) {
         materialize_in_domain(plan, VmIdentityDomain::new(), None)
+    }
+
+    #[test]
+    fn selected_resource_codec_keeps_one_exact_allocation_and_typed_rejection() {
+        struct Tracked(Arc<AtomicUsize>);
+
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let source = Resource::new_unregistered(Tracked(Arc::clone(&drops)));
+        let expected = source.as_resource_ref();
+        let recipe = SelectedEncodeRecipe::try_from_borrowed(&source)
+            .unwrap_or_else(|_| panic!("resource encodes into a selected plan"));
+        let (roles, plan) = recipe.into_parts();
+        assert!(roles.is_empty(), "resource owns no imported term roles");
+        let (owned, fixture) = materialize(plan);
+        let projected = owned
+            .as_resource_ref()
+            .expect("sealed resource root validates")
+            .expect("root is a resource");
+        assert!(projected.ptr_eq(&expected));
+
+        let (owned, decoded) = drive::<Resource<Tracked>>(OwnedDecodeSession::new(owned));
+        assert!(decoded.as_resource_ref().ptr_eq(&expected));
+        assert!(
+            decoded
+                .with_value(|value| Arc::ptr_eq(&value.0, &drops))
+                .unwrap()
+        );
+
+        match OwnedDecodeSession::<Resource<u64>>::new(owned.clone()).resume(1) {
+            OwnedDecodeProgress::Failed {
+                source: rejected,
+                rejection: OwnedDecodeRejection::Typed(_),
+                work_charged: 1,
+            } => drop(rejected),
+            _ => panic!("a different resource type must reject and return its owner"),
+        }
+        match OwnedDecodeSession::<Resource<Tracked>>::new(OwnedTerm::portable_small(7).unwrap())
+            .resume(1)
+        {
+            OwnedDecodeProgress::Failed {
+                rejection: OwnedDecodeRejection::Typed(_),
+                work_charged: 1,
+                ..
+            } => {}
+            _ => panic!("a non-resource term must reject in one bounded step"),
+        }
+
+        drop(projected);
+        drop(expected);
+        drop(source);
+        drop(decoded);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(owned);
+        drop(fixture);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
     fn local_fun_callback_document(

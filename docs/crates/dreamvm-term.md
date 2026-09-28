@@ -334,6 +334,12 @@ owner, rewritten roots, output slots, and binary virtual-heap accounting
 without a new fallible publication step.
 
 `OwnedTerm` retains a portable immediate or one shared Fragment root.
+`OwnedTerm::as_resource_ref` is the narrow native-resource projection on
+that owner. It validates a resource-shaped root and its manifest join before
+cloning the exact `ResourceRef`; other shapes return `None`. The cloned
+handle shares the existing allocation and closed state. It carries the
+ordinary explicit-close capability of `ResourceRef`, while exposing no
+resident word or Fragment coordinate.
 `OwnedTermCohort` proves that all compound roles share one backing so one copy
 plan preserves aliases. The import-batch path groups independently backed
 `OwnedTerm` values into one destination transaction. `DetachedTerm` instead

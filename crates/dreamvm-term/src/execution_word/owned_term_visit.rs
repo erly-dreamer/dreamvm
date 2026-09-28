@@ -901,6 +901,13 @@ impl OwnedTermVisitCursor {
         self.source
     }
 
+    /// Borrow the exact retained source for a purpose-specific root probe.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn source(&self) -> &OwnedTerm {
+        &self.source
+    }
+
     /// Recover the exact source and every unpublished MagicRef save token.
     ///
     /// The returned tokens have not called their hooks. The caller publishes
