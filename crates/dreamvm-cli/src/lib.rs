@@ -2645,7 +2645,24 @@ fn cmd_run(
     // use spawn/send/receive. The v0.1 `Vm::call()` synchronous path is still
     // available for embedding use but is not appropriate for the CLI's general
     // run subcommand, which must support process-bearing modules.
-    match vm.run_scheduled(&module, &function, &args) {
+    #[cfg(feature = "term-heap-kernel-migration")]
+    let run_result = {
+        let mut portable_args = Vec::with_capacity(args.len());
+        for arg in &args {
+            match dreamvm_etf::dream_to_etf(arg) {
+                Ok(portable) => portable_args.push(portable),
+                Err(error) => {
+                    eprintln!("error: cannot prepare argument for the selected runtime: {error}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+            }
+        }
+        vm.run_scheduled_etf(&module, &function, &portable_args)
+    };
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    let run_result = vm.run_scheduled(&module, &function, &args);
+
+    match run_result {
         Ok(result) => {
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             {
