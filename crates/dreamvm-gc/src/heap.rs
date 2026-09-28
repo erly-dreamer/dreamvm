@@ -2485,15 +2485,17 @@ impl ProcessTermScope<'_> {
                 });
             }
         };
+        let binary_baseline = self.heap.region_set_binary_vheap_base();
         let commit = self
             .heap
             .region_set
-            .install_prepared_map_update_point_with_flat_promotion(
+            .install_prepared_map_update_point_with_binary_baseline(
                 lease,
                 update_generation,
                 root_words.into_boxed_slice(),
                 receipt,
                 promotion,
+                binary_baseline,
             )
             .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
         let (rewritten_existing_roots, changed, totals, retirement_incident) = match commit {
@@ -2608,14 +2610,17 @@ impl ProcessTermScope<'_> {
                 rejection,
                 promotion: None,
             })?;
+        let binary_baseline = self.heap.region_set_binary_vheap_base();
         let commit = self
             .heap
             .region_set
-            .install_prepared_map_update_point(
+            .install_prepared_map_update_point_with_binary_baseline(
                 lease,
                 update_generation,
                 root_words.into_boxed_slice(),
                 receipt,
+                None,
+                binary_baseline,
             )
             .map_err(ProcessRegionMapUpdatePointFailure::Install)?;
         let (rewritten_existing_roots, changed, totals, retirement_incident) = match commit {
