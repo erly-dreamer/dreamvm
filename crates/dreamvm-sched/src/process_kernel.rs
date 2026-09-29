@@ -33504,6 +33504,39 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_binary_len(self.heap_scope, root)
     }
 
+    fn prepend_binary_part(
+        &mut self,
+        subject: dreamvm_error::YieldingRootId,
+        parts: dreamvm_error::YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let Some((source, part)) = self.task.interp.resident_yielding_binary_part_source(
+            self.heap_scope,
+            subject,
+            byte_start,
+            byte_len,
+        )? else {
+            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+        };
+        let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
+            let tail = builder.existing(
+                roots
+                    .first()
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            let head = builder.binary_match_value(&source, &part)?;
+            let result = builder.cons(head, tail)?;
+            builder.select_result(result)
+        })
+        .map_err(|_| dreamvm_error::YieldingResumeFailure::Build)?;
+        self.install_term_plan(
+            plan,
+            &[parts],
+            dreamvm_error::YieldingBuildTarget::Retained(parts),
+        )
+    }
+
     fn copy_binary_window(
         &mut self,
         root: dreamvm_error::YieldingRootId,
