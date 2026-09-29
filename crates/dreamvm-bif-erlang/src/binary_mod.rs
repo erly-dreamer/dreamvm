@@ -399,8 +399,8 @@ struct CompiledPattern {
     /// the tag disagrees with the magic binary's destructor (`cleanup_my_data_bm`
     /// vs `cleanup_my_data_ac`), so `binary:match(Subject, {bm, AcRef})` is
     /// `badarg` on C BEAM even though the referenced automaton is perfectly
-    /// usable. Recording which tag was minted is what lets `parse_pattern` make
-    /// the same call.
+    /// usable. Recording which tag was minted lets `selected_match_pattern`
+    /// enforce the same check.
     tag: &'static str,
 }
 
@@ -419,86 +419,9 @@ impl CompiledPattern {
         let automaton = Arc::new(builder.build(patterns).ok()?);
         Some(Arc::new(Self { automaton, tag }))
     }
-
-    /// Find matches in `haystack`, returning `(start, length)` pairs.
-    ///
-    /// When `global` is `false`, stops after the first match.
-    fn find_matches(&self, haystack: &[u8], global: bool) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let matches = self
-            .automaton
-            .try_find_iter(haystack)
-            .expect("the unanchored NFA accepts borrowed binary windows");
-        for m in matches {
-            let len = m.len();
-            out.push((m.start(), len));
-            if !global {
-                break;
-            }
-        }
-        out
-    }
 }
 
-// ---------------------------------------------------------------------------
-// PatternArg -- parsed pattern argument
-// ---------------------------------------------------------------------------
-
-/// A parsed pattern argument: either raw byte vecs or an `Arc` to a pre-compiled
-/// `CompiledPattern` recovered from a magic ref's payload.
-///
-/// The `Arc` clone (a refcount bump) keeps the compiled automaton alive for the
-/// duration of the BIF call, independent of the magic-ref term it came from.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-enum PatternArg {
-    Raw(Vec<Vec<u8>>),
-    Compiled(Arc<CompiledPattern>),
-}
-
-/// Parse a `pattern` BIF argument into a `PatternArg`.
-///
-/// Accepts:
-/// - A single `binary()`.
-/// - A proper list of `binary()` elements.
-/// - A `{bm, Ref}` or `{ac, Ref}` compiled-pattern tuple whose second element is
-///   a magic ref carrying a [`CompiledPattern`].
-///
-/// Returns `None` on any shape mismatch (callers raise `badarg`).
-///
-/// OTP source: `erl_bif_binary.c` inline unwrap at ~line 1253.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn parse_pattern(pattern: &Term) -> Option<PatternArg> {
-    match pattern.view() {
-        ReprView::Binary(b) => Some(PatternArg::Raw(vec![b.to_vec()])),
-        ReprView::Nil => Some(PatternArg::Raw(Vec::new())),
-        ReprView::Cons(_, _) => Some(PatternArg::Raw(extract_raw_pattern_list(pattern)?)),
-        ReprView::Tuple(items) if items.len() == 2 => {
-            let tag = match items[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_owned(),
-                _ => return None,
-            };
-            if tag != "bm" && tag != "ac" {
-                return None;
-            }
-            // The second element is a magic ref whose payload is the compiled
-            // automaton (OTP: `is_reference(element(2, cp()))` is true).
-            let cp = items[1]
-                .magic_payload()?
-                .downcast_arc::<CompiledPattern>()?;
-            // The tag has to be the one this automaton was minted with. OTP
-            // compares the tag against the magic binary's destructor, so
-            // `{bm, AcRef}` and `{ac, BmRef}` are `badarg` there even though
-            // each half is individually valid; accepting them was a divergence
-            // DREAM could afford only because both tags share one engine here.
-            if tag != cp.tag {
-                return None;
-            }
-            Some(PatternArg::Compiled(cp))
-        }
-        _ => None,
-    }
-}
-
+/// Decode the raw pattern list for inverse `compile_pattern/1`.
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
     let mut out = Vec::new();
@@ -517,64 +440,6 @@ fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
             _ => return None,
         }
     }
-}
-
-/// Raise `badarg` when a `PatternArg::Raw` list is empty or contains an empty
-/// binary.  Pre-compiled patterns already validated at compile_pattern time.
-///
-/// OTP: `do_binary_match_compile` returns -1 when `characters == 0`.
-/// `erl_bif_binary.c` ~line 1049.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn validate_non_empty(arg: &PatternArg) -> Result<(), Exception> {
-    if let PatternArg::Raw(pats) = arg {
-        if pats.is_empty() {
-            return Err(Exception::badarg_no_interner());
-        }
-        for p in pats {
-            if p.is_empty() {
-                return Err(Exception::badarg_no_interner());
-            }
-        }
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Core search dispatch
-// ---------------------------------------------------------------------------
-
-/// Find matches, dispatching to the pre-compiled automaton or building a
-/// throw-away AC for raw patterns.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn find_matches(haystack: &[u8], arg: &PatternArg, global: bool) -> Vec<(usize, usize)> {
-    match arg {
-        PatternArg::Raw(pats) => {
-            if pats.is_empty() {
-                return Vec::new();
-            }
-            let slices: Vec<&[u8]> = pats.iter().map(|p| p.as_slice()).collect();
-            // A throw-away automaton is never handed back to Erlang, so its tag
-            // is unobservable; label it the way `compile_pattern/1` would.
-            let tag = if slices.len() == 1 { "bm" } else { "ac" };
-            match CompiledPattern::build(&slices, tag) {
-                Some(cp) => cp.find_matches(haystack, global),
-                None => Vec::new(),
-            }
-        }
-        PatternArg::Compiled(cp) => cp.find_matches(haystack, global),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn build_list(parts: Vec<Term>) -> Term {
-    parts
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
 }
 
 // ---------------------------------------------------------------------------
@@ -1743,79 +1608,6 @@ pub fn bif_binary_matches_3_selected<'call>(
     selected_matches_body(call, args, true)
 }
 
-/// `binary:matches(Subject, Pattern) -> [{Start, Length}]`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 2, cost = 1)]
-pub fn bif_binary_matches_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
-    matches_inner(&subject, &pattern, &Term::nil())
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 3, cost = 1)]
-pub fn bif_binary_matches_3(
-    subject: Term,
-    pattern: Term,
-    options: Term,
-) -> Result<Term, Exception> {
-    matches_inner(&subject, &pattern, &options)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn matches_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
-    let bytes = match subject.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let arg = parse_pattern(pattern).ok_or_else(Exception::badarg_no_interner)?;
-    validate_non_empty(&arg)?;
-    let (lo, hi) = match parse_match_scope(options)? {
-        Some((pos, len)) => resolve_scope(pos, len, bytes.len())?,
-        None => (0, bytes.len()),
-    };
-    let items: Vec<Term> = find_matches(&bytes[lo..hi], &arg, true)
-        .into_iter()
-        .map(|(s, l)| Term::tuple(vec![Term::int((s + lo) as i64), Term::int(l as i64)]))
-        .collect();
-    Ok(build_list(items))
-}
-
-/// Parse the option list for `binary:match`/`matches`: only `{scope, {Pos,
-/// Len}}` is accepted (any other option is `badarg`). Returns the raw
-/// `{Pos, Len}` for [`resolve_scope`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn parse_match_scope(options: &Term) -> Result<Option<(i64, i64)>, Exception> {
-    let mut scope = None;
-    let mut cur = options.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Ok(scope),
-            ReprOwned::Cons(head, tail) => {
-                match head.view() {
-                    ReprView::Tuple(elems)
-                        if elems.len() == 2
-                            && matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "scope") =>
-                    {
-                        let ReprView::Tuple(sc) = elems[1].view() else {
-                            return Err(Exception::badarg_no_interner());
-                        };
-                        if sc.len() != 2 {
-                            return Err(Exception::badarg_no_interner());
-                        }
-                        let (ReprView::Int(pos), ReprView::Int(len)) = (sc[0].view(), sc[1].view())
-                        else {
-                            return Err(Exception::badarg_no_interner());
-                        };
-                        scope = Some((pos, len));
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // binary:copy/{1,2}
 // ---------------------------------------------------------------------------
@@ -2389,43 +2181,6 @@ pub fn bif_binary_part_mod_3_selected<'call>(
 }
 
 // OTP binary.erl owns replace/3,4; its BEAM body calls match/matches/part.
-
-/// Build the raw split option error information for an invalid option shape.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn badopt() -> Exception {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"));
-    Exception::badarg_no_interner().with_top_frame_error_info(Term::map_from_pairs(vec![
-        (atom("cause"), atom("badopt")),
-        (atom("module"), atom("erl_stdlib_errors")),
-    ]))
-}
-
-/// Resolve a `{scope, {Pos, Len}}` against the subject `size` to a byte range
-/// `[lo, hi)`, mirroring OTP `binary:part` semantics: a NEGATIVE `Len` counts
-/// backwards (the part is `[Pos+Len, Pos)`). Out-of-range -> `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn resolve_scope(pos: i64, len: i64, size: usize) -> Result<(usize, usize), Exception> {
-    let (start, length) = if len < 0 {
-        (
-            pos.checked_add(len)
-                .ok_or_else(Exception::badarg_no_interner)?,
-            len.checked_neg()
-                .ok_or_else(Exception::badarg_no_interner)?,
-        )
-    } else {
-        (pos, len)
-    };
-    let lo = usize::try_from(start).map_err(|_| Exception::badarg_no_interner())?;
-    let length = usize::try_from(length).map_err(|_| Exception::badarg_no_interner())?;
-    let hi = lo
-        .checked_add(length)
-        .ok_or_else(Exception::badarg_no_interner)?;
-    if hi > size {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok((lo, hi))
-}
 
 // ---------------------------------------------------------------------------
 // binary:join/2
@@ -4304,47 +4059,5 @@ mod tests {
     fn compile_pattern_list_with_empty_binary_is_badarg() {
         let pat = list_of_bins(&[b"ok", b""]);
         assert!(compile_pattern(pat).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // Multi-pattern AC correctness -- the case naive scan miscomputes
-    // -----------------------------------------------------------------------
-
-    /// Overlapping-prefix multi-pattern: `"ab"` and `"abc"` in `"xabcy"`.
-    ///
-    /// OTP returns the LONGEST match at the leftmost start position regardless
-    /// of declaration order (POSIX leftmost-longest). `"abc"` (length 3) starts
-    /// at position 1 and is longer than `"ab"`, so it wins. After consuming it
-    /// the next search position is 4; neither pattern matches again.
-    ///
-    /// Probed against OTP 29.0.5:
-    /// `binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>])` -> `[{1,3}]`.
-    /// (A `LeftmostFirst` automaton would instead return `[{1,2}]` -- the
-    /// earliest-declared pattern -- which is the divergence this regression
-    /// pins shut.)
-    #[test]
-    fn multi_overlapping_prefixes_ac() {
-        let pat = list_of_bins(&[b"ab", b"abc"]);
-        let cp = compile_pattern(pat).unwrap();
-        let result = bif_binary_matches_2_inner(bin(b"xabcy"), cp).unwrap();
-        let expected = build_list(vec![Term::tuple(vec![Term::int(1), Term::int(3)])]);
-        assert_eq!(result, expected);
-    }
-
-    /// Two distinct non-overlapping patterns both appear in the haystack.
-    ///
-    /// OTP: `binary:matches(<<"foobarfoo">>, [<<"foo">>, <<"bar">>])`
-    /// -> `[{0,3},{3,3},{6,3}]`.
-    #[test]
-    fn multi_both_patterns_match() {
-        let pat = list_of_bins(&[b"foo", b"bar"]);
-        let cp = compile_pattern(pat).unwrap();
-        let result = bif_binary_matches_2_inner(bin(b"foobarfoo"), cp).unwrap();
-        let expected = build_list(vec![
-            Term::tuple(vec![Term::int(0), Term::int(3)]),
-            Term::tuple(vec![Term::int(3), Term::int(3)]),
-            Term::tuple(vec![Term::int(6), Term::int(3)]),
-        ]);
-        assert_eq!(result, expected);
     }
 }

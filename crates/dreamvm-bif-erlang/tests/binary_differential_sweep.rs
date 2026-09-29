@@ -1,27 +1,6 @@
-//! Differential-discovery regression sweep for the `binary:` module surface
-//! vs OTP 29.0.5. Every expected value in this file was probed directly against
-//! the `mise.toml`-pinned OTP via `escript`; the cases pin the match/matches
-//! tie-break, scope direction, split/replace, hex codec, and the unsigned
-//! codec that the v0.6 `binary` differential sweep exercised.
-//! See ADR 0008.
-//!
-//! Like `re_differential_sweep.rs`, this is a hand-written cross-surface battery
-//! that drives the native BIFs through `BifTable` and asserts OTP ground truth
-//! inline. Cases read as documentation: each block names the probe and the OTP
-//! result.
-//!
-//! Real divergences found + FIXED while building this sweep (each has a
-//! regression case below):
-//!
-//! 1. `matches`/`match` multi-pattern tie-break -- OTP is leftmost-LONGEST
-//!    (the longest pattern starting at the leftmost position wins, regardless of
-//!    declaration order). DREAM used `aho_corasick::MatchKind::LeftmostFirst`,
-//!    which preferred the earliest-declared pattern:
-//!    `matches(<<"xaby">>, [<<"a">>,<<"ab">>])` was `[{1,1}]`, OTP is `[{1,2}]`.
-//!    (`matches_tie_break_*`, `match_tie_break_*`)
-//!
-//! Newly implemented (were `undef` / unimplemented on the native surface, now
-//! native + pinned here): `encode_hex/1,2`, `decode_hex/1`.
+//! Direct BifTable regression cases for the remaining raw `binary:` helpers.
+//! Expected values were probed against the `mise.toml`-pinned OTP. Selected
+//! match, matches, and split behavior is covered by real BEAM differentials.
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
@@ -42,19 +21,6 @@ fn binb(b: &[u8]) -> Term {
 }
 fn int(n: i64) -> Term {
     Term::int(n)
-}
-fn tup(items: Vec<Term>) -> Term {
-    Term::tuple(items)
-}
-fn list(items: Vec<Term>) -> Term {
-    items
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |acc, t| Term::cons(t, acc))
-}
-/// A `{scope, {Pos, Len}}` option term.
-fn scope(pos: i64, len: i64) -> Term {
-    tup(vec![atom("scope"), tup(vec![int(pos), int(len)])])
 }
 
 // ---------------------------------------------------------------------------
@@ -108,141 +74,6 @@ fn assert_badarg(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) {
         Outcome::Badarg => {}
         Outcome::Term(got) => panic!("{m}:{f}/{ar}: expected badarg, got {got:?}"),
     }
-}
-
-// ===========================================================================
-// matches -- leftmost-LONGEST tie-break (DIVERGENCE 1, fixed)
-// ===========================================================================
-
-/// `matches` returns the LONGEST match at the leftmost start, independent of
-/// pattern declaration order.
-///
-/// OTP 29.0.5:
-///   binary:matches(<<"xaby">>, [<<"a">>, <<"ab">>]) -> [{1,2}]
-///   binary:matches(<<"xaby">>, [<<"ab">>, <<"a">>]) -> [{1,2}]
-/// A `LeftmostFirst` automaton would return `[{1,1}]` for the first ordering.
-#[test]
-fn matches_tie_break_is_leftmost_longest() {
-    let t = BifTable::new();
-    let want = list(vec![tup(vec![int(1), int(2)])]);
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("xaby"), list(vec![bin("a"), bin("ab")])],
-        want.clone(),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("xaby"), list(vec![bin("ab"), bin("a")])],
-        want,
-    );
-}
-
-/// Overlapping prefixes: longest wins, then the scan resumes past it.
-///
-/// OTP: binary:matches(<<"xabcy">>, [<<"ab">>, <<"abc">>]) -> [{1,3}]
-///      binary:matches(<<"xabcy">>, [<<"abc">>, <<"ab">>]) -> [{1,3}]
-#[test]
-fn matches_overlapping_prefixes_longest() {
-    let t = BifTable::new();
-    let want = list(vec![tup(vec![int(1), int(3)])]);
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("xabcy"), list(vec![bin("ab"), bin("abc")])],
-        want.clone(),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("xabcy"), list(vec![bin("abc"), bin("ab")])],
-        want,
-    );
-}
-
-/// Nested same-start patterns: the longest pattern (`abcabc`) wins.
-///
-/// OTP: binary:matches(<<"abcabc">>, [<<"abc">>, <<"abcabc">>]) -> [{0,6}]
-#[test]
-fn matches_nested_same_start_longest() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("abcabc"), list(vec![bin("abc"), bin("abcabc")])],
-        list(vec![tup(vec![int(0), int(6)])]),
-    );
-}
-
-/// Non-overlapping repeated single pattern.
-///
-/// OTP: binary:matches(<<"aaaa">>, <<"aa">>) -> [{0,2},{2,2}]
-///      binary:matches(<<"aaaaa">>, <<"aa">>) -> [{0,2},{2,2}]
-#[test]
-fn matches_non_overlapping_repeats() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("aaaa"), bin("aa")],
-        list(vec![tup(vec![int(0), int(2)]), tup(vec![int(2), int(2)])]),
-    );
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin("aaaaa"), bin("aa")],
-        list(vec![tup(vec![int(0), int(2)]), tup(vec![int(2), int(2)])]),
-    );
-}
-
-/// An empty subject has no matches.
-#[test]
-fn matches_empty_subject() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        2,
-        &[bin(""), bin("a")],
-        Term::nil(),
-    );
-}
-
-// ===========================================================================
-// matches -- {scope, {Pos, Len}} window
-// ===========================================================================
-
-/// Positive scope window restricts the search.
-///
-/// OTP: binary:matches(<<"abcabcabc">>, <<"abc">>, [{scope,{0,6}}])
-///      -> [{0,3},{3,3}]
-#[test]
-fn matches_scope_positive() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "matches",
-        3,
-        &[bin("abcabcabc"), bin("abc"), list(vec![scope(0, 6)])],
-        list(vec![tup(vec![int(0), int(3)]), tup(vec![int(3), int(3)])]),
-    );
 }
 
 // ===========================================================================
