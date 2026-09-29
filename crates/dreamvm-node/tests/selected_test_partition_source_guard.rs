@@ -76,6 +76,6 @@ fn selected_public_integration_replacements_are_not_file_gated() {
     assert!(!busy_drain.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
     let busy_live_suspend = include_str!("daemon_busy_dist_live_suspend.rs");
     assert!(
-        busy_live_suspend.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]")
+        !busy_live_suspend.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]")
     );
 }

@@ -15479,6 +15479,64 @@ mod selected_tests {
     }
 
     #[test]
+    fn selected_busy_dist_suspend_holds_a_ready_fiber_trap() {
+        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
+        let sender = {
+            let reserved = table
+                .reserve_direct_process(SpawnOpts::default())
+                .expect("the fiber sender reserves a real resident seat");
+            let pid = reserved.pid().clone();
+            assert_eq!(reserved.publish(&mut table), pid);
+            pid
+        };
+        let port = table
+            .identity_domain()
+            .mint_port(77)
+            .expect("the busy distribution port is local");
+        {
+            let process = table.get_mut(&sender).expect("the sender is resident");
+            process.flags.is_fiber = true;
+            process.status = ProcessStatus::TrapWaiting;
+            process.pending_trap = Some(Box::pin(std::future::pending()));
+            process.set_fiber_park(crate::FiberPark::Deliver(crate::FiberDeliver::EffectDone));
+        }
+        table.publish_pending_trap(&sender);
+
+        crate::ResidentOwner::settle_selected_dist_port_suspend(&mut table, &sender, &port)
+            .expect("the selected busy-port hold reserves before publication");
+
+        let process = table
+            .get(&sender)
+            .expect("the parked sender remains resident");
+        assert!(process.has_suspend_hold());
+        assert!(
+            process
+                .rare_opt()
+                .expect("the parked sender retains its hold set")
+                .dist_busy_ports
+                .contains(&port)
+        );
+        assert!(
+            process.pending_trap.is_some(),
+            "parking retains the exact future"
+        );
+        assert!(matches!(
+            process.fiber_park(),
+            Some(crate::FiberPark::Deliver(crate::FiberDeliver::EffectDone))
+        ));
+        assert_eq!(
+            process.status,
+            ProcessStatus::Suspended,
+            "a ready fiber send continuation must be suspended until its peer resumes it"
+        );
+        assert_eq!(
+            table.pids_with_pending_traps(),
+            vec![sender],
+            "the busy hold must preserve the retained trap notification"
+        );
+    }
+
+    #[test]
     fn selected_busy_dist_reverse_index_prepares_then_retires_exact_senders() {
         let mut state = process_state();
         let domain = state.identity_domain().clone();
