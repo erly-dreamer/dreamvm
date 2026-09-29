@@ -307,10 +307,11 @@ fn dream_noshell_ts_above_latin1_escapes_like_otp() {
 ///
 /// DREAM previously registered `bif_io_put_chars_3` (module = "io", name =
 /// "put_chars", arity = 3) in the BIF table via the `#[bif]` macro. The
-/// `erlang:function_exported/3` BIF checks `is_builtin_by_idx`, which returns
-/// `true` for any registered BIF MFA -- so `erlang:function_exported(io,
-/// put_chars, 3)` returned `true` on DREAM where OTP returns `false`, and a
-/// direct call `io:put_chars(standard_io, unicode, <<"hello">>)` returned `ok`
+/// `erlang:function_exported/3` checks the public builtin inventory, which
+/// returns `true` for a registered public BIF MFA. As a result,
+/// `erlang:function_exported(io, put_chars, 3)` returned `true` on DREAM where
+/// OTP returns `false`. A direct call
+/// `io:put_chars(standard_io, unicode, <<"hello">>)` returned `ok`
 /// where OTP raises `undef`.
 ///
 /// ## Fix (dreamvm-bif-erlang)

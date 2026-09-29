@@ -256,7 +256,8 @@ with the current module export projection and never loads an absent module.
 Module and function must be atoms, while every small arity follows the pinned
 OTP C BIF's effective signed 32-bit integer narrowing and wrapping. A
 non-small arity raises `badarg`; an absent, private, deleted, or non-current
-export returns `false`.
+export returns `false`. The lexical row is the only provider; the former
+owning-Term callback and its raw-only unit tests are removed.
 
 Selected `erlang:list_to_atom/1` validates the resident character list before
 using the process capability to publish its name in the VM atom table. The

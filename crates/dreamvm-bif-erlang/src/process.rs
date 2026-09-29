@@ -7329,87 +7329,12 @@ fn terms_to_list(mut v: Vec<Term>) -> Term {
 // erlang:function_exported/3
 // ---------------------------------------------------------------------------
 
-/// `erlang:function_exported/3` -- check if a function is exported.
-///
-/// OTP `bif.c:4400-4406` `function_exported_3` -- checks `erts_is_builtin`
-/// first, then the code table. DREAM mirrors this two-step check:
-///
-///   1. BIFs in `BIF_REGISTRY` or `PROCESS_BIF_REGISTRY` are always exported
-///      (they are DREAM's `erts_is_builtin` equivalent).
-///   2. User modules: the per-Scheduler `ExportRegistry` (populated by
-///      `dreamvm-sched::Scheduler::register_module` and
-///      `Scheduler::ensure_module_loaded` whenever a module is loaded) is
-///      consulted through `ProcessTable::export_lookup`. This covers the OTP
-///      case where `erlang:function_exported/3` is called after a module has
-///      been auto-loaded (e.g. `logger_server` checks
-///      `erlang:function_exported(logger_std_h, log, 2)` after the module
-///      loads via `code:ensure_loaded`).
-///
-/// Raises `badarg` if M or F is not an atom, or A is not a small integer.
-/// OTP stores every small in the pinned platform's 32-bit C `int` arity
-/// coordinate before lookup, so DREAM preserves the same effective wrapping
-/// conversion.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "function_exported",
-    arity = 3,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_function_exported(
-    _caller: &Pid,
-    module: Term,
-    function: Term,
-    arity_term: Term,
-    _table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate arg types to match OTP badarg semantics.
-    let module_name = match module.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let function_name = match function.view() {
-        ReprView::Atom(a) => a.clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let arity: u32 = match arity_term.view() {
-        ReprView::Int(n) => n as u32,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // Public builtins registered in BIF_REGISTRY or PROCESS_BIF_REGISTRY are
-    // always exported. Private local-NIF rows are not part of OTP's
-    // `erts_is_builtin` set and must fall through to the loaded export table.
-    if is_builtin_by_idx(&module_name, &function_name, arity) {
-        return Ok(cached_atom!("true"));
-    }
-
-    // Check the per-Scheduler loaded-module export registry. Populated by
-    // `dreamvm-sched::Scheduler` when modules are loaded via the code server;
-    // installed on ProcessTable via `set_export_lookup` so the BIF body can
-    // read it through `&mut dreamvm_process::ResidentOps<'_>` (the wants_process = true shim's
-    // only context handle). Covers the OTP case where
-    // `erlang:function_exported/3` is called after a module has been
-    // autoloaded (e.g. `logger_server` checking
-    // `erlang:function_exported(logger_std_h, log, 2)` after the module's
-    // `adding_handler/1` ran successfully).
-    if let Some(lookup) = _table.export_lookup()
-        && lookup.is_exported(module_name.atom(), function_name.atom(), arity)
-    {
-        return Ok(cached_atom!("true"));
-    }
-
-    // Not a known builtin and not in the per-Scheduler export registry (i.e.
-    // the module is not loaded or the function is not exported). Return false.
-    Ok(cached_atom!("false"))
-}
-
-/// Selected lexical `erlang:function_exported/3` implementation.
+/// `erlang:function_exported/3` checks the public builtins, then active code.
 ///
 /// OTP observes the active code index and the public builtin set without
 /// loading an absent module. Every small arity is narrowed through the same
 /// 32-bit coordinate as OTP's C BIF, including its wrapping behavior.
+/// OTP source: `erts/emulator/beam/bif.c::function_exported_3`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -7490,22 +7415,9 @@ fn selected_process_observation_raise<'call>(
         .expect("a rejected process observation leaves the exception terminal available")
 }
 
-/// Returns `true` if `(module_atom, function_atom, arity)` matches a public
-/// entry in `BIF_REGISTRY` or any entry in the active profile's process-BIF
-/// registry (`PROCESS_BIF_REGISTRY` by default and
-/// `SELECTED_PROCESS_BIF_REGISTRY` under the selected term heap kernel).
+/// Check whether the active public BIF inventory contains an MFA.
 ///
-/// Compares the canonical atom strings directly with the registry entry
-/// strings. Used by both `erlang:function_exported/3` and
-/// `erlang:is_builtin/3` (via the `time_calendar` module).
-pub(crate) fn is_builtin_by_idx(
-    module_atom: &dreamvm_term::AtomIndex,
-    function_atom: &dreamvm_term::AtomIndex,
-    arity: u32,
-) -> bool {
-    is_builtin_atoms(module_atom.atom(), function_atom.atom(), arity)
-}
-
+/// Used by `erlang:function_exported/3` and native fun validation.
 pub(crate) fn is_builtin_atoms(
     module_atom: &erly_symbols::Atom,
     function_atom: &erly_symbols::Atom,
@@ -18339,127 +18251,6 @@ mod tests {
             format!("{err:?}").contains("badarg"),
             "expected badarg, got {err:?}"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:function_exported/3
-    // -----------------------------------------------------------------------
-
-    // OTP bif.c:4400 returns true for erts_is_builtin matches.
-    // DREAM maps this to BIF_REGISTRY + PROCESS_BIF_REGISTRY lookups.
-
-    #[test]
-    fn function_exported_returns_true_for_builtin_self_0() {
-        // erlang:self/0 is in PROCESS_BIF_REGISTRY; must return true.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let m = atom_term(&at, "erlang");
-        let f = atom_term(&at, "self");
-        let a = Term::from(0i64);
-
-        let result = bif_function_exported_inner(
-            &caller,
-            m,
-            f,
-            a,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "true"),
-            "erlang:self/0 is a registered BIF and must be reported as exported"
-        );
-    }
-
-    #[test]
-    fn function_exported_returns_true_for_pure_bif_add_2() {
-        // erlang:+/2 is in BIF_REGISTRY; must return true.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let m = atom_term(&at, "erlang");
-        let f = atom_term(&at, "+");
-        let a = Term::from(2i64);
-
-        let result = bif_function_exported_inner(
-            &caller,
-            m,
-            f,
-            a,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "true"),
-            "erlang:+/2 is a registered BIF and must be reported as exported"
-        );
-    }
-
-    #[test]
-    fn function_exported_returns_false_for_unknown_mfa() {
-        // erlang:nonexistent_function/99 is not registered; must return false.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        let m = atom_term(&at, "erlang");
-        let f = atom_term(&at, "nonexistent_function_xyz");
-        let a = Term::from(99i64);
-
-        let result = bif_function_exported_inner(
-            &caller,
-            m,
-            f,
-            a,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            is_atom_named(&result, "false"),
-            "unknown MFA must return false (no code server at v0.3)"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn function_exported_wraps_every_small_through_otp_c_int_arity() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = make_pid();
-        for (arity, expected) in [
-            (-1_i64, "false"),
-            (-4_294_967_296_i64, "true"),
-            (4_294_967_296_i64, "true"),
-            (4_294_967_297_i64, "false"),
-        ] {
-            let result = bif_function_exported_inner(
-                &caller,
-                atom_term(&at, "erlang"),
-                atom_term(&at, "self"),
-                Term::from(arity),
-                &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-            )
-            .expect("every small arity is valid input");
-            assert!(
-                is_atom_named(&result, expected),
-                "function_exported(erlang, self, {arity}) must be {expected}"
-            );
-        }
-    }
-
-    #[test]
-    fn function_exported_non_atom_module_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_function_exported_inner(
-            &caller,
-            Term::from(1i64),
-            Term::nil(),
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
 
     // -----------------------------------------------------------------------
