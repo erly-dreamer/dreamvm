@@ -12490,19 +12490,65 @@ pub fn bif_string_list_to_float_1(list: Term) -> Result<Term, Exception> {
 // validates a boolean and returns `true`; restore accepts only that `true`
 // token and also returns `true`.
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
 pub fn bif_dt_get_tag_0() -> Result<Term, Exception> {
     Ok(atom_undefined())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag_data", arity = 0, cost = 1)]
 pub fn bif_dt_get_tag_data_0() -> Result<Term, Exception> {
     Ok(atom_undefined())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_put_tag", arity = 1, cost = 1)]
 pub fn bif_dt_put_tag_1(_iodata: Term) -> Result<Term, Exception> {
     Ok(atom_undefined())
+}
+
+/// With VM probes disabled, OTP ignores the tag value and returns
+/// `undefined`. DREAM has no VM probe substrate, so all selected tag getters
+/// and the setter share this exact fixed result.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dt_undefined<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_atom(args, erly_symbols::Atom::known("undefined")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_dt_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag", arity = 0, cost = 1)]
+pub fn bif_dt_get_tag_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_dt_undefined(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_get_tag_data", arity = 0, cost = 1)]
+pub fn bif_dt_get_tag_data_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_dt_undefined(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_put_tag", arity = 1, cost = 1)]
+pub fn bif_dt_put_tag_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_dt_undefined(call, args)
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -12575,6 +12621,7 @@ pub fn bif_dt_spread_tag_1_selected<'call>(
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "dt_prepend_vm_tag_data",
@@ -12585,9 +12632,57 @@ pub fn bif_dt_prepend_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
     Ok(iodata)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "dt_append_vm_tag_data", arity = 1, cost = 1)]
 pub fn bif_dt_append_vm_tag_data_1(iodata: Term) -> Result<Term, Exception> {
     Ok(iodata)
+}
+
+/// The no-probe branch of OTP returns the original argument unchanged for
+/// both tag-data insertion helpers, including improper lists and non-iodata.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dt_return_argument<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_argument(args, 0) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_dt_exception(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "dt_prepend_vm_tag_data",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_dt_prepend_vm_tag_data_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_dt_return_argument(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "dt_append_vm_tag_data", arity = 1, cost = 1)]
+pub fn bif_dt_append_vm_tag_data_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_dt_return_argument(call, args)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_dt_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected tracing-tag result leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
