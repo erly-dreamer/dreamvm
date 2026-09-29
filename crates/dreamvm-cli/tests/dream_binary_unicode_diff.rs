@@ -354,6 +354,7 @@ main(_) ->
     Pr("cp_multi_tag", ac),
     Pr("cp_empty_badarg", Bg(fun() -> binary:compile_pattern(<<>>) end)),
     Pr("cp_empty_list_badarg", Bg(fun() -> binary:compile_pattern([]) end)),
+    Pr("cp_empty_member_badarg", Bg(fun() -> binary:compile_pattern([<<"ok">>, <<>>]) end)),
 
     %% --- binary:join/2 ---
     Pr("join_basic",  binary:join([<<"a">>, <<"b">>, <<"c">>], <<",">>)),

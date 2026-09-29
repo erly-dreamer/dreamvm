@@ -22,37 +22,28 @@
 //! handled inline by building a throw-away automaton on each call, the same
 //! cost as the naive scan but with correct multi-pattern semantics.
 
+#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use aho_corasick::Anchored;
+#[cfg(feature = "term-heap-kernel-migration")]
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeCall, TermIntegerSignMagnitude, TermRef, TermRefListItem,
     TermRefListVisit,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::extra_reductions::charge_extra_reductions;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::{Exception, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
     YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::MagicPayload;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprOwned, ReprView, Term};
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn atom_named(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
-}
 
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_longest_common_tests {
@@ -377,6 +368,7 @@ mod selected_longest_common_tests {
 ///
 /// OTP reference: `erts/emulator/beam/erl_bif_binary.c` `create_bmdata`
 /// (~line 879) and `create_acdata` (~line 700).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone)]
 struct CompiledPattern {
     /// Compiled automaton.  `MatchKind::LeftmostLongest` matches OTP's
@@ -404,6 +396,7 @@ struct CompiledPattern {
     tag: &'static str,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 impl CompiledPattern {
     /// Build from one or more non-empty byte patterns.
     ///
@@ -421,27 +414,6 @@ impl CompiledPattern {
     }
 }
 
-/// Decode the raw pattern list for inverse `compile_pattern/1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    let mut cur = list.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return Some(out),
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                match head.view() {
-                    ReprView::Binary(b) => out.push(b.to_vec()),
-                    _ => return None,
-                }
-                cur = tail;
-            }
-            _ => return None,
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // binary:compile_pattern/1
 // ---------------------------------------------------------------------------
@@ -454,37 +426,6 @@ fn extract_raw_pattern_list(list: &Term) -> Option<Vec<Vec<u8>>> {
 //
 // DREAM unifies BM and AC onto a single `CompiledPattern` (Aho-Corasick).
 // The outer tag (`bm` vs `ac`) preserves OTP-observable shape identity.
-
-/// `binary:compile_pattern(Pattern) -> cp()`.
-///
-/// Returns `{bm, Ref}` for a single binary (or single-element list) or
-/// `{ac, Ref}` for a multi-element list, matching OTP's `cp()` shape -- where
-/// the second element is a MAGIC reference (`is_reference/1`-true) carrying the
-/// compiled automaton.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_compile_pattern_1` (~line 1103) + `do_binary_match_compile`
-/// (~line 1004).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "binary",
-    name = "compile_pattern",
-    arity = 1,
-    cost = 1,
-    wants_env = true
-)]
-pub fn bif_binary_compile_pattern_1(
-    env: &mut dyn EnvOps,
-    pattern: Term,
-) -> Result<Term, Exception> {
-    let (tag, raw_pats) = normalise_compile_pattern_arg(&pattern)?;
-    let slices: Vec<&[u8]> = raw_pats.iter().map(|p| p.as_slice()).collect();
-    let cp = CompiledPattern::build(&slices, tag).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(Term::tuple(vec![
-        atom_named(tag),
-        crate::magic_ref::mint_magic_ref(env, MagicPayload::new(cp)),
-    ]))
-}
 
 /// Compile an OTP-shaped pattern under the current VM's magic-reference
 /// identity and install the tagged pair in one resident return transaction.
@@ -529,42 +470,6 @@ pub fn bif_binary_compile_pattern_1_selected<'call>(
         Err(rejection) => call
             .raise(crate::arith::selected_install_exception(rejection))
             .expect("rejected compile pattern return leaves the terminal available"),
-    }
-}
-
-/// Decompose the compile_pattern argument into a tag and raw byte patterns.
-///
-/// Single binary -> `("bm", [bytes])`.
-/// List of 1     -> `("bm", [bytes])`.
-/// List of N>=2  -> `("ac", [bytes, ...])`.
-/// Any empty or malformed input -> `Err(badarg)`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn normalise_compile_pattern_arg(
-    pattern: &Term,
-) -> Result<(&'static str, Vec<Vec<u8>>), Exception> {
-    match pattern.view() {
-        ReprView::Binary(b) => {
-            if b.is_empty() {
-                return Err(Exception::badarg_no_interner());
-            }
-            Ok(("bm", vec![b.to_vec()]))
-        }
-        ReprView::Cons(_, _) => {
-            let pats =
-                extract_raw_pattern_list(pattern).ok_or_else(Exception::badarg_no_interner)?;
-            if pats.is_empty() {
-                return Err(Exception::badarg_no_interner());
-            }
-            for p in &pats {
-                if p.is_empty() {
-                    return Err(Exception::badarg_no_interner());
-                }
-            }
-            let tag = if pats.len() == 1 { "bm" } else { "ac" };
-            Ok((tag, pats))
-        }
-        // Nil [] and everything else are badarg.
-        _ => Err(Exception::badarg_no_interner()),
     }
 }
 
@@ -3971,93 +3876,5 @@ pub fn bif_binary_referenced_byte_size_1_selected<'call>(
         Err(rejection) => call
             .raise(crate::arith::selected_install_exception(rejection))
             .expect("rejected binary size return leaves the exception terminal available"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-
-    fn bin(s: &[u8]) -> Term {
-        Term::binary(s.to_vec())
-    }
-
-    fn list_of_bins(bins: &[&[u8]]) -> Term {
-        bins.iter()
-            .rev()
-            .fold(Term::nil(), |acc, &b| Term::cons(bin(b), acc))
-    }
-
-    fn compile_pattern(pattern: Term) -> Result<Term, Exception> {
-        crate::stdlib::with_test_reference_env(|env| {
-            bif_binary_compile_pattern_1_inner(env, pattern)
-        })
-    }
-
-    // -----------------------------------------------------------------------
-    // compile_pattern/1 -- shape tests
-    // -----------------------------------------------------------------------
-
-    /// Single binary -> `{bm, MagicRef}` (`is_reference(element(2, cp))` true).
-    ///
-    /// OTP: `binary:compile_pattern(<<"rain">>)` -> `{bm, #Ref<...>}`.
-    /// `erl_bif_binary.c` `do_binary_match_compile` ~line 1067: single binary
-    /// takes the BM path and tags the result `am_bm`.
-    #[test]
-    fn compile_pattern_single_binary_shape() {
-        let cp = compile_pattern(bin(b"rain")).unwrap();
-        let ReprView::Tuple(items) = cp.view() else {
-            panic!("expected tuple");
-        };
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0], atom_named("bm"));
-        assert!(
-            items[1].is_reference(),
-            "cp() element 2 must be a reference"
-        );
-    }
-
-    /// Multi-pattern list -> `{ac, MagicRef}` (`is_reference(element(2, cp))`).
-    ///
-    /// OTP: `binary:compile_pattern([<<"foo">>, <<"bar">>])` -> `{ac, #Ref<...>}`.
-    /// `erl_bif_binary.c` ~line 1095: list of N>1 binaries takes the AC path.
-    #[test]
-    fn compile_pattern_multi_pattern_shape() {
-        let pat = list_of_bins(&[b"foo", b"bar"]);
-        let cp = compile_pattern(pat).unwrap();
-        let ReprView::Tuple(items) = cp.view() else {
-            panic!("expected tuple");
-        };
-        assert_eq!(items[0], atom_named("ac"));
-        assert!(
-            items[1].is_reference(),
-            "cp() element 2 must be a reference"
-        );
-    }
-
-    /// Empty binary pattern is badarg.
-    ///
-    /// OTP: `binary:compile_pattern(<<>>)` raises `{error, badarg}`.
-    /// `erl_bif_binary.c` ~line 1044: `characters == 0` -> `goto badarg`.
-    #[test]
-    fn compile_pattern_empty_binary_is_badarg() {
-        assert!(compile_pattern(bin(b"")).is_err());
-    }
-
-    /// Empty list `[]` is badarg.
-    #[test]
-    fn compile_pattern_empty_list_is_badarg() {
-        assert!(compile_pattern(Term::nil()).is_err());
-    }
-
-    /// List containing an empty binary is badarg.
-    #[test]
-    fn compile_pattern_list_with_empty_binary_is_badarg() {
-        let pat = list_of_bins(&[b"ok", b""]);
-        assert!(compile_pattern(pat).is_err());
     }
 }
