@@ -12,7 +12,7 @@
 //!
 //! - `split/2,3`: default, `[global]`, `[trim]`, `[trim_all]`, overlapping
 //!   patterns, `{scope,_}`, multi-pattern list.
-//! - `match/2,3`: found, `nomatch`, `{scope,_}`.
+//! - `match/2,3`: found, `nomatch`, `{scope,_}`, cross-window longest match.
 //! - `matches/2,3`: global, multi-pattern, `{scope,_}`.
 //! - `replace/3,4`: default, `[global]`, `{insert_replaced,Pos}`,
 //!   `{insert_replaced,[Pos]}`, `{scope,_}`, multi-pattern, fun replacement.
@@ -186,6 +186,11 @@ main(_) ->
     Pr("match2_empty_sub", binary:match(<<>>, <<"a">>)),
     Pr("match3_scope",    binary:match(<<"abcabc">>, <<"bc">>, [{scope, {3, 3}}])),
     Pr("match2_multi",    binary:match(<<"foobar">>, [<<"foo">>, <<"bar">>])),
+    %% The shorter match ends at the selected scan window boundary; the
+    %% longer match completes in the next window.
+    MatchPrefix = binary:copy(<<"x">>, 39998),
+    Pr("match2_cross_window_longest",
+       binary:match(<<MatchPrefix/binary, "abc">>, [<<"ab">>, <<"abc">>])),
 
     %% --- binary:matches/{2,3} ---
     Pr("matches2",        binary:matches(<<"abcabc">>, <<"bc">>)),

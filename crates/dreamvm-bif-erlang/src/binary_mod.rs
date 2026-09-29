@@ -24,6 +24,8 @@
 
 use std::sync::Arc;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use aho_corasick::Anchored;
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
 use num_bigint::{BigInt as NumBigInt, Sign};
 
@@ -886,7 +888,7 @@ fn selected_match_scope(
     };
     let start = usize::try_from(start).map_err(|_| ExceptionSpec::Badarg)?;
     let (lo, hi) = if length < 0 {
-        let count = usize::try_from(-length).map_err(|_| ExceptionSpec::Badarg)?;
+        let count = usize::try_from(length.unsigned_abs()).map_err(|_| ExceptionSpec::Badarg)?;
         (
             start.checked_sub(count).ok_or(ExceptionSpec::Badarg)?,
             start,
@@ -905,10 +907,7 @@ fn selected_match_scope(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_match_pattern(
-    pattern: TermRef<'_>,
-    haystack: &[u8],
-) -> Result<Option<(usize, usize)>, ExceptionSpec> {
+fn selected_match_pattern(pattern: TermRef<'_>) -> Result<Arc<CompiledPattern>, ExceptionSpec> {
     if pattern
         .bitstring_bit_len()
         .map_err(crate::arith::selected_projection_exception)?
@@ -921,7 +920,7 @@ fn selected_match_pattern(
                 }
                 let compiled =
                     CompiledPattern::build(&[bytes], "bm").ok_or(ExceptionSpec::SystemLimit)?;
-                Ok(compiled.find_matches(haystack, false).into_iter().next())
+                Ok(compiled)
             })
             .map_err(crate::arith::selected_projection_exception)?
             .ok_or(ExceptionSpec::Badarg)?;
@@ -953,12 +952,11 @@ fn selected_match_pattern(
             .ok_or(ExceptionSpec::Badarg)?
             .map_err(crate::arith::selected_projection_exception)?
             .ok_or(ExceptionSpec::Badarg)?;
-        let found = pattern
+        return pattern
             .with_tuple_element(1, |value| {
                 value.with_magic_ref(|magic| {
                     magic.with_downcast::<CompiledPattern, _>(|compiled| {
-                        (compiled.tag == tag)
-                            .then(|| compiled.find_matches(haystack, false).into_iter().next())
+                        (compiled.tag == tag).then(|| Arc::new(compiled.clone()))
                     })
                 })
             })
@@ -966,9 +964,7 @@ fn selected_match_pattern(
             .ok_or(ExceptionSpec::Badarg)?
             .map_err(crate::arith::selected_projection_exception)?
             .flatten()
-            .flatten()
-            .ok_or(ExceptionSpec::Badarg)?;
-        return Ok(found);
+            .ok_or(ExceptionSpec::Badarg);
     }
     let mut patterns = Vec::new();
     let mut failure = None;
@@ -1013,7 +1009,167 @@ fn selected_match_pattern(
     let tag = if patterns.len() == 1 { "bm" } else { "ac" };
     let slices: Vec<&[u8]> = patterns.iter().map(Vec::as_slice).collect();
     let compiled = CompiledPattern::build(&slices, tag).ok_or(ExceptionSpec::SystemLimit)?;
-    Ok(compiled.find_matches(haystack, false).into_iter().next())
+    Ok(compiled)
+}
+
+/// OTP's AC path charges one reduction for ten examined bytes. A resume
+/// visits at most one exact resident window and keeps the NFA state across
+/// windows, including the candidate that may still grow to a longer match.
+#[cfg(feature = "term-heap-kernel-migration")]
+const MATCH_BYTES_PER_REDUCTION: usize = 10;
+#[cfg(feature = "term-heap-kernel-migration")]
+const MATCH_REDUCTIONS_PER_SLICE: usize = 4_000;
+#[cfg(feature = "term-heap-kernel-migration")]
+const MATCH_BYTES_PER_SLICE: usize = MATCH_BYTES_PER_REDUCTION * MATCH_REDUCTIONS_PER_SLICE;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum MatchWindow {
+    Continue {
+        consumed: usize,
+    },
+    Done {
+        consumed: usize,
+        found: Option<(usize, usize)>,
+    },
+}
+
+/// The closure captures `StateID`, whose type is public through the
+/// Automaton trait but not nameable from this crate. It owns only the compiled
+/// NFA, state, and scalar offsets; the subject remains in the process root.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_match_scanner(
+    compiled: Arc<CompiledPattern>,
+) -> Result<Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>, ExceptionSpec> {
+    let automaton = Arc::clone(&compiled.automaton);
+    let mut state = automaton
+        .start_state(Anchored::No)
+        .map_err(|_| ExceptionSpec::RustPanic)?;
+    let mut candidate = None;
+    Ok(Box::new(move |bytes, offset, final_window| {
+        for (index, byte) in bytes.iter().enumerate() {
+            state = automaton.next_state(Anchored::No, state, *byte);
+            if automaton.is_dead(state) {
+                return MatchWindow::Done {
+                    consumed: index + 1,
+                    found: candidate,
+                };
+            }
+            if automaton.is_match(state) {
+                let pattern = automaton.match_pattern(state, 0);
+                let length = automaton.pattern_len(pattern);
+                let end = offset + index + 1;
+                candidate = Some((end - length, length));
+            }
+        }
+        if final_window {
+            MatchWindow::Done {
+                consumed: bytes.len(),
+                found: candidate,
+            }
+        } else {
+            MatchWindow::Continue {
+                consumed: bytes.len(),
+            }
+        }
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MatchSeed {
+    lo: usize,
+    hi: usize,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for MatchSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [subject] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let MatchSeed { lo, hi, scanner } = *self;
+        Ok(Box::new(MatchContinuation {
+            subject: *subject,
+            cursor: lo,
+            hi,
+            scanner,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MatchContinuation {
+    subject: YieldingRootId,
+    cursor: usize,
+    hi: usize,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MatchContinuation {
+    fn complete(
+        context: &mut YieldingResumeContext<'_>,
+        found: Option<(usize, usize)>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        context.return_term(&[], move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = if let Some((start, length)) = found {
+                let start = builder
+                    .signed_integer(i64::try_from(start).expect("validated subject size"))?;
+                let length = builder
+                    .signed_integer(i64::try_from(length).expect("validated subject size"))?;
+                builder.tuple(&[start, length])?
+            } else {
+                builder.atom(erly_symbols::Atom::known("nomatch"))?
+            };
+            builder.select_result(result)
+        })?;
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for MatchContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.cursor == self.hi {
+            return Self::complete(context, None, 0);
+        }
+        let count = (self.hi - self.cursor).min(MATCH_BYTES_PER_SLICE);
+        let final_window = self.cursor + count == self.hi;
+        let progress = context
+            .with_binary_window(self.subject, self.cursor, count, |bytes| {
+                (self.scanner)(bytes, self.cursor, final_window)
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        let consumed = match &progress {
+            MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => *consumed,
+        };
+        self.cursor += consumed;
+        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
+        match progress {
+            MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
+            MatchWindow::Done { found, .. } => Self::complete(context, found, reductions),
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1022,7 +1178,7 @@ fn selected_match_body<'call>(
     args: BifArgs<'call>,
     scoped: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let found = (|| {
+    let prepared = (|| {
         let bit_len = args
             .with_term_ref(0, |subject| subject.bitstring_bit_len())
             .map_err(crate::arith::selected_access_exception)?
@@ -1032,51 +1188,23 @@ fn selected_match_body<'call>(
             return Err(ExceptionSpec::Badarg);
         }
         let size = usize::try_from(bit_len / 8).map_err(|_| ExceptionSpec::SystemLimit)?;
+        i64::try_from(size).map_err(|_| ExceptionSpec::SystemLimit)?;
         let (lo, hi) = if scoped {
             args.with_term_ref(2, |options| selected_match_scope(options, size))
                 .map_err(crate::arith::selected_access_exception)??
         } else {
             (0, size)
         };
-        args.with_term_ref_pair(0, 1, |subject, pattern| {
-            subject.with_binary_bytes(|bytes| {
-                selected_match_pattern(pattern, &bytes[lo..hi])
-                    .map(|found| found.map(|(start, length)| (start + lo, length)))
-            })
-        })
-        .map_err(crate::arith::selected_access_exception)?
-        .map_err(crate::arith::selected_projection_exception)?
-        .ok_or(ExceptionSpec::Badarg)?
+        let compiled = args
+            .with_term_ref(1, selected_match_pattern)
+            .map_err(crate::arith::selected_access_exception)??;
+        let scanner = selected_match_scanner(compiled)?;
+        Ok::<_, ExceptionSpec>(MatchSeed { lo, hi, scanner })
     })();
-    match found {
-        Ok(Some((start, length))) => {
-            let Ok(start) = i64::try_from(start) else {
-                return call
-                    .raise(ExceptionSpec::SystemLimit)
-                    .expect("match terminal available");
-            };
-            let Ok(length) = i64::try_from(length) else {
-                return call
-                    .raise(ExceptionSpec::SystemLimit)
-                    .expect("match terminal available");
-            };
-            call.return_built(args, &[], move |builder| {
-                let start = builder.signed_integer(start)?;
-                let length = builder.signed_integer(length)?;
-                let result = builder.tuple(&[start, length])?;
-                builder.select(result)
-            })
-            .unwrap_or_else(|error| {
-                call.raise(crate::arith::selected_install_exception(error))
-                    .expect("rejected match build leaves exception terminal available")
-            })
+    match prepared {
+        Ok(seed) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
         }
-        Ok(None) => call
-            .return_atom(args, erly_symbols::Atom::known("nomatch"))
-            .unwrap_or_else(|error| {
-                call.raise(crate::arith::selected_install_exception(error))
-                    .expect("rejected nomatch terminal leaves exception terminal available")
-            }),
         Err(error) => call.raise(error).expect("match failure terminal available"),
     }
 }

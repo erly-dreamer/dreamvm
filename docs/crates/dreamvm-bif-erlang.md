@@ -849,11 +849,12 @@ leftmost-longest pattern core as the existing binary operations. A lexical
 pattern may be a nonempty binary, a proper nonempty binary list, or a tagged
 compiled-pattern magic reference with the matching tag. Scope options use
 OTP's unsigned start and signed length bounds and retain its last-scope-wins
-rule. The result is built in the destination as `{Start, Length}` or the
-canonical `nomatch` atom. `binary:matches/2,3` and compiled-pattern creation
-remain separate selected boundaries.
-The current one-shot matcher needs a resumable scan with bounded reduction
-charging before this selected route can be accepted for production.
+rule. A process-owned continuation retains the subject root and NFA state,
+scans at most 40,000 borrowed bytes per resume, and charges one reduction per
+ten bytes examined. It retains a candidate across windows so a longer
+overlapping pattern still wins. The result is built in the destination as
+`{Start, Length}` or the canonical `nomatch` atom. `binary:matches/2,3` and
+compiled-pattern creation remain separate selected boundaries.
 
 ### Longest common binaries
 
