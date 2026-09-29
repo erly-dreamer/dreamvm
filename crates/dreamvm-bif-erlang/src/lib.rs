@@ -6,21 +6,14 @@
 //! Most application authors do not call this crate directly. It is wired into
 //! the VM during startup: each BIF is registered by module, function, and
 //! arity, resolved into a VM-local [`BifTable`], and dispatched by the
-//! scheduler. The Rust-facing surface (such as [`phash2`] and
-//! [`term_to_external`]) is re-exported by the `dreamvm-native` facade.
+//! scheduler. Rust applications use the `dreamvm-native` facade for VM term
+//! services rather than dispatching these internal callbacks directly.
 //!
 //! ```no_run
-//! use dreamvm_bif_erlang::{BifTable, phash2, term_to_external, EncodeOptions};
-//! use dreamvm_term::Term;
+//! use dreamvm_bif_erlang::BifTable;
 //!
 //! // The scheduler collects BIFs linked into the binary at startup.
 //! let _table = BifTable::new();
-//!
-//! // phash2 mirrors erlang:phash2/1 from native Rust code.
-//! let _h = phash2(&Term::int(42));
-//!
-//! // term_to_external mirrors erlang:term_to_binary/2.
-//! let _bytes = term_to_external(&Term::int(42), &EncodeOptions::default());
 //! ```
 //!
 //! ## Background: the `erlang:` BIF set
@@ -50,8 +43,8 @@
 //!   import validation.
 //! - [`VmRegistries`] owns mutable per-VM state shared by scheduler threads
 //!   (prepared code, spawn defaults, cookies, tracing sessions, and more).
-//! - [`phash2`] and [`term_to_external`] are the Rust-callable twins of
-//!   `erlang:phash2/1` and external-term encoding.
+//! - The selected BIF table binds lexical term callbacks while ETF services
+//!   live in `dreamvm-etf`.
 //!
 //! ## Related crates
 //!
