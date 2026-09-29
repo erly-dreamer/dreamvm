@@ -3647,18 +3647,6 @@ pub fn bif_yield_0_selected<'call>(
 /// creation project from that domain at observation or wire-encoding time.
 ///
 /// OTP source: `bif.c` `make_ref_0` / `erts_make_ref_inplace`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "make_ref",
-    arity = 0,
-    cost = 1,
-    wants_env = true
-)]
-pub fn bif_make_ref_0(env: &mut dyn EnvOps) -> Result<Term, Exception> {
-    Ok(Term::reference(env.make_ref()))
-}
-
 /// Selected `erlang:make_ref/0` mints from the process owner's canonical VM
 /// identity domain and installs the reference in the caller's destination.
 /// A rejected destination build leaves the minted value unobservable; the
