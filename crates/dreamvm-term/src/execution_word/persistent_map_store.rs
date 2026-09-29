@@ -17192,6 +17192,89 @@ mod tests {
         assert_eq!(ordering, Ordering::Less);
     }
 
+    #[test]
+    fn owned_semantic_structural_map_sort_resumes_without_losing_source() {
+        let domains = TestDomains::new();
+        let proof = execution_word_proof();
+        let (root, retired) = domains.root(
+            vec![
+                proof.fragment_header(ObjectKind::FlatMap, 6).unwrap(),
+                proof.fragment_small(3).unwrap(),
+                proof.fragment_small(30).unwrap(),
+                proof.fragment_small(1).unwrap(),
+                proof.fragment_small(10).unwrap(),
+                proof.fragment_small(2).unwrap(),
+                proof.fragment_small(20).unwrap(),
+            ],
+            vec![proof.fragment_object_start(
+                WordOffset::new(0).unwrap(),
+                FragmentObjectShape::FlatMap,
+            )],
+            FragmentRootShape::Boxed,
+        );
+        let PersistentMapPairRoot::Fragment(root) = root.into_map_pair_root() else {
+            panic!("fixture lost its Fragment root");
+        };
+        let owned = OwnedTerm::from_persistent_map_pair_fragment(root);
+        let mut discovery = OwnedSemanticMapDiscovery::new(owned);
+        loop {
+            match discovery.resume(1).unwrap() {
+                OwnedSemanticMapDiscoveryProgress::Pending { .. } => {}
+                OwnedSemanticMapDiscoveryProgress::NeedCapacity { required, .. } => {
+                    discovery.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapDiscoveryProgress::Ready { .. } => break,
+            }
+        }
+        let mut builder = OwnedSemanticMapOrderBuilder::new(discovery).unwrap();
+        loop {
+            match builder.resume(1).unwrap() {
+                OwnedSemanticMapOrderProgress::Pending { .. } => {}
+                OwnedSemanticMapOrderProgress::NeedCapacity { required, .. } => {
+                    builder.reserve_capacity(required).unwrap();
+                }
+                OwnedSemanticMapOrderProgress::Ready { .. } => break,
+            }
+        }
+        let mut sorter = OwnedSemanticMapSorter::new(builder).unwrap();
+        let mut comparator = OwnedSemanticMapSortComparator::new();
+        let mut comparisons = 0;
+        for _ in 0..256 {
+            match sorter.resume(1).unwrap() {
+                OwnedSemanticMapSortProgress::Pending { .. } => {}
+                OwnedSemanticMapSortProgress::NeedCapacity {
+                    required_scratch, ..
+                } => sorter.reserve_scratch(required_scratch).unwrap(),
+                OwnedSemanticMapSortProgress::Compare { .. } => loop {
+                    match comparator.resume(&mut sorter, 1).unwrap() {
+                        OwnedSemanticMapCompareProgress::Pending { .. } => {}
+                        OwnedSemanticMapCompareProgress::NeedCapacity {
+                            required_tasks,
+                            required_seen,
+                            ..
+                        } => comparator
+                            .reserve_capacity(required_tasks, required_seen)
+                            .unwrap(),
+                        OwnedSemanticMapCompareProgress::Ready { .. } => {
+                            comparisons += 1;
+                            break;
+                        }
+                    }
+                },
+                OwnedSemanticMapSortProgress::Ready { .. } => {
+                    assert!(comparisons > 0);
+                    assert_eq!(sorter.builder.pair_indices, vec![1, 2, 0]);
+                    assert_eq!(sorter.builder.loader_pair_indices, vec![1, 2, 0]);
+                    assert!(retired.upgrade().is_some());
+                    drop(sorter.into_source());
+                    assert!(retired.upgrade().is_none());
+                    return;
+                }
+            }
+        }
+        panic!("bounded map sort did not finish");
+    }
+
     /// Independent borrowed resource oracle with no Fragment storage.
     struct IndependentResourceSemanticSource<'resource> {
         resource: &'resource ResourceRef,
