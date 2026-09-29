@@ -995,6 +995,7 @@ pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exc
 /// Raises `error:badarg` if `Arity` is not a non-negative integer.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7637-7641` (spec; BIF body in C).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 2, cost = 1)]
 pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Exception> {
     let n = match arity.view() {
@@ -1006,6 +1007,73 @@ pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Excepti
         return Err(Exception::badarg_no_interner());
     }
     Ok(Term::tuple(vec![initial_value; n as usize]))
+}
+
+/// Build `make_tuple/2` from the resident initial value in one destination
+/// transaction. OTP accepts only a small, nonnegative arity through its
+/// `make_tuple_2` BIF, even when a bignum has the same numeric value.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 2, cost = 1)]
+pub fn bif_make_tuple2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let arity = match args.with_term_ref(0, |arity| arity.as_small()) {
+        Ok(Some(arity)) if (0..=ERTS_MAX_TUPLE_SIZE).contains(&arity) => arity as usize,
+        Ok(Some(_) | None) => return selected_make_tuple_exception(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_make_tuple_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(
+            BifArgAccessRejection::OutOfRange { .. }
+            | BifArgAccessRejection::Resident(_)
+            | BifArgAccessRejection::Projection(_)
+            | BifArgAccessRejection::BackendInvariant,
+        ) => return selected_make_tuple_exception(call, ExceptionSpec::RustPanic),
+    };
+
+    let result = call.return_built(args, &[1], move |builder| {
+        let initial = builder.argument(0)?;
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(arity)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        fields.resize(arity, initial);
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_make_tuple_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_make_tuple_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_make_tuple_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_make_tuple_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected make_tuple terminal leaves the exception terminal available")
 }
 
 /// `erlang:make_tuple/3` -- create a tuple of `Arity` elements defaulted to

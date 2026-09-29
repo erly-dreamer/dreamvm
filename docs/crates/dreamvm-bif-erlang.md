@@ -355,6 +355,11 @@ retains the scheduler's existing transaction-failure contract. The committed
 real-BEAM oracle covers empty, ordered mixed and nested values, and both invalid
 input families against OTP 29.0.5.
 
+Selected `erlang:make_tuple/2` accepts only a small nonnegative arity within
+OTP's 24-bit tuple limit. It repeats the borrowed initial-value root in one
+destination tuple build, so a nested value stays under the caller's term
+owner and allocation refusal leaves no partial return.
+
 The complete selected local `counters` BIF surface uses that lexical boundary
 for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned
 tuple carries a canonical VM-minted MagicRef whose private payload retains the
