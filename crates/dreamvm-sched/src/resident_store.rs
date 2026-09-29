@@ -7983,6 +7983,7 @@ impl ActiveBeamResidentScope<'_> {
         state: &mut ProcessState,
         reserved: dreamvm_process::ReservedProcess,
         intent: SpawnIntent,
+        system_process: bool,
         link: Option<dreamvm_process::SelectedLocalSpawnLink>,
         monitor: Option<dreamvm_process::SelectedLocalSpawnMonitor>,
         monitor_ref: Option<DreamRef>,
@@ -8025,6 +8026,7 @@ impl ActiveBeamResidentScope<'_> {
         candidate.prepare_selected_local_spawn_child(
             parent,
             group_leader,
+            system_process,
             linked,
             priority_link,
             monitor_ref.clone(),

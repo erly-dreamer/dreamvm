@@ -10741,6 +10741,7 @@ impl RuntimeResidentCandidate {
         &mut self,
         parent: Pid,
         group_leader: Pid,
+        system_process: bool,
         link: bool,
         priority_link: bool,
         monitor_ref: Option<DreamRef>,
@@ -10758,6 +10759,7 @@ impl RuntimeResidentCandidate {
                 monitor_ref.is_some(),
             )
             .map_err(|_| SpawnLimitError)?;
+        process.flags.system_process = system_process;
         process.parent = Some(parent.clone());
         process.group_leader = Some(group_leader);
         if link {

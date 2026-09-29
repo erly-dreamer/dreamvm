@@ -240,6 +240,11 @@ The pinned `spawn/1` and `spawn_link/1` bodies lower closures to
 `erlang:apply/2`, preserving the authored MFA, initial call, and child error
 semantics. Their displaced direct native callbacks are deleted.
 
+Selected `erts_internal:spawn_system_process/3` uses that same transaction
+with default spawn options. Its system classification is written into the
+private child before publication, so the first scheduler slot observes the
+final classification. The raw system-spawn callback is retired.
+
 Selected `erlang:spawn_opt/4` validates the module and function atoms, proper
 argument list, and OTP's local spawn-option grammar through lexical term
 projections. The row retains only canonical atom identities, scalar process

@@ -1112,83 +1112,6 @@ fn maybe_emit_proc_event(
 }
 
 // ---------------------------------------------------------------------------
-// erts_internal:spawn_system_process/3
-// ---------------------------------------------------------------------------
-
-/// `erts_internal:spawn_system_process(Module, Function, ArgList) -> Pid`.
-///
-/// Spawns a new process and marks it as a system process
-/// (`flags.system_process = true`). System processes are kernel-internal
-/// workers (e.g. `prim_file`, `prim_socket`) that are spawned during OTP
-/// boot. The `system_process` flag is visible via
-/// `erts_internal:is_system_process/1`.
-///
-/// The spawn machinery is identical to `erlang:spawn/3` -- the only
-/// difference is the `system_process` flag set on the newly-created
-/// process's `ProcessFlags`.
-///
-/// OTP source:
-/// - `erts/preloaded/src/erts_internal.erl:908` -- Erlang spec + NIF stub.
-/// - `erts/emulator/beam/erl_init.c:436` -- `erts_internal_spawn_system_process_3`.
-///   Sets `so.flags |= SPO_SYSTEM_PROC` before calling `erl_spawn_system_process`,
-///   which propagates to `p->static_flags |= ERTS_STC_FLG_SYSTEM_PROC`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erts_internal",
-    name = "spawn_system_process",
-    arity = 3,
-    cost = 5,
-    wants_process = true
-)]
-fn bif_erts_internal_spawn_system_process(
-    caller: &Pid,
-    module: Term,
-    function: Term,
-    args: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate M, F are atoms and A is a list -- same guards as spawn/3.
-    if !matches!(module.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !matches!(function.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !is_list_or_nil(&args) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    let module_idx = match module.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let func_idx = match function.view() {
-        ReprView::Atom(idx) => idx.clone(),
-        _ => unreachable!("validated above"),
-    };
-    let spawn_args = collect_list(&args);
-
-    // The spawner is recorded so the system process inherits the caller's
-    // group leader (OTP `erl_create_process`; `erts_internal.erl` spawns
-    // system processes from a regular caller context).
-    let intent = SpawnIntent::mfa(module_idx, func_idx, spawn_args);
-    let erl_pid = match table.try_spawn_beam_from(caller, SpawnOpts::default(), intent) {
-        Ok(pid) => pid,
-        Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
-    };
-
-    // Set the system-process classification before its first scheduler slot.
-    table.set_system_process(&erl_pid);
-    let spawned_pid = erl_pid.clone();
-
-    // Chain B: emit spawn trace if the parent has TRACE_PROCS set. A system
-    // process is never linked, so no paired parent `link` event.
-    maybe_emit_spawn_trace(table, caller, &spawned_pid, &module, &function, args, false);
-
-    Ok(Term::pid(spawned_pid))
-}
-
-// ---------------------------------------------------------------------------
 // erts_internal:is_system_process/1
 // ---------------------------------------------------------------------------
 
@@ -1575,7 +1498,28 @@ fn bif_spawn_link_3_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_spawn_mfa(caller, call, args, process, None, true)
+    selected_spawn_mfa(caller, call, args, process, None, true, false)
+}
+
+/// Spawn a system child with its immutable classification set before publication.
+///
+/// OTP `erl_init.c::erts_internal_spawn_system_process_3` uses default spawn
+/// options and `erl_spawn_system_process` classifies the new private process.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erts_internal",
+    name = "spawn_system_process",
+    arity = 3,
+    cost = 5,
+    wants_process = true
+)]
+fn bif_spawn_system_process_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_spawn_mfa(caller, call, args, process, None, false, true)
 }
 
 /// Select one local child admission while the lexical argument cohort still
@@ -1606,6 +1550,7 @@ fn selected_spawn_mfa<'call>(
     process: &mut ProcessBifContext<'_>,
     options_argument: Option<usize>,
     link: bool,
+    system_process: bool,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     let reject = |failure| match failure {
         SelectedSpawnParseFailure::Badarg => ExceptionSpec::Badarg,
@@ -1642,6 +1587,7 @@ fn selected_spawn_mfa<'call>(
         function,
         args_argument: 2,
         arity,
+        system_process,
         opts: SpawnOpts::default(),
         scheduler: None,
         link: link.then_some(dreamvm_process::SelectedLocalSpawnLink { priority: false }),
@@ -14995,47 +14941,6 @@ mod tests {
     // -----------------------------------------------------------------------
     // erts_internal:spawn_system_process/3  +  erts_internal:is_system_process/1
     // -----------------------------------------------------------------------
-
-    /// `spawn_system_process/3` returns a Pid and `is_system_process/1` returns
-    /// `true` for that Pid.
-    #[test]
-    fn spawn_system_process_sets_flag_visible_via_is_system_process() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl;
-
-        let m = Term::atom_indexed(at.intern("prim_file").unwrap());
-        let f = Term::atom_indexed(at.intern("start").unwrap());
-        let a = Term::nil();
-
-        let result = bif_erts_internal_spawn_system_process_inner(
-            &caller,
-            m,
-            f,
-            a,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let child_erl = match result.view() {
-            ReprView::Pid(p) => p.clone(),
-            other => panic!("spawn_system_process must return a Pid, got {other:?}"),
-        };
-
-        let child_term = Term::pid(child_erl);
-        let is_sys = bif_erts_internal_is_system_process_inner(
-            &caller,
-            child_term,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(
-            is_sys,
-            Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap()),
-            "is_system_process must return true for a system-spawned process"
-        );
-    }
 
     /// `is_system_process/1` returns `false` for a dead (unknown) Pid.
     #[test]

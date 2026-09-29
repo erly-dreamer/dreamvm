@@ -523,6 +523,8 @@ pub struct SelectedLocalSpawnRequest {
     pub function: erly_symbols::Atom,
     pub args_argument: usize,
     pub arity: usize,
+    /// Classify the private child before runtime publication.
+    pub system_process: bool,
     pub opts: crate::SpawnOpts,
     pub scheduler: Option<usize>,
     pub link: Option<SelectedLocalSpawnLink>,
