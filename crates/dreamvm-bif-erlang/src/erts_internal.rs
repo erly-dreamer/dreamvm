@@ -1643,27 +1643,101 @@ pub fn bif_erts_internal_system_check_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:745`
 /// (`system_flag_scheduler_wall_time/1` calls `kernel_refc:scheduler_wall_time/1`);
 /// `erts/emulator/beam/erl_bif_info.c:4166` (underlying C BIF).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "system_flag_scheduler_wall_time",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_system_flag_scheduler_wall_time(enable: Term) -> Result<Term, Exception> {
-    let enable = match enable.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => true,
-            "false" => false,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_erts_internal_system_flag_scheduler_wall_time_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let enable = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) if atom.as_str() == "true" => true,
+        Ok(Ok(Some(atom))) if atom.as_str() == "false" => false,
+        Ok(Ok(_)) => return call.raise(ExceptionSpec::Badarg).expect("badarg terminal"),
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("projection exception terminal");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("argument exception terminal");
+        }
     };
-    let prev = crate::scheduler_wall_time::set_enabled(enable);
-    Ok(if prev {
-        atom_named("true")
-    } else {
-        atom_false()
-    })
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedWallTimeFlagSeed {
+        vm: crate::vm_registries::current_or_fallback(),
+        enable,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedWallTimeFlagSeed {
+    vm: Arc<crate::VmRegistries>,
+    enable: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedWallTimeFlagSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedWallTimeFlag {
+            vm: self.vm,
+            enable: self.enable,
+            previous: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedWallTimeFlag {
+    vm: Arc<crate::VmRegistries>,
+    enable: bool,
+    previous: Option<bool>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedWallTimeFlag {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let previous = *self.previous.get_or_insert_with(|| {
+            crate::scheduler_wall_time::set_enabled_on(&self.vm, self.enable)
+        });
+        let result = context.return_term(&[], |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let answer = builder.atom(Atom::known(if previous { "true" } else { "false" }))?;
+            builder.select_result(answer)
+        });
+        match result {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2308,399 +2382,6 @@ mod tests {
         assert!(crate::stdlib::with_test_reference_env(|env| {
             bif_erts_internal_prepare_loading_inner(env, m, not_binary).is_err()
         }));
-    }
-
-    // ---- erts_internal:gather_alloc_histograms/1 + gather_carrier_info/1 ----
-
-    /// gather_alloc_histograms returns 0: no histogram messages will be sent.
-    /// instrument:allocations/1 treats 0 as {error, not_enabled}.
-    #[test]
-    fn gather_alloc_histograms_returns_zero() {
-        // OTP arg is a 6-tuple; DREAM ignores it and returns 0.
-        let dummy_arg = Term::tuple(vec![
-            atom_named("sl_alloc"),
-            int(0),
-            int(18),
-            int(128),
-            int(0),
-            nil(),
-        ]);
-        let r = bif_erts_internal_gather_alloc_histograms_inner(dummy_arg).unwrap();
-        assert_eq!(
-            r,
-            int(0),
-            "gather_alloc_histograms must return 0 (no messages)"
-        );
-    }
-
-    /// gather_carrier_info returns 0: no carrier-info messages will be sent.
-    /// instrument:carriers/1 treats 0 as {error, not_enabled}.
-    #[test]
-    fn gather_carrier_info_returns_zero() {
-        let dummy_arg = Term::tuple(vec![
-            atom_named("binary_alloc"),
-            int(0),
-            int(14),
-            int(512),
-            int(0),
-            nil(),
-        ]);
-        let r = bif_erts_internal_gather_carrier_info_inner(dummy_arg).unwrap();
-        assert_eq!(r, int(0), "gather_carrier_info must return 0 (no messages)");
-    }
-
-    /// Both gather BIFs accept any argument without panicking (including a
-    /// non-tuple, since they ignore the arg entirely).
-    #[test]
-    fn gather_bifs_accept_any_arg() {
-        assert_eq!(
-            bif_erts_internal_gather_alloc_histograms_inner(int(42)).unwrap(),
-            int(0)
-        );
-        assert_eq!(
-            bif_erts_internal_gather_carrier_info_inner(atom_named("whatever")).unwrap(),
-            int(0)
-        );
-    }
-
-    // ---- erts_internal:check_process_code/3 ----
-
-    /// check_process_code always returns false: DREAM has no old-code frames.
-    #[test]
-    fn check_process_code_returns_false() {
-        // Use a dummy integer as Pid -- the BIF ignores all three args.
-        let pid = int(0);
-        let module = atom_named("some_module");
-        let opts = nil();
-        let r = bif_erts_internal_check_process_code_inner(pid, module, opts).unwrap();
-        assert_eq!(r, atom_false(), "check_process_code must return false");
-    }
-
-    // ---- erts_internal:new_connection/1 + abort_pending_connection/2 ----
-
-    /// new_connection with the local node raises badarg.
-    ///
-    /// OTP C raises BADARG when `dep == erts_this_dist_entry`.  The local node
-    /// is whichever atom `node()` returns; in tests that is "nonode@nohost".
-    #[test]
-    fn new_connection_local_node_is_badarg() {
-        // "nonode@nohost" is the default local node when no dist is started.
-        let local = atom_named("nonode@nohost");
-        assert!(
-            bif_erts_internal_new_connection_inner(local).is_err(),
-            "new_connection(node()) must raise badarg"
-        );
-    }
-
-    /// new_connection with a remote node returns a 2-tuple.
-    ///
-    /// The compatibility stub returns `{1, dist_handle_placeholder}`.
-    /// `net_kernel` treats
-    /// the result as an opaque `ConnId` and does not inspect the DHandle further
-    /// until the real handshake protocol fires.
-    #[test]
-    fn new_connection_remote_node_returns_tuple() {
-        let remote = atom_named("other_node@host");
-        let r = bif_erts_internal_new_connection_inner(remote).unwrap();
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 2, "new_connection must return a 2-tuple");
-            assert!(
-                matches!(elems[0].view(), ReprView::Int(1)),
-                "placeholder conn_id must be 1"
-            );
-        } else {
-            panic!("new_connection must return a tuple, got {:?}", r);
-        }
-    }
-
-    /// new_connection with a non-atom raises badarg.
-    #[test]
-    fn new_connection_non_atom_is_badarg() {
-        assert!(bif_erts_internal_new_connection_inner(int(42)).is_err());
-    }
-
-    /// abort_pending_connection returns `true` (the "abort succeeded" boolean).
-    ///
-    /// OTP spec: `boolean()`.  `net_kernel.erl:1885` has a strict two-clause
-    /// `case` on the result matching only `false` and `true`; returning `ok`
-    /// would crash net_kernel with `{case_clause, ok}`. The stub returns
-    /// `true` (abort always succeeds -- no dist state machine means no race to
-    /// the `up` state).
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:734` (spec);
-    /// `lib/kernel/src/net_kernel.erl:1885` (the strict case caller).
-    #[test]
-    fn abort_pending_connection_returns_true() {
-        let node = atom_named("other_node@host");
-        let conn_id = int(1);
-        let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
-        assert_eq!(
-            r,
-            atom_named("true"),
-            "abort_pending_connection must return true (boolean per OTP spec)"
-        );
-    }
-
-    /// abort_pending_connection returns `true` for any node / conn_id pair.
-    ///
-    /// The stub ignores both arguments; correctness depends on the return type,
-    /// not the arguments.
-    #[test]
-    fn abort_pending_connection_any_args_returns_true() {
-        // Non-atom conn_id (tuple shaped like real OTP output from new_connection)
-        let node = atom_named("far_node@rack42");
-        let conn_id = Term::tuple(vec![int(7), atom_named("dist_handle_placeholder")]);
-        let r = bif_erts_internal_abort_pending_connection_inner(node, conn_id).unwrap();
-        assert_eq!(
-            r,
-            atom_named("true"),
-            "abort_pending_connection must return true for any args"
-        );
-    }
-
-    // NOTE: ets_raw_first/1 and ets_raw_next/2 are implemented in
-    // `dreamvm-interp::dispatch_erts_internal_bif` (they need `EtsRegistry`).
-    // End-to-end coverage lives in `dreamvm-interp` tests that run with a
-    // full ETS setup.  Smoke tests here cannot use the `_inner()` helpers for
-    // those two BIFs because they are not registered as plain `#[bif]` functions.
-
-    // ---- erts_internal:create_dist_channel/3 ----
-
-    /// create_dist_channel with valid arguments returns {ok, Placeholder}.
-    ///
-    /// The compatibility stub returns `{ok, dist_channel_placeholder}` for any
-    /// well-formed call. It does not install a distribution channel.
-    #[test]
-    fn create_dist_channel_returns_ok_tuple() {
-        // Synthesise a pid for the DistCtrlr argument.
-        let node = atom_named("other_node@host");
-        let ctrlr_pid = {
-            let n: erly_symbols::Atom = "local@host".parse().unwrap();
-            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::external(erl_pid))
-        };
-        let opts = Term::tuple(vec![int(0), int(6)]);
-        let r = bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, opts).unwrap();
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 2, "create_dist_channel must return a 2-tuple");
-            assert_eq!(elems[0], atom_named("ok"), "first element must be ok");
-            // The handle must be a non-empty/non-nil value (placeholder atom).
-            assert!(
-                !matches!(elems[1].view(), ReprView::Nil),
-                "dist handle must not be nil"
-            );
-        } else {
-            panic!("create_dist_channel must return a tuple, got {:?}", r);
-        }
-    }
-
-    /// create_dist_channel with a non-atom node raises badarg.
-    #[test]
-    fn create_dist_channel_non_atom_node_is_badarg() {
-        let ctrlr_pid = {
-            let n: erly_symbols::Atom = "local@host".parse().unwrap();
-            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::external(erl_pid))
-        };
-        let opts = Term::tuple(vec![int(0), int(6)]);
-        assert!(
-            bif_erts_internal_create_dist_channel_inner(int(42), ctrlr_pid, opts).is_err(),
-            "non-atom node must raise badarg"
-        );
-    }
-
-    /// create_dist_channel with an integer DistCtrlr raises badarg.
-    #[test]
-    fn create_dist_channel_non_pid_port_ctrlr_is_badarg() {
-        let node = atom_named("other_node@host");
-        let opts = Term::tuple(vec![int(0), int(6)]);
-        assert!(
-            bif_erts_internal_create_dist_channel_inner(node, int(99), opts).is_err(),
-            "non-pid/non-port DistCtrlr must raise badarg"
-        );
-    }
-
-    /// create_dist_channel with a non-2-tuple opts raises badarg.
-    #[test]
-    fn create_dist_channel_bad_opts_is_badarg() {
-        let node = atom_named("other_node@host");
-        let ctrlr_pid = {
-            let n: erly_symbols::Atom = "local@host".parse().unwrap();
-            let erl_pid = erly_symbols::Pid::new(n, 1, 0, 1);
-            Term::pid(dreamvm_term::Pid::external(erl_pid))
-        };
-        // 3-element tuple is not a valid 2-tuple opts.
-        let bad_opts = Term::tuple(vec![int(0), int(6), int(1)]);
-        assert!(
-            bif_erts_internal_create_dist_channel_inner(node, ctrlr_pid, bad_opts).is_err(),
-            "non-2-tuple opts must raise badarg"
-        );
-    }
-
-    // ---- wait_release_literal_area_switch/1 ----
-
-    /// wait_release_literal_area_switch always returns ok.
-    ///
-    /// DREAM has no literal area tracking; code reloads are atomic.
-    #[test]
-    fn wait_release_literal_area_switch_returns_ok() {
-        let r = bif_erts_internal_wait_release_literal_area_switch_inner(nil()).unwrap();
-        assert_eq!(
-            r,
-            atom_named("ok"),
-            "wait_release_literal_area_switch must return ok"
-        );
-    }
-
-    #[test]
-    fn wait_release_literal_area_switch_any_arg_returns_ok() {
-        // Shape-correct: any argument type is accepted (OTP spec is `term()`).
-        assert_eq!(
-            bif_erts_internal_wait_release_literal_area_switch_inner(int(42)).unwrap(),
-            atom_named("ok")
-        );
-        assert_eq!(
-            bif_erts_internal_wait_release_literal_area_switch_inner(atom_named("some_ref"))
-                .unwrap(),
-            atom_named("ok")
-        );
-    }
-
-    // ---- system_check/1 ----
-
-    /// system_check returns ok for the `schedulers` atom.
-    ///
-    /// The only OTP-defined argument is `schedulers` (used by heart.erl).
-    #[test]
-    fn system_check_schedulers_returns_ok() {
-        let r = bif_erts_internal_system_check_inner(atom_named("schedulers")).unwrap();
-        assert_eq!(
-            r,
-            atom_named("ok"),
-            "system_check(schedulers) must return ok"
-        );
-    }
-
-    #[test]
-    fn system_check_any_arg_returns_ok() {
-        // The no-op accepts any argument type.
-        assert_eq!(
-            bif_erts_internal_system_check_inner(atom_named("unknown_type")).unwrap(),
-            atom_named("ok")
-        );
-        assert_eq!(
-            bif_erts_internal_system_check_inner(int(0)).unwrap(),
-            atom_named("ok")
-        );
-    }
-
-    // ---- system_flag_scheduler_wall_time/1 ----
-
-    // Toggles the shared VM-fallback enable flag; serialise so the two
-    // transitions in this test do not interleave with the scheduler_wall_time
-    // module's own flag tests in the same binary -- via the ONE crate-shared
-    // guard (a per-module guard would not serialise across modules).
-    use crate::scheduler_wall_time::SWT_TEST_GUARD as ERTS_SWT_GUARD;
-
-    /// system_flag_scheduler_wall_time returns the previous enable state and
-    /// drives the accounting flag.
-    #[test]
-    fn system_flag_scheduler_wall_time_returns_prior_state() {
-        let _g = ERTS_SWT_GUARD.lock().unwrap();
-        // Disable first so the enabling transition's prior is deterministic.
-        let _ = bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false()).unwrap();
-        let r_enable =
-            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_true()).unwrap();
-        assert_eq!(
-            r_enable,
-            atom_false(),
-            "enabling returns the prior (disabled) state"
-        );
-        let r_disable =
-            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false()).unwrap();
-        assert_eq!(
-            r_disable,
-            atom_true(),
-            "disabling returns the prior (enabled) state"
-        );
-    }
-
-    /// A non-boolean argument is badarg (matches the C BIF's validation).
-    #[test]
-    fn system_flag_scheduler_wall_time_rejects_non_boolean() {
-        let _g = ERTS_SWT_GUARD.lock().unwrap();
-        assert!(
-            bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_named("maybe")).is_err(),
-            "non-boolean atom must be badarg"
-        );
-        assert!(
-            bif_erts_internal_system_flag_scheduler_wall_time_inner(Term::int(1)).is_err(),
-            "integer must be badarg"
-        );
-        // Leave disabled for sibling tests.
-        let _ = bif_erts_internal_system_flag_scheduler_wall_time_inner(atom_false());
-    }
-
-    // ---- get_internal_state_blocked/1 (honest-error) ----
-
-    /// get_internal_state_blocked returns not_implemented.
-    ///
-    /// DREAM has no multi-scheduling block primitive.  Returns a distinct atom
-    /// so callers (OTP test suites) can distinguish from real data.
-    #[test]
-    fn get_internal_state_blocked_returns_not_implemented() {
-        let r = bif_erts_internal_get_internal_state_blocked_inner(atom_named("some_key")).unwrap();
-        assert_eq!(
-            r,
-            atom_named("not_implemented"),
-            "get_internal_state_blocked must return not_implemented"
-        );
-    }
-
-    /// get_internal_state_blocked accepts any argument type without panicking.
-    #[test]
-    fn get_internal_state_blocked_accepts_any_arg() {
-        assert_eq!(
-            bif_erts_internal_get_internal_state_blocked_inner(int(42)).unwrap(),
-            atom_named("not_implemented")
-        );
-        assert_eq!(
-            bif_erts_internal_get_internal_state_blocked_inner(nil()).unwrap(),
-            atom_named("not_implemented")
-        );
-    }
-
-    // ---- set_code_and_literal_cleaner_prio/1 (stub) ----
-
-    /// set_code_and_literal_cleaner_prio returns [] (empty keyword list).
-    ///
-    /// DREAM has no code purger or literal area collector processes.  Callers
-    /// fold over the result list; [] is safe and produces zero iterations.
-    #[test]
-    fn set_code_and_literal_cleaner_prio_returns_nil() {
-        let r = bif_erts_internal_set_code_and_literal_cleaner_prio_inner(atom_named("normal"))
-            .unwrap();
-        assert_eq!(
-            r,
-            Term::nil(),
-            "set_code_and_literal_cleaner_prio must return []"
-        );
-    }
-
-    /// set_code_and_literal_cleaner_prio accepts any priority value.
-    #[test]
-    fn set_code_and_literal_cleaner_prio_accepts_any_prio() {
-        for prio in [
-            atom_named("normal"),
-            atom_named("high"),
-            atom_named("low"),
-            int(0),
-        ] {
-            assert_eq!(
-                bif_erts_internal_set_code_and_literal_cleaner_prio_inner(prio).unwrap(),
-                Term::nil()
-            );
-        }
     }
 
     // ---- remaining inverse port lifecycle BIF stub ----

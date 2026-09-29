@@ -139,8 +139,14 @@ pub fn is_enabled() -> bool {
 /// (the refcount via `kernel_refc`); `erl_process.c` re-inits the per-scheduler
 /// records on the enabling transition.
 pub fn set_enabled(enable: bool) -> bool {
-    use std::sync::atomic::Ordering;
     let vm = current_or_fallback();
+    set_enabled_on(&vm, enable)
+}
+
+/// Set the enable flag on the exact VM owner, returning its prior state.
+/// Selected yielding BIFs retain this answer after the mutation has run.
+pub fn set_enabled_on(vm: &VmRegistries, enable: bool) -> bool {
+    use std::sync::atomic::Ordering;
     let prev = vm.wall_time_enabled.load(Ordering::Relaxed);
     if enable && !prev {
         // Enabling transition: reset per-scheduler active + global mirrors and
