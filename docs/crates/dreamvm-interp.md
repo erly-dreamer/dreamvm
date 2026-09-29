@@ -36,6 +36,13 @@ dispatcher, and handles its terminal outcome:
   waits for a message;
 - debugger and introspection requests park at explicit safe points.
 
+A parked display-string or regex worker retains the same yielding argument
+and root holder. Its mutually exclusive parked purpose contains scalar
+publication coordinates only. Regex completion restores a bounded result
+builder without publishing X0 or finishing a tail call; the final builder
+slice performs that terminal. Failed completion retires the parked holder
+before the scheduler installs its owner-minted failure.
+
 This split is load-bearing. An opcode handler must never block a scheduler
 thread while waiting for I/O, another process, or module loading.
 

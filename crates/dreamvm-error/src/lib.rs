@@ -933,6 +933,15 @@ pub trait ResumeDestination {
         Err(ResumeFailure::new(ResumeFailureKind::Install, false))
     }
 
+    /// Restore a completed regex worker's bounded result builder into its
+    /// existing parked yielding holder without publishing a return value.
+    fn install_regex_continuation(
+        &mut self,
+        _continuation: Box<dyn YieldingBifContinuation + Send>,
+    ) -> Result<(), ResumeFailure> {
+        Err(ResumeFailure::new(ResumeFailureKind::Install, false))
+    }
+
     /// Atomically install one owned exception into the current resident.
     fn install_raise_owned_exception(
         &mut self,
@@ -971,9 +980,29 @@ pub enum ResumeContextTerminal {
     Returned,
     /// The destination atomically published a resident exception.
     Raised,
+    /// The destination restored the same yielding holder's result builder.
+    Continued,
 }
 
 impl<'resume> ResumeContext<'resume> {
+    /// Restore one completed regex result builder without repeating engine work.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a missing, stale, or incompatible parked holder. Installation
+    /// consumes the completed builder and requires no destination allocation.
+    pub fn resume_regex_continuation(
+        &mut self,
+        continuation: Box<dyn YieldingBifContinuation + Send>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        self.begin_attempt()?;
+        self.destination.install_regex_continuation(continuation)?;
+        self.terminal = ResumeContextTerminal::Continued;
+        Ok(ResumeDisposition {
+            kind: ResumeDispositionKind::Continued,
+        })
+    }
+
     /// Bind one exact scheduler destination for a single resume attempt.
     #[must_use]
     pub fn new(destination: &'resume mut dyn ResumeDestination) -> Self {
@@ -1415,6 +1444,7 @@ pub struct ResumeDisposition {
 enum ResumeDispositionKind {
     Returned,
     Raised,
+    Continued,
     Retry(Box<dyn ResumeRecipe + Send>),
 }
 
@@ -1449,6 +1479,12 @@ impl ResumeDisposition {
         matches!(self.kind, ResumeDispositionKind::Raised)
     }
 
+    /// Whether the destination restored a bounded yielding result builder.
+    #[must_use]
+    pub fn continued(&self) -> bool {
+        matches!(self.kind, ResumeDispositionKind::Continued)
+    }
+
     /// Whether this attempt retained its exact recipe for another turn.
     #[must_use]
     pub fn retrying(&self) -> bool {
@@ -1460,7 +1496,9 @@ impl ResumeDisposition {
     pub fn into_retry(self) -> Option<Box<dyn ResumeRecipe + Send>> {
         match self.kind {
             ResumeDispositionKind::Retry(recipe) => Some(recipe),
-            ResumeDispositionKind::Returned | ResumeDispositionKind::Raised => None,
+            ResumeDispositionKind::Returned
+            | ResumeDispositionKind::Raised
+            | ResumeDispositionKind::Continued => None,
         }
     }
 }
@@ -1570,9 +1608,21 @@ mod resume_context_tests {
         exceptions: usize,
         reject: bool,
         retry_list_dir_once: bool,
+        regex_continuation: Option<Box<dyn YieldingBifContinuation + Send>>,
     }
 
     impl ResumeDestination for Destination {
+        fn install_regex_continuation(
+            &mut self,
+            continuation: Box<dyn YieldingBifContinuation + Send>,
+        ) -> Result<(), ResumeFailure> {
+            if self.reject {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            self.regex_continuation = Some(continuation);
+            Ok(())
+        }
+
         fn install_return_owned_term(
             &mut self,
             _value: dreamvm_term::OwnedTerm,
@@ -1974,6 +2024,42 @@ mod resume_context_tests {
         assert_eq!(destination.attempts, 2);
     }
 
+    struct RegexResultBuilder;
+
+    impl YieldingBifContinuation for RegexResultBuilder {
+        fn resume(
+            &mut self,
+            _context: &mut YieldingResumeContext<'_>,
+        ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+            Ok(YieldingBifStep::Yielded { reductions: 0 })
+        }
+    }
+
+    #[test]
+    fn regex_completion_restores_builder_without_claiming_return_publication() {
+        let mut destination = Destination::default();
+        let mut context = ResumeContext::new(&mut destination);
+        let disposition = context
+            .resume_regex_continuation(Box::new(RegexResultBuilder))
+            .expect("completed builder installs");
+        assert!(disposition.continued());
+        assert!(!disposition.returned());
+        assert!(!disposition.raised());
+        drop(disposition);
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Continued);
+        assert!(destination.regex_continuation.is_some());
+        assert_eq!(destination.terms, 0);
+
+        destination.reject = true;
+        let mut context = ResumeContext::new(&mut destination);
+        assert!(
+            context
+                .resume_regex_continuation(Box::new(RegexResultBuilder))
+                .is_err()
+        );
+        assert_eq!(context.into_terminal(), ResumeContextTerminal::Failed);
+    }
+
     #[test]
     fn resume_context_is_thread_bound() {
         require_not_impl!(ResumeContext<'static>, Send);
@@ -2005,6 +2091,9 @@ pub enum YieldingBifStep {
         reductions: u32,
         prepared_true: YieldingRootId,
     },
+    /// Park one regex worker while its existing holder retains every argument
+    /// and result role. Completion restores a bounded builder to that holder.
+    RegexTrap { future: TrapFuture, reductions: u32 },
 }
 
 /// Opaque identity of one process-resident root retained by a yielding BIF.

@@ -602,6 +602,14 @@ impl ResumeDestination for ParkedTrapResumeDestination<'_> {
             .install_parked_trap_owned_fresh_exception(self.pid, class, values, plan)
     }
 
+    fn install_regex_continuation(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,
+    ) -> Result<(), ResumeFailure> {
+        self.kernel
+            .install_parked_regex_continuation(self.pid, continuation)
+    }
+
     fn install_display_string_completion(
         &mut self,
         completion: dreamvm_error::DisplayStringCompletion,
@@ -16470,6 +16478,7 @@ impl Scheduler {
             Ok(Ok(disposition)) => {
                 let consistent = match terminal {
                     ResumeContextTerminal::Returned => disposition.returned(),
+                    ResumeContextTerminal::Continued => disposition.continued(),
                     ResumeContextTerminal::Raised => disposition.raised(),
                     ResumeContextTerminal::Unattempted => disposition.retrying(),
                     ResumeContextTerminal::Failed => false,

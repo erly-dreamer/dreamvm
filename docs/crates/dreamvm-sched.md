@@ -29,6 +29,13 @@ with its defaults disabled, then request the same selected authority through
 the scheduler feature. Providers without a selected boundary remain absent
 instead of linking an owning callback into the runtime.
 
+Completed regex workers rejoin the exact parked resident and restore their
+bounded result builder into its existing yielding holder. A distinct
+continued terminal republishes that caller as runnable without claiming an
+X0 return. Engine work runs once; result construction and resource retries
+resume the completed builder. Missing or stale holders reject completion,
+and failed parked work retires its retained holder before failure publication.
+
 OTP's `ssl.beam` owns TLS connection processes and uses the selected inet
 substrate. The scheduler carries no native TLS registry, owner-exit cleanup,
 thread-local registry, or higher-order `ssl:*` BIF table. Its native callback

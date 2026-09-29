@@ -13124,6 +13124,30 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(RunningYieldingSlice::TrapInstalled)
             }
             (
+                Ok(dreamvm_error::YieldingBifStep::RegexTrap { future, reductions }),
+                dreamvm_error::YieldingResumeTerminal::Active,
+            ) => {
+                task.interp.charge_resident_yielding_reductions(reductions);
+                if task.pending_selected_dist_spawn.is_some() {
+                    drop(future);
+                    task.interp.retire_resident_yielding_bif();
+                    drop(task.pending_selected_dist_spawn.take());
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
+                if let Err(failure) = task.interp.park_resident_regex_trap() {
+                    drop(future);
+                    task.interp.retire_resident_yielding_bif();
+                    return Err(failure);
+                }
+                let pid = self.process().pid.clone();
+                if !ResidentOwner::install_pending_trap(&mut self.context, &pid, future) {
+                    task.interp.retire_resident_yielding_bif();
+                    return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                }
+                // Tail return waits until the restored bounded builder publishes.
+                Ok(RunningYieldingSlice::TrapInstalled)
+            }
+            (
                 Ok(dreamvm_error::YieldingBifStep::DisplayStringTrap {
                     future,
                     reductions,
@@ -44831,6 +44855,37 @@ impl ProcessKernel {
         }
     }
 
+    /// Restore a completed regex builder under the exact parked resident lease.
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    pub(crate) fn install_parked_regex_continuation(
+        &mut self,
+        pid: &DreamPid,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,
+    ) -> Result<(), dreamvm_error::ResumeFailure> {
+        use dreamvm_error::{ResumeFailure, ResumeFailureKind};
+        let mut lease = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+            .ok_or_else(|| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?;
+        let result = lease.with_active_beam(|scope| {
+            let (task, _heap, _store, resident) = scope.into_parts();
+            if resident.process().status != ProcessStatus::TrapWaiting
+                || resident.process().pending_trap.is_some()
+                || task.interp.has_resident_exception()
+            {
+                return Err(ResumeFailure::new(ResumeFailureKind::Install, false));
+            }
+            task.interp
+                .restore_parked_regex_continuation(continuation)
+                .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))
+        });
+        lease
+            .restore_origin()
+            .expect("regex completion restores its exact parked origin");
+        result.map_err(|_| ResumeFailure::new(ResumeFailureKind::DestinationUnavailable, false))?
+    }
+
     /// Publish the sole scheduling terminal selected by one resume latch.
     ///
     /// Return and raise terminals validate the destination publication already
@@ -44875,7 +44930,16 @@ impl ProcessKernel {
                         return false;
                     }
                 }
+                ResumeContextTerminal::Continued => {
+                    if direct_process_bif
+                        || task.interp.has_resident_exception()
+                        || !task.interp.finish_parked_regex_resume()
+                    {
+                        return false;
+                    }
+                }
                 ResumeContextTerminal::Failed | ResumeContextTerminal::Unattempted => {
+                    task.interp.retire_failed_parked_yielding_bif();
                     if task.interp.has_resident_exception() {
                         return false;
                     }
@@ -61235,6 +61299,7 @@ impl ProcessKernel {
                         destination.reason.take().unwrap_or(ExitReason::SystemLimit)
                     }
                     dreamvm_error::ResumeContextTerminal::Failed
+                    | dreamvm_error::ResumeContextTerminal::Continued
                     | dreamvm_error::ResumeContextTerminal::Unattempted => ExitReason::SystemLimit,
                 };
                 let reason = if destination.retirement_incident {

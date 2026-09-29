@@ -12669,7 +12669,7 @@ mod selected_resident_yielding_root_tests {
                 session: Some(session),
                 semantic_root_admission: false,
             },
-            parked_display_string: None,
+            parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
         let mut visited = 0;
@@ -12986,7 +12986,7 @@ mod selected_resident_yielding_snapshot_tests {
             },
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
-            parked_display_string: None,
+            parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         };
         let mut visited = 0_usize;
@@ -13341,6 +13341,17 @@ struct ResidentYieldingBifOrigin {
     arguments: Box<[dreamvm_error::YieldingRootId]>,
 }
 
+/// Mutually exclusive purpose of the same yielding holder during host work.
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentYieldingParkedPurpose {
+    DisplayString {
+        prepared_true: dreamvm_error::YieldingRootId,
+        target: PreparedYieldingBuildTarget,
+    },
+    RegexWaiting,
+    RegexReady,
+}
+
 /// Canonical process-resident owner of one selected yielding continuation and
 /// every value it retains across slices.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -13352,7 +13363,7 @@ struct ResidentYieldingBif {
     semantic_pair: ResidentYieldingSemanticPair,
     portable_hash: ResidentYieldingPortableHash,
     // Scalar publication coordinates; all values remain in the same root slab.
-    parked_display_string: Option<(dreamvm_error::YieldingRootId, PreparedYieldingBuildTarget)>,
+    parked_purpose: Option<ResidentYieldingParkedPurpose>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -13385,7 +13396,7 @@ impl ResidentYieldingBif {
             map_snapshots,
             semantic_pair: ResidentYieldingSemanticPair::new(),
             portable_hash: ResidentYieldingPortableHash::new(),
-            parked_display_string: None,
+            parked_purpose: None,
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -44625,6 +44636,87 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.yielding_bif.is_some() && self.yielding_bif_fail == Label::NO_FAIL
     }
 
+    /// Park a regex worker without detaching the existing argument/root holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn park_resident_regex_trap(&mut self) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        if !self.resident_yielding_trap_is_unguarded()
+            || self.parked_direct_process_bif_trap.is_some()
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        let origin = wrapper.origin.as_ref().ok_or(Failure::InvalidRoot)?;
+        let entry = self
+            .bif_table
+            .as_deref()
+            .and_then(|table| table.entry_view(origin.bif))
+            .ok_or(Failure::BackendInvariant)?;
+        if wrapper.continuation.is_some()
+            || wrapper.parked_purpose.is_some()
+            || entry.module != "re"
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.parked_purpose = Some(ResidentYieldingParkedPurpose::RegexWaiting);
+        Ok(())
+    }
+
+    /// Install a completed worker's builder into the exact parked regex holder.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn restore_parked_regex_continuation(
+        &mut self,
+        continuation: Box<dyn dreamvm_error::YieldingBifContinuation + Send>,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::YieldingResumeFailure as Failure;
+        let wrapper = self.yielding_bif.as_mut().ok_or(Failure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || !matches!(
+                wrapper.parked_purpose,
+                Some(ResidentYieldingParkedPurpose::RegexWaiting)
+            )
+        {
+            return Err(Failure::InvalidRoot);
+        }
+        wrapper.continuation = Some(continuation);
+        wrapper.parked_purpose = Some(ResidentYieldingParkedPurpose::RegexReady);
+        Ok(())
+    }
+
+    /// Validate restored completion before the scheduler republishes the caller.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn finish_parked_regex_resume(&mut self) -> bool {
+        let Some(wrapper) = self.yielding_bif.as_mut() else {
+            return false;
+        };
+        if wrapper.continuation.is_none()
+            || !matches!(
+                wrapper.parked_purpose,
+                Some(ResidentYieldingParkedPurpose::RegexReady)
+            )
+        {
+            return false;
+        }
+        wrapper.parked_purpose = None;
+        true
+    }
+
+    /// Retire a failed parked yielding call before installing its failure.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_failed_parked_yielding_bif(&mut self) {
+        if self
+            .yielding_bif
+            .as_ref()
+            .is_some_and(|wrapper| wrapper.parked_purpose.is_some())
+        {
+            self.retire_resident_yielding_bif();
+        }
+    }
+
     /// Reserve the display-string destination and keep the sole yielding
     /// origin/root holder live while its host worker waits.
     ///
@@ -44649,7 +44741,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .and_then(|table| table.entry_view(origin.bif))
             .ok_or(Failure::BackendInvariant)?;
         if wrapper.continuation.is_some()
-            || wrapper.parked_display_string.is_some()
+            || wrapper.parked_purpose.is_some()
             || origin.arguments.len() != 2
             || entry.module != "erlang"
             || entry.function != "display_string"
@@ -44671,7 +44763,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.yielding_bif
             .as_mut()
             .expect("display holder remains live")
-            .parked_display_string = Some((prepared_true, target));
+            .parked_purpose = Some(ResidentYieldingParkedPurpose::DisplayString {
+            prepared_true,
+            target,
+        });
         Ok(())
     }
 
@@ -44683,7 +44778,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<[dreamvm_error::YieldingRootId; 2], dreamvm_error::YieldingResumeFailure> {
         use dreamvm_error::YieldingResumeFailure as Failure;
         let wrapper = self.yielding_bif.as_ref().ok_or(Failure::InvalidRoot)?;
-        if wrapper.parked_display_string.is_none() || wrapper.continuation.is_some() {
+        if !matches!(
+            wrapper.parked_purpose,
+            Some(ResidentYieldingParkedPurpose::DisplayString { .. })
+        ) || wrapper.continuation.is_some()
+        {
             return Err(Failure::InvalidRoot);
         }
         let origin = wrapper.origin.as_ref().ok_or(Failure::InvalidRoot)?;
@@ -44699,13 +44798,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn publish_parked_display_string_return(&mut self) {
-        let (source, target) = self
+        let Some(ResidentYieldingParkedPurpose::DisplayString {
+            prepared_true: source,
+            target,
+        }) = self
             .yielding_bif
             .as_mut()
             .expect("parked display holder")
-            .parked_display_string
+            .parked_purpose
             .take()
-            .expect("prepared display return");
+        else {
+            unreachable!("prepared display return");
+        };
         self.publish_resident_yielding_return_root(target, source);
         self.complete_direct_yielding_tail_return();
         self.retire_resident_yielding_bif();
