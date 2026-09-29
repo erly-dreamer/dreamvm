@@ -56,9 +56,8 @@
 //!   link/monitor tables, and the `+zdbbl` output back-pressure queue.
 //! - [`DistTransport`] / [`DistListenerHandle`]: transport-blind wrappers over
 //!   the plain and TLS erly listeners and connections.
-//! - [`collect_dist_events`] / [`apply_events_to_table`]: decode an inbound
-//!   wire message into a DREAM event and apply a batch of events to a
-//!   `ProcessTable`.
+//! - [`collect_dist_events`]: decode an inbound wire message into a retained
+//!   event for the scheduler's destination-owned inbox drain.
 //!
 //! Local pids, ports, and refs retain their VM identity domain and project its
 //! current node incarnation directly when encoded; distribution does not
@@ -106,8 +105,6 @@ pub use dist_link_table::{
 pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
 pub use dreamvm_process::DistSpawnReplyAction;
 pub use error::DistError;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub use router::{ApplyOutcome, apply_events_to_table};
 pub use router::{collect_dist_events, collect_dist_events_for_recipient};
 pub use server::DistServer;
 pub use tls_config::{DistTlsConfig, PeerVerifyMode};

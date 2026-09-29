@@ -18,8 +18,8 @@
 //!   lifetime; dropping it unregisters the node from EPMD.
 //! - `DistServer::accept_one` runs one acceptor handshake to completion,
 //!   producing a [`PeerConnection`] equivalent to `DistClient::connect`.
-//! - `DistServer::poll_all` drives accepted peers through the same router as
-//!   the client.
+//! - `DistServer::accept_peer` returns an established handle for the node
+//!   coordinator's selected inbox route.
 //!
 //! # Ownership
 //!
@@ -54,8 +54,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_process::ProcessTable;
 use erly_erldist_tls_tokio::{
     TlsAcceptOptions, bind as tls_bind, bind_without_epmd as tls_bind_without_epmd,
 };
@@ -64,8 +62,6 @@ use erly_erldist_tokio::{
 };
 use erly_symbols::NodeName;
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use crate::client::poll_peer;
 use crate::client::{PeerConnection, default_dflags};
 use crate::error::DistError;
 use crate::tls_config::DistTlsConfig;
@@ -94,12 +90,10 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// use std::sync::Arc;
 /// use std::net::SocketAddr;
 /// use dreamvm_atom_table::AtomTable;
-/// use dreamvm_process::ProcessTable;
 /// use dreamvm_distribution::server::DistServer;
 ///
 /// # async fn example() {
 /// let atom_table = Arc::new(AtomTable::default());
-/// let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
 ///
 /// // Visible node, ephemeral port (0 -> OS-assigned), registered with the
 /// // local EPMD daemon for the listener's lifetime.
@@ -110,9 +104,8 @@ use crate::transport::{DistListenerHandle, DistTransport};
 /// // `listener` holds the EPMD registration; keep it alive for node lifetime.
 /// let mut listener = server.bind(addr).await.unwrap();
 ///
-/// // Accept one inbound peer and drive its inbound messages.
+/// // Accept one inbound peer. The node scheduler owns message delivery.
 /// let _peer = server.accept_one(&mut listener).await.unwrap();
-/// server.poll_all(&mut proc_table).await.unwrap();
 /// # }
 /// ```
 pub struct DistServer {
@@ -121,8 +114,6 @@ pub struct DistServer {
     /// The shared cookie for authentication. erly validates the peer's
     /// challenge-reply digest against this on the receiver side.
     cookie: String,
-    /// Shared atom table for ETF <-> DREAM term conversion.
-    atom_table: Arc<AtomTable>,
     /// EPMD daemon address used by `bind` for the `ALIVE2_REQ` registration.
     ///
     /// Defaults to `127.0.0.1:4369` (the standard EPMD port). Override via
@@ -222,7 +213,7 @@ impl DistServer {
     pub fn with_epmd(
         local_node: &str,
         cookie: &str,
-        atom_table: Arc<AtomTable>,
+        _atom_table: Arc<AtomTable>,
         published: bool,
         epmd_addr: SocketAddr,
     ) -> Result<Self, DistError> {
@@ -253,7 +244,6 @@ impl DistServer {
         Ok(Self {
             identity,
             cookie: cookie.to_owned(),
-            atom_table,
             epmd_addr,
             net_ticktime: std::time::Duration::from_secs(60),
             accepted: std::collections::HashMap::new(),
@@ -423,8 +413,7 @@ impl DistServer {
     ///
     /// On success the established `DistConnection` is wrapped in a
     /// [`PeerConnection`] (identical to what `DistClient::connect` stores) and
-    /// registered under the peer's node name for subsequent
-    /// [`DistServer::poll_all`] calls.
+    /// registered under the peer's node name for the node coordinator to drive.
     ///
     /// This accepts exactly one connection and returns: the loop that
     /// repeatedly accepts and folds peers into the cluster pool is the node
@@ -567,39 +556,6 @@ impl DistServer {
         let (node_str, peer) = self.build_peer(conn, local_creation);
         self.accepted.insert(node_str.clone(), peer);
         node_str
-    }
-
-    /// Poll all accepted connections for incoming messages and route them.
-    ///
-    /// Identical to `DistClient::poll_all`: an accepted peer is just a
-    /// `DistConnection`, so it drives the same retained collect/apply path via
-    /// the shared polling helper. Returns the number of messages routed.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` on the first peer whose poll or routing raised a typed
-    /// transport error. A peer close is reported through the poll outcome, not
-    /// as `Err`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub async fn poll_all(&mut self, proc_table: &mut ProcessTable) -> Result<usize, DistError> {
-        let mut routed = 0usize;
-        let mut closed_nodes: Vec<NodeName> = Vec::new();
-
-        let node_names: Vec<NodeName> = self.accepted.keys().cloned().collect();
-        for node in node_names {
-            if let Some(peer) = self.accepted.get_mut(&node) {
-                match poll_peer(peer, proc_table, &self.atom_table).await? {
-                    Some(n) => routed += n,
-                    None => closed_nodes.push(node.clone()),
-                }
-            }
-        }
-
-        for node in closed_nodes {
-            self.accepted.remove(&node);
-        }
-
-        Ok(routed)
     }
 
     /// Returns `true` if a connection has been accepted from the given node.

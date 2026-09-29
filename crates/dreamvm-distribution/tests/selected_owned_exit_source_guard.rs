@@ -13,12 +13,12 @@ fn selected_connection_exits_consume_owned_reasons_after_routing() {
     let spawn = between(
         client,
         "pub async fn send_spawn_link_exit_owned(",
-        "pub async fn send_exit2(",
+        "pub async fn send_exit2_owned(",
     );
     let exit2 = between(
         client,
         "pub async fn send_exit2_owned(",
-        "pub async fn send_exit2_alias(",
+        "pub async fn send_exit2_alias_owned(",
     );
     let alias = between(
         client,
@@ -28,7 +28,7 @@ fn selected_connection_exits_consume_owned_reasons_after_routing() {
     let exit2_preencoded = between(
         client,
         "pub async fn send_exit2_preencoded(",
-        "pub async fn send_exit2_alias(",
+        "pub async fn send_exit2_alias_owned(",
     );
     let alias_preencoded = between(
         client,
@@ -70,11 +70,10 @@ fn selected_distribution_feature_stays_at_the_codec_boundary() {
     assert!(selected.contains("dreamvm-resources/term-heap-kernel-migration"));
 
     let conversion = include_str!("../src/term_conv.rs");
-    let owned = between(
-        conversion,
-        "pub fn owned_to_etf(term: OwnedTerm)",
-        "// ---------------------------------------------------------------------------",
-    );
+    let owned = conversion
+        .split_once("pub fn owned_to_etf(term: OwnedTerm)")
+        .expect("selected outbound ETF conversion")
+        .1;
     assert!(owned.contains("dreamvm_etf::owned_to_etf(term)?"));
     assert!(!owned.contains("ProcessHeap"));
     assert!(!owned.contains("OffHeapTerm"));

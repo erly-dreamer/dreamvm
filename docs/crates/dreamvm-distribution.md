@@ -94,9 +94,8 @@ retain the same typed identity.
 
 ### Message routing
 
-The default router decodes distribution control messages into scheduler-facing
-`DistEvent` values. The inverse-only direct `ProcessTable` path remains in the
-crate until its old term carriers are deleted. Supported traffic includes:
+The router decodes distribution control messages into scheduler-facing
+`DistEvent` values. Supported traffic includes:
 
 - sends to pids, registered names, and aliases;
 - links, unlink acknowledgements, exits, monitors, demonitoring, and `DOWN`;
@@ -106,20 +105,8 @@ crate until its old term carriers are deleted. Supported traffic includes:
 - OTP 28's alternative-action signal form for pid, name, and alias targets.
 
 The scheduler-facing event path is the production and direct-crate default.
-The inverse direct `ProcessTable` path applies process-owned monitor
-completions but has no off-VM channel registry. It remains deletion work, not
-a second default message-delivery authority.
-`ApplyOutcome` carries connection work produced while applying an initiator-side
-distributed-spawn reply. `PeerConnection::route_events` executes those actions
-on the connection that delivered the reply; a caller that invokes
-`apply_events_to_table` directly must do the same rather than expecting a
-process-table queue to perform transport cleanup later.
-
-The direct `PeerConnection` driver also observes the VM's distributed-spawn
-cleanup quarantine. When the bounded registry cannot retain a new abandoned
-relationship, the driver reports the connection closed and applies node-down
-cleanup to the supplied process table. Its owner must drop the connection on
-that close result, just as for EOF or a bad frame.
+The node coordinator drives each peer through `route_events_to_inbox` and
+flushes connection-owned replies after the scheduler applies retained events.
 
 The selected runtime has one scheduler-facing ingress. Ordinary `SEND`,
 `SEND_SENDER`, `REG_SEND`, `ALIAS_SEND`, and message-form alternative-action
@@ -128,9 +115,9 @@ immutable destination recipe. A carried sequence token is decoded into typed
 scalar metadata plus a separately compiled label recipe. Neither carrier owns
 a process heap or stores `Term`, `OffHeapTerm`, or an execution word. The
 scheduler consumes one durable inbox head at a time and materializes both
-recipes only under the exact destination inventory. The standalone
-`ProcessTable` polling and apply APIs are absent from this selected
-composition, so there is no second message-delivery authority.
+recipes only under the exact destination inventory. The direct `ProcessTable`
+polling and apply APIs are removed, so there is no second message-delivery
+authority.
 Each compiled message retains the authenticated peer node atom as its
 `ERL_MESSAGE_FROM`, including `SEND_SENDER`: OTP overwrites the wire sender
 with the peer node before receive tracing.
@@ -161,9 +148,7 @@ An inbound link or monitor is recorded before its process signal reaches the
 owning scheduler. If that queued signal loses to an older process exit, the
 connection removes the exact pair or reference and sends `noproc`. Only the
 records left afterward participate in the ordinary actual-reason exit fanout.
-`DreamNode` drains that ordering automatically. A direct `ProcessTable` driver
-must drain `take_pending_dist_relationship_noprocs` and call the matching
-`PeerConnection` helpers before `notify_local_exit`.
+`DreamNode` drains that ordering automatically before `notify_local_exit`.
 
 The modern nonzero `UNLINK_ID` acknowledgement remains connection-owned. The
 connection retires the exact `(local, remote)` link pair before handing the
@@ -403,8 +388,7 @@ The crate root exports the pieces normally composed by `dreamvm-node`:
 - `DistLinkTable`, `DistMonitorTable`, `DistLocalMonitorTable`, and the
   local-monitor entry and recipient types;
 - `DistOutQueue`, `DistOutQueueShared`, and the default busy limit;
-- `collect_dist_events`, its recipient-aware sibling,
-  and `apply_events_to_table`; and
+- `collect_dist_events` and its recipient-aware sibling; and
 - `DistError` and `NodeDownCause`.
 
 This is an internal composition crate rather than the Rust application facade.

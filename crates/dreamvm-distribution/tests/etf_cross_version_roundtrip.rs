@@ -1,38 +1,16 @@
-//! Cross-version ETF round-trip test: E.7 / G.4
+//! ETF wire-tag boundaries for selected distribution conversion.
 //!
-//! Rationale
-//! ---------
-//! DREAM and its erly upstream are both pinned to OTP 29.0.5 (`mise.toml`).
-//! A value that erly-etf encodes with the wrong tag byte would silently
-//! misdecode for any peer -- and in a mixed-version cluster, a tag an older
-//! decoder (e.g. OTP 28) does not recognise corrupts the message.  This test
-//! covers every boundary the G.4 investigation flagged:
-//!
-//!   - SMALL_INTEGER_EXT(97) vs INTEGER_EXT(98) -- integer tag selection
-//!   - ATOM_EXT(100) vs SMALL_ATOM_UTF8_EXT(119) vs ATOM_UTF8_EXT(118)
-//!   - FLOAT_EXT(99, deprecated) vs NEW_FLOAT_EXT(70)
-//!   - SMALL_BIG_EXT(110) vs LARGE_BIG_EXT(111)
-//!   - RECORD_EXT(67), the NativeRecord tag erly emits that OTP-28 rejects
-//!
-//! Structure
-//! ---------
-//! Part 1: DREAM Term -> erly-etf encode -> bytes -> erly-etf decode ->
-//!         DREAM Term; assert structural equality.  Covers the round-trip
-//!         for every supported shape.
-//!
-//! Part 2: For boundary cases, assert the ENCODED BYTES start with the
-//!         expected tag byte.  This pins that erly-etf's tag selection is
-//!         what an OTP-28/29 decoder expects.  Golden values are sourced
-//!         from OTP external.h / external.c (cited inline) and the erly
-//!         encoder source (crates/erly-etf/src/encode.rs).
-//!
-//! No real `erl` binary is spawned.  All byte expectations are hardcoded
-//! constants derived from the OTP spec.
+//! Selected owned integer and atom values cross the DREAM to ETF boundary.
+//! Other wire shapes use erly ETF terms directly. These checks pin tag bytes
+//! against OTP `external.c` and the erly encoder without the retired raw
+//! `Term` conversion route.
 
-use dreamvm_atom_table::AtomTable;
-use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream};
-use dreamvm_term::{ReprView, Term};
-use erly_etf::{Term as EtfTerm, decode_with_prefix, encode_with_prefix};
+#![cfg(feature = "term-heap-kernel-migration")]
+
+use dreamvm_distribution::term_conv::owned_to_etf;
+use dreamvm_term::OwnedTerm;
+use erly_etf::{Term as EtfTerm, encode_with_prefix};
+use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 
 // ---------------------------------------------------------------------------
@@ -101,252 +79,28 @@ const TAG_RECORD_EXT: u8 = 67;
 /// ETF version prefix byte (131)
 const VERSION_BYTE: u8 = 131;
 
-fn atom_table() -> AtomTable {
-    AtomTable::default()
+fn selected_small_to_etf(value: i64) -> EtfTerm {
+    owned_to_etf(OwnedTerm::portable_small(value).expect("portable immediate"))
+        .expect("selected ETF conversion")
 }
 
-/// Round-trip a DREAM Term through `dream_to_etf` -> `encode_with_prefix` ->
-/// `decode_with_prefix` -> `etf_to_dream`.  Returns (bytes, round-tripped Term).
-fn round_trip(t: &Term, at: &AtomTable) -> (Vec<u8>, Term) {
-    let etf = dream_to_etf(t).expect("dream_to_etf failed");
-    let bytes = encode_with_prefix(&etf);
-    let etf_decoded = decode_with_prefix(&bytes).expect("decode_with_prefix failed");
-    let out = etf_to_dream(&etf_decoded, at).expect("etf_to_dream failed");
-    (bytes, out)
-}
-
-// ===========================================================================
-// Part 1: round-trip tests
-// ===========================================================================
-
-#[test]
-fn rt_nil() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::nil(), &at);
-    assert_eq!(out, Term::nil());
-}
-
-#[test]
-fn rt_integer_zero() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(0i64), &at);
-    assert_eq!(out, Term::from(0i64));
-}
-
-#[test]
-fn rt_integer_255() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(255i64), &at);
-    assert_eq!(out, Term::from(255i64));
-}
-
-#[test]
-fn rt_integer_256() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(256i64), &at);
-    assert_eq!(out, Term::from(256i64));
-}
-
-#[test]
-fn rt_integer_negative_one() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(-1i64), &at);
-    assert_eq!(out, Term::from(-1i64));
-}
-
-#[test]
-fn rt_integer_i32_min() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(i32::MIN as i64), &at);
-    assert_eq!(out, Term::from(i32::MIN as i64));
-}
-
-#[test]
-fn rt_integer_i32_max() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(i32::MAX as i64), &at);
-    assert_eq!(out, Term::from(i32::MAX as i64));
-}
-
-#[test]
-fn rt_integer_above_i32_max() {
-    // Triggers the bignum path in dream_to_etf (value outside i32 range).
-    let at = atom_table();
-    let v = i32::MAX as i64 + 1;
-    let (_, out) = round_trip(&Term::from(v), &at);
-    assert_eq!(out, Term::from(v));
-}
-
-#[test]
-fn rt_integer_i64_max() {
-    let at = atom_table();
-    let (_, out) = round_trip(&Term::from(i64::MAX), &at);
-    assert_eq!(out, Term::from(i64::MAX));
-}
-
-#[test]
-fn rt_bigint_positive_small_boundary() {
-    // 2^63 - just above i64::MAX, stays BigInt after round-trip.
-    let at = atom_table();
-    let n: NumBigInt = NumBigInt::from(i64::MAX) + 1;
-    let t = Term::bigint(n.clone());
-    let (_, out) = round_trip(&t, &at);
-    // etf_to_dream demotes to Int if fits in i64; 2^63 does not fit.
-    assert!(out.is_bigint(), "2^63 round-trips as BigInt");
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_bigint_positive_large_crossing_256_byte_boundary() {
-    // A big integer whose digit representation requires more than 255 bytes:
-    // 2^(255*8) has exactly 256 base-256 digits, triggering LARGE_BIG_EXT.
-    let at = atom_table();
-    let n: NumBigInt = NumBigInt::from(1u8) << (255 * 8);
-    let t = Term::bigint(n.clone());
-    let (_, out) = round_trip(&t, &at);
-    assert!(out.is_bigint(), "2^(255*8) round-trips as BigInt");
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_bigint_negative() {
-    let at = atom_table();
-    let n: NumBigInt = NumBigInt::from(-1i8) * (NumBigInt::from(1u8) << 80);
-    let t = Term::bigint(n.clone());
-    let (_, out) = round_trip(&t, &at);
-    assert!(
-        out.is_bigint(),
-        "large negative BigInt round-trips as BigInt"
-    );
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_float_zero() {
-    let at = atom_table();
-    let t = Term::float(0.0);
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_float_negative() {
-    let at = atom_table();
-    let t = Term::float(-1.5);
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_float_very_small() {
-    let at = atom_table();
-    let t = Term::float(f64::MIN_POSITIVE);
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_atom_short() {
-    let at = atom_table();
-    let idx = at.intern("hello").unwrap();
-    let t = Term::atom_indexed(idx);
-    let (_, out) = round_trip(&t, &at);
-    let ReprView::Atom(out_idx) = out.view() else {
-        panic!("expected Atom repr, got {out:?}");
-    };
-    assert_eq!(out_idx.atom().as_str(), "hello");
-}
-
-#[test]
-fn rt_atom_unicode() {
-    // An atom with non-ASCII bytes (multi-byte UTF-8). erly uses
-    // SMALL_ATOM_UTF8_EXT and round-trips the raw UTF-8 bytes.
-    let at = atom_table();
-    // "naiv\u{e9}" = "naive" with accent (5 UTF-8 bytes: 4 ASCII + 1 two-byte seq)
-    let idx = at.intern("naive\u{e9}").unwrap();
-    let t = Term::atom_indexed(idx);
-    let (_, out) = round_trip(&t, &at);
-    let ReprView::Atom(out_idx) = out.view() else {
-        panic!("expected Atom repr, got {out:?}");
-    };
-    assert_eq!(out_idx.atom().as_str(), "naive\u{e9}");
-}
-
-#[test]
-fn rt_empty_tuple() {
-    let at = atom_table();
-    let t = Term::tuple(Vec::new());
-    let (_, out) = round_trip(&t, &at);
-    let ReprView::Tuple(elems) = out.view() else {
-        panic!("expected Tuple repr");
-    };
-    assert!(elems.is_empty());
-}
-
-#[test]
-fn rt_nested_tuple() {
-    let at = atom_table();
-    let inner = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
-    let outer = Term::tuple(vec![inner, Term::from(3i64)]);
-    let (_, out) = round_trip(&outer, &at);
-    let ReprView::Tuple(elems) = out.view() else {
-        panic!("expected Tuple repr");
-    };
-    assert_eq!(elems.len(), 2);
-}
-
-#[test]
-fn rt_empty_list() {
-    let at = atom_table();
-    let t = Term::nil();
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, Term::nil());
-}
-
-#[test]
-fn rt_proper_list() {
-    let at = atom_table();
-    // Build [1, 2, 3] as a cons chain.
-    let t = Term::cons(
-        Term::from(1i64),
-        Term::cons(Term::from(2i64), Term::cons(Term::from(3i64), Term::nil())),
-    );
-    let (_, out) = round_trip(&t, &at);
-    // After round-trip the list is reconstructed as nested Cons.
-    assert!(matches!(out.view(), ReprView::Cons(_, _)));
-}
-
-#[test]
-fn rt_improper_list() {
-    // [1 | 2] -- improper list with non-Nil tail
-    let at = atom_table();
-    let t = Term::cons(Term::from(1i64), Term::from(2i64));
-    let (_, out) = round_trip(&t, &at);
-    assert!(matches!(out.view(), ReprView::Cons(_, _)));
-}
-
-#[test]
-fn rt_empty_binary() {
-    let at = atom_table();
-    let t = Term::binary(Vec::new());
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, t);
-}
-
-#[test]
-fn rt_binary() {
-    let at = atom_table();
-    let t = Term::binary(vec![1, 2, 3, 255, 0]);
-    let (_, out) = round_trip(&t, &at);
-    assert_eq!(out, t);
+fn bigint_to_etf(value: NumBigInt) -> EtfTerm {
+    let (sign, digits) = value.to_bytes_le();
+    EtfTerm::BigInt(erly_etf::BigInt {
+        sign: if sign == num_bigint::Sign::Minus {
+            erly_etf::Sign::Negative
+        } else {
+            erly_etf::Sign::Positive
+        },
+        digits,
+    })
 }
 
 // ===========================================================================
-// Part 2: golden tag-byte assertions
+// Golden tag-byte assertions.
 //
-// Each test below encodes one DREAM Term and asserts that the first byte
-// after the 131 version prefix matches the expected OTP tag.  This pins
-// erly-etf's tag selection against what an OTP-28/29 decoder expects.
+// Each test asserts the first byte after the version prefix against OTP's
+// canonical wire tag.
 // ===========================================================================
 
 /// Extract the term tag byte (byte 1, after the version prefix).
@@ -359,14 +113,14 @@ fn tag_byte(bytes: &[u8]) -> u8 {
 // Integer tag selection
 // ---------------------------------------------------------------------------
 
-/// DRIFT 1 FIXED: `dream_to_etf` now emits `EtfTerm::SmallInteger` for
-/// `Repr::Int` values in 0..=255, so erly-etf encodes them as
+/// Selected owned small integers emit `EtfTerm::SmallInteger` for values
+/// in 0..=255, so erly-etf encodes them as
 /// SMALL_INTEGER_EXT(97) -- the canonical OTP wire shape (external.c
 /// SMALL_DEF: `if ((Uint)val < 256) { *ep++ = SMALL_INTEGER_EXT; }`).
 /// Values above 255 (and the rest of sint32) still use INTEGER_EXT(98).
 #[test]
 fn tag_integer_zero_is_small_integer_ext() {
-    let etf = dream_to_etf(&Term::from(0i64)).unwrap();
+    let etf = selected_small_to_etf(0i64);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -378,7 +132,7 @@ fn tag_integer_zero_is_small_integer_ext() {
 
 #[test]
 fn tag_integer_255_is_small_integer_ext() {
-    let etf = dream_to_etf(&Term::from(255i64)).unwrap();
+    let etf = selected_small_to_etf(255i64);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -393,7 +147,7 @@ fn tag_integer_256_is_integer_ext() {
     // 256 is above the SMALL_INTEGER_EXT range; both OTP and erly use INTEGER_EXT.
     // OTP external.c: `else if (IS_SSMALL32(val)) { *ep++ = INTEGER_EXT; }`
     // No drift.
-    let etf = dream_to_etf(&Term::from(256i64)).unwrap();
+    let etf = selected_small_to_etf(256i64);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -406,7 +160,7 @@ fn tag_integer_256_is_integer_ext() {
 fn tag_integer_negative_one_is_integer_ext() {
     // -1: OTP encodes as INTEGER_EXT (since (Uint)(-1) >= 256).
     // erly: also INTEGER_EXT via EtfTerm::Integer.  No drift.
-    let etf = dream_to_etf(&Term::from(-1i64)).unwrap();
+    let etf = selected_small_to_etf(-1i64);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -418,7 +172,7 @@ fn tag_integer_negative_one_is_integer_ext() {
 #[test]
 fn tag_integer_i32_max_is_integer_ext() {
     // i32::MAX fits in i32; OTP and erly both use INTEGER_EXT.  No drift.
-    let etf = dream_to_etf(&Term::from(i32::MAX as i64)).unwrap();
+    let etf = selected_small_to_etf(i32::MAX as i64);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -429,11 +183,11 @@ fn tag_integer_i32_max_is_integer_ext() {
 
 #[test]
 fn tag_integer_above_i32_is_small_big_ext() {
-    // Values outside i32 range encode via the bignum path in dream_to_etf.
+    // Values outside i32 range encode via the bignum wire path.
     // OTP external.c BIG_DEF: `if (n < 256) { *ep++ = SMALL_BIG_EXT; }`
     // erly-etf encode.rs: `if n <= 255 { TAG_SMALL_BIG_EXT }`
     // i64::MAX fits in 8 bytes (< 256) -> SMALL_BIG_EXT.  No drift.
-    let etf = dream_to_etf(&Term::from(i64::MAX)).unwrap();
+    let etf = bigint_to_etf(NumBigInt::from(i64::MAX));
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -450,7 +204,7 @@ fn tag_integer_above_i32_is_small_big_ext() {
 fn tag_float_zero_is_new_float_ext() {
     // OTP has not emitted FLOAT_EXT(99) since OTP 20; NEW_FLOAT_EXT(70) is canonical.
     // erly-etf encode.rs: `TAG_NEW_FLOAT_EXT` unconditionally.  No drift.
-    let etf = dream_to_etf(&Term::float(0.0)).unwrap();
+    let etf = EtfTerm::Float(erly_etf::EtfFloat::try_from(0.0).unwrap());
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -461,7 +215,7 @@ fn tag_float_zero_is_new_float_ext() {
 
 #[test]
 fn tag_float_negative_is_new_float_ext() {
-    let etf = dream_to_etf(&Term::float(-1.5)).unwrap();
+    let etf = EtfTerm::Float(erly_etf::EtfFloat::try_from(-1.5).unwrap());
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -480,9 +234,8 @@ fn tag_short_atom_is_small_atom_utf8_ext() {
     // external.c enc_atom: `if (len > 255) { ATOM_UTF8_EXT; } else { SMALL_ATOM_UTF8_EXT; }`
     // erly encode.rs: `if len <= 255 { TAG_SMALL_ATOM_UTF8_EXT }`.
     // Both agree.  No drift.
-    let at = atom_table();
-    let idx = at.intern("hello").unwrap();
-    let etf = dream_to_etf(&Term::atom_indexed(idx)).unwrap();
+    let etf = owned_to_etf(OwnedTerm::portable_atom(Atom::from_utf8(b"hello").unwrap()))
+        .expect("selected atom conversion");
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -494,10 +247,11 @@ fn tag_short_atom_is_small_atom_utf8_ext() {
 #[test]
 fn tag_atom_255_byte_is_small_atom_utf8_ext() {
     // An atom whose UTF-8 encoding is exactly 255 bytes: still SMALL_ATOM_UTF8_EXT.
-    let at = atom_table();
     let name: String = "a".repeat(255);
-    let idx = at.intern(&name).unwrap();
-    let etf = dream_to_etf(&Term::atom_indexed(idx)).unwrap();
+    let etf = owned_to_etf(OwnedTerm::portable_atom(
+        Atom::from_utf8(name.as_bytes()).unwrap(),
+    ))
+    .expect("selected atom conversion");
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -548,8 +302,7 @@ fn tag_bigint_255_digit_bytes_is_small_big_ext() {
     // erly encode.rs: `if n <= 255 { TAG_SMALL_BIG_EXT }`.  No drift.
     // 2^(255*8) - 1: has exactly 255 non-zero base-256 digits.
     let n: NumBigInt = (NumBigInt::from(1u8) << (255 * 8)) - 1u8;
-    let t = Term::bigint(n);
-    let etf = dream_to_etf(&t).unwrap();
+    let etf = bigint_to_etf(n);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -564,8 +317,7 @@ fn tag_bigint_256_digit_bytes_is_large_big_ext() {
     // OTP external.c BIG_DEF: `else { *ep++ = LARGE_BIG_EXT; }`
     // erly encode.rs: `else { TAG_LARGE_BIG_EXT }`.  No drift.
     let n: NumBigInt = NumBigInt::from(1u8) << (255 * 8);
-    let t = Term::bigint(n);
-    let etf = dream_to_etf(&t).unwrap();
+    let etf = bigint_to_etf(n);
     let bytes = encode_with_prefix(&etf);
     assert_eq!(
         tag_byte(&bytes),
@@ -583,8 +335,7 @@ fn tag_bigint_256_digit_bytes_is_large_big_ext() {
 /// binary whose first term tag is 67 with `{error, {badarg, Bin}}`.
 ///
 /// This test confirms the erly encoder emits tag 67 for NativeRecord terms.
-/// It does NOT test a round-trip through dream_to_etf (DREAM returns
-/// UnsupportedTermShape for NativeRecord), so we drive the encoder directly
+/// It drives the encoder directly
 /// via the erly-etf public API.  The point is to document the drift and
 /// ensure it is visible in CI output.
 ///
@@ -623,7 +374,7 @@ fn tag_native_record_is_record_ext_otp28_would_reject() {
 fn bytes_nil_is_single_tag_byte() {
     // NIL_EXT is a single byte: the tag only.
     // OTP external.h: `#define NIL_EXT 'j'` (106)
-    let etf = dream_to_etf(&Term::nil()).unwrap();
+    let etf = EtfTerm::Nil;
     let bytes = encode_with_prefix(&etf);
     // version byte + tag byte = 2 bytes total
     assert_eq!(
@@ -638,7 +389,7 @@ fn bytes_nil_is_single_tag_byte() {
 #[test]
 fn bytes_empty_tuple_is_small_tuple_ext() {
     // SMALL_TUPLE_EXT: version(1) + tag(1) + arity(1) = 3 bytes for empty tuple.
-    let etf = dream_to_etf(&Term::tuple(Vec::new())).unwrap();
+    let etf = EtfTerm::Tuple(Vec::new());
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 3);
     assert_eq!(bytes[0], VERSION_BYTE);
@@ -649,7 +400,7 @@ fn bytes_empty_tuple_is_small_tuple_ext() {
 #[test]
 fn bytes_empty_binary() {
     // BINARY_EXT: version(1) + tag(1) + len_u32_be(4) + 0 bytes = 6 total.
-    let etf = dream_to_etf(&Term::binary(Vec::new())).unwrap();
+    let etf = EtfTerm::Binary(Vec::new());
     let bytes = encode_with_prefix(&etf);
     assert_eq!(bytes.len(), 6);
     assert_eq!(bytes[0], VERSION_BYTE);

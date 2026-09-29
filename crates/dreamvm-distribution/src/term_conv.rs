@@ -13,7 +13,7 @@
 //!
 //! When inbound ETF admission exceeds the atom cap, the error surfaces as
 //! [`DistError::AtomCapExceeded`] rather than `UnsupportedTermShape`. The
-//! distribution receive loop (`PeerConnection::route_events`) checks for this
+//! distribution receive loop (`PeerConnection::route_events_to_inbox`) checks for this
 //! variant and closes the connection, emitting a `tracing::warn!` with the peer
 //! name before doing so. This prevents a flooding peer from exhausting the
 //! atom table silently.

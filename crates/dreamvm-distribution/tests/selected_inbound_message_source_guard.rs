@@ -25,15 +25,9 @@ fn every_message_target_compiles_the_same_selected_envelope() {
 #[test]
 fn selected_build_has_no_standalone_process_table_driver() {
     for source in [ROUTER, CLIENT, SERVER] {
-        assert!(source.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"));
+        assert!(!source.contains("&mut ProcessTable"));
     }
-    assert!(!ROUTER.contains(
-        "#[cfg(feature = \"term-heap-kernel-migration\")]\npub fn apply_events_to_table",
-    ));
-    assert!(
-        !CLIENT.contains("#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn poll_all",)
-    );
-    assert!(
-        !SERVER.contains("#[cfg(feature = \"term-heap-kernel-migration\")]\n    pub fn poll_all",)
-    );
+    assert!(!ROUTER.contains("pub fn apply_events_to_table"));
+    assert!(!CLIENT.contains("pub fn poll_all"));
+    assert!(!SERVER.contains("pub fn poll_all"));
 }

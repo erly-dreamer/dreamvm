@@ -6,41 +6,6 @@ const ROUTER: &str = include_str!("../src/router.rs");
 const EVENTS: &str = include_str!("../../dreamvm-resources/src/dist_inbox.rs");
 const DRAIN: &str = include_str!("../../dreamvm-sched/src/run_loop/drain.rs");
 
-fn preceding_attributes(source: &str, needle: &str) -> String {
-    let offset = source.find(needle).expect("guarded item must exist");
-    source[..offset]
-        .lines()
-        .rev()
-        .take_while(|line| {
-            let line = line.trim();
-            line.is_empty() || line.starts_with("#[") || line.starts_with("///")
-        })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-#[test]
-fn raw_term_decode_helpers_are_default_only() {
-    for helper in [
-        "fn transfer_term(",
-        "fn spawn_opts_to_etf(",
-        "fn decode_inbound_payload(",
-        "fn decode_optional_trace_token(",
-        "fn decode_exit_reason(",
-        "fn etf_to_dream_checked(",
-        "fn malformed_exit_reason_dream_term(",
-    ] {
-        let attributes = preceding_attributes(ROUTER, helper);
-        assert!(
-            attributes.contains("#[cfg(not(feature = \"term-heap-kernel-migration\"))]"),
-            "raw helper remains selected-visible: {helper}"
-        );
-    }
-}
-
 #[test]
 fn every_selected_inbound_payload_family_has_one_typed_replacement() {
     for producer in [
