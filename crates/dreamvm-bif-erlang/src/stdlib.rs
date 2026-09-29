@@ -3592,20 +3592,12 @@ fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
 /// the scheduler. The caller is placed last among runnable processes at its
 /// priority; OTP does not promise that another process actually runs.
 ///
-/// DREAM's default term path recognizes this exact MFA after dispatch, sets the
-/// interpreter's reduction budget to zero, and yields at the next boundary.
-/// The selected path uses the process-owned registration below: its rootless
-/// typed effect publishes `true`, advances the exact ordinary continuation or
-/// arms deferred tail return, and then ends the current scheduler slot.
+/// DREAM's process-owned registration uses a rootless typed effect to publish
+/// `true`, advance the exact ordinary continuation or arm deferred tail return,
+/// and then end the current scheduler slot.
 ///
 /// OTP source: `erts/emulator/beam/emu/ops.tab` rewrites the external call
 /// forms, while `trace_instrs.tab` defines the result and scheduling terminal.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "yield", arity = 0, cost = 1)]
-pub fn bif_yield_0() -> Result<Term, Exception> {
-    Ok(atom_true())
-}
-
 /// Selected lexical `erlang:yield/0` implementation.
 ///
 /// The body installs the fixed result before selecting its rootless scheduling
