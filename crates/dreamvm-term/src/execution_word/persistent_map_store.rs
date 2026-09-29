@@ -4186,7 +4186,7 @@ enum PreparedSemanticRoot<'source> {
 pub(super) struct PreparedSemanticSource<'source> {
     root: PreparedSemanticRoot<'source>,
     owners: PreparedSemanticOwners<'source>,
-    fragment_edge_indices: &'source SemanticTable<UniqueFragmentIdentity, usize>,
+    fragment_edge_indices: PreparedFragmentOwnerIndices<'source>,
     fragment_owner_schedule_indices: PreparedFragmentScheduleIndices<'source>,
     fragment_schedules: PreparedFragmentSchedules<'source>,
     fragment_map_store_overrides:
@@ -4222,6 +4222,31 @@ impl<'source> PreparedFragmentSchedules<'source> {
 enum PreparedFragmentScheduleIndices<'source> {
     Canonical(&'source [Option<usize>]),
     Direct,
+}
+
+enum PreparedFragmentOwnerIndices<'source> {
+    Canonical(&'source SemanticTable<UniqueFragmentIdentity, usize>),
+    Borrowed {
+        initial: Option<UniqueFragmentIdentity>,
+        foreign: &'source SemanticTable<UniqueFragmentIdentity, usize>,
+    },
+}
+
+impl PreparedFragmentOwnerIndices<'_> {
+    fn get(&self, identity: &UniqueFragmentIdentity) -> Option<usize> {
+        match self {
+            Self::Canonical(indices) => indices.get(identity).copied(),
+            Self::Borrowed { initial, foreign } => {
+                if initial.as_ref() == Some(identity) {
+                    Some(0)
+                } else {
+                    foreign
+                        .get(identity)
+                        .and_then(|index| index.checked_add(usize::from(initial.is_some())))
+                }
+            }
+        }
+    }
 }
 
 enum PreparedNestedOrders<'source> {
@@ -4516,7 +4541,6 @@ impl<'source> PreparedSemanticSource<'source> {
                 let owner = self
                     .fragment_edge_indices
                     .get(&identity)
-                    .copied()
                     .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
                 self.fragment_object_value(SemanticFragmentOwnerLocus(owner), resolved)
             }
@@ -7609,7 +7633,9 @@ impl PersistentSemanticPlanBindingSession {
                 nested_stores: &self.nested_stores,
                 nested_indices: &self.nested_indices,
             },
-            fragment_edge_indices: &plan.fragment_edge_indices,
+            fragment_edge_indices: PreparedFragmentOwnerIndices::Canonical(
+                &plan.fragment_edge_indices,
+            ),
             fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
                 &plan.fragment_owner_schedule_indices,
             ),
@@ -8084,7 +8110,9 @@ impl PersistentSemanticPlan {
                 fragment_edges,
                 nested_stores,
             },
-            fragment_edge_indices: &self.fragment_edge_indices,
+            fragment_edge_indices: PreparedFragmentOwnerIndices::Canonical(
+                &self.fragment_edge_indices,
+            ),
             fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
                 &self.fragment_owner_schedule_indices,
             ),
@@ -8931,7 +8959,9 @@ impl PersistentSemanticWorkspace {
                 fragment_edges: &self.fragment_edges,
                 nested_stores: &self.nested_stores,
             },
-            fragment_edge_indices: &self.fragment_edge_indices,
+            fragment_edge_indices: PreparedFragmentOwnerIndices::Canonical(
+                &self.fragment_edge_indices,
+            ),
             fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Canonical(
                 &self.fragment_owner_schedule_indices,
             ),
@@ -14363,6 +14393,74 @@ impl OwnedSemanticCrossBackingSchedule {
         comparator.reserve_capacity(required_tasks, required_seen)
     }
 
+    /// Reborrow one exact root through the existing prepared semantic source.
+    /// The two resolver closures are call-local projections of this retained
+    /// schedule, so neither a Fragment edge nor Store entry escapes a yield.
+    fn borrowed_source<'source>(
+        &'source self,
+        root: &'source PersistentRoot,
+        fragment_edge: &'source dyn Fn(usize) -> Option<&'source PersistentFragmentSemanticEdge>,
+        nested_store: &'source dyn Fn(usize) -> Option<&'source Arc<PersistentMapStore>>,
+    ) -> Result<PreparedSemanticSource<'source>, PersistentMapRejection> {
+        let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) = self.store.as_ref() else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic cross-backing schedule is incomplete",
+            });
+        };
+        let prepared_root = match root.project()? {
+            PersistentRootProjection::Inline(immediate) => PreparedSemanticRoot::Inline(immediate),
+            PersistentRootProjection::Fragment { resolved, .. } => {
+                let identity = root
+                    .fragment_storage_identity()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                let owner = PreparedFragmentOwnerIndices::Borrowed {
+                    initial: self.initial_identity,
+                    foreign: &self.foreign_indices,
+                }
+                .get(&identity)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Fragment {
+                    owner: SemanticFragmentOwnerLocus(owner),
+                    object: resolved,
+                })
+            }
+            PersistentRootProjection::NestedMap => {
+                let identity = root
+                    .nested_store_edge()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                    .identity();
+                let store = sorter
+                    .builder
+                    .discovery
+                    .indices
+                    .get(&identity)
+                    .copied()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                PreparedSemanticRoot::Object(PreparedSemanticObject::Map(
+                    SemanticMapLocation::Store(store),
+                ))
+            }
+        };
+        Ok(PreparedSemanticSource {
+            root: prepared_root,
+            owners: PreparedSemanticOwners::Borrowed {
+                fragment_edge,
+                nested_store,
+            },
+            fragment_edge_indices: PreparedFragmentOwnerIndices::Borrowed {
+                initial: self.initial_identity,
+                foreign: &self.foreign_indices,
+            },
+            fragment_owner_schedule_indices: PreparedFragmentScheduleIndices::Direct,
+            fragment_schedules: PreparedFragmentSchedules::Borrowed(&self.fragments),
+            fragment_map_store_overrides: None,
+            nested_store_indices: &sorter.builder.discovery.indices,
+            nested_orders: PreparedNestedOrders::Borrowed(&sorter.builder.orders),
+            nested_entry_checkpoints: &sorter.builder.discovery.entry_checkpoints,
+            nested_order_indices: &sorter.builder.order_indices,
+        })
+    }
+
     pub(super) fn resume(
         &mut self,
         work_budget: usize,
@@ -19390,6 +19488,42 @@ mod tests {
         };
         assert_eq!(sorter.builder.orders.len(), 2);
         assert_eq!(sorter.builder.order_indices.len(), 3);
+        let store_root = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(Arc::clone(
+                &sorter.builder.discovery.stores[0],
+            )),
+        );
+        let fragment_edge = |owner: usize| {
+            schedule
+                .fragments
+                .get(owner)
+                .and_then(|sorter| sorter.builder.discovery.edge.as_ref())
+        };
+        let nested_store = |store: usize| sorter.builder.discovery.stores.get(store);
+        let left = schedule
+            .borrowed_source(&store_root, &fragment_edge, &nested_store)
+            .unwrap();
+        let right = schedule
+            .borrowed_source(&store_root, &fragment_edge, &nested_store)
+            .unwrap();
+        let mut pair = OwnedSemanticPairCursor::<PreparedSemanticObject>::new();
+        loop {
+            match pair.resume(&left, &right, 1).unwrap() {
+                OwnedSemanticPairProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticPairProgress::NeedCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => pair
+                    .reserve_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticPairProgress::Ready { ordering, .. } => {
+                    assert_eq!(ordering, Ordering::Equal);
+                    break;
+                }
+                _ => panic!("borrowed mixed comparison exceeded its one-step budget"),
+            }
+        }
         drop(schedule);
         assert!(initial_probe.upgrade().is_none());
         assert!(foreign_probe.upgrade().is_none());
