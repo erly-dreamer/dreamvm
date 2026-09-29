@@ -172,6 +172,8 @@ const PROBE_BODY: &str = r#"
     DRef2 = erlang:trace_delivered(self()),
     Pr("trace_delivered_self",
        receive {trace_delivered, _, DRef2} -> ok after 1000 -> timeout end),
+    Pr("trace_delivered_badarg",
+       try erlang:trace_delivered(not_all) catch C:E -> {C, E} end),
 
     halt(0).
 "#;
