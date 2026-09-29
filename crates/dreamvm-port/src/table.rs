@@ -281,7 +281,12 @@ enum PreparedSelectedTracePortBatchEntry {
     Skipped(DreamPort, Vec<u8>),
     InetUnconnected(DreamPort, u64, Vec<u8>),
     Ip(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
-    Ram(DreamPort, u64, Vec<u8>),
+    Ram(
+        DreamPort,
+        u64,
+        Vec<u8>,
+        Arc<crate::profile_activity::PortActivityToken>,
+    ),
     Os(DreamPort, u64, crate::port::PreparedSelectedTraceOsWrite),
 }
 
@@ -289,9 +294,10 @@ enum PreparedSelectedTracePortBatchEntry {
 impl PreparedSelectedTracePortBatchEntry {
     fn into_source(self) -> (DreamPort, Vec<u8>) {
         match self {
-            Self::Skipped(port, payload)
-            | Self::InetUnconnected(port, _, payload)
-            | Self::Ram(port, _, payload) => (port, payload),
+            Self::Skipped(port, payload) | Self::InetUnconnected(port, _, payload) => {
+                (port, payload)
+            }
+            Self::Ram(port, _, payload, _) => (port, payload),
             Self::Ip(port, _, frame) => (port, frame.into_payload()),
             Self::Os(port, _, write) => (port, write.into_payload()),
         }
@@ -330,12 +336,13 @@ impl PreparedSelectedTracePortBatch {
                 };
                 Some(frame.commit(tracer))
             }
-            PreparedSelectedTracePortBatchEntry::Ram(_, id, payload) => {
+            PreparedSelectedTracePortBatchEntry::Ram(_, id, payload, activity) => {
                 if !table.ram_files.contains_key(&id) {
                     return Some(false);
                 }
                 // ETF starts with 131, which has no ram_file_drv command arm.
                 // OTP accepts this output signal but sends no reply.
+                let _ = activity.activate();
                 table.io_accounting.record_output(payload.len());
                 Some(true)
             }
@@ -2648,12 +2655,19 @@ impl PortTable {
                     .prepare_encoded(payload)
                     .map(|frame| PreparedSelectedTracePortBatchEntry::Ip(port.clone(), id, frame))
                     .map_err(|payload| (SelectedTracePortBatchError::Storage, payload))
-            } else if self.ram_files.contains_key(&id) {
-                Ok(PreparedSelectedTracePortBatchEntry::Ram(
-                    port.clone(),
-                    id,
-                    payload,
-                ))
+            } else if let Some((file, _, _)) = self.ram_files.get(&id) {
+                match self
+                    .profile_activity
+                    .reserve(port.clone(), Arc::clone(&file.profile_active_workers))
+                {
+                    Ok(activity) => Ok(PreparedSelectedTracePortBatchEntry::Ram(
+                        port.clone(),
+                        id,
+                        payload,
+                        activity,
+                    )),
+                    Err(()) => Err((SelectedTracePortBatchError::Storage, payload)),
+                }
             } else if let Some((driver, _, _)) = self.inet_drivers.get(&id) {
                 assert!(
                     driver.selected_profile_output_is_unconnected(),
@@ -7279,7 +7293,7 @@ mod tests {
         let too_large = vec![131; 256];
         let rejected = vec![
             (os.clone(), too_large),
-            (os.clone(), vec![131, 97, 1]),
+            (ram.clone(), vec![131, 97, 1]),
             (ip.clone(), vec![131, 97, 2]),
         ];
         let (error, restored) = match table.prepare_selected_trace_port_batch(rejected.clone()) {
@@ -7289,7 +7303,7 @@ mod tests {
         assert_eq!(error, SelectedTracePortBatchError::InvalidPayload);
         assert_eq!(
             restored, rejected,
-            "framed OS and IP sources restore exactly"
+            "framed OS, RAM, and IP sources restore exactly"
         );
         assert_eq!(table.get(&os).unwrap().unwrap().queue_size(), 0);
         assert!(table.selected_port_profile_front().is_none());
@@ -7353,20 +7367,24 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut activity = Vec::new();
+        let mut ram_activity = Vec::new();
         while Instant::now() < deadline {
             while let Some(edge) = table.selected_port_profile_front() {
                 if edge.port == os {
                     activity.push(edge.active);
+                } else if edge.port == ram {
+                    ram_activity.push(edge.active);
                 }
                 table.selected_port_profile_pop();
             }
-            if activity.last() == Some(&false) {
+            if activity.last() == Some(&false) && ram_activity.last() == Some(&false) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(activity.first(), Some(&true));
         assert_eq!(activity.last(), Some(&false));
+        assert_eq!(ram_activity, vec![true, false]);
 
         for port in [os, ram, ip] {
             table

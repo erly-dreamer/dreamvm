@@ -443,8 +443,11 @@ empty/nonempty task boundaries.
 Selected `ram_file_drv` commands reserve both activity edges with their
 allocation-complete reply. Commit records `active` before the in-memory driver
 callback and `inactive` when that callback completes. An abandoned preparation
-records neither edge. The scheduler brackets this immediate callback with the
-caller's `inactive` and `active` edges when `exclusive` and `runnable_procs`
+records neither edge. A generic trace ETF batch reserves the same activity
+edges for each RAM route before the whole fanout admits. Its committed unknown
+command records the pair around the callback even though it sends no reply.
+The scheduler brackets this immediate callback with the caller's `inactive`
+and `active` edges when `exclusive` and `runnable_procs`
 are both enabled, then drains the VM-wide event order before more BEAM work.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
