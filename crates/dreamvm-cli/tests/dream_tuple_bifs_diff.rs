@@ -1,4 +1,4 @@
-//! Real BEAM differential for the selected `erlang:make_tuple/3` constructor.
+//! Real BEAM differential for selected tuple constructors and field BIFs.
 
 mod support;
 
@@ -18,6 +18,14 @@ main(_) ->
     Pr("IMPROPER", Result(fun() -> erlang:make_tuple(1, x, [{1, ok} | bad]) end)),
     Pr("BAD_PAIR", Result(fun() -> erlang:make_tuple(1, x, [{1, ok, extra}]) end)),
     Pr("BAD_INDEX", Result(fun() -> erlang:make_tuple(1, x, [{0, ok}]) end)),
+    Pr("ELEMENT", erlang:element(2, {a, {nested, [b]}})),
+    Pr("TUPLE_SIZE", erlang:tuple_size({a, b, c})),
+    Pr("DELETE", erlang:delete_element(2, {a, b, c})),
+    Pr("INSERT", erlang:insert_element(2, {a, c}, b)),
+    Pr("APPEND", erlang:append_element({a, b}, c)),
+    Pr("SET", erlang:setelement(2, {a, b}, {nested, [c]})),
+    Pr("BAD_DELETE", Result(fun() -> erlang:delete_element(0, {a}) end)),
+    Pr("BAD_INSERT", Result(fun() -> erlang:insert_element(3, {}, x) end)),
     halt(0).
 "#;
 
@@ -28,7 +36,7 @@ fn run(command: &mut Command) -> String {
 }
 
 #[test]
-fn make_tuple3_matches_pinned_otp() {
+fn selected_tuple_bifs_match_pinned_otp() {
     let Some(root) = otp_root() else {
         return;
     };

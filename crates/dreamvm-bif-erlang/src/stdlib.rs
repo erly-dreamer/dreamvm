@@ -653,28 +653,6 @@ impl YieldingBifContinuation for LengthContinuation {
 /// Raises `error:badarg` if N is out of range or the second arg is not a tuple.
 ///
 /// OTP source: `bif.c` `element_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "element", arity = 2, cost = 1)]
-pub fn bif_element(index: Term, tuple: Term) -> Result<Term, Exception> {
-    let n = match index.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if n < 1 {
-        return Err(Exception::badarg_no_interner());
-    }
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            let idx = (n - 1) as usize;
-            elems
-                .get(idx)
-                .cloned()
-                .ok_or_else(Exception::badarg_no_interner)
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected lexical `erlang:element/2` implementation.
 ///
 /// OTP validates the one-based index as a positive small integer before it
@@ -769,15 +747,6 @@ fn selected_element_exception<'call>(
 /// Raises `error:badarg` on non-tuple arguments.
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `tuple_size_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "tuple_size", arity = 1, cost = 1)]
-pub fn bif_tuple_size(tuple: Term) -> Result<Term, Exception> {
-    match tuple.view() {
-        ReprView::Tuple(elems) => Ok(Term::from(elems.len() as i64)),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected lexical `erlang:tuple_size/1` implementation.
 ///
 /// The tuple projection reads only the resident tuple header and returns its
@@ -858,28 +827,6 @@ fn selected_tuple_size_exception<'call>(
 ///
 /// OTP source: `bif.c` `delete_element_2` (line 3134).
 /// Deleting the only element returns the empty tuple `{}`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
-pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
-    let n = match index.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            let arity = elems.len() as i64;
-            if n < 1 || n > arity {
-                return Err(Exception::badarg_no_interner());
-            }
-            let idx = (n - 1) as usize;
-            let mut new_elems = elems.to_vec();
-            new_elems.remove(idx);
-            Ok(Term::tuple(new_elems))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedDeleteElementRejection {
     SystemLimit,
@@ -1017,33 +964,6 @@ fn selected_delete_element_exception<'call>(
 ///   - the second argument is not a tuple.
 ///
 /// OTP source: `bif.c` `insert_element_3` (line 3100).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "insert_element", arity = 3, cost = 1)]
-pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, Exception> {
-    let n = match index.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            let arity = elems.len() as i64;
-            if n < 1 || n > arity + 1 {
-                return Err(Exception::badarg_no_interner());
-            }
-            // OTP `insert_element_3` rejects a result exceeding ERTS_MAX_TUPLE_SIZE
-            // (`bif.c:3087`: `if (arity + 1 > ERTS_MAX_TUPLE_SIZE)`).
-            if arity + 1 > ERTS_MAX_TUPLE_SIZE {
-                return Err(Exception::badarg_no_interner());
-            }
-            let idx = (n - 1) as usize;
-            let mut new_elems = elems.to_vec();
-            new_elems.insert(idx, term);
-            Ok(Term::tuple(new_elems))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Insert one resident value between tuple fields under the caller's selected
 /// destination owner. OTP accepts a small one-based position through arity + 1.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1158,25 +1078,6 @@ fn selected_insert_element_exception<'call>(
 /// OTP source: `erts/emulator/beam/bif.c` `append_element_2` (line 3073):
 /// `if (is_not_tuple(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then copies the
 /// tuple's elements and writes `BIF_ARG_2` as the final element.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "append_element", arity = 2, cost = 1)]
-pub fn bif_append_element(tuple: Term, term: Term) -> Result<Term, Exception> {
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            // OTP `append_element_2` rejects a result exceeding ERTS_MAX_TUPLE_SIZE
-            // (`bif.c:3087`: `if (arity + 1 > ERTS_MAX_TUPLE_SIZE)`, shared with
-            // insert_element_3).
-            if elems.len() as i64 + 1 > ERTS_MAX_TUPLE_SIZE {
-                return Err(Exception::badarg_no_interner());
-            }
-            let mut new_elems = elems.to_vec();
-            new_elems.push(term);
-            Ok(Term::tuple(new_elems))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedAppendElementRejection {
     Badarg,
@@ -1296,28 +1197,6 @@ fn selected_append_element_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c::setelement_3` validates a small
 /// index and tuple before making a shallow copy with one replaced field.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "setelement", arity = 3, cost = 1)]
-pub fn bif_setelement(index: Term, tuple: Term, value: Term) -> Result<Term, Exception> {
-    let n = match index.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    match tuple.view() {
-        ReprView::Tuple(elems) => {
-            let arity = elems.len() as i64;
-            if n < 1 || n > arity {
-                return Err(Exception::badarg_no_interner());
-            }
-            let idx = (n - 1) as usize;
-            let mut new_elems = elems.to_vec();
-            new_elems[idx] = value;
-            Ok(Term::tuple(new_elems))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedSetelementRejection {
     SystemLimit,
@@ -1456,20 +1335,6 @@ fn selected_setelement_exception<'call>(
 /// Raises `error:badarg` if `Arity` is not a non-negative integer.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7637-7641` (spec; BIF body in C).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 2, cost = 1)]
-pub fn bif_make_tuple2(arity: Term, initial_value: Term) -> Result<Term, Exception> {
-    let n = match arity.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // OTP `make_tuple_2` (`bif.c:3002`): `n < 0 || n > ERTS_MAX_TUPLE_SIZE` -> badarg.
-    if !(0..=ERTS_MAX_TUPLE_SIZE).contains(&n) {
-        return Err(Exception::badarg_no_interner());
-    }
-    Ok(Term::tuple(vec![initial_value; n as usize]))
-}
-
 /// Build `make_tuple/2` from the resident initial value in one destination
 /// transaction. OTP accepts only a small, nonnegative arity through its
 /// `make_tuple_2` BIF, even when a bignum has the same numeric value.
@@ -1546,51 +1411,6 @@ fn selected_make_tuple_exception<'call>(
 /// or `InitList` is not a proper list of `{pos_integer(), term()}` pairs.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl:7661-7665` (spec; BIF body in C).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "make_tuple", arity = 3, cost = 1)]
-pub fn bif_make_tuple3(
-    arity: Term,
-    default_value: Term,
-    init_list: Term,
-) -> Result<Term, Exception> {
-    let n = match arity.view() {
-        ReprView::Int(n) => n,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // OTP `make_tuple_3` (`bif.c:3025`): `n < 0 || n > ERTS_MAX_TUPLE_SIZE` -> badarg.
-    if !(0..=ERTS_MAX_TUPLE_SIZE).contains(&n) {
-        return Err(Exception::badarg_no_interner());
-    }
-    let mut elems: Vec<Term> = vec![default_value; n as usize];
-    // Walk the init list and apply position overrides.
-    let mut cur = init_list;
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                // Each element must be a {Pos, Value} 2-tuple.
-                match head.view() {
-                    ReprView::Tuple(pair) if pair.len() == 2 => {
-                        let pos = match pair[0].view() {
-                            ReprView::Int(p) => p,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        };
-                        if pos < 1 || pos > n {
-                            return Err(Exception::badarg_no_interner());
-                        }
-                        elems[(pos - 1) as usize] = pair[1].clone();
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok(Term::tuple(elems))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_make_tuple_pair_position(
     pair: TermRef<'_>,
@@ -15944,175 +15764,6 @@ mod phase4_iter_tests {
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
             "every process's seq_trace token must be cleared"
         );
-    }
-
-    // ---- erlang:delete_element/2 ----
-
-    fn tuple(elems: Vec<Term>) -> Term {
-        Term::tuple(elems)
-    }
-
-    #[test]
-    fn delete_element_removes_middle_element() {
-        // delete_element(2, {a, b, c}) -> {a, c}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
-        let t = tuple(vec![atom_a.clone(), atom_b, atom_c.clone()]);
-        let r = bif_delete_element_inner(Term::int(2), t).unwrap();
-        assert_eq!(r, tuple(vec![atom_a, atom_c]));
-    }
-
-    #[test]
-    fn delete_element_removes_first() {
-        // delete_element(1, {a, b}) -> {b}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let t = tuple(vec![atom_a, atom_b.clone()]);
-        let r = bif_delete_element_inner(Term::int(1), t).unwrap();
-        assert_eq!(r, tuple(vec![atom_b]));
-    }
-
-    #[test]
-    fn delete_element_removes_last() {
-        // delete_element(2, {a, b}) -> {a}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let t = tuple(vec![atom_a.clone(), atom_b]);
-        let r = bif_delete_element_inner(Term::int(2), t).unwrap();
-        assert_eq!(r, tuple(vec![atom_a]));
-    }
-
-    #[test]
-    fn delete_element_single_element_yields_empty_tuple() {
-        // delete_element(1, {x}) -> {}
-        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
-        let t = tuple(vec![atom_x]);
-        let r = bif_delete_element_inner(Term::int(1), t).unwrap();
-        assert_eq!(r, tuple(vec![]));
-    }
-
-    #[test]
-    fn delete_element_index_zero_is_badarg() {
-        let t = tuple(vec![Term::int(1)]);
-        assert!(bif_delete_element_inner(Term::int(0), t).is_err());
-    }
-
-    #[test]
-    fn delete_element_index_out_of_range_is_badarg() {
-        let t = tuple(vec![Term::int(1), Term::int(2)]);
-        assert!(bif_delete_element_inner(Term::int(3), t).is_err());
-    }
-
-    #[test]
-    fn delete_element_non_integer_index_is_badarg() {
-        let t = tuple(vec![Term::int(1)]);
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"wat").unwrap());
-        assert!(bif_delete_element_inner(a, t).is_err());
-    }
-
-    #[test]
-    fn delete_element_non_tuple_second_arg_is_badarg() {
-        assert!(bif_delete_element_inner(Term::int(1), Term::int(99)).is_err());
-    }
-
-    // ---- erlang:insert_element/3 ----
-
-    #[test]
-    fn insert_element_inserts_at_front() {
-        // insert_element(1, {b, c}, a) -> {a, b, c}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
-        let t = tuple(vec![atom_b.clone(), atom_c.clone()]);
-        let r = bif_insert_element_inner(Term::int(1), t, atom_a.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
-    }
-
-    #[test]
-    fn insert_element_inserts_in_middle() {
-        // insert_element(2, {a, c}, b) -> {a, b, c}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
-        let t = tuple(vec![atom_a.clone(), atom_c.clone()]);
-        let r = bif_insert_element_inner(Term::int(2), t, atom_b.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
-    }
-
-    #[test]
-    fn insert_element_appends_at_size_plus_one() {
-        // insert_element(3, {a, b}, c) -> {a, b, c}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
-        let t = tuple(vec![atom_a.clone(), atom_b.clone()]);
-        let r = bif_insert_element_inner(Term::int(3), t, atom_c.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
-    }
-
-    #[test]
-    fn insert_element_into_empty_tuple() {
-        // insert_element(1, {}, x) -> {x}
-        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
-        let t = tuple(vec![]);
-        let r = bif_insert_element_inner(Term::int(1), t, atom_x.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_x]));
-    }
-
-    #[test]
-    fn insert_element_index_zero_is_badarg() {
-        let t = tuple(vec![Term::int(1)]);
-        assert!(bif_insert_element_inner(Term::int(0), t, Term::int(99)).is_err());
-    }
-
-    #[test]
-    fn insert_element_index_beyond_size_plus_one_is_badarg() {
-        // Size is 2; index 4 is out of range.
-        let t = tuple(vec![Term::int(1), Term::int(2)]);
-        assert!(bif_insert_element_inner(Term::int(4), t, Term::int(99)).is_err());
-    }
-
-    #[test]
-    fn insert_element_non_integer_index_is_badarg() {
-        let t = tuple(vec![Term::int(1)]);
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"oops").unwrap());
-        assert!(bif_insert_element_inner(a, t, Term::int(0)).is_err());
-    }
-
-    #[test]
-    fn insert_element_non_tuple_second_arg_is_badarg() {
-        assert!(bif_insert_element_inner(Term::int(1), Term::int(42), Term::int(0)).is_err());
-    }
-
-    // ---- erlang:append_element/2 ----
-
-    #[test]
-    fn append_element_appends_to_pair() {
-        // append_element({a, b}, c) -> {a, b, c}
-        let atom_a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        let atom_b = Term::atom(erly_symbols::Atom::from_utf8(b"b").unwrap());
-        let atom_c = Term::atom(erly_symbols::Atom::from_utf8(b"c").unwrap());
-        let t = tuple(vec![atom_a.clone(), atom_b.clone()]);
-        let r = bif_append_element_inner(t, atom_c.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_a, atom_b, atom_c]));
-    }
-
-    #[test]
-    fn append_element_onto_empty_tuple() {
-        // append_element({}, x) -> {x}
-        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
-        let t = tuple(vec![]);
-        let r = bif_append_element_inner(t, atom_x.clone()).unwrap();
-        assert_eq!(r, tuple(vec![atom_x]));
-    }
-
-    #[test]
-    fn append_element_non_tuple_first_arg_is_badarg() {
-        // append_element(notatuple, x) -> badarg
-        let atom_x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
-        let notatuple = Term::atom(erly_symbols::Atom::from_utf8(b"notatuple").unwrap());
-        assert!(bif_append_element_inner(notatuple, atom_x).is_err());
     }
 
     // ---- binary_to_float/1 ----
