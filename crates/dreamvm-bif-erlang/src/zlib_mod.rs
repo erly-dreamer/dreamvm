@@ -2635,6 +2635,179 @@ impl YieldingBifContinuation for SelectedZlibReset {
     }
 }
 
+/// The BEAM wrapper sync-flushes the resource before this private NIF, then
+/// saves that output in the resource stash after an ok result. The NIF itself
+/// changes only libz parameters and returns a status. Retain that status
+/// across destination refusal so replay cannot apply the change twice.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "deflateParams_nif",
+    arity = 3,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_deflate_params_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let level = match selected_zlib_int(args, 1) {
+        Ok(level) => level,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let strategy = match selected_zlib_int(args, 2) {
+        Ok(strategy) => strategy,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if !matches!(
+        &*stream.state.lock().unwrap_or_else(|p| p.into_inner()),
+        StreamState::Deflate(_)
+    ) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedDeflateParamsSeed {
+        resource,
+        level,
+        strategy,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDeflateParamsSeed {
+    resource: ResourceRef,
+    level: c_int,
+    strategy: c_int,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedDeflateParamsSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedDeflateParams {
+            resource: self.resource,
+            level: self.level,
+            strategy: self.strategy,
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedDeflateParamsTerminal {
+    Atom(&'static str),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDeflateParams {
+    resource: ResourceRef,
+    level: c_int,
+    strategy: c_int,
+    terminal: Option<SelectedDeflateParamsTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeflateParams {
+    fn compute(&mut self) {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        let StreamState::Deflate(deflate) = &mut *state else {
+            self.terminal = Some(SelectedDeflateParamsTerminal::Error("not_initialized"));
+            return;
+        };
+        self.terminal = Some(match deflate.enc.params(self.level, self.strategy) {
+            DeflateStepStatus::Ok => SelectedDeflateParamsTerminal::Atom("ok"),
+            DeflateStepStatus::Buffer => SelectedDeflateParamsTerminal::Atom("buf_error"),
+            DeflateStepStatus::StreamError => SelectedDeflateParamsTerminal::Error("stream_error"),
+            // Pinned zlib deflate.c::deflateParams returns only Z_OK,
+            // Z_STREAM_ERROR, or Z_BUF_ERROR. Keep the generic zlib_return
+            // projection for other status codes should the linked libz vary.
+            DeflateStepStatus::StreamEnd => SelectedDeflateParamsTerminal::Atom("stream_end"),
+            DeflateStepStatus::DataError => SelectedDeflateParamsTerminal::Error("data_error"),
+            DeflateStepStatus::MemoryError => SelectedDeflateParamsTerminal::Atom("mem_error"),
+            DeflateStepStatus::VersionError => SelectedDeflateParamsTerminal::Atom("version_error"),
+            DeflateStepStatus::Errno | DeflateStepStatus::Other => {
+                SelectedDeflateParamsTerminal::Atom("unknown_error")
+            }
+        });
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self
+            .terminal
+            .expect("params status retained until publication")
+        {
+            SelectedDeflateParamsTerminal::Atom(name) => {
+                context.return_term(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(atom)
+                })?;
+            }
+            SelectedDeflateParamsTerminal::Error(reason) => {
+                context.raise_error(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(reason))?;
+                    builder.select_result(atom)
+                })?;
+            }
+        }
+        self.terminal = None;
+        Ok(YieldingBifStep::Complete { reductions: 5 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedDeflateParams {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.terminal.is_none() {
+            self.compute();
+        }
+        match self.publish(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
 /// `zlib:open/0 -> zstream()`
 ///
 /// Allocate a new zlib stream object (opaque reference).
