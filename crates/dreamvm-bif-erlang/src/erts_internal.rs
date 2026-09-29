@@ -556,26 +556,6 @@ fn str_to_charlist(s: &str) -> Term {
 // erts_internal:cmp_term/2
 // ---------------------------------------------------------------------------
 
-/// `erts_internal:cmp_term(A, B) -> integer()`.
-///
-/// Returns a negative integer if `A < B`, 0 if `A == B`, a positive integer
-/// if `A > B` in Erlang total-order.  Used by `maps:sort/{2,3}` and
-/// `erts_debug:cmp_term/2`.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `cmp_term_2`; pure comparison,
-/// no side effects.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erts_internal", name = "cmp_term", arity = 2, cost = 1)]
-pub fn bif_erts_internal_cmp_term(a: Term, b: Term) -> Result<Term, Exception> {
-    use std::cmp::Ordering as CmpOrd;
-    let result = match a.cmp(&b) {
-        CmpOrd::Less => -1i64,
-        CmpOrd::Equal => 0,
-        CmpOrd::Greater => 1,
-    };
-    Ok(Term::int(result))
-}
-
 /// Compare resident terms and return -1, 0, or 1.
 ///
 /// The yielding comparison retains both arguments across bounded semantic work.
@@ -2108,24 +2088,6 @@ mod tests {
             matches!(r.view(), ReprView::Cons(_, _) | ReprView::Nil),
             "term_to_string must return a charlist, not a binary"
         );
-    }
-
-    // ---- cmp_term ----
-
-    #[test]
-    fn cmp_term_less_equal_greater() {
-        let lt = bif_erts_internal_cmp_term_inner(int(1), int(2)).unwrap();
-        let eq = bif_erts_internal_cmp_term_inner(int(3), int(3)).unwrap();
-        let gt = bif_erts_internal_cmp_term_inner(int(5), int(4)).unwrap();
-        if let (ReprView::Int(l), ReprView::Int(e), ReprView::Int(g)) =
-            (lt.view(), eq.view(), gt.view())
-        {
-            assert!(l < 0);
-            assert_eq!(e, 0);
-            assert!(g > 0);
-        } else {
-            panic!("cmp_term must return integers");
-        }
     }
 
     // ---- term_type ----
