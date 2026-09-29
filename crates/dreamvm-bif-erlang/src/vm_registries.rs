@@ -705,6 +705,7 @@ pub struct VmRegistries {
     ///
     /// OTP analog: `system_profile` global in `erl_bif_trace.c`, set by
     /// `system_profile_2` and read by `system_profile_get`.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub system_profile: RwLock<Option<(dreamvm_term::Pid, dreamvm_term::OffHeapTerm)>>,
 
     /// Cheap "is any system_profile target registered" gate mirroring the
@@ -714,6 +715,7 @@ pub struct VmRegistries {
     /// to a single load instead of an `RwLock` read + clone. Written only under
     /// the `system_profile` write lock (rare: `erlang:system_profile/2`), so it
     /// never races the `Option` it mirrors.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub system_profile_active: AtomicBool,
 
     // -----------------------------------------------------------------------
@@ -1154,7 +1156,9 @@ impl VmRegistries {
             system_monitor_features: AtomicUsize::new(0),
             #[cfg(feature = "term-heap-kernel-migration")]
             system_monitor_receiver_liveness: OnceLock::new(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             system_profile: RwLock::new(None),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
