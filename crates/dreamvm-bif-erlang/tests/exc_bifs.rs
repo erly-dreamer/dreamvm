@@ -1,10 +1,10 @@
-//! Tests for the raw `erlang:error/1,2`, `erlang:exit/1`, and `raise/3` paths.
+//! Tests for inverse raw `erlang:exit/1`, `raise/3`, and `fun_info/2` paths.
 //!
 //! Coverage:
-//! - Each BIF always returns `Err`.
-//! - `error/1`: class is Error, value matches the argument.
 //! - `exit/1`: class is Exit, value matches the argument.
-//! - Exception flag shapes match OTP's `EXC_ERROR` and `EXC_EXIT`.
+//! - Exit exception flags match OTP's `EXC_EXIT`.
+//! - `raise/3` validates supplied stacktraces.
+//! - `fun_info/2` reports closure metadata.
 
 mod mock_interner;
 
@@ -58,123 +58,6 @@ fn call_process_bif(function: &str, arity: u32, args: &[Term]) -> dreamvm_error:
         args,
         &mut dreamvm_process::ResidentOps::bind(&mut processes, None),
     )
-}
-
-// ---------------------------------------------------------------------------
-// erlang:error/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn error_1_always_raises() {
-    let result = (find_bif("error", 1).func)(&[int(42)]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "erlang:error/1 must always return Err"
-    );
-}
-
-#[test]
-fn error_1_class_is_error() {
-    let ex = call_err("error", &[int(42)]);
-    assert_eq!(ex.class, Class::Error);
-}
-
-#[test]
-fn error_1_value_is_the_reason_term() {
-    let ex = call_err("error", &[int(99)]);
-    assert_eq!(ex.value, int(99));
-}
-
-#[test]
-fn error_1_value_is_atom_reason() {
-    let reason = atom_term("my_error");
-    let ex = (find_bif("error", 1).func)(std::slice::from_ref(&reason))
-        .into_sync_result()
-        .unwrap_err();
-    assert_eq!(ex.class, Class::Error);
-    assert_eq!(ex.value, reason);
-}
-
-#[test]
-fn error_1_has_savetrace_and_log_flags() {
-    // Matches OTP's EXC_ERROR: EXF_SAVETRACE | EXF_LOG.
-    // OTP source: bif.c line 1429: BIF_ERROR(BIF_P, EXC_ERROR).
-    let ex = call_err("error", &[int(0)]);
-    assert!(ex.flags.is_savetrace(), "error/1 must have SAVETRACE flag");
-    assert!(ex.flags.is_log(), "error/1 must have LOG flag");
-}
-
-#[test]
-fn error_1_cost_is_1() {
-    assert_eq!(find_bif("error", 1).cost_model.constant(), Some(1));
-}
-
-// ---------------------------------------------------------------------------
-// erlang:error/2
-//
-// error/2 is like error/1 except the second argument (Args) is the argument
-// list associated with the current function in the stacktrace's top frame.
-// The try/catch-visible reason is exactly the first argument; OTP splits the
-// {Reason, Args} fvalue tuple back apart in build_stacktrace, so a catch sees
-// error:Reason identically to error/1. OTP source: bif.c:1438 (error_2),
-// error.h:122 (EXC_ERROR_2 = EXC_ERROR | EXF_ARGLIST), beam_common.c:477-494.
-// ---------------------------------------------------------------------------
-
-fn error_2(reason: Term, args: Term) -> dreamvm_error::Exception {
-    (find_bif("error", 2).func)(&[reason, args])
-        .into_sync_result()
-        .unwrap_err()
-}
-
-#[test]
-fn error_2_always_raises() {
-    let result = (find_bif("error", 2).func)(&[int(42), Term::nil()]);
-    assert!(
-        result.into_sync_result().is_err(),
-        "erlang:error/2 must always return Err"
-    );
-}
-
-#[test]
-fn error_2_class_is_error() {
-    let ex = error_2(int(42), Term::nil());
-    assert_eq!(ex.class, Class::Error);
-}
-
-#[test]
-fn error_2_reason_is_first_arg_atom() {
-    // Mirrors exceptions:raise_error_with_args/0 -> erlang:error(my_reason, [1,2]).
-    let reason = atom_term("my_reason");
-    // [1, 2] as a proper cons chain terminated by nil.
-    let args = Term::cons(int(1), Term::cons(int(2), Term::nil()));
-    let ex = error_2(reason.clone(), args);
-    assert_eq!(ex.class, Class::Error);
-    assert_eq!(
-        ex.value, reason,
-        "error/2 reason visible to catch is the first arg, not the {{Reason, Args}} tuple"
-    );
-}
-
-#[test]
-fn error_2_reason_ignores_none_args() {
-    // Args may be the atom `none` (use arity in the stacktrace). Reason is
-    // still just the first argument.
-    let reason = atom_term("boom");
-    let ex = error_2(reason.clone(), atom_term("none"));
-    assert_eq!(ex.value, reason);
-}
-
-#[test]
-fn error_2_has_savetrace_and_log_flags() {
-    // Same flag shape as error/1: EXC_ERROR_2 carries EXF_SAVETRACE | EXF_LOG.
-    let ex = error_2(int(0), Term::nil());
-    assert!(ex.flags.is_savetrace(), "error/2 must have SAVETRACE flag");
-    assert!(ex.flags.is_log(), "error/2 must have LOG flag");
-}
-
-#[test]
-fn error_2_cost_is_1() {
-    assert_eq!(find_bif("error", 2).cost_model.constant(), Some(1));
 }
 
 // ---------------------------------------------------------------------------

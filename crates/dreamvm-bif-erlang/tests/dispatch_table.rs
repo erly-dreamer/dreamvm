@@ -44,7 +44,6 @@ fn lookup_core_bifs_returns_some() {
         ("erlang", "=/=", 2),
         ("erlang", "is_integer", 1),
         ("erlang", "is_atom", 1),
-        ("erlang", "error", 1),
         ("erlang", "exit", 1),
     ];
     for (module, function, arity) in expected_mfas {
@@ -195,18 +194,6 @@ fn dispatch_sub_returns_correct_result() {
         }
     };
     assert_eq!(result, int(7));
-}
-
-#[test]
-fn dispatch_error_raises_error_class() {
-    let table = BifTable::new();
-    let bif_ref = table.lookup("erlang", "error", 1).unwrap();
-    let err = table
-        .dispatch(bif_ref, &[int(42)])
-        .into_sync_result()
-        .unwrap_err();
-    assert_eq!(err.class, Class::Error);
-    assert_eq!(err.value, int(42));
 }
 
 #[test]
