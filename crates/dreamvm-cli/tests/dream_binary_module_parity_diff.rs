@@ -178,10 +178,19 @@ byte_access_windows() ->
                 Badarg(fun() -> binary:first(Partial) end),
                 Badarg(fun() -> binary:last(Partial) end)}]).
 
+copy_count_bounds() ->
+    Result = fun(N) ->
+                 try binary:copy(<<0,1>>, N)
+                 catch error:Reason -> {error, class(Reason)} end
+             end,
+    io:format("copy_count_bounds -> ~p~n",
+              [{Result(1 bsl 62), Result(1 bsl 70)}]).
+
 main() ->
     compiled_pattern_tags(),
     referenced_sizes(),
     byte_access_windows(),
+    copy_count_bounds(),
     [render(F, Args) || {F, Args} <- error_info_cases()],
     io:format("done~n"),
     halt(0).
@@ -261,6 +270,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
         "bm_holds_ms -> {error,badarg}",
         "referenced_sizes -> {63,64,1024}",
         "byte_windows -> {145,162,162,{error,badarg},{error,badarg}}",
+        "copy_count_bounds -> {{error,system_limit},{error,badarg}}",
         "*** argument 1: not a binary",
         "*** argument 4: invalid options",
     ] {

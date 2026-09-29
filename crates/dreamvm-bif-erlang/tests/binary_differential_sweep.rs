@@ -897,17 +897,3 @@ fn unsigned_codec() {
     );
     assert_term(&t, "binary", "decode_unsigned", 1, &[bin("")], int(0));
 }
-
-// ===========================================================================
-// copy
-// ===========================================================================
-
-/// OTP:
-///   binary:copy(<<"ab">>, 3) -> <<"ababab">>
-///   binary:copy(<<"ab">>, 0) -> <<>>
-#[test]
-fn copy_cases() {
-    let t = BifTable::new();
-    assert_term(&t, "binary", "copy", 2, &[bin("ab"), int(3)], bin("ababab"));
-    assert_term(&t, "binary", "copy", 2, &[bin("ab"), int(0)], bin(""));
-}
