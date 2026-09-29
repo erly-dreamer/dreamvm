@@ -35,13 +35,12 @@ use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome,
 };
-use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
     YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
 };
-use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, ResourceRef};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_raise<'call>(
@@ -75,60 +74,6 @@ fn selected_access_error(rejection: BifArgAccessRejection) -> ExceptionSpec {
 }
 
 // ---------------------------------------------------------------------------
-// Error helpers
-// ---------------------------------------------------------------------------
-
-fn badarg() -> Exception {
-    Exception::badarg_no_interner()
-}
-
-fn atom_ok() -> Term {
-    static OK: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let a = OK
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"))
-        .clone();
-    Term::atom(a)
-}
-
-fn atom_not_found() -> Term {
-    static NOT_FOUND: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let a = NOT_FOUND
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"not_found").expect("not_found atom"))
-        .clone();
-    Term::atom(a)
-}
-
-fn atom_acquired() -> Term {
-    static ACQUIRED: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let a = ACQUIRED
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"acquired").expect("acquired atom"))
-        .clone();
-    Term::atom(a)
-}
-
-fn atom_busy() -> Term {
-    static BUSY: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let a = BUSY
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"busy").expect("busy atom"))
-        .clone();
-    Term::atom(a)
-}
-
-fn exception_lock_order_violation() -> Exception {
-    // OTP: unlock_nif raises lock_order_violation when CAS(1->0) fails
-    // (buffer was not locked). We map this to an error exception carrying
-    // the atom `lock_order_violation`, matching OTP's `enif_raise_exception`.
-    static ATOM: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-    let a = ATOM
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"lock_order_violation")
-                .expect("lock_order_violation atom")
-        })
-        .clone();
-    Exception::error(Term::atom(a))
-}
-
-// ---------------------------------------------------------------------------
 // PrimBufferResource -- the backing growable byte buffer
 // ---------------------------------------------------------------------------
 
@@ -141,8 +86,6 @@ fn exception_lock_order_violation() -> Exception {
 /// separate from the Mutex guarding the buffer bytes. `false` = unlocked,
 /// `true` = locked (OTP: `0` / `1`).
 struct PrimBufferResource {
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    buf: Mutex<Vec<u8>>,
     #[cfg(feature = "term-heap-kernel-migration")]
     selected: Mutex<SelectedBufferState>,
     /// Advisory lock mirroring OTP's `external_lock` atomic.
@@ -153,8 +96,6 @@ struct PrimBufferResource {
 impl PrimBufferResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            buf: Mutex::new(Vec::new()),
             #[cfg(feature = "term-heap-kernel-migration")]
             selected: Mutex::new(SelectedBufferState::default()),
             external_lock: AtomicBool::new(false),
@@ -317,98 +258,6 @@ impl ErasedResource for PrimBufferResource {
 }
 
 // ---------------------------------------------------------------------------
-// Typed downcast helper
-// ---------------------------------------------------------------------------
-
-/// Downcast a term to a `&PrimBufferResource`, returning `badarg` on any
-/// mismatch.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn as_prim_buffer(term: &Term) -> Result<&PrimBufferResource, Exception> {
-    let ReprView::Resource(r) = term.view() else {
-        return Err(badarg());
-    };
-    if r.type_name() != std::any::type_name::<PrimBufferResource>() {
-        return Err(badarg());
-    }
-    r.as_erased_any()
-        .downcast_ref::<PrimBufferResource>()
-        .ok_or_else(badarg)
-}
-
-/// Borrow the locked `Vec<u8>` from a `prim_buffer` resource term.
-///
-/// Validates the `Repr::Resource` type name and downcasts; returns
-/// `badarg` on any mismatch.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn with_buf<F, R>(term: &Term, f: F) -> Result<R, Exception>
-where
-    F: FnOnce(&mut Vec<u8>) -> Result<R, Exception>,
-{
-    let res = as_prim_buffer(term)?;
-    let mut guard = res.buf.lock().unwrap_or_else(|p| p.into_inner());
-    f(&mut guard)
-}
-
-// ---------------------------------------------------------------------------
-// iodata flattening (local copy; same pattern as checksum.rs / zlib_mod.rs)
-// ---------------------------------------------------------------------------
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
-    let mut out = Vec::new();
-    append_iodata(term, &mut out)?;
-    Ok(out)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match term.view() {
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
-        }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
-        _ => Err(badarg()),
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn append_iolist(list: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    let mut cursor = list;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Ok(()),
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                append_iolist_elem(head, out)?;
-                cursor = tail;
-            }
-            ReprView::Binary(v) => {
-                out.extend_from_slice(v);
-                return Ok(());
-            }
-            _ => return Err(badarg()),
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
-    match elem.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => {
-            out.push(n as u8);
-            Ok(())
-        }
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
-        }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(elem, out),
-        _ => Err(badarg()),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // prim_buffer:new/0
 // ---------------------------------------------------------------------------
 
@@ -420,13 +269,6 @@ fn append_iolist_elem(elem: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
 /// OTP's "automatically garbage collected" comment in `prim_buffer.erl`).
 ///
 /// OTP source: `prim_buffer_nif.c` `new_nif`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
-pub fn bif_prim_buffer_new() -> Result<Term, Exception> {
-    let resource = PrimBufferResource::new().into_resource_ref();
-    Ok(Term::resource(resource))
-}
-
 /// Construct the OTP buffer resource at the selected destination.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "new", arity = 0, cost = 1)]
@@ -454,12 +296,6 @@ pub fn bif_prim_buffer_new_selected<'call>(
 ///
 /// OTP source: `prim_buffer_nif.c` `size_nif` --
 /// `total_size = enif_ioq_size(queue) + accumulated_bytes`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
-pub fn bif_prim_buffer_size(buf: Term) -> Result<Term, Exception> {
-    with_buf(&buf, |v| Ok(Term::int(v.len() as i64)))
-}
-
 /// Read the exact resource's byte count without copying its contents.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "size", arity = 1, cost = 1)]
@@ -511,22 +347,6 @@ pub fn bif_prim_buffer_size_selected<'call>(
 ///
 /// OTP source: `prim_buffer_nif.c` `copying_read_nif` --
 /// `copy_from_queue` then `enif_ioq_deq`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "copying_read", arity = 2, cost = 1)]
-pub fn bif_prim_buffer_copying_read(buf: Term, size: Term) -> Result<Term, Exception> {
-    let n = match size.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Err(badarg()),
-    };
-    with_buf(&buf, |v| {
-        if n > v.len() {
-            return Err(badarg());
-        }
-        let bytes: Vec<u8> = v.drain(..n).collect();
-        Ok(Term::binary(bytes))
-    })
-}
-
 /// Copy a stable prefix in bounded slices, install its binary at the caller
 /// destination, then remove those exact bytes under the same resource lock.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -792,16 +612,6 @@ impl YieldingBifContinuation for PrimBufferReadContinuation {
 ///
 /// OTP source: `prim_buffer_nif.c` `write_nif` --
 /// `enif_inspect_iovec` + `enif_ioq_enqv`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "write", arity = 2, cost = 1)]
-pub fn bif_prim_buffer_write(buf: Term, iodata: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&iodata)?;
-    with_buf(&buf, |v| {
-        v.extend_from_slice(&bytes);
-        Ok(atom_ok())
-    })
-}
-
 /// OTP's NIF accepts a flat, proper list of byte-aligned binaries. It
 /// validates and appends up to 64 list elements before scheduling the tail.
 /// A later bad element therefore leaves earlier complete chunks in the buffer.
@@ -1077,22 +887,6 @@ impl YieldingBifContinuation for PrimBufferWriteContinuation {
 /// them. Returns `badarg` if `Size` exceeds the buffer length.
 ///
 /// OTP source: `prim_buffer_nif.c` `skip_nif` -- `enif_ioq_deq`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "skip", arity = 2, cost = 1)]
-pub fn bif_prim_buffer_skip(buf: Term, size: Term) -> Result<Term, Exception> {
-    let n = match size.view() {
-        ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Err(badarg()),
-    };
-    with_buf(&buf, |v| {
-        if n > v.len() {
-            return Err(badarg());
-        }
-        v.drain(..n);
-        Ok(atom_ok())
-    })
-}
-
 /// Remove bytes only after the fixed `ok` destination has been prepared.
 /// OTP accepts an unsigned 64-bit count and rejects any count past the end.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1233,28 +1027,6 @@ impl PrimBufferSkipContinuation {
 ///
 /// OTP source: `prim_buffer_nif.c` `find_nif` --
 /// `memchr` across the iovec segments.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "find_byte_index", arity = 2, cost = 1)]
-pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, Exception> {
-    let byte = match needle.view() {
-        ReprView::Int(n) if (0..=255).contains(&n) => n as u8,
-        _ => return Err(badarg()),
-    };
-    with_buf(&buf, |v| match v.iter().position(|&b| b == byte) {
-        Some(idx) => Ok(Term::tuple(vec![
-            {
-                static OK: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-                let a = OK
-                    .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"))
-                    .clone();
-                Term::atom(a)
-            },
-            Term::int(idx as i64),
-        ])),
-        None => Ok(atom_not_found()),
-    })
-}
-
 /// Scan the source iovec in bounded slices. OTP runs the same memchr search
 /// on a dirty CPU scheduler for buffers at least one MiB long.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1472,18 +1244,6 @@ impl YieldingBifContinuation for PrimBufferFindContinuation {
 /// Called by `prim_buffer:read_iovec/2` (which is called by
 /// `prim_file:read_line/1`) to obtain the head segment size before
 /// deciding whether to copy or extract a sub-binary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
-pub fn bif_prim_buffer_peek_head(buf: Term) -> Result<Term, Exception> {
-    with_buf(&buf, |v| {
-        if v.is_empty() {
-            // OTP: enif_ioq_peek_head fails on an empty queue -> badarg.
-            return Err(badarg());
-        }
-        Ok(Term::binary(v.clone()))
-    })
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_peek_head_selected<'call>(
@@ -1608,21 +1368,6 @@ impl PrimBufferPeekContinuation {
 /// The lock is advisory and separate from the Mutex guarding the buffer
 /// bytes. Callers use it to serialise concurrent accessors that each hold
 /// a reference to the same buffer resource.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
-pub fn bif_prim_buffer_try_lock(buf: Term) -> Result<Term, Exception> {
-    let res = as_prim_buffer(&buf)?;
-    // compare_exchange: expected=false (unlocked), new=true (locked).
-    // Ordering mirrors OTP's acquire fence on the CAS.
-    match res
-        .external_lock
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-    {
-        Ok(_) => Ok(atom_acquired()),
-        Err(_) => Ok(atom_busy()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "try_lock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_try_lock_selected<'call>(
@@ -1737,21 +1482,6 @@ impl PrimBufferTryLockContinuation {
 /// OTP source: `prim_buffer_nif.c` `unlock_nif` --
 /// CAS(`external_lock`, 1 -> 0); raises `lock_order_violation` when the
 /// CAS fails (old value was 0, meaning the lock was already released).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
-pub fn bif_prim_buffer_unlock(buf: Term) -> Result<Term, Exception> {
-    let res = as_prim_buffer(&buf)?;
-    // compare_exchange: expected=true (locked), new=false (unlocked).
-    // Ordering mirrors OTP's release fence on the CAS.
-    match res
-        .external_lock
-        .compare_exchange(true, false, Ordering::Release, Ordering::Relaxed)
-    {
-        Ok(_) => Ok(atom_ok()),
-        Err(_) => Err(exception_lock_order_violation()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_unlock_selected<'call>(
