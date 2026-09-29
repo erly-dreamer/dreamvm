@@ -851,6 +851,7 @@ pub struct ProcessBifContext<'resident> {
     local_fun_name_lookup:
         Option<&'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>>,
     port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
+    coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
     effect: Option<SelectedProcessBifEffect>,
     #[cfg(feature = "term-heap-kernel-migration")]
     loader_file_source: Option<SelectedLoaderFileSource>,
@@ -885,6 +886,7 @@ impl<'resident> ProcessBifContext<'resident> {
             residents,
             local_fun_name_lookup: None,
             port_liveness: None,
+            coverage_module_loaded: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
@@ -914,6 +916,28 @@ impl<'resident> ProcessBifContext<'resident> {
     ) -> Self {
         self.port_liveness = Some(observe);
         self
+    }
+
+    /// Bind a call-scoped coverage query to the current code registry.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_coverage_module_loaded(
+        mut self,
+        observe: &'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>,
+    ) -> Self {
+        self.coverage_module_loaded = Some(observe);
+        self
+    }
+
+    /// Observe current code without loading a module or exposing its owner.
+    ///
+    /// `None` means that the code registry is unavailable, including a context
+    /// without this capability. It must not be treated as an unloaded module.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn coverage_module_loaded(&self, module: &erly_symbols::Atom) -> Option<bool> {
+        self.coverage_module_loaded
+            .and_then(|observe| observe(module))
     }
 
     /// Prepare one terminal under the sole name registry write lock.
@@ -1721,6 +1745,8 @@ mod selected_atom_intern_tests {
         let mut process = ProcessBifContext {
             residents: &mut residents,
             local_fun_name_lookup: None,
+            port_liveness: None,
+            coverage_module_loaded: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,

@@ -1122,6 +1122,24 @@ represented by magic references. DREAM's legacy pointer-identity
 `ResourceRef` extension is deliberately rejected with `badarg`; it has no
 stable cross-runtime value to call portable.
 
+### Native coverage queries
+
+Selected `code:coverage_support/0`, `get_coverage_mode/{0,1}`,
+`get_coverage/2`, `reset_coverage/1`, and `set_coverage_mode/1` use lexical
+providers for every call path. The module query observes the existing current
+code registry through a call-scoped borrowed capability, without loading code
+or approximating loadedness from exports. Missing registry access raises
+`system_limit`; an absent current module or non-atom raises `badarg`.
+
+DREAM retains its existing coverage policy: native support is `false`, global
+and module modes remain `none`, and accepted mode settings return `none`
+without enabling instrumentation. Coverage data and reset requests raise
+`badarg`. This policy lets OTP `cover` select its form-patch path; it does not
+implement BEAMASM coverage or claim that non-BEAMASM OTP accepts these mode
+queries. Pinned `erl_bif_coverage.c` supplies the current-header loadedness,
+mode atom admission, and uninstrumented-module rejection contracts. The raw
+providers and inverse interpreter coverage dispatcher are retired.
+
 ### Rustler NIF external-term decoding
 
 Selected `erlang:term_to_iovec/{1,2}` shares the bounded ETF encoder and
