@@ -1466,6 +1466,7 @@ pub struct PortTable {
 #[cfg(feature = "term-heap-kernel-migration")]
 impl Drop for PortTable {
     fn drop(&mut self) {
+        self.profile_activity.close_and_cancel();
         for id in self.ports.keys() {
             self.id_gen.retire_selected_port(*id);
         }
@@ -2218,8 +2219,10 @@ impl PortTable {
         source: Arc<
             dyn Fn() -> Option<(u64, dreamvm_trace::message::TraceTimestampSnapshot)> + Send + Sync,
         >,
+        cancel: Arc<dyn Fn(u64) + Send + Sync>,
     ) {
         self.profile_activity.bind_timestamp(source);
+        self.profile_activity.bind_cancel(cancel);
     }
 
     /// Borrow the oldest selected OS-port activity edge without withdrawing it.

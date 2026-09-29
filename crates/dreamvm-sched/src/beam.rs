@@ -957,14 +957,18 @@ pub enum RunResult {
 pub(crate) struct PendingSelectedSystemProfiles {
     entries: [Option<dreamvm_bif_erlang::system_profile::SelectedProfileEvent>; 8],
     len: usize,
+    vm: std::sync::Weak<dreamvm_bif_erlang::vm_registries::VmRegistries>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl PendingSelectedSystemProfiles {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        vm: &Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+    ) -> Self {
         Self {
             entries: std::array::from_fn(|_| None),
             len: 0,
+            vm: Arc::downgrade(vm),
         }
     }
 
@@ -990,6 +994,17 @@ impl PendingSelectedSystemProfiles {
         }
         self.entries[self.len - 1] = None;
         self.len -= 1;
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl Drop for PendingSelectedSystemProfiles {
+    fn drop(&mut self) {
+        if let Some(vm) = self.vm.upgrade() {
+            for event in self.entries.iter().flatten() {
+                vm.cancel_selected_system_profile_delivery(event.sequence);
+            }
+        }
     }
 }
 
@@ -1988,14 +2003,24 @@ impl Scheduler {
             })
         });
         #[cfg(feature = "term-heap-kernel-migration")]
-        io.port_table.bind_selected_port_profile_timestamp({
-            let vm_registries = Arc::downgrade(&env.vm_registries);
-            Arc::new(move || {
-                vm_registries.upgrade().and_then(|vm| {
-                    dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+        io.port_table.bind_selected_port_profile_timestamp(
+            {
+                let vm_registries = Arc::downgrade(&env.vm_registries);
+                Arc::new(move || {
+                    vm_registries.upgrade().and_then(|vm| {
+                        dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+                    })
                 })
-            })
-        });
+            },
+            {
+                let vm_registries = Arc::downgrade(&env.vm_registries);
+                Arc::new(move |sequence| {
+                    if let Some(vm) = vm_registries.upgrade() {
+                        vm.cancel_selected_system_profile_delivery(sequence);
+                    }
+                })
+            },
+        );
         #[cfg(feature = "term-heap-kernel-migration")]
         io.port_table.id_generator().bind_selected_port_close_observer({
             let vm_registries = Arc::downgrade(&env.vm_registries);
@@ -2077,6 +2102,8 @@ impl Scheduler {
         let process_capacity_notified_epoch = Arc::new(std::sync::atomic::AtomicU64::new(
             kernel.state().process_capacity_epoch(),
         ));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending_profile_events = PendingSelectedSystemProfiles::new(&env.vm_registries);
         kernel.activate_embedded_shutdown_authority();
         let mut sched = Self {
             kernel,
@@ -2106,7 +2133,7 @@ impl Scheduler {
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(feature = "term-heap-kernel-migration")]
-            pending_profile_events: PendingSelectedSystemProfiles::new(),
+            pending_profile_events,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
@@ -2247,14 +2274,24 @@ impl Scheduler {
             identity_domain,
         );
         #[cfg(feature = "term-heap-kernel-migration")]
-        io.port_table.bind_selected_port_profile_timestamp({
-            let vm_registries = Arc::downgrade(&env.vm_registries);
-            Arc::new(move || {
-                vm_registries.upgrade().and_then(|vm| {
-                    dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+        io.port_table.bind_selected_port_profile_timestamp(
+            {
+                let vm_registries = Arc::downgrade(&env.vm_registries);
+                Arc::new(move || {
+                    vm_registries.upgrade().and_then(|vm| {
+                        dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+                    })
                 })
-            })
-        });
+            },
+            {
+                let vm_registries = Arc::downgrade(&env.vm_registries);
+                Arc::new(move |sequence| {
+                    if let Some(vm) = vm_registries.upgrade() {
+                        vm.cancel_selected_system_profile_delivery(sequence);
+                    }
+                })
+            },
+        );
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
@@ -2278,6 +2315,8 @@ impl Scheduler {
         );
         let process_capacity_notifies = Arc::from([Arc::clone(&io.sched_inbox_notify)]);
         let process_capacity_notified_epoch = Arc::clone(&self.process_capacity_notified_epoch);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let pending_profile_events = PendingSelectedSystemProfiles::new(&env.vm_registries);
         kernel.activate_embedded_shutdown_authority();
         let sched = Self {
             kernel,
@@ -2307,7 +2346,7 @@ impl Scheduler {
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(feature = "term-heap-kernel-migration")]
-            pending_profile_events: PendingSelectedSystemProfiles::new(),
+            pending_profile_events,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]

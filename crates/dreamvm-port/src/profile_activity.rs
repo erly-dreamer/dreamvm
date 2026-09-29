@@ -32,12 +32,14 @@ pub struct PortProfileEdge {
 struct JournalState {
     events: VecDeque<PortProfileEdge>,
     reserved: usize,
+    closed: bool,
 }
 
 /// One table-wide FIFO, shared by its selected OS workers.
 pub(crate) struct PortProfileJournal {
     state: Mutex<JournalState>,
     timestamp: OnceLock<Arc<TimestampSource>>,
+    cancel: OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
     notify: Arc<Notify>,
 }
 
@@ -49,8 +51,10 @@ impl PortProfileJournal {
             state: Mutex::new(JournalState {
                 events: VecDeque::new(),
                 reserved: 0,
+                closed: false,
             }),
             timestamp: OnceLock::new(),
+            cancel: OnceLock::new(),
             notify,
         })
     }
@@ -59,6 +63,13 @@ impl PortProfileJournal {
         assert!(
             self.timestamp.set(source).is_ok(),
             "selected port profile timestamp source is bound once"
+        );
+    }
+
+    pub(crate) fn bind_cancel(&self, callback: Arc<dyn Fn(u64) + Send + Sync>) {
+        assert!(
+            self.cancel.set(callback).is_ok(),
+            "port profile cancel is bound once"
         );
     }
 
@@ -71,6 +82,9 @@ impl PortProfileJournal {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.closed {
+            return Err(());
+        }
         let needed = state.reserved.checked_add(2).ok_or(())?;
         if state.events.len().checked_add(needed).ok_or(())? > Self::MAX_EDGES {
             return Err(());
@@ -86,6 +100,9 @@ impl PortProfileJournal {
     }
 
     fn record(&self, state: &mut JournalState, port: &Port, active: bool) {
+        if state.closed {
+            return;
+        }
         if let Some((sequence, timestamp)) = self.timestamp.get().and_then(|source| source()) {
             debug_assert!(state.events.len() < state.events.capacity());
             state.events.push_back(PortProfileEdge {
@@ -117,6 +134,22 @@ impl PortProfileJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = state.events.pop_front();
+    }
+
+    /// Close the only table drain and retire every still-queued ordinal.
+    /// Workers may retain this Arc after the table dies; `closed` prevents
+    /// their later completion edges from capturing unconsumable ordinals.
+    pub(crate) fn close_and_cancel(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        while let Some(edge) = state.events.pop_front() {
+            if let Some(cancel) = self.cancel.get() {
+                cancel(edge.sequence);
+            }
+        }
     }
 }
 

@@ -44,6 +44,13 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedProfileDeliveryOrder {
+    next: u64,
+    canceled: std::collections::BTreeSet<u64>,
+}
+
 /// Local destination of OTP system-profile events.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,6 +772,10 @@ pub struct VmRegistries {
     /// system-message queue lock around `write_ts` and enqueue.
     #[cfg(feature = "term-heap-kernel-migration")]
     system_profile_capture_lock: std::sync::Mutex<()>,
+    /// Global publication cursor. A canceled source leaves a tombstone so a
+    /// surviving sibling scheduler never waits behind a dropped ordinal.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    system_profile_delivery: std::sync::Mutex<SelectedProfileDeliveryOrder>,
 
     /// Cheap "is any system_profile target registered" gate mirroring the
     /// `Option` in [`Self::system_profile`]. The scheduler consults
@@ -950,6 +961,71 @@ impl VmRegistries {
             })
             .expect("a VM cannot capture u64::MAX system-profile events");
         (sequence, timestamp)
+    }
+
+    /// Whether this source is the next OTP system-message publication.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn selected_system_profile_may_deliver(&self, sequence: u64) -> bool {
+        let guard = self
+            .system_profile_delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sequence == guard.next
+    }
+
+    /// Commit the exact publication or dispatcher-side self-drop.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn commit_selected_system_profile_delivery(&self, sequence: u64) {
+        let mut guard = self
+            .system_profile_delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            sequence, guard.next,
+            "system-profile delivery stays ordered"
+        );
+        guard.next = guard
+            .next
+            .checked_add(1)
+            .expect("profile sequence exhausted");
+        while {
+            let next = guard.next;
+            guard.canceled.remove(&next)
+        } {
+            guard.next = guard
+                .next
+                .checked_add(1)
+                .expect("profile sequence exhausted");
+        }
+    }
+
+    /// Retire a captured event whose sole source owner is being destroyed.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn cancel_selected_system_profile_delivery(&self, sequence: u64) {
+        let mut guard = self
+            .system_profile_delivery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sequence < guard.next {
+            return;
+        }
+        if sequence == guard.next {
+            guard.next = guard
+                .next
+                .checked_add(1)
+                .expect("profile sequence exhausted");
+            while {
+                let next = guard.next;
+                guard.canceled.remove(&next)
+            } {
+                guard.next = guard
+                    .next
+                    .checked_add(1)
+                    .expect("profile sequence exhausted");
+            }
+        } else {
+            guard.canceled.insert(sequence);
+        }
     }
 
     /// Mint the next VM-local unique integer without wrapping or reuse.
@@ -1262,6 +1338,8 @@ impl VmRegistries {
             system_profile_capture_sequence: AtomicU64::new(0),
             #[cfg(feature = "term-heap-kernel-migration")]
             system_profile_capture_lock: std::sync::Mutex::new(()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_profile_delivery: std::sync::Mutex::new(SelectedProfileDeliveryOrder::default()),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
@@ -1329,6 +1407,26 @@ impl VmRegistries {
             self.io_input_bytes.load(Ordering::Relaxed),
             self.io_output_bytes.load(Ordering::Relaxed),
         )
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_profile_order_tests {
+    use super::VmRegistries;
+
+    #[test]
+    fn canceled_sibling_source_does_not_block_later_profile_event() {
+        let vm = VmRegistries::new();
+        let first = vm.capture_selected_system_profile_stamp(0).0;
+        let canceled = vm.capture_selected_system_profile_stamp(0).0;
+        let last = vm.capture_selected_system_profile_stamp(0).0;
+        assert_eq!((first, canceled, last), (0, 1, 2));
+        vm.cancel_selected_system_profile_delivery(canceled);
+        assert!(!vm.selected_system_profile_may_deliver(last));
+        assert!(vm.selected_system_profile_may_deliver(first));
+        vm.commit_selected_system_profile_delivery(first);
+        assert!(vm.selected_system_profile_may_deliver(last));
+        vm.commit_selected_system_profile_delivery(last);
     }
 }
 

@@ -2524,12 +2524,22 @@ impl Scheduler {
                     .cloned()
                     .expect("one selected slot profile front was observed")
             };
+            if !self
+                .env
+                .vm_registries
+                .selected_system_profile_may_deliver(event.sequence)
+            {
+                return false;
+            }
             let Some(receiver) = event.receiver(&self.env.vm_registries) else {
                 if port_first {
                     self.io.port_table.selected_port_profile_pop();
                 } else {
                     self.pending_profile_events.pop();
                 }
+                self.env
+                    .vm_registries
+                    .commit_selected_system_profile_delivery(event.sequence);
                 continue;
             };
             match receiver {
@@ -2573,6 +2583,9 @@ impl Scheduler {
             } else {
                 self.pending_profile_events.pop();
             }
+            self.env
+                .vm_registries
+                .commit_selected_system_profile_delivery(event.sequence);
         }
         true
     }
