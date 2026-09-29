@@ -76,6 +76,14 @@ Three modules, all pure (no per-VM container, no I/O):
     derived fast-path counters in the same critical section.
   - `TraceSessionHandle`: the opaque `ErasedResource` in a strong session
     handle's first tuple slot (the `id` keys into the `SessionMap`).
+  - `SelectedTraceSessionIdentity`, `SelectedSessionTracer`, and
+    `SelectedTraceSessionHandle`: the selected custom-session identity,
+    detached tracer state, and magic-reference payload. Weak IDs are
+    monotonic and remain stable when other sessions close. The registry holds
+    only a weak handle edge. The strong payload's final retirement invokes a
+    VM-supplied nonblocking cleanup callback after publication; that callback
+    queues teardown rather than taking the registry lock in a destructor.
+    An unarmed handle from a refused return never queues cleanup.
 
 - `message`: the shared scalar snapshot values:
   - `snapshot_timestamp(ts_type)` samples OTP's NOW `{MS,S,US}`,

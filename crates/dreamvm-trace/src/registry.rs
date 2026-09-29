@@ -15,10 +15,11 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use dreamvm_term::OwnedTerm;
-use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort};
+use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort, Ref};
 use erly_symbols::Atom;
 
 use crate::message::SystemMonitorSnapshot;
@@ -396,6 +397,10 @@ pub struct TraceRegistry {
     ///
     /// OTP analog: the `name` field on `ErtsTraceSession`.
     pub name: Option<String>,
+    /// Weak link to the selected strong session handle. The registry must not
+    /// keep that handle alive: OTP destroys a session when its last magic
+    /// reference is collected.
+    pub selected_session_handle: Option<Weak<SelectedTraceSessionHandle>>,
     /// Per-MFA global call-trace patterns.
     ///
     /// OTP keeps global export tracing distinct from local call
@@ -623,6 +628,156 @@ impl TraceRegistry {
 /// pre-27 `erlang:trace/3` API. DREAM uses session ID 0 as the same sentinel.
 pub const SESSION_DEFAULT: u64 = 0;
 
+static NEXT_SELECTED_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SELECTED_WEAK_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Exhaustion of the source-free session or weak-reference identity domain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SelectedTraceSessionIdentityExhausted;
+
+/// Stable identity of one custom session, independent of the live list rank.
+///
+/// OTP allocates the weak ID monotonically in `erts_trace_session_init`.
+/// Removing another session must not change a surviving handle's weak half.
+#[derive(Clone, Debug)]
+pub struct SelectedTraceSessionIdentity {
+    id: u64,
+    name: Atom,
+    weak_id: u64,
+}
+
+impl SelectedTraceSessionIdentity {
+    /// Mint a custom session identity before any registry publication.
+    ///
+    /// A refused return may leave a gap in either counter. Neither counter is
+    /// a live-session rank, so a gap does not change any visible identity.
+    pub fn mint(name: Atom) -> Result<Self, SelectedTraceSessionIdentityExhausted> {
+        let id = NEXT_SELECTED_SESSION_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| SelectedTraceSessionIdentityExhausted)?;
+        let weak_id = NEXT_SELECTED_WEAK_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| SelectedTraceSessionIdentityExhausted)?;
+        Ok(Self { id, name, weak_id })
+    }
+
+    /// Internal registry key; zero is reserved for the legacy session.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Atom in the weak half of the public session tuple.
+    #[must_use]
+    pub fn name(&self) -> &Atom {
+        &self.name
+    }
+
+    /// Monotonic weak reference ID in the public session tuple.
+    #[must_use]
+    pub fn weak_id(&self) -> u64 {
+        self.weak_id
+    }
+}
+
+/// Rootless selected tracer owner retained by the strong session handle.
+///
+/// An arbitrary tracer-module state is detached before publication. The
+/// selected BIF owner decides how to dispatch that module and how to retire
+/// its state after the session closes.
+#[derive(Clone, Debug)]
+pub enum SelectedSessionTracer {
+    /// An absent tracer, as for OTP's internal `undefined` input.
+    Undefined,
+    /// A local process tracer.
+    Pid(ErlPid),
+    /// A local port tracer.
+    Port(ErlPort),
+    /// A registered tracer module with its exact detached state.
+    Module { module: Atom, state: OwnedTerm },
+}
+
+/// Selected strong session payload stored behind one magic reference.
+///
+/// The per-VM registry retains only a [`Weak`] edge. Final magic-reference
+/// retirement invokes the supplied callback once after publication. That
+/// callback must enqueue cleanup outside the destructor and must not acquire
+/// the trace registry lock inline, since retirement may occur during another
+/// trace transaction. Explicit destroy may already have removed the session;
+/// the owner callback must treat that case as a no-op.
+pub struct SelectedTraceSessionHandle {
+    identity: SelectedTraceSessionIdentity,
+    reference: Ref,
+    tracer: SelectedSessionTracer,
+    armed: AtomicBool,
+    on_last_drop: Box<dyn Fn(u64) + Send + Sync>,
+}
+
+impl std::fmt::Debug for SelectedTraceSessionHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedTraceSessionHandle")
+            .field("identity", &self.identity)
+            .field("tracer", &self.tracer)
+            .field("armed", &self.armed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedTraceSessionHandle {
+    /// Prepare a strong handle. It remains unarmed until its return terminal
+    /// and registry publication both complete.
+    pub fn new(
+        identity: SelectedTraceSessionIdentity,
+        reference: Ref,
+        tracer: SelectedSessionTracer,
+        on_last_drop: impl Fn(u64) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            identity,
+            reference,
+            tracer,
+            armed: AtomicBool::new(false),
+            on_last_drop: Box::new(on_last_drop),
+        })
+    }
+
+    /// Source-free identity copied into the public handle and registry row.
+    #[must_use]
+    pub fn identity(&self) -> &SelectedTraceSessionIdentity {
+        &self.identity
+    }
+
+    /// Exact tracer shape and detached module state retained by this handle.
+    #[must_use]
+    pub fn tracer(&self) -> &SelectedSessionTracer {
+        &self.tracer
+    }
+
+    /// Reject a magic reference with the right payload type but wrong identity.
+    #[must_use]
+    pub fn matches_reference(&self, reference: &Ref) -> bool {
+        &self.reference == reference
+    }
+
+    /// Enable last-handle retirement only after the VM publishes the session.
+    pub fn arm_after_publish(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for SelectedTraceSessionHandle {
+    fn drop(&mut self) {
+        if self.armed.load(Ordering::Acquire) {
+            (self.on_last_drop)(self.identity.id);
+        }
+    }
+}
+
 /// Opaque trace session handle stored in the resource slot of the strong
 /// `{Resource, WeakRef}` Erlang session term.
 ///
@@ -701,6 +856,41 @@ impl SessionMap {
         }
     }
 
+    /// Resolve a live selected strong session without prolonging its lifetime
+    /// through the registry itself.
+    #[must_use]
+    pub fn selected_session_handle(
+        &self,
+        session_id: u64,
+    ) -> Option<Arc<SelectedTraceSessionHandle>> {
+        if session_id == SESSION_DEFAULT {
+            return None;
+        }
+        self.0
+            .get(&session_id)?
+            .selected_session_handle
+            .as_ref()?
+            .upgrade()
+    }
+
+    /// Resolve OTP's `{Name, WeakId}` handle against a live selected session.
+    ///
+    /// Weak IDs never change when other sessions are destroyed. A row whose
+    /// last strong handle has retired is invisible even before its queued
+    /// owner cleanup removes it from this map.
+    #[must_use]
+    pub fn selected_weak_session_id(&self, name: &Atom, weak_id: u64) -> Option<u64> {
+        self.0.iter().find_map(|(&id, row)| {
+            let handle = row.selected_session_handle.as_ref()?.upgrade()?;
+            let identity = handle.identity();
+            (id != SESSION_DEFAULT
+                && identity.id() == id
+                && identity.weak_id() == weak_id
+                && identity.name() == name)
+                .then_some(id)
+        })
+    }
+
     /// Read the `new_process_flags` + `new_process_tracer` for `session_id`.
     ///
     /// Returns `(0, None)` when the session has no state yet (same as a
@@ -731,18 +921,16 @@ impl SessionMap {
             .unwrap_or_else(|| "session".to_string())
     }
 
-    /// The OTP `Index` for a custom session: its 0-based RANK in the ascending-
-    /// sorted list of all live custom session ids.
-    ///
-    /// OTP's `trace:session_info/1` reports each session as `{Name, Index}`,
-    /// where `Index` is the session's slot in the (compacted) live session
-    /// array, NOT its allocation counter. DREAM's session ids come from a
-    /// monotonic allocator that is not reset between sessions, so the rank, not
-    /// the id, is the stable OTP-equivalent index. Returns `None` if `id` is not
-    /// a live custom session.
+    /// The public weak ID for a live custom session. Selected sessions use
+    /// their monotonic identity. Inverse-only sessions retain their existing
+    /// list-rank representation until their raw producer is retired.
     fn custom_session_index(&self, id: u64) -> Option<u64> {
-        if id == SESSION_DEFAULT || !self.0.contains_key(&id) {
+        if id == SESSION_DEFAULT {
             return None;
+        }
+        let row = self.0.get(&id)?;
+        if let Some(handle) = &row.selected_session_handle {
+            return Some(handle.upgrade()?.identity().weak_id());
         }
         let rank = self
             .0
@@ -753,7 +941,7 @@ impl SessionMap {
     }
 
     /// Enumerate the custom sessions matching `pred`, sorted by ascending
-    /// session id, as `(Name, Index)` pairs (`Index` = rank per
+    /// session id, as `(Name, WeakId)` pairs (`WeakId` per
     /// [`Self::custom_session_index`]).
     ///
     /// The default session ([`SESSION_DEFAULT`]) is never included here; callers
@@ -772,12 +960,7 @@ impl SessionMap {
             .collect();
         ids.sort_unstable();
         ids.into_iter()
-            .map(|id| {
-                (
-                    self.session_name(id),
-                    self.custom_session_index(id).unwrap_or(0),
-                )
-            })
+            .filter_map(|id| Some((self.session_name(id), self.custom_session_index(id)?)))
             .collect()
     }
 
