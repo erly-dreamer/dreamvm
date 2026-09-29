@@ -446,7 +446,9 @@ os_time_shapes() ->
     p("os_ts_us_range",  norm_bool((U >= 0) andalso (U < 1000000))),
     %% os:perf_counter/0,1
     p("os_pc_pos",     norm_pos_int(os:perf_counter())),
-    p("os_pc_ms_int",  norm_int(os:perf_counter(millisecond))).
+    p("os_pc_ms_int",  norm_int(os:perf_counter(millisecond))),
+    p("os_pc_sec_int", norm_int(os:perf_counter(second))),
+    p("os_pc_bad_unit", try os:perf_counter(unknown_unit) catch error:badarg -> badarg end).
 
 %% -------------------------------------------------------------------------
 %% 7. os deterministic

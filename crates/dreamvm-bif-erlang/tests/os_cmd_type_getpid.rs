@@ -1,5 +1,5 @@
 //! Behavioural tests for native `os:cmd/1`, `os:type/0`, `os:getpid/0`,
-//! `os:version/0`, and `os:perf_counter/{0,1}`.
+//! `os:version/0`, and `os:perf_counter/0`.
 //!
 //! All tests run only on Unix (Linux / macOS), where `sh` is guaranteed.
 //! Windows is excluded via `#[cfg(unix)]`.
@@ -17,7 +17,7 @@
 //! - `lib/kernel/src/os.erl:153-155` -- `getpid/0`
 //! - `lib/kernel/src/os.erl:401-402` -- `version/0` (delegates to `erlang:system_info(os_version)`)
 //! - `erts/emulator/sys/unix/sys.c::os_version` -- three successive `get_number` calls
-//! - `lib/kernel/src/os.erl:263-269` -- `perf_counter/{0,1}` (NIF stubs; same source as monotonic time)
+//! - `lib/kernel/src/os.erl` `perf_counter/0` stub and clock contract
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_term::{ReprOwned, Term};
@@ -531,19 +531,15 @@ fn version_0_matches_proc_osrelease_parse_on_linux() {
 }
 
 // ---------------------------------------------------------------------------
-// os:perf_counter/{0,1}
+// os:perf_counter/0
 //
 // OTP 29.0.5: `os:perf_counter/0` returns a monotonically increasing integer
 // counter in native units (nanoseconds, 1e9 Hz on 64-bit Linux).
-// `os:perf_counter/1` converts to the given time unit exactly like
-// `erlang:convert_time_unit(os:perf_counter(), perf_counter, Unit)`.
 // DREAM backs this with the monotonic clock (same source as
 // `erlang:monotonic_time/0`).
 //
 // Shape verified against OTP 29.0.5:
 //   os:perf_counter()              -> 417456410911100  (positive integer)
-//   os:perf_counter(millisecond)   -> 417456410         (positive integer)
-//   os:perf_counter(second)        -> 417456            (positive integer)
 // ---------------------------------------------------------------------------
 
 /// `os:perf_counter/0` returns a positive integer (native units, ns on 64-bit).
@@ -583,93 +579,5 @@ fn perf_counter_0_is_monotonically_non_decreasing() {
     assert!(
         c2 >= c1,
         "os:perf_counter/0 must be non-decreasing: first={c1}, second={c2}"
-    );
-}
-
-/// `os:perf_counter/1` with `millisecond` returns a non-negative integer.
-///
-/// OTP contract: `os:perf_counter(millisecond)` is
-/// `erlang:convert_time_unit(os:perf_counter(), perf_counter, millisecond)`.
-///
-/// Verified against OTP 29.0.5: `os:perf_counter(millisecond)` returns a
-/// positive integer (the node uptime in milliseconds).
-#[test]
-fn perf_counter_1_millisecond_is_a_non_negative_integer() {
-    let t = BifTable::new();
-    let ms = atom_term("millisecond");
-    let got = call_os(&t, "perf_counter", &[ms]).expect("os:perf_counter(millisecond)");
-    match got.into_repr_owned() {
-        ReprOwned::Int(n) => assert!(
-            n >= 0,
-            "os:perf_counter(millisecond) must be non-negative, got {n}"
-        ),
-        other => panic!("os:perf_counter(millisecond) must return an integer, got {other:?}"),
-    }
-}
-
-/// `os:perf_counter/1` with `second` returns a non-negative integer.
-///
-/// OTP contract: `os:perf_counter(second)` is the counter scaled to seconds.
-/// For a node that has been up for more than 1 second the value will be > 0;
-/// we only require >= 0 to be safe at cold start.
-#[test]
-fn perf_counter_1_second_is_a_non_negative_integer() {
-    let t = BifTable::new();
-    let s = atom_term("second");
-    let got = call_os(&t, "perf_counter", &[s]).expect("os:perf_counter(second)");
-    match got.into_repr_owned() {
-        ReprOwned::Int(n) => assert!(
-            n >= 0,
-            "os:perf_counter(second) must be non-negative, got {n}"
-        ),
-        other => panic!("os:perf_counter(second) must return an integer, got {other:?}"),
-    }
-}
-
-/// `os:perf_counter/1` with an unknown unit atom raises `error:badarg`.
-///
-/// OTP: unrecognised time units are `badarg` in `erlang:convert_time_unit/3`
-/// and therefore in `os:perf_counter/1` too.
-#[test]
-fn perf_counter_1_unknown_unit_is_badarg() {
-    let t = BifTable::new();
-    let bad = atom_term("furlongs_per_fortnight");
-    let err = call_os(&t, "perf_counter", &[bad]).expect_err("unknown unit must raise badarg");
-    assert_eq!(
-        err.class,
-        dreamvm_error::Class::Error,
-        "os:perf_counter/1 with unknown unit must raise error:badarg"
-    );
-}
-
-/// The millisecond value from `os:perf_counter/1` is consistent with
-/// `os:perf_counter/0`: `perf_counter(ms) * 1_000_000 <= perf_counter() + slack`
-/// where slack is 100ms (we sample in sequence, so there is a small gap).
-///
-/// This pins the unit-conversion direction: `perf_counter/0` is native (ns),
-/// and the ms form must be smaller by factor ~1e6.
-#[test]
-fn perf_counter_1_millisecond_is_consistent_with_perf_counter_0() {
-    let t = BifTable::new();
-    let ns = match call_os(&t, "perf_counter", &[])
-        .expect("pc/0")
-        .into_repr_owned()
-    {
-        ReprOwned::Int(n) => n,
-        other => panic!("expected int, got {other:?}"),
-    };
-    let ms = match call_os(&t, "perf_counter", &[atom_term("millisecond")])
-        .expect("pc(ms)")
-        .into_repr_owned()
-    {
-        ReprOwned::Int(n) => n,
-        other => panic!("expected int, got {other:?}"),
-    };
-    // ms should be ~ ns / 1_000_000; allow a 100ms slack for sampling gap.
-    let expected_ms = ns / 1_000_000;
-    let slack_ms = 100i64;
-    assert!(
-        ms >= expected_ms - slack_ms && ms <= expected_ms + slack_ms,
-        "os:perf_counter(ms) = {ms} should be within {slack_ms}ms of ns/1e6 = {expected_ms}"
     );
 }

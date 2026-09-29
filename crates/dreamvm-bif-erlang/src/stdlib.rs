@@ -4387,19 +4387,6 @@ pub fn bif_os_perf_counter_0_selected<'call>(
     selected_clock_integer(call, args, monotonic_time_ns())
 }
 
-/// `os:perf_counter/1` -- OS performance counter in the given unit.
-///
-/// Same semantics as `/0` but converted into `Unit` per OTP's
-/// `time_unit_conversion`. OTP's `os.erl` documents the equivalence
-/// `os:perf_counter(Unit) == erlang:convert_time_unit(os:perf_counter(),
-/// perf_counter, Unit)`.
-#[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 1, cost = 1)]
-pub fn bif_os_perf_counter_1(unit: Term) -> Result<Term, Exception> {
-    let hz = time_unit_hz(&unit).ok_or_else(Exception::badarg_no_interner)?;
-    let ns = monotonic_time_ns();
-    Ok(Term::int(convert_time(ns, NATIVE_TIME_UNIT, hz)))
-}
-
 /// `erlang:time_offset/0` -- offset between monotonic and system time, native units.
 ///
 /// Returns the fixed offset captured at the VM time epoch, in native units
