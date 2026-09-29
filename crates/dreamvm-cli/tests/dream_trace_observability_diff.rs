@@ -108,6 +108,17 @@ const PROBE_BODY: &str = r#"
        try erlang:system_monitor(self(), [bogus]) catch Cm:Em -> {Cm, Em} end),
     Pr("sm_after_unknown", erlang:system_monitor()),
 
+    %% A custom PID-tracer session updates one monitor option at a time.
+    Session = trace:session_create(custom_monitor_probe, self(), []),
+    Pr("custom_initial", erts_internal:system_monitor(Session)),
+    Pr("custom_gc_set", trace:system(Session, long_gc, 7)),
+    Pr("custom_gc_get", Clean(erts_internal:system_monitor(Session))),
+    Pr("custom_busy_set", trace:system(Session, busy_port, true)),
+    Pr("custom_both_get", Clean(erts_internal:system_monitor(Session))),
+    Pr("custom_gc_clear", trace:system(Session, long_gc, false)),
+    Pr("custom_busy_get", Clean(erts_internal:system_monitor(Session))),
+    Pr("custom_destroy", trace:session_destroy(Session)),
+
     %% ===== system_profile: canonical order, ts dropped, empty clears, badarg =====
     Pr("sp_init", erlang:system_profile()),
     SpOld = erlang:system_profile(self(),
@@ -244,6 +255,11 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sm_unknown={error,badarg}\n"),
         "OTP sanity: a bad system_monitor option must raise badarg; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("custom_both_get={pid,[busy_port,{long_gc,7}]}\n"),
+        "OTP sanity: a custom session keeps earlier monitor options after \
+         a later update; got:\n{otp}"
     );
 
     let dream = run_dream(&otp_root, &script);
