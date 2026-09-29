@@ -1899,16 +1899,6 @@ fn selected_is_map_key_exception<'call>(
 /// so `max(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `max_2`:
 /// `CMP_LT(A, B) ? B : A`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "max", arity = 2, cost = 1)]
-pub fn bif_max(a: Term, b: Term) -> Result<Term, Exception> {
-    if a.cmp_arith(&b) == std::cmp::Ordering::Less {
-        Ok(b)
-    } else {
-        Ok(a)
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -1934,16 +1924,6 @@ pub fn bif_max_selected<'call>(
 /// so `min(1, 1.0)` returns `1` -- numerically-equal numbers compare equal and
 /// OTP returns the FIRST argument. OTP source: `erl_bif_guard.c` `min_2`:
 /// `CMP_GT(A, B) ? B : A`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "min", arity = 2, cost = 1)]
-pub fn bif_min(a: Term, b: Term) -> Result<Term, Exception> {
-    if a.cmp_arith(&b) == std::cmp::Ordering::Greater {
-        Ok(b)
-    } else {
-        Ok(a)
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -1968,14 +1948,6 @@ pub fn bif_min_selected<'call>(
 /// Raises `error:badarg` if either argument is not a boolean atom.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::and_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "and", arity = 2, cost = 1)]
-pub fn bif_and(a: Term, b: Term) -> Result<Term, Exception> {
-    let av = bool_val(&a)?;
-    let bv = bool_val(&b)?;
-    Ok(bool_term(av && bv))
-}
-
 /// Selected lexical `erlang:and/2` implementation.
 ///
 /// Both operands are projected before their canonical `true` or `false`
@@ -2075,14 +2047,6 @@ fn selected_and_exception<'call>(
 /// Raises `error:badarg` if either argument is not a boolean atom.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::or_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "or", arity = 2, cost = 1)]
-pub fn bif_or(a: Term, b: Term) -> Result<Term, Exception> {
-    let av = bool_val(&a)?;
-    let bv = bool_val(&b)?;
-    Ok(bool_term(av || bv))
-}
-
 /// Selected lexical `erlang:or/2` implementation.
 ///
 /// Both operands are projected before their canonical `true` or `false`
@@ -2182,13 +2146,6 @@ fn selected_or_exception<'call>(
 /// Raises `error:badarg` if the argument is not a boolean atom.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::not_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "not", arity = 1, cost = 1)]
-pub fn bif_not(a: Term) -> Result<Term, Exception> {
-    let av = bool_val(&a)?;
-    Ok(bool_term(!av))
-}
-
 /// Selected lexical `erlang:not/1` implementation.
 ///
 /// Only the canonical atoms `true` and `false` are booleans. Their inverse is
@@ -2268,14 +2225,6 @@ fn selected_not_exception<'call>(
 /// Raises `error:badarg` if either argument is not a boolean atom.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::xor_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
-pub fn bif_xor(a: Term, b: Term) -> Result<Term, Exception> {
-    let av = bool_val(&a)?;
-    let bv = bool_val(&b)?;
-    Ok(bool_term(av ^ bv))
-}
-
 /// Selected strict Boolean XOR over two lexical atom projections.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
