@@ -1135,6 +1135,14 @@ pub struct ResidentSendTraceRecipe {
     timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResidentSendTraceRecipe {
+    /// The exact source process used for built-in tracer self suppression.
+    pub fn tracee(&self) -> &dreamvm_term::Pid {
+        &self.tracee
+    }
+}
+
 /// Exact move-only parts of a selected trace event for an IP tracer port.
 ///
 /// The port encoder receives canonical identities and scalar observations,

@@ -7696,7 +7696,7 @@ enum ResidentStagedDrainTransaction {
 struct PendingSelectedReceiveTraceBatch {
     bookmark: dreamvm_process::inbox::SelectedInboxMessageBookmark,
     routes: Vec<PendingSelectedReceiveTraceRoute>,
-    port_batch: Option<dreamvm_port::PreparedSelectedIpTraceBatch>,
+    port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
@@ -7741,7 +7741,6 @@ fn prepare_selected_receive_trace_batch(
     }
     if holder.routes.iter().any(|route| {
         route.program.is_some()
-            || matches!(&route.destination, SelectedTraceDestination::Module { .. })
             || matches!(&route.destination, SelectedTraceDestination::Port(_))
                 && port_table.is_none()
     }) {
@@ -7782,23 +7781,30 @@ fn prepare_selected_receive_trace_batch(
         return SelectedReceiveTracePreparation::Pending;
     }
     for route in &holder.routes {
-        let timestamp = dreamvm_trace::message::snapshot_timestamp(
-            dreamvm_trace::flags::ts_type(route.flags),
-        );
+        let timestamp =
+            dreamvm_trace::message::snapshot_timestamp(dreamvm_trace::flags::ts_type(route.flags));
         let message = holder
             .message_source
             .as_ref()
             .expect("one copied receive message remains owned")
             .clone();
-        match &route.destination {
+        let destination =
+            match selected_builtin_tracer_destination(&route.destination, &tracee, port_table) {
+                Ok(Some(destination)) => destination,
+                Ok(None) => continue,
+                Err(()) => return SelectedReceiveTracePreparation::Pending,
+            };
+        match destination {
             SelectedTraceDestination::Process(tracer) => {
-                let delivery_route = match state.prepare_resident_delivery_route(tracer) {
+                let delivery_route = match state.prepare_resident_delivery_route(&tracer) {
                     Ok(Some(delivery_route)) => delivery_route,
                     Ok(None) => continue,
                     Err(()) => return SelectedReceiveTracePreparation::Pending,
                 };
                 match delivery_route.prepare_receive_trace(message, tracee.clone(), timestamp) {
-                    Ok(delivery) => routes.push(PendingSelectedReceiveTraceRoute::Process(delivery)),
+                    Ok(delivery) => {
+                        routes.push(PendingSelectedReceiveTraceRoute::Process(delivery))
+                    }
                     Err(failure) => {
                         drop(failure.into_recipe());
                         return SelectedReceiveTracePreparation::Pending;
@@ -7806,27 +7812,19 @@ fn prepare_selected_receive_trace_batch(
                 }
             }
             SelectedTraceDestination::Port(port) => {
-                let Some(table) = port_table else {
-                    unreachable!("a port route was prechecked for table access")
-                };
-                match table.is_ip_tracer(port) {
-                    Ok(true) => routes.push(PendingSelectedReceiveTraceRoute::Port(
-                        crate::task::PendingSelectedPortTrace::new(
-                            port.clone(),
-                            dreamvm_process::ResidentSendTraceRecipe::receive(
-                                message,
-                                tracee.clone(),
-                                timestamp,
-                            )
-                            .into_selected_port_parts(),
-                        ),
-                    )),
-                    Ok(false) | Err(_) => continue,
-                }
+                routes.push(PendingSelectedReceiveTraceRoute::Port(
+                    crate::task::PendingSelectedPortTrace::new(
+                        port,
+                        dreamvm_process::ResidentSendTraceRecipe::receive(
+                            message,
+                            tracee.clone(),
+                            timestamp,
+                        )
+                        .into_selected_port_parts(),
+                    ),
+                ));
             }
-            SelectedTraceDestination::Module { .. } => {
-                unreachable!("module routes remain pending")
-            }
+            SelectedTraceDestination::Module { .. } => unreachable!("built-in tracer resolved"),
         }
     }
     let bookmark = holder.bookmark;
@@ -10883,7 +10881,7 @@ pub(crate) struct PreparedSelectedResidentTerminal {
     #[cfg(feature = "beam")]
     exit_prepare_cursor: usize,
     #[cfg(feature = "beam")]
-    exit_port_batch: Option<dreamvm_port::PreparedSelectedIpTraceBatch>,
+    exit_port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -14094,6 +14092,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
+        let tracer = match selected_builtin_tracer_destination(&tracer, tracee, Some(port_table)) {
+            Ok(Some(tracer)) => tracer,
+            Ok(None) => {
+                let retirement =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(recipe))).err();
+                return RunningResidentExceptionFromSettlement::Settled(retirement);
+            }
+            Err(()) => {
+                return RunningResidentExceptionFromSettlement::Settled(Some(Box::new(
+                    "selected exception_from tracer module is unsupported",
+                )));
+            }
+        };
         let tracer = match tracer {
             SelectedTraceDestination::Process(tracer) => tracer,
             SelectedTraceDestination::Port(port) => {
@@ -14106,11 +14117,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ),
                 );
             }
-            SelectedTraceDestination::Module { .. } => {
-                return RunningResidentExceptionFromSettlement::Settled(Some(Box::new(
-                    "selected exception_from module tracer has no publication terminal",
-                )));
-            }
+            SelectedTraceDestination::Module { .. } => unreachable!("built-in tracer resolved"),
         };
         let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
             Ok(Some(route)) => route,
@@ -14188,9 +14195,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .ready
             .take()
             .expect("one ready IP trace retains its ETF frame");
-        let prepared = match port_table.prepare_selected_encoded_ip_trace(&event.port, bytes) {
+        let mut prepared = match prepare_single_selected_trace_port(port_table, &event.port, bytes)
+        {
             Ok(prepared) => prepared,
-            Err((dreamvm_port::PortIdentityError::Storage, bytes)) => {
+            Err((dreamvm_port::SelectedTracePortBatchError::Storage, bytes)) => {
                 event.ready = Some(bytes);
                 return RunningResidentExceptionFromSettlement::Retry(
                     PendingResidentExceptionFromEvent::PortEncoding {
@@ -14212,7 +14220,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event))).err(),
             );
         }
-        let delivered = prepared.is_some_and(dreamvm_port::PreparedSelectedIpTrace::commit);
+        let delivered = prepared
+            .commit_next(port_table)
+            .expect("one exception Port route owns one admitted ETF frame");
         RunningResidentExceptionFromSettlement::Settled(if delivered {
             event.finish_after_port_commit().err()
         } else {
@@ -14303,6 +14313,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Ok(parts) => parts,
                 Err(failure) => return RunningResidentMaterialization::Fatal(failure),
             };
+            let destination = match selected_builtin_tracer_destination(
+                &destination,
+                &task.pid,
+                Some(port_table),
+            ) {
+                Ok(Some(destination)) => destination,
+                Ok(None) => {
+                    drop(recipe);
+                    return match task
+                        .interp
+                        .complete_selected_call_trace_emission(pending.request)
+                    {
+                        Ok(()) => RunningResidentMaterialization::Installed,
+                        Err(failure) => RunningResidentMaterialization::Fatal(failure),
+                    };
+                }
+                Err(()) => {
+                    drop(recipe);
+                    let failure = task
+                        .interp
+                        .abort_selected_call_trace_emission(&pending.request)
+                        .err()
+                        .unwrap_or(Failure::Publication);
+                    return RunningResidentMaterialization::Fatal(failure);
+                }
+            };
             match destination {
                 SelectedTraceDestination::Process(tracer) => {
                     let route = match self.context.state.prepare_resident_delivery_route(&tracer) {
@@ -14374,15 +14410,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     ));
                     pending.provider_generation = Some(current_provider_generation);
                 }
-                SelectedTraceDestination::Module { .. } => {
-                    drop(recipe);
-                    let failure = task
-                        .interp
-                        .abort_selected_call_trace_emission(&pending.request)
-                        .err()
-                        .unwrap_or(Failure::Publication);
-                    return RunningResidentMaterialization::Fatal(failure);
-                }
+                SelectedTraceDestination::Module { .. } => unreachable!("built-in tracer resolved"),
             }
         }
         let port_event = pending
@@ -14423,23 +14451,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .ready
             .take()
             .expect("ready event has complete ETF bytes");
-        let prepared = match port_table.prepare_selected_encoded_ip_trace(&port_event.port, bytes) {
-            Ok(prepared) => prepared,
-            Err((dreamvm_port::PortIdentityError::Storage, bytes)) => {
-                port_event.ready = Some(bytes);
-                return RunningResidentMaterialization::Retry(pending);
-            }
-            Err((_error, bytes)) => {
-                drop(bytes);
-                drop(pending.port.take());
-                let failure = task
-                    .interp
-                    .abort_selected_call_trace_emission(&pending.request)
-                    .err()
-                    .unwrap_or(Failure::Publication);
-                return RunningResidentMaterialization::Fatal(failure);
-            }
-        };
+        let mut prepared =
+            match prepare_single_selected_trace_port(port_table, &port_event.port, bytes) {
+                Ok(prepared) => prepared,
+                Err((dreamvm_port::SelectedTracePortBatchError::Storage, bytes)) => {
+                    port_event.ready = Some(bytes);
+                    return RunningResidentMaterialization::Retry(pending);
+                }
+                Err((_error, bytes)) => {
+                    drop(bytes);
+                    drop(pending.port.take());
+                    let failure = task
+                        .interp
+                        .abort_selected_call_trace_emission(&pending.request)
+                        .err()
+                        .unwrap_or(Failure::Publication);
+                    return RunningResidentMaterialization::Fatal(failure);
+                }
+            };
         if dreamvm_bif_erlang::trace::selected_trace_pattern_generation(
             self.vm_registries
                 .as_deref()
@@ -14455,7 +14484,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 .unwrap_or(Failure::ProgramGeneration);
             return RunningResidentMaterialization::Fatal(failure);
         }
-        let delivered = prepared.is_some_and(dreamvm_port::PreparedSelectedIpTrace::commit);
+        let delivered = prepared
+            .commit_next(port_table)
+            .expect("one call Port route owns one admitted ETF frame");
         if let Some(event) = pending.port.take() {
             let retirement = if delivered {
                 event.finish_after_port_commit()
@@ -19264,8 +19295,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
         }
 
-        if let Err(error) = Self::prepare_selected_send_port_trace_batch(port_table, &mut ordinary) {
-            if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+        if let Err(error) = Self::prepare_selected_send_port_trace_batch(port_table, &mut ordinary)
+        {
+            if matches!(error, dreamvm_port::SelectedTracePortBatchError::Storage) {
                 return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                     completion,
                     provider_generation,
@@ -19274,11 +19306,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     payload,
                 });
             }
-            let failure = self.abort_selected_send_completion(
-                task,
-                &mut completion,
-                Failure::Publication,
-            );
+            let failure =
+                self.abort_selected_send_completion(task, &mut completion, Failure::Publication);
             return RunningResidentSendSettlement::Fatal(failure);
         }
 
@@ -19297,12 +19326,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn advance_selected_ordinary_send_trace(
         context: &mut ResidentCallbackContext<'_, '_>,
+        port_table: Option<&dreamvm_port::PortTable>,
         state: crate::task::PendingResidentOrdinarySendTrace,
     ) -> RunningOrdinarySendTraceAdvance {
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
         use dreamvm_trace::registry::SelectedTraceDestination;
 
         match state {
+            Trace::Recipe {
+                tracer: tracer @ SelectedTraceDestination::Module { .. },
+                recipe,
+            } => match selected_builtin_tracer_destination(&tracer, recipe.tracee(), port_table) {
+                Ok(Some(destination)) => Self::advance_selected_ordinary_send_trace(
+                    context,
+                    port_table,
+                    Trace::Recipe {
+                        tracer: destination,
+                        recipe,
+                    },
+                ),
+                Ok(None) => RunningOrdinarySendTraceAdvance::Ready(Trace::Dropped, 0),
+                Err(()) => RunningOrdinarySendTraceAdvance::Unsupported,
+            },
             Trace::Recipe {
                 tracer: SelectedTraceDestination::Process(tracer),
                 recipe,
@@ -19340,10 +19385,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 crate::task::PendingSelectedPortTrace::new(port, recipe.into_selected_port_parts()),
             ),
             Trace::Port(event) => Self::advance_selected_ordinary_port_trace(event),
-            Trace::Recipe {
-                tracer: SelectedTraceDestination::Module { .. },
-                ..
-            } => RunningOrdinarySendTraceAdvance::Unsupported,
             ready => RunningOrdinarySendTraceAdvance::Ready(ready, 0),
         }
     }
@@ -19371,35 +19412,46 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     fn prepare_selected_send_port_trace_batch(
         port_table: &mut dreamvm_port::PortTable,
         ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
-    ) -> Result<(), dreamvm_port::PortIdentityError> {
+    ) -> Result<(), dreamvm_port::SelectedTracePortBatchError> {
         use crate::task::PendingResidentOrdinarySendTrace as Trace;
 
-        if ordinary.iter().any(|entry| matches!(entry, Trace::PortBatch { .. })) {
+        if ordinary
+            .iter()
+            .any(|entry| matches!(entry, Trace::PortBatch { .. }))
+        {
             return Ok(());
         }
-        let count = ordinary.iter().filter(|entry| matches!(entry, Trace::Port(_))).count();
+        let count = ordinary
+            .iter()
+            .filter(|entry| matches!(entry, Trace::Port(_)))
+            .count();
         if count == 0 {
             return Ok(());
         }
         let mut payloads = Vec::new();
         payloads
             .try_reserve_exact(count)
-            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+            .map_err(|_| dreamvm_port::SelectedTracePortBatchError::Storage)?;
         for entry in ordinary.iter_mut() {
             if let Trace::Port(event) = entry {
                 payloads.push((
                     event.port.clone(),
-                    event.ready.take().expect("all ordinary port traces finish encoding before batch admission"),
+                    event
+                        .ready
+                        .take()
+                        .expect("all ordinary port traces finish encoding before batch admission"),
                 ));
             }
         }
-        let batch = match port_table.prepare_selected_encoded_ip_trace_batch(payloads) {
+        let batch = match port_table.prepare_selected_trace_port_batch(payloads) {
             Ok(batch) => batch,
             Err((error, payloads)) => {
                 let mut restored = payloads.into_iter();
                 for entry in ordinary.iter_mut() {
                     if let Trace::Port(event) = entry {
-                        let (port, payload) = restored.next().expect("one restored payload per port event");
+                        let (port, payload) = restored
+                            .next()
+                            .expect("one restored payload per port event");
                         debug_assert_eq!(port, event.port);
                         event.ready = Some(payload);
                     }
@@ -19606,7 +19658,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &mut ordinary[index],
                 PendingResidentOrdinarySendTrace::Dropped,
             );
-            match Self::advance_selected_ordinary_send_trace(context, state) {
+            match Self::advance_selected_ordinary_send_trace(context, port_table.as_deref(), state)
+            {
                 RunningOrdinarySendTraceAdvance::Ready(next, _) => ordinary[index] = next,
                 RunningOrdinarySendTraceAdvance::Retry(next, _) => {
                     ordinary[index] = next;
@@ -19738,16 +19791,20 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .retire_with_incident();
             return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
         }
-        if ordinary.iter().any(|event| matches!(event,
-            PendingResidentOrdinarySendTrace::Port(_)
-            | PendingResidentOrdinarySendTrace::PortBatch { .. }
-            | PendingResidentOrdinarySendTrace::PortBatched(_))) {
+        if ordinary.iter().any(|event| {
+            matches!(
+                event,
+                PendingResidentOrdinarySendTrace::Port(_)
+                    | PendingResidentOrdinarySendTrace::PortBatch { .. }
+                    | PendingResidentOrdinarySendTrace::PortBatched(_)
+            )
+        }) {
             let Some(table) = port_table.as_deref_mut() else {
                 let incident = retire_selected_send_values((ordinary, seq_trace, payload));
                 return fatal(Failure::Publication, incident.is_some(), incident);
             };
             if let Err(error) = Self::prepare_selected_send_port_trace_batch(table, &mut ordinary) {
-                if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+                if matches!(error, dreamvm_port::SelectedTracePortBatchError::Storage) {
                     return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
                         completion,
                         provider_generation,
@@ -19760,12 +19817,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 return fatal(Failure::Publication, incident.is_some(), incident);
             }
         }
-        if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
-            context,
-            port_table,
-            ordinary,
-            seq_trace,
-        ) {
+        if let Err(incident) =
+            Self::commit_prepared_selected_send_traces_in(context, port_table, ordinary, seq_trace)
+        {
             if let Some(later) = retire_selected_send_values(payload) {
                 crate::host_attachment::retire_panic_contained(later);
             }
@@ -19817,7 +19871,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     ) -> std::thread::Result<()> {
         use crate::task::{PendingResidentOrdinarySendTrace, PendingResidentSeqTraceSend};
 
-        let mut port_batch: Option<dreamvm_port::PreparedSelectedIpTraceBatch> = None;
+        let mut port_batch: Option<dreamvm_port::PreparedSelectedTracePortBatch> = None;
         for event in ordinary {
             match event {
                 PendingResidentOrdinarySendTrace::Ready(delivery) => {
@@ -19825,10 +19879,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 PendingResidentOrdinarySendTrace::Dropped => continue,
                 PendingResidentOrdinarySendTrace::PortBatch { batch, event } => {
-                    assert!(port_batch.is_none(), "one send owns one complete IP trace batch");
+                    assert!(
+                        port_batch.is_none(),
+                        "one send owns one complete IP trace batch"
+                    );
                     port_batch = Some(batch);
-                    let delivered = port_batch.as_mut().expect("batch retained")
-                        .commit_next(port_table.as_deref_mut().expect("a port batch has its table"))
+                    let delivered = port_batch
+                        .as_mut()
+                        .expect("batch retained")
+                        .commit_next(
+                            port_table
+                                .as_deref_mut()
+                                .expect("a port batch has its table"),
+                        )
                         .expect("one prepared frame per port route");
                     if delivered {
                         event.finish_after_port_commit()?;
@@ -19837,8 +19900,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 PendingResidentOrdinarySendTrace::PortBatched(event) => {
-                    let delivered = port_batch.as_mut().expect("first port route owns the batch")
-                        .commit_next(port_table.as_deref_mut().expect("a port batch has its table"))
+                    let delivered = port_batch
+                        .as_mut()
+                        .expect("first port route owns the batch")
+                        .commit_next(
+                            port_table
+                                .as_deref_mut()
+                                .expect("a port batch has its table"),
+                        )
                         .expect("one prepared frame per port route");
                     if delivered {
                         event.finish_after_port_commit()?;
@@ -19853,7 +19922,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
         if let Some(mut batch) = port_batch {
-            assert!(batch.commit_next(port_table.as_deref_mut().expect("a port batch has its table")).is_none(), "one commit per port event");
+            assert!(
+                batch
+                    .commit_next(
+                        port_table
+                            .as_deref_mut()
+                            .expect("a port batch has its table")
+                    )
+                    .is_none(),
+                "one commit per port event"
+            );
         }
         if let Some(event) = seq_trace {
             let delivery = match event {
@@ -33585,6 +33663,74 @@ fn selected_trace4_endpoint(
     }
 }
 
+/// Resolve only OTP's built-in `erl_tracer` callback. Its enabled/3 discards
+/// a dead, foreign, non-endpoint, or self tracer before trace/5 constructs an
+/// event. PID liveness is checked by the existing destination route admission;
+/// Port liveness is checked here against the exact local table.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_builtin_tracer_destination(
+    destination: &dreamvm_trace::registry::SelectedTraceDestination,
+    tracee: &DreamPid,
+    port_table: Option<&dreamvm_port::PortTable>,
+) -> Result<Option<dreamvm_trace::registry::SelectedTraceDestination>, ()> {
+    use dreamvm_trace::registry::SelectedTraceDestination as Destination;
+
+    match destination {
+        Destination::Process(pid) => Ok(Some(Destination::Process(pid.clone()))),
+        Destination::Port(port) => match port_table {
+            Some(table) => Ok(table
+                .is_port_open(port)
+                .ok()
+                .filter(|open| *open)
+                .map(|_| Destination::Port(port.clone()))),
+            None => Err(()),
+        },
+        Destination::Module { module, state } => {
+            if module.as_str() != "erl_tracer" {
+                return Err(());
+            }
+            let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+            match (pid, port) {
+                (Some(pid), None) if pid != *tracee => Ok(Some(Destination::Process(pid))),
+                (Some(_), None) | (None, None) => Ok(None),
+                (None, Some(port)) => match port_table {
+                    Some(table) => Ok(table
+                        .is_port_open(&port)
+                        .ok()
+                        .filter(|open| *open)
+                        .map(|_| Destination::Port(port))),
+                    None => Err(()),
+                },
+                (Some(_), Some(_)) => Err(()),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_single_selected_trace_port(
+    table: &mut dreamvm_port::PortTable,
+    port: &dreamvm_term::Port,
+    bytes: Vec<u8>,
+) -> Result<
+    dreamvm_port::PreparedSelectedTracePortBatch,
+    (dreamvm_port::SelectedTracePortBatchError, Vec<u8>),
+> {
+    let mut payloads = Vec::new();
+    if payloads.try_reserve_exact(1).is_err() {
+        return Err((dreamvm_port::SelectedTracePortBatchError::Storage, bytes));
+    }
+    payloads.push((port.clone(), bytes));
+    table
+        .prepare_selected_trace_port_batch(payloads)
+        .map_err(|(error, mut payloads)| {
+            let (_, bytes) = payloads
+                .pop()
+                .expect("one refused trace port retains its ETF source");
+            (error, bytes)
+        })
+}
+
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn selected_trace4_associations_match(
     left: &dreamvm_trace::registry::SelectedTraceeAssociation,
@@ -37987,29 +38133,34 @@ impl ProcessKernel {
             }
             for route in &mut batch.routes {
                 if let PendingSelectedReceiveTraceRoute::Port(event) = route {
-                    payloads.push((event.port.clone(), event.ready.take().expect("all port frames are ready")));
+                    payloads.push((
+                        event.port.clone(),
+                        event.ready.take().expect("all port frames are ready"),
+                    ));
                 }
             }
-            match table.prepare_selected_encoded_ip_trace_batch(payloads) {
+            match table.prepare_selected_trace_port_batch(payloads) {
                 Ok(admission) => batch.port_batch = Some(admission),
                 Err((error, payloads)) => {
                     let mut restored = payloads.into_iter();
                     for route in &mut batch.routes {
                         if let PendingSelectedReceiveTraceRoute::Port(event) = route {
-                            let (port, payload) = restored.next().expect("one restored port frame per route");
+                            let (port, payload) =
+                                restored.next().expect("one restored port frame per route");
                             debug_assert_eq!(port, event.port);
                             event.ready = Some(payload);
                         }
                     }
                     debug_assert!(restored.next().is_none());
-                    return if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+                    return if matches!(error, dreamvm_port::SelectedTracePortBatchError::Storage) {
                         SelectedReceiveTraceService::Pending
                     } else {
                         tracing::error!(?error, "selected receive IP trace admission rejected");
                         self.pending_selected_receive_traces.remove(target);
-                        SelectedReceiveTraceService::Fatal(
-                            contain_failed_resident_staged_front(Vec::new(), None),
-                        )
+                        SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                            Vec::new(),
+                            None,
+                        ))
                     };
                 }
             }
@@ -38018,7 +38169,9 @@ impl ProcessKernel {
         if port_count != 0 && port_table.is_none() {
             return SelectedReceiveTraceService::Pending;
         }
-        let mut batch = self.pending_selected_receive_traces.remove(target)
+        let mut batch = self
+            .pending_selected_receive_traces
+            .remove(target)
             .expect("one admitted receive batch remains indexed");
         let cleared = self.residents.with_resident_mut(target, |process| {
             process.take_selected_receive_trace_holder()
@@ -38026,14 +38179,21 @@ impl ProcessKernel {
         match cleared {
             Ok(Some(Some(holder))) if holder.bookmark == batch.bookmark => drop(holder),
             Ok(Some(Some(holder))) => {
-                self.with_resident_mut(target, |process| process.restore_selected_receive_trace_holder(holder));
-                return SelectedReceiveTraceService::Fatal(
-                    contain_failed_resident_staged_front(Vec::new(), None),
-                );
+                self.with_resident_mut(target, |process| {
+                    process.restore_selected_receive_trace_holder(holder)
+                });
+                return SelectedReceiveTraceService::Fatal(contain_failed_resident_staged_front(
+                    Vec::new(),
+                    None,
+                ));
             }
             Ok(Some(None)) | Ok(None) => return SelectedReceiveTraceService::Completed,
             Err(_) => {
-                assert!(self.pending_selected_receive_traces.insert(target.clone(), batch).is_none());
+                assert!(
+                    self.pending_selected_receive_traces
+                        .insert(target.clone(), batch)
+                        .is_none()
+                );
                 return SelectedReceiveTraceService::Pending;
             }
         }
@@ -38050,8 +38210,15 @@ impl ProcessKernel {
                     }
                 }
                 PendingSelectedReceiveTraceRoute::Port(event) => {
-                    let delivered = batch.port_batch.as_mut().expect("all port frames were admitted")
-                        .commit_next(port_table.as_deref_mut().expect("one admitted port batch has its table"))
+                    let delivered = batch
+                        .port_batch
+                        .as_mut()
+                        .expect("all port frames were admitted")
+                        .commit_next(
+                            port_table
+                                .as_deref_mut()
+                                .expect("one admitted port batch has its table"),
+                        )
                         .expect("one admitted frame per port route");
                     let incident = if delivered {
                         event.finish_after_port_commit().err()
@@ -38085,7 +38252,9 @@ impl ProcessKernel {
         match self.service_selected_receive_trace(target, port_table) {
             SelectedReceiveTraceService::None | SelectedReceiveTraceService::Completed => {}
             SelectedReceiveTraceService::Pending => return ResidentStagedDrainOutcome::Parked,
-            SelectedReceiveTraceService::Fatal(fatal) => return ResidentStagedDrainOutcome::Fatal(fatal),
+            SelectedReceiveTraceService::Fatal(fatal) => {
+                return ResidentStagedDrainOutcome::Fatal(fatal);
+            }
         }
         let receive_vm = self.vm_registries.clone();
         let Some(kind) = self.resident_execution_kind(target) else {
@@ -46424,9 +46593,10 @@ impl ProcessKernel {
                     SelectedPortTraceAdvance::Fatal { error, .. } => {
                         let discarded =
                             core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
-                        let retirement = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                            || drop(discarded),
-                        ));
+                        let retirement =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                drop(discarded)
+                            }));
                         if let Err(incident) = retirement {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
@@ -46448,7 +46618,7 @@ impl ProcessKernel {
             let SelectedScheduledExitTrace::Port(event) = route else {
                 continue;
             };
-            if port_table.is_ip_tracer(&event.port).is_err() {
+            if !port_table.is_port_open(&event.port).unwrap_or(false) {
                 let discarded = core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
                 let retirement =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(discarded)));
@@ -46475,11 +46645,14 @@ impl ProcessKernel {
             if let SelectedScheduledExitTrace::Port(event) = route {
                 payloads.push((
                     event.port.clone(),
-                    event.ready.take().expect("each port exit event encoded before admission"),
+                    event
+                        .ready
+                        .take()
+                        .expect("each port exit event encoded before admission"),
                 ));
             }
         }
-        match port_table.prepare_selected_encoded_ip_trace_batch(payloads) {
+        match port_table.prepare_selected_trace_port_batch(payloads) {
             Ok(batch) => {
                 selected.exit_port_batch = Some(batch);
                 (true, None)
@@ -46495,22 +46668,26 @@ impl ProcessKernel {
                     }
                 }
                 assert!(payloads.next().is_none());
-                if error == dreamvm_port::PortIdentityError::Storage {
+                if error == dreamvm_port::SelectedTracePortBatchError::Storage {
                     (false, None)
                 } else {
                     for route in routes.iter_mut() {
                         if matches!(route, SelectedScheduledExitTrace::Port(_)) {
                             let discarded =
                                 core::mem::replace(route, SelectedScheduledExitTrace::Dropped);
-                            let retirement = std::panic::catch_unwind(
-                                std::panic::AssertUnwindSafe(|| drop(discarded)),
-                            );
+                            let retirement =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(discarded)
+                                }));
                             if let Err(incident) = retirement {
                                 crate::host_attachment::retire_panic_contained(incident);
                             }
                         }
                     }
-                    (true, Some(Box::new("selected port exit trace route is invalid")))
+                    (
+                        true,
+                        Some(Box::new("selected port exit trace route is invalid")),
+                    )
                 }
             }
         }
@@ -46560,7 +46737,9 @@ impl ProcessKernel {
                         }
                         Err(incident) => {
                             let retirement =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)));
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    drop(event)
+                                }));
                             if let Err(later) = retirement {
                                 crate::host_attachment::retire_panic_contained(later);
                             }

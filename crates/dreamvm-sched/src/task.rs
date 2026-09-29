@@ -2015,7 +2015,7 @@ pub(crate) enum PendingResidentOrdinarySendTrace {
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
     Port(PendingSelectedPortTrace),
     PortBatch {
-        batch: dreamvm_port::PreparedSelectedIpTraceBatch,
+        batch: dreamvm_port::PreparedSelectedTracePortBatch,
         event: PendingSelectedPortTrace,
     },
     PortBatched(PendingSelectedPortTrace),
