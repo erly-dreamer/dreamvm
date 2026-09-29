@@ -62660,6 +62660,112 @@ mod tests {
 
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     #[test]
+    fn selected_native_receive_trace_settles_before_next_arrival() {
+        use dreamvm_trace::flags::TRACE_RECEIVE;
+        use dreamvm_trace::registry::{
+            SelectedTraceDestination, SelectedTraceeAssociation, SESSION_DEFAULT,
+        };
+
+        let mut kernel = claimed_kernel();
+        let taskless = kernel.spawn_resident(SpawnOpts::default());
+        let host = kernel.spawn_resident(SpawnOpts::default());
+        let tracer = kernel.spawn_resident(SpawnOpts::default());
+        let directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&host)
+            .expect("the host keeps its exact directory generation");
+        let count = Arc::new(AtomicUsize::new(0));
+        let prepared = kernel
+            .host_attachments
+            .prepare_active(
+                Box::new(TraceBlockedSelectedHost {
+                    pid: host.clone(),
+                    pending_message: None,
+                    callbacks: Arc::clone(&count),
+                    exits: Arc::clone(&count),
+                    drops: Arc::clone(&count),
+                    retired_messages: Arc::clone(&count),
+                }),
+                directory,
+            )
+            .expect("the test host attachment reserves");
+        let key = kernel.host_attachments.install_prepared_active(prepared);
+        let mut lease = kernel
+            .residents
+            .lease_pid(&host)
+            .expect("the test Store remains coherent")
+            .expect("the host remains resident");
+        lease.replace_execution_for_test(ResidentExecution::Active(ActiveExecution::RustHost(key)));
+        lease.finish_parked();
+
+        let vm = Arc::new(dreamvm_bif_erlang::VmRegistries::new());
+        {
+            let mut sessions = vm.trace.write().expect("test trace registry");
+            let default = sessions.get_or_default_mut(SESSION_DEFAULT);
+            for (order, target) in [(1, &taskless), (2, &host)] {
+                default.selected_tracees.insert(
+                    target.clone(),
+                    (
+                        TRACE_RECEIVE,
+                        SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                            tracer.clone(),
+                        )),
+                        order,
+                    ),
+                );
+            }
+        }
+        kernel.set_vm_registries(vm);
+
+        for (target, value) in [(&taskless, 73), (&host, 74)] {
+            kernel
+                .publish_selected_mailbox_payload(
+                    target,
+                    SelectedMailboxPayload::Owned(OwnedTerm::portable_small(value).unwrap()),
+                    dreamvm_process::InboxMessageTokenPurpose::Preserve,
+                    false,
+                    true,
+                    Some(dreamvm_resources::SelectedMessageFrom::Process(tracer.clone())),
+                )
+                .expect("native destination publishes the source message")
+                .expect("native destination remains live");
+            assert_eq!(
+                kernel.with_resident(target, |process| process.inbox.message_len()),
+                Some(1),
+                "a receive event starts after its source is visible"
+            );
+            assert_eq!(
+                kernel.with_resident(target, |process| process.has_selected_receive_trace_holder()),
+                Some(true),
+            );
+            assert!(matches!(
+                kernel.service_selected_receive_trace(target, None),
+                SelectedReceiveTraceService::Completed
+            ));
+            assert_eq!(
+                kernel.with_resident(target, |process| process.has_selected_receive_trace_holder()),
+                Some(false),
+            );
+        }
+        assert_eq!(
+            kernel.with_resident(&tracer, |process| process.inbox.message_len()),
+            Some(0),
+            "trace events remain staged until their destination owner drains"
+        );
+        assert!(matches!(
+            kernel.drain_selected_resident_staging(&tracer, None),
+            ResidentStagedDrainOutcome::Drained { .. }
+        ));
+        assert_eq!(
+            kernel.with_resident(&tracer, |process| process.inbox.message_len()),
+            Some(2),
+            "taskless and RustHost arrivals each publish one receive event"
+        );
+    }
+
+    #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+    #[test]
     fn selected_receive_trace_settles_before_first_terminal_and_retires_callback() {
         use dreamvm_process::ResidentSeqTraceReceiveRecipe;
         use dreamvm_trace::message::TraceTimestampSnapshot;
