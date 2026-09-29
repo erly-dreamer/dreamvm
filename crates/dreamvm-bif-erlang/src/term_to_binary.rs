@@ -421,6 +421,8 @@ impl YieldingBifSeed for SelectedEtfSeed {
             option_value: None,
             encode: YieldingEtfEncodeOptions::default(),
             decode: YieldingEtfDecodeOptions::default(),
+            iovec_sources: Vec::new(),
+            iovec_segments: Vec::new(),
             runtime: SelectedEtfRuntime::New,
             semantic_remainder: 0,
             byte_remainder: 0,
@@ -440,6 +442,8 @@ struct SelectedEtfContinuation {
     option_value: Option<YieldingRootId>,
     encode: YieldingEtfEncodeOptions,
     decode: YieldingEtfDecodeOptions,
+    iovec_sources: Vec<dreamvm_term::PreparedResidentBinaryMatchSource>,
+    iovec_segments: Vec<dreamvm_etf::SelectedEtfIovecSegment>,
     runtime: SelectedEtfRuntime,
     semantic_remainder: usize,
     byte_remainder: usize,
@@ -617,6 +621,7 @@ impl SelectedEtfContinuation {
         context: &mut YieldingResumeContext<'_>,
         stream: &mut dreamvm_etf::SelectedEtfEncodeStream,
         frames: &mut Vec<SelectedEtfEncodeFrame>,
+        iovec_sources: &mut Vec<dreamvm_term::PreparedResidentBinaryMatchSource>,
     ) -> Result<SelectedEtfEncodeAdvance, YieldingResumeFailure> {
         use dreamvm_etf::SelectedEtfEncodeEvent as Event;
         use dreamvm_term::{LexicalTermClass as Class, RegionSetNumber};
@@ -880,6 +885,27 @@ impl SelectedEtfContinuation {
                     } else {
                         false
                     };
+                    let source = if iovec_scatter {
+                        if iovec_sources.try_reserve(1).is_err() {
+                            frames.push(SelectedEtfEncodeFrame::Binary {
+                                root,
+                                bit_len,
+                                bit_offset,
+                                release,
+                                begun,
+                            });
+                            return Ok(SelectedEtfEncodeAdvance::Retry);
+                        }
+                        let Some(source) = context.etf_iovec_binary_source(root)? else {
+                            return Ok(SelectedEtfEncodeAdvance::Badarg);
+                        };
+                        if !source.etf_iovec_scattered_payload() {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                        Some(source)
+                    } else {
+                        None
+                    };
                     let result = Self::push_encode_event(
                         stream,
                         Event::BeginBinary {
@@ -894,6 +920,11 @@ impl SelectedEtfContinuation {
                         release,
                         begun: !matches!(result, SelectedEtfEncodeAdvance::Retry),
                     });
+                    if matches!(result, SelectedEtfEncodeAdvance::Advanced(_)) {
+                        if let Some(source) = source {
+                            iovec_sources.push(source);
+                        }
+                    }
                     return Ok(result);
                 }
                 if bit_offset < bit_len {
@@ -1843,7 +1874,12 @@ impl SelectedEtfContinuation {
             } => {
                 let mut work = 0usize;
                 while work < SELECTED_ETF_WORK_PER_SLICE as usize {
-                    let advance = Self::advance_encode_frame(context, &mut stream, &mut frames);
+                    let advance = Self::advance_encode_frame(
+                        context,
+                        &mut stream,
+                        &mut frames,
+                        &mut self.iovec_sources,
+                    );
                     match advance? {
                         SelectedEtfEncodeAdvance::Advanced(charged) => {
                             work = work.saturating_add(charged);
@@ -1921,7 +1957,8 @@ impl SelectedEtfContinuation {
                         encoded,
                         work_charged,
                     } => {
-                        let (chunks, magic) = encoded.into_parts();
+                        let (chunks, magic, segments) = encoded.into_iovec_parts();
+                        self.iovec_segments = segments;
                         self.runtime = SelectedEtfRuntime::EncodeReady {
                             chunks: chunks.into(),
                             magic: Some(magic),

@@ -2591,6 +2591,16 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Retain one validated binary source for an OTP iovec payload element.
+    fn etf_iovec_binary_source(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::PreparedResidentBinaryMatchSource>, YieldingResumeFailure>
+    {
+        let _ = root;
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Copy one bounded, left-aligned bit chunk into a host scalar.
     fn etf_bitstring_chunk(
         &mut self,
@@ -3163,6 +3173,15 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<Option<bool>, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.etf_iovec_scattered_payload(root)
+    }
+
+    pub fn etf_iovec_binary_source(
+        &mut self,
+        root: YieldingRootId,
+    ) -> Result<Option<dreamvm_term::PreparedResidentBinaryMatchSource>, YieldingResumeFailure>
+    {
+        self.require_active()?;
+        self.destination.etf_iovec_binary_source(root)
     }
 
     pub fn etf_bitstring_chunk(

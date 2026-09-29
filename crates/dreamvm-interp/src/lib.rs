@@ -43988,6 +43988,29 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Retain the exact immutable binary owner for a scattered iovec part.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_etf_iovec_binary_source(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+    ) -> Result<
+        Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| term.prepare_binary_match_source())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Copy one left-aligned bounded bit chunk into a host scalar.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
