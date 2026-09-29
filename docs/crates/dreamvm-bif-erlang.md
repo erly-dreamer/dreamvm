@@ -826,8 +826,10 @@ OTP's file layout exactly:
   Selected `copying_read/2` copies a generation-stable prefix in bounded
   slices, installs the binary result, then removes those bytes under the
   buffer lock. OTP's exported `read/2` reaches this private NIF for small
-  reads. Its larger iovec path also needs selected `peek_head/1` before
-  the complete public read route is available.
+  reads. The selected queue retains iovec segments and OTP's small-write
+  accumulator. `peek_head/1` returns a shared window over the first segment,
+  so larger `read/2` calls preserve `binary:referenced_byte_size/1` for
+  off-heap heads as OTP does.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before

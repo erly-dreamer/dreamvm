@@ -4,10 +4,9 @@
 //! exists to break out buffering logic from NIF and driver code, and is the
 //! substrate under `file:read_line/1` and other buffered I/O paths.
 //!
-//! DREAM wraps the buffer state in a `Mutex<Vec<u8>>` behind a
-//! `Repr::Resource` term. The Mutex is required by `ErasedResource`'s
-//! `Send + Sync` bounds and serializes byte-buffer access when the resource is
-//! shared between processes on different physical schedulers or host threads.
+//! The selected resource keeps OTP's iovec segments and small-write
+//! accumulator under one mutex. This preserves the head binary's backing
+//! extent when `read_iovec/2` takes a subbinary from it.
 //!
 //! ## NIFs implemented
 //!
@@ -26,7 +25,9 @@
 //! OTP's `wipe/1` is a BEAM function that calls `skip(Buf, size(Buf))`.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -133,22 +134,17 @@ fn exception_lock_order_violation() -> Exception {
 
 /// A growable byte buffer, stored as a `Repr::Resource` term.
 ///
-/// OTP's NIF backing is an iovec queue with a write accumulator
-/// (`buffer_data_t`). DREAM simplifies to a single `Vec<u8>` which is
-/// semantically equivalent for the pure byte-stream operations used by
-/// `file:read_line/1` and similar. The Mutex satisfies `ErasedResource`'s
-/// `Send + Sync` requirement and protects the byte queue across scheduler
-/// threads.
+/// The Mutex protects the byte queue across scheduler threads.
 ///
 /// `external_lock` mirrors OTP's `buffer_data_t.external_lock` atomic:
 /// an advisory mutex used by callers of `try_lock/1` and `unlock/1`,
 /// separate from the Mutex guarding the buffer bytes. `false` = unlocked,
 /// `true` = locked (OTP: `0` / `1`).
 struct PrimBufferResource {
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     buf: Mutex<Vec<u8>>,
-    /// Advanced under `buf` for every selected byte mutation. A yielding
-    /// destructive read retries if another caller changes its source.
-    generation: AtomicU64,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected: Mutex<SelectedBufferState>,
     /// Advisory lock mirroring OTP's `external_lock` atomic.
     /// `false` = unlocked, `true` = locked.
     external_lock: AtomicBool,
@@ -157,8 +153,10 @@ struct PrimBufferResource {
 impl PrimBufferResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
             buf: Mutex::new(Vec::new()),
-            generation: AtomicU64::new(0),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected: Mutex::new(SelectedBufferState::default()),
             external_lock: AtomicBool::new(false),
         })
     }
@@ -166,6 +164,140 @@ impl PrimBufferResource {
     fn into_resource_ref(self: Arc<Self>) -> ResourceRef {
         let erased: Arc<dyn ErasedResource> = self;
         ResourceRef::from_erased(erased, std::any::type_name::<PrimBufferResource>())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedBufferSegment {
+    backing: Arc<[u8]>,
+    offset: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Default)]
+struct SelectedBufferState {
+    queue: VecDeque<SelectedBufferSegment>,
+    accumulator: Vec<u8>,
+    len: usize,
+    generation: u64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PreparedBufferAppend {
+    next_len: usize,
+    next_generation: u64,
+    flush_backing: Option<Arc<[u8]>>,
+    direct: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedBufferState {
+    fn prepare_flush(&mut self) -> Result<Option<Arc<[u8]>>, YieldingResumeFailure> {
+        if self.accumulator.is_empty() {
+            return Ok(None);
+        }
+        self.queue
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        Ok(Some(Arc::from(self.accumulator.as_slice())))
+    }
+
+    fn commit_flush(&mut self, backing: Option<Arc<[u8]>>) {
+        if let Some(backing) = backing {
+            self.queue
+                .push_back(SelectedBufferSegment { backing, offset: 0 });
+            self.accumulator.clear();
+        }
+    }
+
+    fn segment(&self, index: usize) -> Option<&[u8]> {
+        if let Some(segment) = self.queue.get(index) {
+            Some(&segment.backing[segment.offset..])
+        } else if index == self.queue.len() && !self.accumulator.is_empty() {
+            Some(&self.accumulator)
+        } else {
+            None
+        }
+    }
+
+    /// Called after terminal admission. It changes only offsets and queue
+    /// nodes, so it cannot refuse a committed return.
+    fn discard_prefix(&mut self, mut count: usize) {
+        debug_assert!(count <= self.len);
+        self.len -= count;
+        while count != 0 {
+            if let Some(front) = self.queue.front_mut() {
+                let available = front.backing.len() - front.offset;
+                if count < available {
+                    front.offset += count;
+                    break;
+                }
+                count -= available;
+                self.queue.pop_front();
+            } else {
+                self.accumulator.drain(..count);
+                break;
+            }
+        }
+    }
+
+    fn prepare_append(
+        &mut self,
+        chunk: &[Arc<[u8]>],
+        chunk_len: usize,
+    ) -> Result<Option<PreparedBufferAppend>, YieldingResumeFailure> {
+        if chunk_len == 0 {
+            return Ok(None);
+        }
+        let next_len = self
+            .len
+            .checked_add(chunk_len)
+            .ok_or(YieldingResumeFailure::Build)?;
+        let next_generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(YieldingResumeFailure::Build)?;
+        let flush = self.accumulator.len() + chunk_len >= 2048;
+        let direct = flush && chunk_len >= 1024;
+        let queue_growth = usize::from(flush && !self.accumulator.is_empty())
+            + if direct {
+                chunk.iter().filter(|item| !item.is_empty()).count()
+            } else {
+                0
+            };
+        self.queue
+            .try_reserve(queue_growth)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        if !direct {
+            self.accumulator
+                .try_reserve(chunk_len)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+        }
+        let flush_backing = if flush { self.prepare_flush()? } else { None };
+        Ok(Some(PreparedBufferAppend {
+            next_len,
+            next_generation,
+            flush_backing,
+            direct,
+        }))
+    }
+
+    fn commit_append(&mut self, chunk: &[Arc<[u8]>], prepared: PreparedBufferAppend) {
+        self.commit_flush(prepared.flush_backing);
+        if prepared.direct {
+            for item in chunk.iter().filter(|item| !item.is_empty()) {
+                self.queue.push_back(SelectedBufferSegment {
+                    backing: Arc::clone(item),
+                    offset: 0,
+                });
+            }
+        } else {
+            for item in chunk {
+                self.accumulator.extend_from_slice(item);
+            }
+        }
+        self.len = prepared.next_len;
+        self.generation = prepared.next_generation;
     }
 }
 
@@ -190,6 +322,7 @@ impl ErasedResource for PrimBufferResource {
 
 /// Downcast a term to a `&PrimBufferResource`, returning `badarg` on any
 /// mismatch.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn as_prim_buffer(term: &Term) -> Result<&PrimBufferResource, Exception> {
     let ReprView::Resource(r) = term.view() else {
         return Err(badarg());
@@ -206,6 +339,7 @@ fn as_prim_buffer(term: &Term) -> Result<&PrimBufferResource, Exception> {
 ///
 /// Validates the `Repr::Resource` type name and downcasts; returns
 /// `badarg` on any mismatch.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn with_buf<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&mut Vec<u8>) -> Result<R, Exception>,
@@ -338,10 +472,10 @@ pub fn bif_prim_buffer_size_selected<'call>(
             resource
                 .with_downcast::<PrimBufferResource, _>(|resource| {
                     let bytes = resource
-                        .buf
+                        .selected
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner());
-                    u64::try_from(bytes.len()).map_err(|_| ExceptionSpec::SystemLimit)
+                    u64::try_from(bytes.len).map_err(|_| ExceptionSpec::SystemLimit)
                 })
                 .unwrap_or(Err(ExceptionSpec::Badarg))
         })
@@ -438,6 +572,8 @@ impl YieldingBifSeed for PrimBufferReadSeed {
             size: None,
             source_generation: None,
             offset: 0,
+            segment_index: 0,
+            segment_offset: 0,
             output: Vec::new(),
         }))
     }
@@ -451,6 +587,8 @@ struct PrimBufferReadContinuation {
     size: Option<usize>,
     source_generation: Option<u64>,
     offset: usize,
+    segment_index: usize,
+    segment_offset: usize,
     output: Vec<u8>,
 }
 
@@ -483,6 +621,8 @@ impl PrimBufferReadContinuation {
     fn restart_copy(&mut self) {
         self.source_generation = None;
         self.offset = 0;
+        self.segment_index = 0;
+        self.segment_offset = 0;
         self.output.clear();
     }
 
@@ -533,10 +673,10 @@ impl PrimBufferReadContinuation {
                 });
             }
             let mut bytes = resource
-                .buf
+                .selected
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let generation = resource.generation.load(Ordering::Relaxed);
+            let generation = bytes.generation;
             if self.source_generation != Some(generation) {
                 self.restart_copy();
                 self.source_generation = Some(generation);
@@ -547,7 +687,7 @@ impl PrimBufferReadContinuation {
                     reductions: Self::reductions(work),
                 });
             }
-            if size > bytes.len() {
+            if size > bytes.len {
                 drop(bytes);
                 return Self::badarg(context, work);
             }
@@ -563,13 +703,25 @@ impl PrimBufferReadContinuation {
                 return Self::system_limit(context, work);
             }
             if self.offset < size {
-                let take = (size - self.offset).min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
+                let segment = bytes
+                    .segment(self.segment_index)
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                if self.segment_offset == segment.len() {
+                    self.segment_index += 1;
+                    self.segment_offset = 0;
+                    work += 1;
+                    continue;
+                }
+                let take = (size - self.offset)
+                    .min(segment.len() - self.segment_offset)
+                    .min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
                 self.output
                     .try_reserve(take)
                     .map_err(|_| YieldingResumeFailure::Allocation)?;
                 self.output
-                    .extend_from_slice(&bytes[self.offset..self.offset + take]);
+                    .extend_from_slice(&segment[self.segment_offset..self.segment_offset + take]);
                 self.offset += take;
+                self.segment_offset += take;
                 work += take;
                 continue;
             }
@@ -583,6 +735,7 @@ impl PrimBufferReadContinuation {
                 };
                 Some(next)
             };
+            let flush_backing = bytes.prepare_flush()?;
             let output = std::mem::take(&mut self.output);
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
                 debug_assert!(roots.is_empty());
@@ -600,9 +753,10 @@ impl PrimBufferReadContinuation {
                 self.restart_copy();
                 return Err(error);
             }
-            drop(bytes.drain(..size));
+            bytes.commit_flush(flush_backing);
+            bytes.discard_prefix(size);
             if let Some(generation) = next_generation {
-                resource.generation.store(generation, Ordering::Relaxed);
+                bytes.generation = generation;
             }
             return Ok(YieldingBifStep::Complete {
                 reductions: Self::reductions(work),
@@ -695,6 +849,8 @@ impl YieldingBifSeed for PrimBufferWriteSeed {
             head: None,
             binary: None,
             chunk: Vec::new(),
+            active: Vec::new(),
+            chunk_len: 0,
             elements: 0,
         }))
     }
@@ -711,7 +867,9 @@ struct PrimBufferWriteContinuation {
     cursor: Option<YieldingRootId>,
     head: Option<YieldingRootId>,
     binary: Option<(usize, usize)>,
-    chunk: Vec<u8>,
+    chunk: Vec<Arc<[u8]>>,
+    active: Vec<u8>,
+    chunk_len: usize,
     elements: usize,
 }
 
@@ -757,27 +915,17 @@ impl PrimBufferWriteContinuation {
             })
             .ok_or(YieldingResumeFailure::BackendInvariant)?;
         let mut bytes = resource
-            .buf
+            .selected
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if bytes.len().checked_add(self.chunk.len()).is_none() {
-            drop(bytes);
-            return Self::system_limit(context, work);
-        }
-        let next_generation = if self.chunk.is_empty() {
-            None
-        } else {
-            match resource.generation.load(Ordering::Relaxed).checked_add(1) {
-                Some(generation) => Some(generation),
-                None => {
-                    drop(bytes);
-                    return Self::system_limit(context, work);
-                }
+        let prepared = match bytes.prepare_append(&self.chunk, self.chunk_len) {
+            Ok(prepared) => prepared,
+            Err(YieldingResumeFailure::Build) => {
+                drop(bytes);
+                return Self::system_limit(context, work);
             }
+            Err(error) => return Err(error),
         };
-        bytes
-            .try_reserve(self.chunk.len())
-            .map_err(|_| YieldingResumeFailure::Allocation)?;
         if final_chunk {
             let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, roots| {
                 debug_assert!(roots.is_empty());
@@ -787,11 +935,11 @@ impl PrimBufferWriteContinuation {
             .map_err(|_| YieldingResumeFailure::Build)?;
             context.return_prepared_term_plan(plan)?;
         }
-        bytes.extend_from_slice(&self.chunk);
-        if let Some(generation) = next_generation {
-            resource.generation.store(generation, Ordering::Relaxed);
+        if let Some(prepared) = prepared {
+            bytes.commit_append(&self.chunk, prepared);
         }
         self.chunk.clear();
+        self.chunk_len = 0;
         self.elements = 0;
         Ok(if final_chunk {
             YieldingBifStep::Complete {
@@ -865,7 +1013,11 @@ impl PrimBufferWriteContinuation {
             }
             let (len, offset) = self.binary.expect("buffer write classified a binary");
             if offset == len {
+                self.chunk
+                    .try_reserve(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
                 context.release_root(head)?;
+                self.chunk.push(Arc::from(std::mem::take(&mut self.active)));
                 self.head = None;
                 self.binary = None;
                 self.elements += 1;
@@ -873,20 +1025,23 @@ impl PrimBufferWriteContinuation {
                 continue;
             }
             let take = (len - offset).min(PRIM_BUFFER_WRITE_WORK_PER_SLICE - work);
-            self.chunk
+            self.active
                 .try_reserve(take)
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
-            let before = self.chunk.len();
+            let before = self.active.len();
             match context.with_binary_window(head, offset, take, |window| {
-                self.chunk.extend_from_slice(window);
+                self.active.extend_from_slice(window);
             }) {
-                Ok(Some(())) => self.binary = Some((len, offset + take)),
+                Ok(Some(())) => {
+                    self.binary = Some((len, offset + take));
+                    self.chunk_len += take;
+                }
                 Ok(None) => {
-                    self.chunk.truncate(before);
+                    self.active.truncate(before);
                     return Err(YieldingResumeFailure::Projection);
                 }
                 Err(error) => {
-                    self.chunk.truncate(before);
+                    self.active.truncate(before);
                     return Err(error);
                 }
             }
@@ -960,30 +1115,33 @@ pub fn bif_prim_buffer_skip_selected<'call>(
         value.with_resource(|resource| {
             resource.with_downcast::<PrimBufferResource, _>(|resource| {
                 let mut bytes = resource
-                    .buf
+                    .selected
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 let size = usize::try_from(size).map_err(|_| ExceptionSpec::Badarg)?;
-                if size > bytes.len() {
+                if size > bytes.len {
                     return Err(ExceptionSpec::Badarg);
                 }
                 let next_generation = if size == 0 {
                     None
                 } else {
                     Some(
-                        resource
+                        bytes
                             .generation
-                            .load(Ordering::Relaxed)
                             .checked_add(1)
                             .ok_or(ExceptionSpec::SystemLimit)?,
                     )
                 };
+                let flush_backing = bytes
+                    .prepare_flush()
+                    .map_err(|_| ExceptionSpec::SystemLimit)?;
                 let outcome = call
                     .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
                     .map_err(selected_install_error)?;
-                drop(bytes.drain(..size));
+                bytes.commit_flush(flush_backing);
+                bytes.discard_prefix(size);
                 if let Some(generation) = next_generation {
-                    resource.generation.store(generation, Ordering::Relaxed);
+                    bytes.generation = generation;
                 }
                 Ok(outcome)
             })
@@ -1047,12 +1205,12 @@ pub fn bif_prim_buffer_find_byte_index(buf: Term, needle: Term) -> Result<Term, 
 ///
 /// OTP source: `prim_buffer_nif.c` `peek_head_nif` --
 /// `enif_ioq_peek_head` returns the first iovec segment without dequeuing.
-/// DREAM's flat `Vec<u8>` is a single iovec segment, so peek_head returns
-/// the entire buffer content as a binary.
+/// The selected resource retains the front iovec segment's backing extent.
 ///
 /// Called by `prim_buffer:read_iovec/2` (which is called by
 /// `prim_file:read_line/1`) to obtain the head segment size before
 /// deciding whether to copy or extract a sub-binary.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_peek_head(buf: Term) -> Result<Term, Exception> {
     with_buf(&buf, |v| {
@@ -1062,6 +1220,114 @@ pub fn bif_prim_buffer_peek_head(buf: Term) -> Result<Term, Exception> {
         }
         Ok(Term::binary(v.clone()))
     })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "peek_head", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_peek_head_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(PrimBufferPeekSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferPeekSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for PrimBufferPeekSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [buffer] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(PrimBufferPeekContinuation { buffer: *buffer }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct PrimBufferPeekContinuation {
+    buffer: YieldingRootId,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for PrimBufferPeekContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PrimBufferPeekContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let Some(resource_ref) = context.resource_ref(self.buffer)? else {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        };
+        if resource_ref.type_name() != std::any::type_name::<PrimBufferResource>() {
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+        let resource = resource_ref
+            .as_erased_any()
+            .downcast_ref::<PrimBufferResource>()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let mut state = resource
+            .selected
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.len == 0 {
+            drop(state);
+            context.raise_badarg()?;
+            return Ok(YieldingBifStep::Complete { reductions: 0 });
+        }
+        let flush_backing = state.prepare_flush()?;
+        let (backing, offset) = if let Some(front) = state.queue.front() {
+            (Arc::clone(&front.backing), front.offset)
+        } else {
+            (
+                Arc::clone(flush_backing.as_ref().expect("nonempty buffer has a head")),
+                0,
+            )
+        };
+        let len = backing.len() - offset;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let binary = builder.shared_binary_window(backing, offset, len)?;
+            builder.select_result(binary)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        state.commit_flush(flush_backing);
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
 }
 
 // ---------------------------------------------------------------------------
