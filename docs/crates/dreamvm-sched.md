@@ -1828,10 +1828,11 @@ Selected process-exit tracing is prepared before close and committed before
 apply/eval cleanup, port and resource teardown, relationship retirement, and
 physical PID close. Ordinary and contained exits use the same prepared
 process-tracer delivery. The scheduler retains the tracee's exact VM registry
-authority and snapshots the route and timestamp once, so retries cannot
-retarget an event or resample time. The selected exit terminal still publishes
-only to a process tracer. Typed per-session port and module exit fanout remains
-a scheduler integration gap.
+authority and snapshots ordered session routes and timestamps once, so retries
+cannot retarget an event or resample time. Process and IP-port tracers, including
+the built-in `erl_tracer` module's process or port State, share one preclose
+fanout. Each IP frame is admitted before any route publishes. A nonlocal port
+State is discarded for its own route, preserving other sessions' events.
 
 Selected local call tracing uses the same destination-owned publication law.
 The interpreter yields a move-only call recipe at the call instruction. The
@@ -2828,9 +2829,9 @@ exit reason is `normal` or an immutable `OwnedTerm`; it never exports the
 process-internal resident reason root. Application-controller node termination
 uses the frozen close census and final selected reason, and overrides the
 active exit only after the retained post-effect settles. Selected exit tracing
-still requires a complete owned adapter for process, IP-port, and module tracer
-targets; the scheduler does not project its final reason through the legacy
-`Term` trace surface.
+uses an owned process or IP-port carrier for each ordered session route and
+never projects its final reason through the legacy `Term` trace surface. An
+unknown tracer module remains a contained invariant failure.
 An auxiliary exit can discover node termination between slots. Its scheduler
 I/O holder retains the complete `OwnedTerm` reason until `run_one` or the
 active completion publishes `NodeTerminated`. The former off-heap detachment
