@@ -87,12 +87,12 @@ use dreamvm_error::{
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
 
-#[cfg(feature = "term-heap-kernel-migration")]
-use crate::zlib_deflate_ffi::DeflateInitError;
 use crate::zlib_deflate_ffi::{
     DEFAULT_MEM_LEVEL, DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate,
     STRATEGY_DEFAULT, STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
 };
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::zlib_deflate_ffi::{DeflateInitError, DeflateStepStatus};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Pid, ReprView, ResourceRef, Term};
@@ -423,7 +423,7 @@ pub(crate) struct ZlibStreamResource {
     /// codec NIF consumes them. The FIFO is independent of the inverse raw
     /// stream buffer and shares this resource's controller/state lifetime.
     #[cfg(feature = "term-heap-kernel-migration")]
-    selected_input: Mutex<VecDeque<Vec<u8>>>,
+    selected_input: Mutex<VecDeque<SelectedZlibInputChunk>>,
     /// The controlling process, recorded at `open/0` and updated by
     /// `set_controlling_process/2`. `None` when the stream was opened off a
     /// scheduler slot (unit tests) where no caller pid is attributable; in that
@@ -431,6 +431,12 @@ pub(crate) struct ZlibStreamResource {
     /// This mirrors OTP's `zlib_data_t.controlling_process`
     /// (`zlib_nif.c::zlib_process_check`).
     owner: Mutex<Option<Pid>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibInputChunk {
+    bytes: Vec<u8>,
+    offset: usize,
 }
 
 impl ZlibStreamResource {
@@ -1213,7 +1219,10 @@ impl SelectedZlibEnqueue {
             builder.select_result(ok)
         })?;
         if !self.bytes.is_empty() {
-            queue.push_back(std::mem::take(&mut self.bytes));
+            queue.push_back(SelectedZlibInputChunk {
+                bytes: std::mem::take(&mut self.bytes),
+                offset: 0,
+            });
         }
         Ok(YieldingBifStep::Complete {
             reductions: Self::reductions(work),
@@ -1228,6 +1237,277 @@ impl YieldingBifContinuation for SelectedZlibEnqueue {
         context: &mut YieldingResumeContext<'_>,
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
+}
+
+/// One bounded invocation of OTP's private deflate codec. The public
+/// `zlib:deflate/3` wrapper supplies 8 KiB input and output limits, and calls
+/// this NIF repeatedly while it returns `continue`. The continuation retains
+/// its completed result after the live zlib state advances, so destination
+/// refusal can retry without replaying compression or queue consumption.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "deflate_nif",
+    arity = 4,
+    cost = 256,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_deflate_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    const CHUNK: c_int = 8 * 1024;
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let options: Result<[c_int; 3], ExceptionSpec> = (|| {
+        Ok([
+            selected_zlib_int(args, 1)?,
+            selected_zlib_int(args, 2)?,
+            selected_zlib_int(args, 3)?,
+        ])
+    })();
+    let [input_chunk, output_chunk, flush] = match options {
+        Ok(options) => options,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    // The private NIF is not exported by pinned `zlib.erl`; these are its
+    // literal wrapper limits. Keep the host operation bounded even if an
+    // invalid private call reaches this surface.
+    if input_chunk != CHUNK || output_chunk != CHUNK {
+        return selected_zlib_raise(call, ExceptionSpec::Badarg);
+    }
+    let flush = match flush {
+        0 => DeflateFlush::None,
+        2 => DeflateFlush::Sync,
+        3 => DeflateFlush::Full,
+        4 => DeflateFlush::Finish,
+        _ => return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error")),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if !matches!(
+        &*stream.state.lock().unwrap_or_else(|p| p.into_inner()),
+        StreamState::Deflate(_)
+    ) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedDeflateSeed {
+        resource,
+        flush,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDeflateSeed {
+    resource: ResourceRef,
+    flush: DeflateFlush,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedDeflateSeed {
+    fn root_seed_count(&self) -> usize {
+        0
+    }
+
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedDeflate {
+            resource: self.resource,
+            flush: self.flush,
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDeflateTerminal {
+    Chunk { finished: bool, bytes: Vec<u8> },
+    Atom(&'static str),
+    Error(&'static str),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedDeflate {
+    resource: ResourceRef,
+    flush: DeflateFlush,
+    terminal: Option<SelectedDeflateTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedDeflate {
+    const CHUNK: usize = 8 * 1024;
+
+    fn compute(&mut self) -> Result<(), YieldingResumeFailure> {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        let StreamState::Deflate(deflate) = &mut *state else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        let mut queue = stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(Self::CHUNK)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        output.resize(Self::CHUNK, 0);
+        let mut consumed = 0usize;
+        let mut produced = 0usize;
+        let mut status = DeflateStepStatus::Ok;
+
+        while status == DeflateStepStatus::Ok
+            && !queue.is_empty()
+            && consumed < Self::CHUNK
+            && produced < Self::CHUNK
+        {
+            let front = queue.front().expect("nonempty queue has a front");
+            let available = &front.bytes[front.offset..];
+            let take = available.len().min(Self::CHUNK - consumed);
+            let step = deflate
+                .enc
+                .step(
+                    &available[..take],
+                    &mut output[produced..],
+                    DeflateFlush::None,
+                )
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            consumed += step.consumed;
+            produced += step.produced;
+            status = step.status;
+            let front = queue.front_mut().expect("stepped front remains queued");
+            front.offset += step.consumed;
+            if front.offset == front.bytes.len() {
+                queue.pop_front();
+            }
+            if step.consumed == 0 && step.produced == 0 {
+                break;
+            }
+        }
+
+        if status == DeflateStepStatus::Ok && queue.is_empty() && produced < Self::CHUNK {
+            let step = deflate
+                .enc
+                .step(&[], &mut output[produced..], self.flush)
+                .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+            produced += step.produced;
+            status = step.status;
+        }
+        let queue_remaining = !queue.is_empty();
+        output.truncate(produced);
+        self.terminal = Some(match status {
+            DeflateStepStatus::StreamError => SelectedDeflateTerminal::Error("stream_error"),
+            DeflateStepStatus::DataError => SelectedDeflateTerminal::Error("data_error"),
+            DeflateStepStatus::MemoryError => SelectedDeflateTerminal::Atom("mem_error"),
+            DeflateStepStatus::VersionError => SelectedDeflateTerminal::Atom("version_error"),
+            DeflateStepStatus::Errno | DeflateStepStatus::Other => {
+                SelectedDeflateTerminal::Atom("unknown_error")
+            }
+            DeflateStepStatus::Ok | DeflateStepStatus::StreamEnd | DeflateStepStatus::Buffer
+                if consumed == 0 && produced == 0 && queue_remaining =>
+            {
+                SelectedDeflateTerminal::Error("data_error")
+            }
+            DeflateStepStatus::Ok | DeflateStepStatus::StreamEnd | DeflateStepStatus::Buffer => {
+                SelectedDeflateTerminal::Chunk {
+                    finished: !queue_remaining && produced < Self::CHUNK,
+                    bytes: output,
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let terminal = self.terminal.as_ref().expect("codec result is retained");
+        match terminal {
+            SelectedDeflateTerminal::Chunk { finished, bytes } => {
+                let finished = *finished;
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len())
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                copy.extend_from_slice(bytes);
+                context.return_term(&[], move |builder, _| {
+                    let tag = builder.atom(erly_symbols::Atom::known(if finished {
+                        "finished"
+                    } else {
+                        "continue"
+                    }))?;
+                    let nil = builder.nil()?;
+                    let chunks = if copy.is_empty() {
+                        nil
+                    } else {
+                        let binary =
+                            builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(copy))?;
+                        builder.cons(binary, nil)?
+                    };
+                    let result = builder.tuple(&[tag, chunks])?;
+                    builder.select_result(result)
+                })?;
+            }
+            SelectedDeflateTerminal::Atom(name) => {
+                context.return_term(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(atom)
+                })?;
+            }
+            SelectedDeflateTerminal::Error(reason) => {
+                context.raise_error(&[], |builder, _| {
+                    let atom = builder.atom(erly_symbols::Atom::known(reason))?;
+                    builder.select_result(atom)
+                })?;
+            }
+        }
+        self.terminal = None;
+        Ok(YieldingBifStep::Complete { reductions: 256 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedDeflate {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = (|| {
+            if self.terminal.is_none() {
+                self.compute()?;
+            }
+            self.publish(context)
+        })();
+        match result {
             Err(YieldingResumeFailure::Allocation)
             | Err(YieldingResumeFailure::Build)
             | Err(YieldingResumeFailure::RootInventory) => {
