@@ -330,3 +330,35 @@ fn deflate_end_with_queued_input_matches_otp() {
 "#,
     );
 }
+
+/// An inflate stream must reach the compressed end marker before its end NIF
+/// can return `ok`. A never-used stream and one with only the header both
+/// raise OTP's data_error, then remain closable.
+#[test]
+fn inflate_end_before_stream_end_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: inflate_end_before_stream_end_matches_otp requires mise OTP 29.0.5");
+        return;
+    };
+    let dir = tempdir();
+    assert_escript_matches(
+        &otp_root,
+        &dir,
+        "inflate_end_incomplete.escript",
+        r#"main(_) ->
+    Z0 = zlib:open(),
+    ok = zlib:inflateInit(Z0),
+    Never = result(fun() -> zlib:inflateEnd(Z0) end),
+    ok = zlib:close(Z0),
+    Compressed = zlib:compress(<<"incomplete stream">>),
+    Z1 = zlib:open(),
+    ok = zlib:inflateInit(Z1),
+    _ = zlib:inflate(Z1, binary:part(Compressed, 0, 2)),
+    Partial = result(fun() -> zlib:inflateEnd(Z1) end),
+    ok = zlib:close(Z1),
+    io:format("~p~n", [{Never, Partial}]).
+result(F) ->
+    try F() of Value -> Value catch error:Reason -> Reason end.
+"#,
+    );
+}

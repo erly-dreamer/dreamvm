@@ -3591,47 +3591,6 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
     })
 }
 
-/// `zlib:inflateEnd(Z) -> ok`
-///
-/// Finalise and release inflate resources.
-///
-/// Raises `error:data_error` when the stream has not reached `Z_STREAM_END`,
-/// matching OTP's NIF contract:
-///
-/// ```c
-/// if(res == Z_OK && (!d->eos_seen || enif_ioq_size(d->input_queue) > 0)) {
-///     res = Z_DATA_ERROR;
-/// }
-/// ```
-/// (`erts/emulator/nifs/common/zlib_nif.c:921-923`)
-///
-/// Observed OTP behaviour: `inflateEnd` on a stream that was `inflateInit`'d but
-/// never had data fed through it, or on a stream that only received partial input
-/// (did not reach `Z_STREAM_END`), raises `error:data_error`. A stream that was
-/// fully inflated (saw `Z_STREAM_END`) returns `ok`.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `inflateEnd/1`.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "inflateEnd", arity = 1, cost = 5)]
-pub fn bif_zlib_inflate_end(z: Term) -> Result<Term, Exception> {
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &*guard {
-            StreamState::Inflate(is) => {
-                // OTP raises data_error when the stream never reached Z_STREAM_END.
-                let eos = is.eos;
-                *guard = StreamState::Uninit;
-                if eos {
-                    Ok(atom_ok())
-                } else {
-                    Err(data_error())
-                }
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(badarg()),
-        }
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Reset + adjacent streaming BIFs
 // ---------------------------------------------------------------------------
@@ -3966,9 +3925,6 @@ mod tests {
 
         assert_eq!(iolist_bytes(&decompressed), input);
 
-        // inflateEnd.
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
-
         // close.
         bif_zlib_close_inner(z).unwrap();
     }
@@ -4062,7 +4018,6 @@ mod tests {
             _ => panic!("expected tuple, got {:?}", result),
         }
 
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4114,7 +4069,6 @@ mod tests {
 
         assert!(finished, "safeInflate did not reach the end of the stream");
         assert_eq!(output, input);
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4124,12 +4078,8 @@ mod tests {
     /// OTP NIF reference: `zlib_nif.c` -- `Z_BUF_ERROR` (no progress, no input)
     /// maps to `{continue, []}`.
     ///
-    /// NOTE: The stream intentionally feeds only half the compressed bytes.
-    /// `inflateEnd` on a stream that never reached `Z_STREAM_END` raises
-    /// `error:data_error` per OTP semantics (zlib_nif.c:921-923).  The test
-    /// asserts the `{continue, ...}` intermediate return and confirms that the
-    /// stream, once properly closed via `close/1` (not `inflateEnd`), does not
-    /// leak resources.
+    /// The stream intentionally feeds only half the compressed bytes. This
+    /// test checks the intermediate result, then closes the partial stream.
     #[test]
     fn safe_inflate_continue_on_empty_input() {
         // Compress something to get valid zlib bytes.
@@ -4165,20 +4115,7 @@ mod tests {
             _ => panic!("expected tuple"),
         }
 
-        // inflateEnd on a partial (incomplete) stream raises data_error per OTP.
-        // This matches zlib_nif.c:921: `!d->eos_seen => Z_DATA_ERROR`.
-        match bif_zlib_inflate_end_inner(z.clone()) {
-            Err(exc) => {
-                assert_eq!(exc.class.as_str(), "error");
-                match exc.value.view() {
-                    ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "data_error"),
-                    other => panic!("expected data_error atom, got {other:?}"),
-                }
-            }
-            Ok(ok) => panic!("inflateEnd on incomplete stream must raise data_error, got {ok:?}"),
-        }
-
-        // close/1 still works after the stream transitions back to Uninit.
+        // Closing a partially fed resource releases the decoder.
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4350,13 +4287,6 @@ mod tests {
             _ => panic!("expected binary"),
         }
 
-        // inflateEnd on a stream that never consumed data raises data_error in
-        // OTP (zlib_nif.c:921-923: Z_DATA_ERROR when !eos_seen). DREAM now
-        // matches this behaviour. Ignore the error here since this test is
-        // specifically about inflateGetDictionary, not inflateEnd semantics;
-        // the inflateEnd/deflateEnd data_error contract is tested separately in
-        // `inflate_end_on_never_used_stream_raises_data_error`.
-        let _ = bif_zlib_inflate_end_inner(z.clone());
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4489,7 +4419,6 @@ mod tests {
         bif_zlib_inflate_init_3_inner(z.clone(), int_term(15), atom_term("cut")).unwrap();
         let out = bif_zlib_inflate_2_inner(z.clone(), compressed).unwrap();
         assert_eq!(iolist_bytes(&out), input);
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4563,7 +4492,6 @@ mod tests {
             // Raw inflate (-15) -- the rebar3 zip:foldl / prim_zip shape.
             bif_zlib_inflate_init_2_inner(z.clone(), int_term(-15)).unwrap();
             let out = bif_zlib_inflate_2_inner(z.clone(), Term::binary(otp_compressed)).unwrap();
-            bif_zlib_inflate_end_inner(z.clone()).unwrap();
             bif_zlib_close_inner(z).unwrap();
 
             let bytes = iolist_bytes(&out);
@@ -4653,7 +4581,6 @@ mod tests {
             "chunked inflate != OTP original"
         );
 
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4721,7 +4648,6 @@ mod tests {
         // Pre-fix THIS call panicked: cumulative total_in indexed into the 2nd
         // chunk's shorter slice.
         let o2 = bif_zlib_inflate_2_inner(z.clone(), Term::binary(split_b)).unwrap();
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
 
         let mut reassembled = Vec::new();
@@ -4768,7 +4694,6 @@ mod tests {
                 expected.len()
             );
         }
-        bif_zlib_inflate_end_inner(z.clone()).unwrap();
         bif_zlib_close_inner(z).unwrap();
     }
 
@@ -4828,7 +4753,6 @@ mod tests {
         let zi = bif_zlib_open_inner().unwrap();
         bif_zlib_inflate_init_2_inner(zi.clone(), int_term(-15)).unwrap();
         let back = bif_zlib_inflate_2_inner(zi.clone(), Term::binary(compressed)).unwrap();
-        bif_zlib_inflate_end_inner(zi.clone()).unwrap();
         bif_zlib_close_inner(zi).unwrap();
 
         let bytes = iolist_bytes(&back);

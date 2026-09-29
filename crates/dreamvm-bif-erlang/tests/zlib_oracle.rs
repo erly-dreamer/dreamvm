@@ -63,7 +63,7 @@ fn unwrap_bif_return(r: NativeOutcome) -> Term {
 /// Streaming deflate/inflate round-trip for the default zlib format.
 ///
 /// This exercises the streaming BIFs (`open`, `deflateInit`, `deflate` with
-/// `finish`, `inflateInit`, `inflate`, `inflateEnd`, `close`)
+/// `finish`, `inflateInit`, `inflate`, `close`)
 /// on the same data path as a round-trip. Not OTP-byte-committed because the
 /// streaming output is compressed data; the property under test is correctness,
 /// not exact byte identity.
@@ -85,9 +85,6 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
     let inflate_ref = bif_table
         .lookup("zlib", "inflate", 2)
         .expect("zlib:inflate/2");
-    let inflate_end_ref = bif_table
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let input_data = b"streaming deflate/inflate round-trip test data";
     let finish_atom = atom_term("finish");
@@ -118,7 +115,6 @@ fn zlib_streaming_deflate_inflate_roundtrip() {
         "streaming round-trip must recover original bytes"
     );
 
-    unwrap_bif_return(bif_table.dispatch(inflate_end_ref, std::slice::from_ref(&z)));
     unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));
 
     eprintln!("zlib_streaming_deflate_inflate_roundtrip: passed");
@@ -143,9 +139,6 @@ fn zlib_streaming_gzip_roundtrip() {
     let inflate_ref = bif_table
         .lookup("zlib", "inflate", 2)
         .expect("zlib:inflate/2");
-    let inflate_end_ref = bif_table
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
     let close_ref = bif_table.lookup("zlib", "close", 1).expect("zlib:close/1");
 
     let input_data = b"gzip streaming round-trip";
@@ -189,7 +182,6 @@ fn zlib_streaming_gzip_roundtrip() {
         "gzip streaming round-trip must recover original bytes"
     );
 
-    unwrap_bif_return(bif_table.dispatch(inflate_end_ref, std::slice::from_ref(&z)));
     unwrap_bif_return(bif_table.dispatch(close_ref, &[z]));
 
     eprintln!("zlib_streaming_gzip_roundtrip: passed");

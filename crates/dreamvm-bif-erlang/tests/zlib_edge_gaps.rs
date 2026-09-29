@@ -303,100 +303,6 @@ fn close_twice_raises_not_initialized() {
 }
 
 // ---------------------------------------------------------------------------
-// 5. inflateEnd on incomplete streams raises data_error
-// ---------------------------------------------------------------------------
-
-/// `zlib:inflateEnd/1` on a stream that has not seen `Z_STREAM_END` must raise
-/// `error:data_error`. OTP NIF source:
-///
-/// ```c
-/// if(res == Z_OK && (!d->eos_seen || enif_ioq_size(d->input_queue) > 0)) {
-///     res = Z_DATA_ERROR;
-/// }
-/// ```
-/// (`erts/emulator/nifs/common/zlib_nif.c:921-923`)
-///
-/// Two cases that OTP treats as incomplete:
-/// - The stream was `inflateInit`'d but never had any data inflated through it.
-/// - The stream was partially inflated (less than the full compressed input was
-///   consumed and `Z_STREAM_END` was not reached).
-///
-/// A stream that WAS fully inflated (saw `Z_STREAM_END`) returns `ok`.
-#[test]
-fn inflate_end_on_never_used_stream_raises_data_error() {
-    let bif = BifTable::new();
-    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
-    let inflate_init_ref = bif
-        .lookup("zlib", "inflateInit", 1)
-        .expect("zlib:inflateInit/1");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
-    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
-
-    // inflateInit followed immediately by inflateEnd: data_error.
-    let z = ok_term(bif.dispatch(open_ref, &[]));
-    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
-
-    match bif.dispatch(inflate_end_ref, std::slice::from_ref(&z)) {
-        NativeOutcome::Except(exc) => {
-            assert_eq!(
-                exc.class.as_str(),
-                "error",
-                "inflateEnd on never-used stream: wrong exception class"
-            );
-            match exc.value.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "data_error",
-                    "inflateEnd on never-used stream must raise data_error, got {:?}",
-                    a.atom().as_str()
-                ),
-                other => panic!("inflateEnd on never-used stream: non-atom reason: {other:?}"),
-            }
-        }
-        br => {
-            panic!("inflateEnd on never-used stream must raise data_error but returned {br:?}")
-        }
-    }
-
-    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
-}
-
-/// `zlib:inflateEnd/1` on a COMPLETE inflate stream (saw `Z_STREAM_END`) returns
-/// `ok`. Regression guard: ensure the fix does not break the happy path.
-#[test]
-fn inflate_end_on_complete_stream_returns_ok() {
-    let bif = BifTable::new();
-    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
-    let inflate_init_ref = bif
-        .lookup("zlib", "inflateInit", 1)
-        .expect("zlib:inflateInit/1");
-    let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
-    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
-
-    let compressed = zlib_fixture(b"inflate end complete stream test");
-
-    let z = ok_term(bif.dispatch(open_ref, &[]));
-    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
-    ok_term(bif.dispatch(inflate_ref, &[z.clone(), compressed]));
-
-    let end_result = bif.dispatch(inflate_end_ref, std::slice::from_ref(&z));
-    match end_result {
-        NativeOutcome::Return(t) => assert!(
-            matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-            "inflateEnd after complete inflate must return ok, got {t:?}"
-        ),
-        other => panic!("inflateEnd after complete inflate: unexpected return {other:?}"),
-    }
-
-    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
-}
-
-// ---------------------------------------------------------------------------
 // 7. Dictionary round-trip via inflate/2
 // ---------------------------------------------------------------------------
 
@@ -439,9 +345,6 @@ fn dictionary_inflate2_roundtrip() {
     let inflate_setdict_ref = bif
         .lookup("zlib", "inflateSetDictionary", 2)
         .expect("zlib:inflateSetDictionary/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let dict = b"Content-Type: application/json\r\nUser-Agent: test\r\n".to_vec();
     let input = b"Content-Type: application/json\r\nContent-Length: 128\r\n".to_vec();
@@ -503,7 +406,6 @@ fn dictionary_inflate2_roundtrip() {
         "inflate(Z, <<>>) after inflateSetDictionary must recover original input"
     );
 
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 }
 
@@ -540,9 +442,6 @@ fn dictionary_safe_inflate_roundtrip() {
     let safe_inflate_ref = bif
         .lookup("zlib", "safeInflate", 2)
         .expect("zlib:safeInflate/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let dict = b"Content-Type: application/json\r\nUser-Agent: test\r\n".to_vec();
     let input = b"Content-Type: application/json\r\nContent-Length: 128\r\n".to_vec();
@@ -608,7 +507,6 @@ fn dictionary_safe_inflate_roundtrip() {
         other => panic!("expected {{finished, Output}} from safeInflate, got {other:?}"),
     }
 
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 }
 
@@ -638,9 +536,6 @@ fn multi_chunk_deflate_inflate_roundtrip() {
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
     let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let z = ok_term(bif.dispatch(open_ref, &[]));
     ok_term(bif.dispatch(deflate_init_ref, &[z.clone(), atom_term("default")]));
@@ -685,7 +580,6 @@ fn multi_chunk_deflate_inflate_roundtrip() {
     let decompressed = as_binary(&ok_term(
         bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(all)]),
     ));
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 
     assert_eq!(
@@ -716,9 +610,6 @@ fn windowbits_raw_deflate_inflate_roundtrip() {
         .lookup("zlib", "inflateInit", 2)
         .expect("zlib:inflateInit/2");
     let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let input = b"test data for raw deflate windowbits -15";
 
@@ -760,7 +651,6 @@ fn windowbits_raw_deflate_inflate_roundtrip() {
     let out = as_binary(&ok_term(
         bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(raw_compressed)]),
     ));
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 
     assert_eq!(
@@ -787,9 +677,6 @@ fn windowbits_gzip_streaming_roundtrip() {
         .lookup("zlib", "inflateInit", 2)
         .expect("zlib:inflateInit/2");
     let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
-    let inflate_end_ref = bif
-        .lookup("zlib", "inflateEnd", 1)
-        .expect("zlib:inflateEnd/1");
 
     let input = b"test data for gzip streaming window_bits 31";
 
@@ -825,7 +712,6 @@ fn windowbits_gzip_streaming_roundtrip() {
     let out = as_binary(&ok_term(
         bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(gz_compressed)]),
     ));
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 
     assert_eq!(
