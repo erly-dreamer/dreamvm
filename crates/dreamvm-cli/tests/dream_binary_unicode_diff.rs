@@ -269,6 +269,11 @@ main(_) ->
     Pr("dec_u_le",        binary:decode_unsigned(<<78, 97, 188, 0>>, little)),
     Pr("dec_u_empty",     binary:decode_unsigned(<<>>)),
     Pr("dec_u_leading0",  binary:decode_unsigned(<<0, 0, 1>>)),
+    Pr("dec_u_long_zero_prefix", binary:decode_unsigned(
+        <<(binary:copy(<<0>>, 1024))/binary, 42>>)),
+    UnalignedUnsignedBacking = <<7:3, 16#12:8, 16#34:8, 0:5>>,
+    <<_:3, UnalignedUnsigned:16/bitstring, _/bitstring>> = UnalignedUnsignedBacking,
+    Pr("dec_u_unaligned", binary:decode_unsigned(UnalignedUnsigned)),
     Pr("dec_u_bignum",    binary:decode_unsigned(<<16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF, 16#FF>>)),
 
     %% --- binary:encode_hex/{1,2}, decode_hex/1 ---

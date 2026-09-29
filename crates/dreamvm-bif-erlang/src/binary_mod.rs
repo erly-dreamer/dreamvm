@@ -27,7 +27,6 @@ use std::sync::Arc;
 #[cfg(feature = "term-heap-kernel-migration")]
 use aho_corasick::Anchored;
 use aho_corasick::{MatchKind, automaton::Automaton, nfa::noncontiguous::NFA};
-use num_bigint::{BigInt as NumBigInt, Sign};
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::EnvOps;
@@ -3922,75 +3921,6 @@ pub fn bif_binary_encode_unsigned_2_selected<'call>(
 //   - Result is always non-negative.  Fits in i64 -> `Repr::Int`; otherwise
 //     `Repr::BigInt` (via `Term::bigint_or_int`).
 
-/// `binary:decode_unsigned(Bin) -> non_neg_integer()`. Defaults to big endian.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_decode_unsigned_1` (~line 2828).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
-pub fn bif_binary_decode_unsigned_1(bin: Term) -> Result<Term, Exception> {
-    decode_unsigned_inner(&bin, true)
-}
-
-/// `binary:decode_unsigned(Bin, Endianness) -> non_neg_integer()`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_decode_unsigned_2` (~line 2833).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
-pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term, Exception> {
-    let big = parse_endianness(&endianness)?;
-    decode_unsigned_inner(&bin, big)
-}
-
-/// Core decode_unsigned implementation.
-///
-/// Takes a binary and interprets it as a non-negative integer in the given
-/// byte order.  Leading zero bytes (MSB side) are ignored, matching OTP's
-/// behaviour of stripping them before constructing the integer.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception> {
-    let bytes = match bin.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    if bytes.is_empty() {
-        return Ok(Term::int(0));
-    }
-
-    // Strip leading zero bytes from the most-significant end, matching OTP
-    // `do_decode_unsigned`'s leading-zero stripping before the int conversion.
-    let significant: &[u8] = if big_endian {
-        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
-        &bytes[start..]
-    } else {
-        // little-endian: trailing bytes are the MSB side
-        let end = bytes
-            .iter()
-            .rposition(|&b| b != 0)
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        &bytes[..end]
-    };
-
-    if significant.is_empty() {
-        return Ok(Term::int(0));
-    }
-
-    // `from_bytes_be` expects big-endian bytes.
-    let big_endian_bytes: Vec<u8> = if big_endian {
-        significant.to_vec()
-    } else {
-        let mut v = significant.to_vec();
-        v.reverse();
-        v
-    };
-
-    let n = NumBigInt::from_bytes_be(Sign::Plus, &big_endian_bytes);
-    Ok(Term::bigint_or_int(n))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 struct DecodeUnsignedSeed {
     has_endianness: bool,
@@ -4284,22 +4214,6 @@ pub fn bif_binary_decode_unsigned_2_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(DecodeUnsignedSeed {
         has_endianness: true,
     }))
-}
-
-/// Parse the `big` / `little` endianness atom argument.
-///
-/// Returns `true` for `big`, `false` for `little`.  Raises `badarg` for
-/// anything else -- including non-atom terms.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
-    match endianness.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "big" => Ok(true),
-            "little" => Ok(false),
-            _ => Err(Exception::badarg_no_interner()),
-        },
-        _ => Err(Exception::badarg_no_interner()),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4639,70 +4553,5 @@ mod tests {
         let result = bif_binary_split_3_inner(bin(b"a,b,c"), bin(b","), global_opt()).unwrap();
         let expected = build_list(vec![bin(b"a"), bin(b"b"), bin(b"c")]);
         assert_eq!(result, expected);
-    }
-
-    // -----------------------------------------------------------------------
-    // binary:decode_unsigned/{1,2}
-    // -----------------------------------------------------------------------
-
-    /// `binary:decode_unsigned(<<>>) -> 0`.
-    ///
-    /// OTP: `do_decode_unsigned` ~line 2698: empty binary -> `make_small(0)`.
-    #[test]
-    fn decode_unsigned_1_empty() {
-        let result = bif_binary_decode_unsigned_1_inner(bin(b"")).unwrap();
-        assert_eq!(result, Term::int(0));
-    }
-
-    /// `binary:decode_unsigned(<<7>>) -> 7`.
-    ///
-    /// OTP docs example 1.
-    #[test]
-    fn decode_unsigned_1_single_byte() {
-        let result = bif_binary_decode_unsigned_1_inner(bin(&[7u8])).unwrap();
-        assert_eq!(result, Term::int(7));
-    }
-
-    /// `binary:decode_unsigned(<<1, 0>>) -> 256` (big endian default).
-    ///
-    /// OTP docs example 2: `binary:decode_unsigned(<<1,0>>) -> 256`.
-    #[test]
-    fn decode_unsigned_1_two_bytes_big() {
-        let result = bif_binary_decode_unsigned_1_inner(bin(&[1u8, 0u8])).unwrap();
-        assert_eq!(result, Term::int(256));
-    }
-
-    /// `binary:decode_unsigned(<<0, 1>>, little) -> 256`.
-    ///
-    /// OTP: LSB first.
-    #[test]
-    fn decode_unsigned_2_little_endian() {
-        let result = bif_binary_decode_unsigned_2_inner(bin(&[0u8, 1u8]), little_opt()).unwrap();
-        assert_eq!(result, Term::int(256));
-    }
-
-    /// `binary:decode_unsigned(<<169, 138, 199>>) -> 11111111`.
-    ///
-    /// OTP docs example 3.
-    #[test]
-    fn decode_unsigned_1_three_bytes() {
-        let result = bif_binary_decode_unsigned_1_inner(bin(&[169u8, 138u8, 199u8])).unwrap();
-        assert_eq!(result, Term::int(11_111_111));
-    }
-
-    /// Leading zero bytes are stripped: `<<0, 0, 1>> -> 1`.
-    ///
-    /// OTP: `do_decode_unsigned` strips leading zeroes before constructing the
-    /// integer (`while (size && *bytes == 0) { ++bytes; --size; }`).
-    #[test]
-    fn decode_unsigned_1_leading_zeros_stripped() {
-        let result = bif_binary_decode_unsigned_1_inner(bin(&[0u8, 0u8, 1u8])).unwrap();
-        assert_eq!(result, Term::int(1));
-    }
-
-    /// Non-binary input is badarg.
-    #[test]
-    fn decode_unsigned_1_non_binary_is_badarg() {
-        assert!(bif_binary_decode_unsigned_1_inner(Term::int(42)).is_err());
     }
 }

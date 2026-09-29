@@ -1098,12 +1098,12 @@ and completed output for retry on transient refusal. Zero produces `<<0>>`;
 negative integers and other terms raise `badarg`. The pinned binary
 differential covers byte order, zero, bignums, and invalid arguments.
 
-Selected `binary:decode_unsigned/1,2` borrows the exact whole-byte source
-window, including a byte-sized view at an unaligned backing bit offset. It
-discards zeros from the most significant end for the chosen byte order and
-builds the nonnegative integer in the caller's destination. Empty and all-zero
-binaries produce zero; partial-byte bitstrings and invalid byte-order atoms
-raise `badarg`. The old owning-term decoder remains inverse-only.
+Selected `binary:decode_unsigned/1,2` retains the source binary and optional
+byte-order atom. It reads bounded byte windows, including byte-sized views at
+unaligned backing bit offsets, then builds the nonnegative integer in the
+caller's destination. Empty and all-zero binaries produce zero; partial-byte
+bitstrings and invalid byte-order atoms raise `badarg`. The pinned binary
+differential covers long zero prefixes and unaligned views.
 
 Selected `binary:copy/1,2` retains only its source binary as a resident root.
 The unsigned `/2` count and result bit extent are checked before allocating.
