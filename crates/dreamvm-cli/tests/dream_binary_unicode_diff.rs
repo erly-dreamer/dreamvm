@@ -30,6 +30,8 @@
 //! - `list_to_bin/1` (iolist).
 //! - `compile_pattern/1`: shape tags `bm`/`ac` (the Resource is opaque --
 //!   shape-asserted, not printed).
+//! - `size/1`, `byte_size/1`, `bit_size/1`: partial-bit floor, ceiling, and
+//!   exact bit count, plus tuple size and badarg.
 //!
 //! ### unicode module
 //!
@@ -168,6 +170,18 @@ main(_) ->
     Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
     %% Helper: catch badarg, return the atom 'badarg'.
     Bg = fun(F) -> try F() catch error:badarg -> badarg end end,
+
+    %% --- erlang size BIFs on real BEAM bitstrings ---
+    Pr("size_partial_3", erlang:size(<<5:3>>)),
+    Pr("size_partial_9", erlang:size(<<0:9>>)),
+    Pr("size_tuple", erlang:size({a, b})),
+    Pr("size_badarg", Bg(fun() -> erlang:size(42) end)),
+    Pr("byte_size_partial_3", erlang:byte_size(<<5:3>>)),
+    Pr("byte_size_partial_9", erlang:byte_size(<<0:9>>)),
+    Pr("byte_size_badarg", Bg(fun() -> erlang:byte_size(42) end)),
+    Pr("bit_size_partial_3", erlang:bit_size(<<5:3>>)),
+    Pr("bit_size_partial_9", erlang:bit_size(<<0:9>>)),
+    Pr("bit_size_badarg", Bg(fun() -> erlang:bit_size(42) end)),
 
     %% --- binary:split/{2,3} ---
     Pr("split2_plain",    binary:split(<<"the rain in Spain">>, <<"in">>)),
