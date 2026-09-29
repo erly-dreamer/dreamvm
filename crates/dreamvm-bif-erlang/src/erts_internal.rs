@@ -800,23 +800,53 @@ pub fn bif_erts_internal_beamfile_chunk(
 /// .beam file.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1139` NIF stub.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "beamfile_module_md5",
     arity = 1,
     cost = 5
 )]
-pub fn bif_erts_internal_beamfile_module_md5(beam_binary: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_beamfile_module_md5_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     use erly_beam_format::ParsedBeam;
 
-    let bytes = match beam_binary.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
+    let bytes = match args.with_term_ref(0, |term| term.as_binary_bytes()) {
+        Ok(Ok(Some(bytes))) => bytes,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("beamfile md5 badarg terminal");
+        }
+        Ok(Err(failure)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(failure))
+                .expect("beamfile md5 projection terminal");
+        }
+        Err(failure) => {
+            return call
+                .raise(crate::arith::selected_access_exception(failure))
+                .expect("beamfile md5 access terminal");
+        }
     };
 
-    match ParsedBeam::parse(bytes) {
-        Ok(beam) => Ok(Term::binary(beam.module_md5().to_vec())),
-        Err(_) => Ok(atom_undefined()),
+    let Some(md5) = ParsedBeam::parse(&bytes).ok().map(|beam| beam.module_md5()) else {
+        return call
+            .return_atom(args, Atom::known("undefined"))
+            .unwrap_or_else(|rejection| selected_scalar_install_failure(call, rejection));
+    };
+    let mut result = Vec::new();
+    if result.try_reserve_exact(md5.len()).is_err() {
+        return call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("beamfile md5 allocation terminal");
+    }
+    result.extend_from_slice(&md5);
+    match call.return_binary(args, result) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
     }
 }
 

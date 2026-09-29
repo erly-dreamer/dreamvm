@@ -1,0 +1,48 @@
+//! Pinned BEAM bytes exercise the selected module digest callback.
+
+mod support;
+
+use support::{otp_root, run_dream_escript, run_otp_escript, tempdir};
+
+const PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Path]) ->
+    {ok, Beam} = file:read_file(Path),
+    Digest = erts_internal:beamfile_module_md5(Beam),
+    io:format("md5=~s~n", [binary:encode_hex(Digest)]),
+    io:format("invalid=~p~n", [erts_internal:beamfile_module_md5(<<"bad">>)]).
+"#;
+
+fn result_lines(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| line.starts_with("md5=") || line.starts_with("invalid="))
+        .collect()
+}
+
+#[test]
+fn dream_beamfile_module_md5_matches_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("erts-internal-beamfile-md5");
+    let script = dir.join("probe.escript");
+    std::fs::write(&script, PROBE).expect("write module md5 BEAM probe");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreamvm-interp/tests/fixtures/runtime_intercept_reductions.beam");
+    let fixture = fixture.to_str().expect("fixture path is UTF-8");
+
+    let otp = run_otp_escript(&otp_root, &script, &[fixture]);
+    let dream = run_dream_escript(&otp_root, &script, &[fixture]);
+    let expected = result_lines(&otp);
+    assert_eq!(expected.len(), 2, "pinned OTP oracle was incomplete: {otp}");
+    assert_eq!(
+        expected[1], "invalid=undefined",
+        "pinned OTP oracle drifted: {otp}"
+    );
+    assert_eq!(
+        result_lines(&dream),
+        expected,
+        "module MD5 differs: {dream}"
+    );
+}

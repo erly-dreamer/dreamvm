@@ -1908,6 +1908,10 @@ list, tuple, function, and flat versus large map inputs. The current selected
 binary representation reports `sub_binary` for every binary view; OTP also
 exposes storage-specific binary type atoms, so that distinction remains a
 compatibility gap for callers that inspect internal storage shape.
+Selected `erts_internal:beamfile_module_md5/1` borrows one binary view into
+checked host storage, parses the same BEAM chunk set as the loader, and returns
+the module digest or `undefined` for malformed bytes. Its raw callback is
+retired; `beamfile_chunk/2` still has a separate inverse owner.
 
 ## Verification
 
