@@ -1654,6 +1654,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B" | "+D"
         | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" => Supported,
+        t if t.starts_with("+zdntgc") => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_glued_enum_vm_flag(t) => Supported,
@@ -5065,30 +5066,8 @@ async fn run_node(
     // handshake completes; `run_deferred_distributed_apps` pumps the BootExecutor
     // synchronously the same way `run_start_apps` does.
     //
-    // Push the connected-peer snapshot into the BIF-layer node pool FIRST: the
-    // poll loop that normally keeps it fresh (`update_node_pool` in
-    // `run_until_signal`) has not started yet, so without this push `nodes()`
-    // would read an empty pool and `find_start_node` would mis-elect every node
-    // as its own primary -- exactly the bug R5b fixes. The barrier guarantees
-    // the mandatory peers are connected, so this snapshot is the agreed
-    // membership the placement decision must read.
-    if !deferred_distributed_apps.is_empty() {
-        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
-            &scheduler.vm_registries(),
-            distribution
-                .node()
-                .nodes_with_ids_and_creations()
-                .into_iter()
-                .map(|(name, id, creation)| (name.to_string(), id, creation))
-                .collect(),
-            distribution
-                .node()
-                .nodes_hidden_with_ids_and_creations()
-                .into_iter()
-                .map(|(name, id, creation)| (name.to_string(), id, creation))
-                .collect(),
-        );
-    }
+    // Peer controller publication makes the agreed membership immediately
+    // available through the canonical directory before placement is decided.
     run_deferred_distributed_apps(
         &mut scheduler,
         &deferred_distributed_apps,
@@ -8621,6 +8600,14 @@ fn configure_vm_flags(
     if let Some(n) = vm_flags.max_tables {
         scheduler.set_max_ets_tables(n);
         tracing::info!(max_tables = n, "+e: ETS table limit set");
+    }
+
+    if let Some(delay) = vm_flags.node_table_gc_delay {
+        let seconds = match delay {
+            dreamvm_config::NodeTableGcDelay::Seconds(seconds) => Some(seconds),
+            dreamvm_config::NodeTableGcDelay::Infinity => None,
+        };
+        scheduler.vm_registries().set_node_table_gc_delay(seconds);
     }
 
     // +zdbbl: stored in bytes in VmFlags (parse_vm_flags multiplied by 1024).

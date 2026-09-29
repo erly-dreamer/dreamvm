@@ -22,8 +22,8 @@
 //! ## disconnect_node
 //!
 //! OTP's `erlang:disconnect_node/1` delegates to `net_kernel:disconnect/1`.
-//! DREAM has no `net_kernel`; the BIF reads the daemon-maintained node pool
-//! snapshot for the `false` (not-connected) case and queues the disconnect for
+//! The BIF reads the VM's canonical node-entry directory for the `false`
+//! (not-connected) case and queues the disconnect for
 //! the event loop. Self-disconnect and non-distributed returns `ignored`.
 //!
 //! ## set_cookie / get_cookie
@@ -53,17 +53,13 @@
 //! daemon's boot path also warns when no cookie is configured and
 //! `~/.erlang.cookie` is absent (see `dreamvm-cli::daemon_cmd`).
 //!
-//! ## Node pool store
+//! ## Node-entry reads
 //!
-//! `erlang:nodes/{0,1,2}` need to enumerate connected peers by visibility
-//! category (`visible`, `hidden`, `connected`, `this`, `known`).  The BIF
-//! layer (layer 6) has no direct access to the distribution pool which lives
-//! in `dreamvm-node` (layer 9).  Instead, the daemon pushes a snapshot after
-//! each `poll_all` cycle via [`update_node_pool_on`]. The BIFs read from the
-//! snapshot.  This mirrors the OTP `net_kernel` `connections` ETS table
-//! that `nodes/1` is implemented against; DREAM's approximation is eventually-
-//! consistent within one poll cycle (50ms window) rather than strictly
-//! synchronous.
+//! Connected-peer and text-identity lookups read the VM's canonical node-entry
+//! directory. Its live controller leases publish visibility, creation, and
+//! connection identifier as part of peer installation. Native enumeration and
+//! diagnostics borrow that same directory under one lock; no daemon snapshot
+//! or connected-name mirror is maintained here.
 //!
 //! ## Node flags store
 //!
@@ -157,221 +153,95 @@ pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegist
 }
 
 // ---------------------------------------------------------------------------
-// Node pool store (for erlang:nodes/{0,1,2})
+// Canonical node-entry reads
 // ---------------------------------------------------------------------------
 
-/// Snapshot of connected peers, split by visibility category, with connection
-/// IDs and exact peer creations.
+/// Connected peer names for native node observation.
 ///
-/// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
-/// cycle via [`update_node_pool_on`]. The `nodes/{0,1,2}` BIFs read from here.
-/// Lives per-VM on [`VmRegistries::node_pool`].
-#[derive(Default, Clone)]
-pub(crate) struct NodePoolView {
-    /// Peers that negotiated `DFLAG_PUBLISHED` (visible in `nodes/0`).
-    /// Each entry is `(node_name, connection_id)`.
-    pub visible: Vec<(String, u64)>,
-    /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes).
-    /// Each entry is `(node_name, connection_id)`.
-    pub hidden: Vec<(String, u64)>,
-    /// Exact creation advertised by each currently connected peer.
-    ///
-    /// This is the BIF-layer mirror of the live distribution entry's
-    /// `creation`. Text identity parsers use it only after confirming the
-    /// channel names a peer in `visible` or `hidden`.
-    pub creations: std::collections::HashMap<String, u32>,
-}
-
-/// Push a new connected-peer snapshot from the daemon.
-///
-/// Called by `dreamvm-cli::daemon_cmd` after each `DreamNode::poll_all` to
-/// keep the BIF layer's view of connected peers up to date. The snapshot is a
-/// split of the pool into visible (`DFLAG_PUBLISHED` negotiated) and hidden
-/// (not negotiated), with each physical connection's `connection_id` and the
-/// peer creation advertised by its successful handshake
-/// (`erts_find_or_insert_dist_entry` analogue).
-///
-/// Routes through [`current_or_fallback`]: the scheduler slot has the daemon's
-/// `Arc<VmRegistries>` installed, so on-slot writes land in the same store BIFs
-/// read. The daemon itself runs off-slot on its own thread (where `CURRENT_VM`
-/// is not installed) and must use [`update_node_pool_on`] with the scheduler's
-/// explicit `Arc` -- otherwise the push lands in the fallback rather than the
-/// scheduler's registries. OTP analogue: the `connections` ETS table in
-/// `net_kernel` is kept up-to-date in real time; DREAM approximates this with a
-/// ~50ms poll-cycle push.
-pub fn update_node_pool(visible: Vec<(String, u64, u32)>, hidden: Vec<(String, u64, u32)>) {
-    update_node_pool_on(&current_or_fallback(), visible, hidden);
-}
-
-/// Per-VM variant for the daemon's off-slot push.
-///
-/// The daemon drives distribution on its own thread where `CURRENT_VM` is not
-/// installed; [`current_or_fallback`] would resolve to the process-wide
-/// fallback rather than the scheduler's registries (a fresh `Arc<VmRegistries>`
-/// owned by the `Scheduler`, distinct from the fallback). Passing the
-/// scheduler's `Arc` explicitly keeps the push and the on-slot BIF reads
-/// consistent. Mirrors the `seed_default_cookie(&Arc<VmRegistries>, ...)`
-/// daemon-seed pattern.
-pub fn update_node_pool_on(
-    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
-    visible: Vec<(String, u64, u32)>,
-    hidden: Vec<(String, u64, u32)>,
-) {
-    if let Ok(mut view) = vm.node_pool.write() {
-        view.creations.clear();
-        view.creations.extend(
-            visible
-                .iter()
-                .chain(&hidden)
-                .map(|(name, _, creation)| (name.clone(), *creation)),
-        );
-        view.visible = visible
-            .into_iter()
-            .map(|(name, connection_id, _)| (name, connection_id))
-            .collect();
-        view.hidden = hidden
-            .into_iter()
-            .map(|(name, connection_id, _)| (name, connection_id))
-            .collect();
-    }
-}
-
-/// The current connected-node snapshot (visible + hidden names), for the native
-/// `Env::monitor_nodes` verb (v0.8 C7).
-///
-/// The same eventually-consistent VM node pool `erlang:nodes(connected)` reads,
-/// pushed by the daemon after each `poll_all` cycle. Empty on a non-distributed
-/// / escript VM. `dreamvm-interp`'s `ProcessImpl::monitor_nodes` calls this
-/// (interp -> bif-erlang is an allowed dep) rather than re-plumbing the pool
-/// through a scheduler context slot.
+/// The directory visitor allocates no intermediate snapshot. These native Vec
+/// APIs retain their ordinary infallible output-allocation contract.
 pub fn connected_node_names() -> Vec<String> {
-    let mut names = read_visible_peers_bif();
-    names.extend(read_hidden_peers_bif());
+    let vm = current_or_fallback();
+    let mut names = Vec::new();
+    vm.visit_connected_node_entries(|_| {}, |node, _| names.push(node.as_str().to_owned()));
     names
 }
 
-/// Read the current visible-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_visible_peers_bif() -> Vec<String> {
-    current_or_fallback()
-        .node_pool
-        .read()
-        .map(|v| v.visible.iter().map(|(n, _)| n.clone()).collect())
-        .unwrap_or_default()
+    connected_peers_snapshot()
+        .visible
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }
 
-/// Read the current hidden-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
-    current_or_fallback()
-        .node_pool
-        .read()
-        .map(|v| v.hidden.iter().map(|(n, _)| n.clone()).collect())
-        .unwrap_or_default()
+    connected_peers_snapshot()
+        .hidden
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
 }
 
-/// Whether `node_name` is currently in this VM's connection pool snapshot
-/// (visible or hidden).
-///
-/// The same eventually-consistent store `erlang:nodes/{0,1,2}` and
-/// `disconnect_node/1` read, pushed by the daemon after each `poll_all` cycle.
-/// On a non-distributed / escript VM the pool is always empty, so this is always
-/// `false` -- which is exactly what a cross-node `spawn_request` /
-/// `dist_spawn_request` needs to short-circuit to an immediate `noconnection`
-/// reply rather than queueing a pending request the (absent) daemon never drains.
+/// Whether this VM currently retains a connected controller for the name.
 pub(crate) fn is_node_connected_bif(node_name: &str) -> bool {
-    read_visible_peers_bif().iter().any(|n| n == node_name)
-        || read_hidden_peers_bif().iter().any(|n| n == node_name)
+    let Ok(node) = erly_symbols::Atom::from_utf8(node_name.as_bytes()) else {
+        return false;
+    };
+    current_or_fallback().connected_node_entry(&node).is_some()
 }
 
-/// Resolve the exact creation of a currently connected peer.
+/// Resolve the creation published by the connected peer's controller.
 ///
-/// OTP's `list_to_pid/1`, `list_to_port/1`, and `list_to_ref/1` accept a
-/// non-local channel only when `erts_channel_no_to_dist_entry` finds a live
-/// distribution entry (`dep->cid` is not `nil`), then stamp the resulting
-/// external identity with `dep->creation`. The daemon's per-VM node-pool
-/// snapshot is DREAM's corresponding authority: an interned atom by itself is
-/// deliberately insufficient.
+/// OTP text identity parsers require a live distribution channel; an interned
+/// name by itself supplies no creation authority.
 pub(crate) fn connected_peer_creation_bif(node_name: &str) -> Option<u32> {
+    let node = erly_symbols::Atom::from_utf8(node_name.as_bytes()).ok()?;
     current_or_fallback()
-        .node_pool
-        .read()
-        .ok()
-        .and_then(|view| {
-            let connected = view.visible.iter().any(|(name, _)| name == node_name)
-                || view.hidden.iter().any(|(name, _)| name == node_name);
-            if connected {
-                view.creations.get(node_name).copied()
-            } else {
-                None
-            }
-        })
+        .connected_node_entry(&node)
+        .map(|entry| entry.creation)
 }
 
-/// Read the current visible-peer snapshot with connection IDs (for `nodes/2`).
 pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
-    current_or_fallback()
-        .node_pool
-        .read()
-        .map(|v| v.visible.clone())
-        .unwrap_or_default()
+    connected_peers_snapshot().visible
 }
 
-/// Read the current hidden-peer snapshot with connection IDs (for `nodes/2`).
 pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
-    current_or_fallback()
-        .node_pool
-        .read()
-        .map(|v| v.hidden.clone())
-        .unwrap_or_default()
+    connected_peers_snapshot().hidden
 }
 
-/// A connected-peer snapshot for the ERTS break-menu `d` (distribution) dump.
-///
-/// The visible / hidden peer split each host currently holds, with per-peer
-/// `connection_id`s, exactly as the daemon last pushed via [`update_node_pool`]
-/// -- the same store `erlang:nodes/{0,1,2}` read from, so the two never diverge.
+/// Current connected peer metadata for native distribution diagnostics.
 #[derive(Debug, Default, Clone)]
 pub struct ConnectedPeers {
-    /// Peers that negotiated `DFLAG_PUBLISHED` (the `nodes/0` set). Each entry
-    /// is `(node_name, connection_id)`.
+    /// Peers that negotiated `DFLAG_PUBLISHED`, with their exact connection ID.
     pub visible: Vec<(String, u64)>,
-    /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes). Each entry
-    /// is `(node_name, connection_id)`.
+    /// Peers without `DFLAG_PUBLISHED`, with their exact connection ID.
     pub hidden: Vec<(String, u64)>,
 }
 
-/// Snapshot the connected-peer pool for the break-menu distribution render.
-///
-/// This is the layer-clean read hatch the scheduler's break-info renderer uses
-/// for the `d` key: the connected-node and dist-entry table is owned by the
-/// daemon-loop `DreamNode` (`dreamvm-node`, a higher layer the scheduler thread
-/// cannot depend on), but the daemon already mirrors it into this per-VM pool
-/// store after every `poll_all` cycle so `erlang:nodes/{0,1,2}` can answer
-/// BEAM-side. `dreamvm_sched` already depends on this crate, so it reads the
-/// mirror here rather than routing a redundant query back to the daemon, and it
-/// is single-sourced with `nodes/0` by construction. On a non-distributed or
-/// escript VM the pool is empty, so both vectors are empty.
-///
-/// Routes through [`current_or_fallback`]. The break-menu renderer in
-/// `dreamvm-sched` runs on the scheduler thread and may fire outside a normal
-/// dispatch slot (signal interrupt between slots), where `CURRENT_VM` is not
-/// installed; that caller uses [`connected_peers_snapshot_on`] with the
-/// scheduler's own `Arc<VmRegistries>` so it reads the same store the daemon
-/// pushes via [`update_node_pool_on`].
+/// Visit the current VM's canonical directory and copy connected metadata.
 pub fn connected_peers_snapshot() -> ConnectedPeers {
     connected_peers_snapshot_on(&current_or_fallback())
 }
 
-/// Per-VM variant for callers that hold an explicit `&Arc<VmRegistries>`,
-/// notably the break-menu renderer in `dreamvm-sched`, which runs on the
-/// scheduler thread outside a dispatch slot (where `CURRENT_VM` is not
-/// installed). Mirrors the `get_system_monitor_snapshot_on` /
-/// `msacc::is_enabled_on` pattern for post-slot per-VM reads.
+/// Copy connected metadata from the explicitly selected VM.
+///
+/// Off-slot diagnostics pass their actual registries. The borrow-only visitor
+/// avoids a fallible temporary snapshot; output retains the existing native
+/// infallible Vec allocation contract.
 pub fn connected_peers_snapshot_on(vm: &crate::vm_registries::VmRegistries) -> ConnectedPeers {
-    let guard = vm.node_pool.read().unwrap_or_else(|e| e.into_inner());
-    ConnectedPeers {
-        visible: guard.visible.clone(),
-        hidden: guard.hidden.clone(),
-    }
+    let mut peers = ConnectedPeers::default();
+    vm.visit_connected_node_entries(
+        |_| {},
+        |node, entry| {
+            let target = match entry.visibility {
+                dreamvm_term::VmNodeVisibility::Visible => &mut peers.visible,
+                dreamvm_term::VmNodeVisibility::Hidden => &mut peers.hidden,
+            };
+            target.push((node.as_str().to_owned(), u64::from(entry.connection_id)));
+        },
+    );
+    peers
 }
 
 /// Return the local node as a `Term::atom`.
@@ -433,7 +303,7 @@ impl Default for NodeFlags {
 }
 
 /// Per-VM variant for the daemon's off-slot drain. See
-/// [`update_node_pool_on`] for why the daemon passes the scheduler's explicit
+/// The canonical node-entry readers for why off-slot code passes an explicit
 /// `Arc<VmRegistries>` rather than going through `current_or_fallback`.
 pub fn drain_node_flag_changes_on(
     vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
@@ -1084,7 +954,7 @@ fn push_disconnect_request(node_name: &str) -> bool {
 }
 
 /// Per-VM variant for the daemon's off-slot drain. See
-/// [`update_node_pool_on`] for why the daemon passes the scheduler's explicit
+/// The canonical node-entry readers for why off-slot code passes an explicit
 /// `Arc<VmRegistries>` rather than going through `current_or_fallback`.
 pub fn drain_disconnect_requests_on(
     vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
@@ -1724,7 +1594,6 @@ pub fn reset_distribution_incarnation(vm: &std::sync::Arc<crate::vm_registries::
         *live_node = None;
     }
     seed_node_creation(vm, 0);
-    update_node_pool_on(vm, Vec::new(), Vec::new());
     if let Ok(mut flags) = vm.node_flags.write() {
         *flags = NodeFlags::default();
     }
@@ -1733,16 +1602,9 @@ pub fn reset_distribution_incarnation(vm: &std::sync::Arc<crate::vm_registries::
     let _ = vm.connect_state.reset_distribution_incarnation();
 }
 
-/// Check whether `node_name` is present in the BIF-layer node pool snapshot.
-///
-/// Consults both the visible and hidden peer snapshots that the daemon pushes
-/// after each `DreamNode::poll_all` cycle. This is the same store that
-/// `erlang:nodes/{0,1,2}` reads, so the answer is eventually-consistent within
-/// one poll cycle (~50ms) -- correct for `disconnect_node`'s needs: a node that
-/// was connected at call time is in the snapshot; a node never connected is not.
+/// Check whether the VM retains a current connected controller for the node.
 fn is_node_in_pool(node_name: &str) -> bool {
-    read_visible_peers_bif().iter().any(|n| n == node_name)
-        || read_hidden_peers_bif().iter().any(|n| n == node_name)
+    is_node_connected_bif(node_name)
 }
 
 /// Return the local node name as an owned `String`, falling back to
@@ -2587,16 +2449,34 @@ mod tests {
 
     #[test]
     fn distribution_reset_restores_bif_visible_nonode_state() {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain.clone(),
+            ),
+        );
         seed_node_alive(&vm, true);
         seed_live_node(&vm, "active@host");
         seed_node_creation(&vm, 17);
         seed_dynamic_distribution_stop_allowed(&vm, true);
-        update_node_pool_on(
-            &vm,
-            vec![("visible@host".to_owned(), 1, 11)],
-            vec![("hidden@host".to_owned(), 2, 12)],
-        );
+        let visible = domain
+            .prepare_node_entry("visible@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(11, dreamvm_term::VmNodeVisibility::Visible)
+            .unwrap();
+        let hidden = domain
+            .prepare_node_entry("hidden@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(12, dreamvm_term::VmNodeVisibility::Hidden)
+            .unwrap();
+        assert_eq!(connected_peers_snapshot_on(&vm).visible.len(), 1);
+        assert_eq!(connected_peers_snapshot_on(&vm).hidden.len(), 1);
+        // The distribution owner retires its actual controllers before reset.
+        drop((visible, hidden));
 
         reset_distribution_incarnation(&vm);
 
@@ -2804,24 +2684,36 @@ mod tests {
         assert!(parse_halt_options(&atom_term("flush")).is_err());
     }
 
-    // ---- update_node_pool + nodes BIFs ----
-
     #[test]
-    fn update_node_pool_is_reflected_in_reads() {
-        with_test_vm(|| {
-            update_node_pool(
-                vec![("visible_peer@host".to_owned(), 1u64, 11)],
-                vec![("hidden_peer@host".to_owned(), 2u64, 12)],
-            );
-            let visible = read_visible_peers_bif();
-            let hidden = read_hidden_peers_bif();
-            assert!(visible.contains(&"visible_peer@host".to_owned()));
-            assert!(hidden.contains(&"hidden_peer@host".to_owned()));
-            assert_eq!(connected_peer_creation_bif("visible_peer@host"), Some(11));
-            assert_eq!(connected_peer_creation_bif("hidden_peer@host"), Some(12));
-            assert_eq!(connected_peer_creation_bif("disconnected@host"), None);
-            // Clean up.
-            update_node_pool(vec![], vec![]);
-        });
+    fn connected_directory_is_reflected_in_reads_without_a_mirror() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain.clone(),
+            ),
+        );
+        crate::vm_registries::set_current_vm(vm.clone());
+        let visible = domain
+            .prepare_node_entry("visible_peer@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(11, dreamvm_term::VmNodeVisibility::Visible)
+            .unwrap();
+        let hidden = domain
+            .prepare_node_entry("hidden_peer@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(12, dreamvm_term::VmNodeVisibility::Hidden)
+            .unwrap();
+        assert!(read_visible_peers_bif().contains(&"visible_peer@host".to_owned()));
+        assert!(read_hidden_peers_bif().contains(&"hidden_peer@host".to_owned()));
+        assert_eq!(connected_peer_creation_bif("visible_peer@host"), Some(11));
+        assert_eq!(connected_peer_creation_bif("hidden_peer@host"), Some(12));
+        assert_eq!(connected_peer_creation_bif("disconnected@host"), None);
+        drop((visible, hidden));
+        assert!(connected_node_names().is_empty());
+        crate::vm_registries::clear_current_vm();
     }
 }

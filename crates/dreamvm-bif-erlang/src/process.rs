@@ -11292,15 +11292,31 @@ mod tests {
     /// `current_or_fallback`) are test-private; parallel test threads see
     /// distinct Arcs, so no serialisation is needed. Replaces the former
     /// `test_global_lock` now that every lifecycle static is per-VM.
-    struct ConnectedPeerGuard;
+    struct ConnectedPeerGuard {
+        _connection: dreamvm_term::VmNodeConnectionLease,
+    }
 
     impl ConnectedPeerGuard {
         fn new(peer: &str) -> Self {
-            let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+            let domain = dreamvm_term::VmIdentityDomain::new();
+            let vm = std::sync::Arc::new(
+                crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+                    std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                    std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                    domain.clone(),
+                ),
+            );
             crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
             crate::lifecycle::set_is_alive_override(true);
-            crate::lifecycle::update_node_pool(vec![(peer.to_owned(), 1, 7)], Vec::new());
-            ConnectedPeerGuard
+            let connection = domain
+                .prepare_node_entry(peer.parse().unwrap())
+                .unwrap()
+                .commit_pending()
+                .publish_connection(7, dreamvm_term::VmNodeVisibility::Visible)
+                .unwrap();
+            ConnectedPeerGuard {
+                _connection: connection,
+            }
         }
     }
 

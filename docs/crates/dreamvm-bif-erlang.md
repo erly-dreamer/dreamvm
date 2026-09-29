@@ -900,7 +900,13 @@ OTP's file layout exactly:
   unknown local reference returns `false`; a non-reference raises `badarg`.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
-  this crate does not run EPMD or distribution sockets. The native-child BIF
+  this crate does not run EPMD or distribution sockets.
+  Connected-peer routing and text-identity creation lookups read the VM's
+  canonical node-entry directory. Peer controllers publish their visibility,
+  creation, and connection identifier directly; there is no daemon-refreshed
+  connected-peer mirror. Native node lists and distribution diagnostics borrow
+  the same directory using their existing infallible Vec allocation contract.
+  The native-child BIF
   detaches its initialization term before handing it to host-runtime and turns
   the returned owned reason directly into `{error, Reason}`.
   The pinned `erlang:is_alive/0` BEAM body reads `node/0` and the preloaded

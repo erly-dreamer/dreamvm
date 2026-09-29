@@ -12432,22 +12432,33 @@ mod phase4_iter_tests {
     // test threads see distinct Arcs, so no serialisation is needed.
 
     fn with_pool<F: FnOnce()>(visible: Vec<String>, hidden: Vec<String>, f: F) {
-        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
-        // Convert to (name, connection_id, creation) tuples; use sequential
-        // connection IDs and stable nonzero creations for tests.
-        let vis: Vec<(String, u64, u32)> = visible
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (n, (i + 1) as u64, 11))
-            .collect();
-        let hid: Vec<(String, u64, u32)> = hidden
-            .into_iter()
-            .enumerate()
-            .map(|(i, n)| (n, (i + 1001) as u64, 12))
-            .collect();
-        crate::lifecycle::update_node_pool(vis, hid);
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let vm = std::sync::Arc::new(
+            crate::vm_registries::VmRegistries::with_spawn_defaults_environment_and_identity(
+                std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                std::sync::Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain.clone(),
+            ),
+        );
+        crate::vm_registries::set_current_vm(vm);
+        let mut connections = Vec::new();
+        for (names, visibility, creation) in [
+            (visible, dreamvm_term::VmNodeVisibility::Visible, 11),
+            (hidden, dreamvm_term::VmNodeVisibility::Hidden, 12),
+        ] {
+            for name in names {
+                connections.push(
+                    domain
+                        .prepare_node_entry(name.parse().unwrap())
+                        .unwrap()
+                        .commit_pending()
+                        .publish_connection(creation, visibility)
+                        .unwrap(),
+                );
+            }
+        }
         f();
+        drop(connections);
         crate::vm_registries::clear_current_vm();
     }
 
@@ -12581,8 +12592,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn nodes_2_visible_with_connection_id_returns_real_id() {
-        // Verify that real connection IDs (non-zero) flow from the pool into
-        // the nodes/2 return value (regression guard for the old placeholder 0).
+        // Real controller IDs use OTP's 24-bit mask, which admits zero.
         with_pool(vec!["cid_peer@host".to_owned()], vec![], || {
             let opts = map_of(&[(atom("connection_id"), atom("true"))]);
             let r = bif_nodes_2_inner(atom("visible"), opts).unwrap();
@@ -12612,8 +12622,8 @@ mod phase4_iter_tests {
             }
             let cid = found_cid.expect("connection_id should be present in info map");
             assert!(
-                cid > 0,
-                "connection_id must be non-zero for a real peer; got {cid}"
+                (0..=0x00ff_ffff).contains(&cid),
+                "connection_id must fit the OTP mask; got {cid}"
             );
         });
     }

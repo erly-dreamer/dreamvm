@@ -2209,18 +2209,6 @@ impl DreamNode {
             }
         }
 
-        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
-            &scheduler.vm_registries(),
-            self.nodes_with_ids_and_creations()
-                .into_iter()
-                .map(|(node, connection_id, creation)| (node.to_string(), connection_id, creation))
-                .collect(),
-            self.nodes_hidden_with_ids_and_creations()
-                .into_iter()
-                .map(|(node, connection_id, creation)| (node.to_string(), connection_id, creation))
-                .collect(),
-        );
-
         for change in
             dreamvm_bif_erlang::lifecycle::drain_node_flag_changes_on(&scheduler.vm_registries())
         {

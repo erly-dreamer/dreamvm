@@ -1358,12 +1358,7 @@ fn selected_send_noconnect_short_circuit(
     let Some(remote_node) = remote_node else {
         return false;
     };
-    let peers = dreamvm_bif_erlang::lifecycle::connected_peers_snapshot_on(vm);
-    let connected = peers
-        .visible
-        .iter()
-        .chain(&peers.hidden)
-        .any(|(name, _)| name == remote_node.as_str());
+    let connected = vm.connected_node_entry(&remote_node).is_some();
     let pending = erly_symbols::NodeName::parse(remote_node.as_str())
         .is_ok_and(|name| vm.connect_state.is_pending(&name));
     !connected && !pending

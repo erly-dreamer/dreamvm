@@ -1942,6 +1942,29 @@ impl VmIdentityDomain {
         self.0.node_entries.snapshot(charge, Instant::now())
     }
 
+    /// Visit connected entries under one coherent directory read.
+    ///
+    /// Existing native and diagnostic Vec APIs allocate their output according
+    /// to their infallible collection contract. This visitor allocates no
+    /// temporary snapshot. Both callbacks run under the lock and must not
+    /// reenter node-entry operations; borrowed names cannot escape the visit.
+    #[doc(hidden)]
+    pub fn visit_connected_node_entries(
+        &self,
+        charge: impl FnOnce(usize),
+        mut visit: impl FnMut(&Atom, VmNodeConnectedEntrySnapshot),
+    ) {
+        let state = self.0.node_entries.state.lock().unwrap();
+        charge(state.slots.len());
+        for slot in &state.slots {
+            if let Some(entry) = &slot.entry
+                && let Some(connected) = entry.connected
+            {
+                visit(&entry.node, connected);
+            }
+        }
+    }
+
     /// Read one connected entry without retaining its controller.
     #[doc(hidden)]
     pub fn connected_node_entry(&self, node: &Atom) -> Option<VmNodeConnectedEntrySnapshot> {
@@ -3646,6 +3669,14 @@ mod tests {
         assert_eq!(replacement.metadata().connection_id, 1);
         assert_eq!(replacement.metadata().creation, 59);
         assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
+        let mut visited = Vec::new();
+        let traversed = std::cell::Cell::new(0);
+        vm.visit_connected_node_entries(
+            |extent| traversed.set(extent),
+            |name, metadata| visited.push((name.clone(), metadata)),
+        );
+        assert_eq!(visited, vec![(node.clone(), replacement.metadata())]);
+        assert!(traversed.get() >= visited.len());
         drop(first);
         assert_eq!(vm.connected_node_entry(&node), Some(replacement.metadata()));
         drop(replacement);

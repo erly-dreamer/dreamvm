@@ -74,7 +74,7 @@ The root module is the supported import path:
 `DreamNode::drive_scheduler_once` is the reusable scheduler-facing drive step.
 It drains outbound work in signal order, polls peers into the distribution
 inbox, applies requested disconnects and node flags, reconciles backpressure,
-and refreshes the BEAM-visible peer snapshot. Immediately before polling, a
+and publishes events from the current peer pool. Immediately before polling, a
 runnable process or pollable trap gives the peer read a short drain window. An
 idle scheduler keeps the full 50 ms window, capped by its nearest timer so
 earlier drive work cannot make a BEAM timeout late. Tick and dead-peer handling
@@ -147,7 +147,7 @@ cycle dials, it reads the sends parked for this cycle and requests an outbound
 connection for every target node absent from the peer pool, so a message
 addressed to a node that has never been contacted rides the link it just
 brought up rather than being dropped for want of a peer. Requests are deduped
-against the pending set, so a burst to one cold node produces one dial. This
+by the queue's weak work index, so a burst to one cold node produces one dial. This
 runs at the driver rather than at each send site because every producer of a
 remote send parks on the same queue: the `!` operator, `erlang:send/2,3`, a
 native host send, and an alias reply. In the selected composition,

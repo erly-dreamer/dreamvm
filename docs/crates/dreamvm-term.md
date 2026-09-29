@@ -152,8 +152,11 @@ same entry with a distinct controller serial, so replacing a connection fences
 its displaced token. The entry's connection ID advances through OTP's 24-bit
 counter on each pending transition. A coherent scalar snapshot charges the
 physical slot walk before output reservation and lazy expiry under one lock;
-its copies retain neither controllers nor node-entry membership. Result
-construction belongs to the selected yielding destination builder.
+its copies retain neither controllers nor node-entry membership. Native
+and diagnostic Vec APIs borrow connected entries under the same directory lock
+without a temporary fallible snapshot, preserving their existing infallible
+output-allocation contract. Result construction belongs to the selected
+yielding destination builder.
 
 ## Dependencies and non-goals
 

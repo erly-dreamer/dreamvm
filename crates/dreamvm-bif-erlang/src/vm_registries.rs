@@ -455,15 +455,6 @@ pub struct VmRegistries {
     /// value by `setnode/2` (`dist.c:5036`).
     pub node_creation: std::sync::atomic::AtomicU32,
 
-    /// Connected-peer snapshot pushed by the daemon after each `poll_all` cycle
-    /// and read by `erlang:nodes/{0,1,2}` / `disconnect_node/1` / the break-menu
-    /// distribution renderer.
-    ///
-    /// The daemon writes via [`crate::lifecycle::update_node_pool_on`] (off-slot,
-    /// explicit `Arc`); on-slot BIF reads go through `current_or_fallback`. OTP
-    /// analogue: the `connections` ETS table in `net_kernel` that `nodes/1` reads.
-    pub(crate) node_pool: RwLock<crate::lifecycle::NodePoolView>,
-
     /// Mirror of the `hidden` / `listen` distribution node flags set by
     /// `erlang:set_node_flag/2` and read by `erlang:get_node_flag/1`. OTP
     /// analogue: `net_kernel`'s `hidden` /
@@ -1122,6 +1113,48 @@ impl VmRegistries {
         Ok(())
     }
 
+    /// Read current metadata for one canonical connected node entry.
+    #[doc(hidden)]
+    pub fn connected_node_entry(
+        &self,
+        node: &erly_symbols::Atom,
+    ) -> Option<dreamvm_term::VmNodeConnectedEntrySnapshot> {
+        self.identity_domain.connected_node_entry(node)
+    }
+
+    /// Copy a charged coherent node-entry snapshot for selected enumeration.
+    #[doc(hidden)]
+    pub fn snapshot_node_entries(
+        &self,
+        charge: impl FnOnce(usize),
+    ) -> Result<Vec<dreamvm_term::VmNodeEntrySnapshot>, dreamvm_term::IdentityClassificationError>
+    {
+        self.identity_domain.snapshot_node_entries(charge)
+    }
+
+    /// Visit connected metadata using the native caller's collection contract.
+    #[doc(hidden)]
+    pub fn visit_connected_node_entries(
+        &self,
+        charge: impl FnOnce(usize),
+        visit: impl FnMut(&erly_symbols::Atom, dreamvm_term::VmNodeConnectedEntrySnapshot),
+    ) {
+        self.identity_domain
+            .visit_connected_node_entries(charge, visit);
+    }
+
+    /// Apply the validated startup node-entry retirement delay.
+    #[doc(hidden)]
+    pub fn set_node_table_gc_delay(&self, seconds: Option<u32>) {
+        self.identity_domain.set_node_table_gc_delay(seconds);
+    }
+
+    /// Read the VM's configured node-entry retirement delay.
+    #[doc(hidden)]
+    pub fn node_table_gc_delay(&self) -> Option<u32> {
+        self.identity_domain.node_table_gc_delay()
+    }
+
     /// Mint one magic reference in this VM's canonical identity domain.
     /// The shared reference counter keeps it distinct from monitor and timer
     /// references minted elsewhere in the runtime.
@@ -1291,7 +1324,6 @@ impl VmRegistries {
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_trace_session_retirement_wakers: std::sync::Mutex::new(Vec::new()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
-            node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),

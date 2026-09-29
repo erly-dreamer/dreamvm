@@ -250,7 +250,7 @@ impl Scheduler {
     /// DREAM pool-store analogue, so they are omitted rather than fabricated --
     /// the same posture as the `D` (ETS) and `o` (port) renderers. DREAM's pool
     /// tracks only established peers, so the `=pending` / `=not_connected`
-    /// transient dist-entry states OTP can show do not arise here.
+    /// transient dist-entry states are omitted by this connected-peer renderer.
     fn render_break_distribution(&self) -> String {
         let node = self.kernel.local_node();
         let mut out = String::new();
@@ -604,8 +604,8 @@ mod tests {
     /// local name) with peers in the pool renders one `info_dist_entry`-shaped
     /// block per peer: `=visible_node:<conn_id>` / `=hidden_node:<conn_id>`
     /// followed by `Name: <peer>`, matching `dist.c::distribution_info`. The
-    /// peer set is read from the same `dreamvm-bif-erlang` pool store `nodes/0`
-    /// uses, so this proves the layer-clean read hatch is wired end to end.
+    /// peer set comes from the canonical VM directory used by node reads,
+    /// exercising the actual controller publication through the diagnostic.
     #[test]
     fn distribution_renders_connected_peer_entries() {
         let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
@@ -622,15 +622,20 @@ mod tests {
             .vm_identity_domain()
             .activate_distribution(&token, &mut reservation)
             .expect("activate distribution");
-        // Seed the daemon-pushed pool mirror into THIS scheduler's per-VM
-        // registries (the break render reads via `connected_peers_snapshot_on`,
-        // not the process-wide fallback), so the write and the read see the
-        // same store.
-        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
-            &sched.vm_registries(),
-            vec![("visible@host".to_owned(), 7, 11)],
-            vec![("hidden@host".to_owned(), 42, 12)],
-        );
+        let visible = sched
+            .vm_identity_domain()
+            .prepare_node_entry("visible@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(11, dreamvm_term::VmNodeVisibility::Visible)
+            .unwrap();
+        let hidden = sched
+            .vm_identity_domain()
+            .prepare_node_entry("hidden@host".parse().unwrap())
+            .unwrap()
+            .commit_pending()
+            .publish_connection(12, dreamvm_term::VmNodeVisibility::Hidden)
+            .unwrap();
         let out = sched.render_break_info(BreakInfoKind::Distribution);
 
         // Local node line, and NOT the non-distributed verdict.
@@ -645,7 +650,10 @@ mod tests {
         // Visible peer block: OTP marker + connection_id (the DREAM channel
         // analogue) + the Name line.
         assert!(
-            out.contains("=visible_node:7"),
+            out.contains(&format!(
+                "=visible_node:{}",
+                visible.metadata().connection_id
+            )),
             "missing visible-node block with connection_id:\n{out}"
         );
         assert!(
@@ -654,7 +662,7 @@ mod tests {
         );
         // Hidden peer block.
         assert!(
-            out.contains("=hidden_node:42"),
+            out.contains(&format!("=hidden_node:{}", hidden.metadata().connection_id)),
             "missing hidden-node block with connection_id:\n{out}"
         );
         assert!(
@@ -662,10 +670,7 @@ mod tests {
             "hidden-node block must carry the peer Name:\n{out}"
         );
 
-        // Clean up this scheduler's pool so it does not leak (other tests in
-        // this binary that share the thread-local fallback are unaffected
-        // because the seed above targeted `sched`'s own registries).
-        dreamvm_bif_erlang::lifecycle::update_node_pool_on(&sched.vm_registries(), vec![], vec![]);
+        drop((visible, hidden));
     }
 
     /// `D` -- ETS tables. A fresh node may have boot tables; the renderer must
