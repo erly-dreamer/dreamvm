@@ -676,6 +676,12 @@ OTP's file layout exactly:
   Selected `erlang:set_cookie/{1,2}` validates its arguments, installs its
   return before changing that store, and preserves OTP's `auth:set_cookie`
   frame when distribution has not started.
+  DREAM's selected `erlang:get_node_flag/1` reads the per-VM hidden/listen
+  mirror. Its `set_node_flag/2` extension returns the previous boolean only
+  after the destination accepts it, then publishes the mirror and reserved
+  driver-queue changes together. Disabling listen also enables hidden mode,
+  following OTP's `net_kernel` option rule. The selected BIF keeps no raw
+  owning term across the parked completion.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,

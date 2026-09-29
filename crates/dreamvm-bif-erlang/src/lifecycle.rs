@@ -2002,6 +2002,7 @@ pub fn bif_disconnect_node(node: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `badarg` for an unrecognised flag or a non-boolean value.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
 pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
     let flag_name = match flag.view() {
@@ -2056,6 +2057,127 @@ pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
     }
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedNodeFlag {
+    Hidden,
+    Listen,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SetNodeFlagResumeRecipe {
+    vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
+    flag: SelectedNodeFlag,
+    value: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ResumeRecipe for SetNodeFlagResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        use dreamvm_error::ResumeFailureKind;
+
+        // Keep the mirror and daemon queue in one transaction. The daemon
+        // drains only the queue; other lifecycle writers release the flag
+        // lock before taking the queue lock.
+        let mut flags = self
+            .vm
+            .node_flags
+            .write()
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+        let mut queue = self
+            .vm
+            .node_flag_queue
+            .lock()
+            .map_err(|_| ResumeFailure::new(ResumeFailureKind::Install, false))?;
+        let changes = match (self.flag, self.value) {
+            (SelectedNodeFlag::Listen, false) => 2,
+            _ => 1,
+        };
+        if queue.try_reserve(changes).is_err() {
+            drop(queue);
+            drop(flags);
+            return context.raise_term(Class::Error, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                builder.select_result(reason)
+            });
+        }
+
+        let previous = match self.flag {
+            SelectedNodeFlag::Hidden => flags.hidden,
+            SelectedNodeFlag::Listen => flags.listen,
+        };
+        // This publishes X0 in the exact process before any VM or daemon
+        // state changes. A rejected build/install leaves both untouched.
+        let disposition = context.return_term(move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = builder.atom(erly_symbols::Atom::known(if previous {
+                "true"
+            } else {
+                "false"
+            }))?;
+            builder.select_result(result)
+        })?;
+
+        match self.flag {
+            SelectedNodeFlag::Hidden => {
+                flags.hidden = self.value;
+                queue.push(NodeFlagChange::Hidden(self.value));
+            }
+            SelectedNodeFlag::Listen => {
+                flags.listen = self.value;
+                queue.push(NodeFlagChange::Listen(self.value));
+                if !self.value {
+                    // OTP net_kernel.erl:984: dist_listen=false implies hidden.
+                    flags.hidden = true;
+                    queue.push(NodeFlagChange::Hidden(true));
+                }
+            }
+        }
+        Ok(disposition)
+    }
+}
+
+/// Set one DREAM distribution flag through an exact destination transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
+pub fn bif_set_node_flag_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let flag = match selected_cookie_atom(args, 0) {
+        Ok(Some(atom)) if atom.as_str() == "hidden" => SelectedNodeFlag::Hidden,
+        Ok(Some(atom)) if atom.as_str() == "listen" => SelectedNodeFlag::Listen,
+        Ok(Some(_)) | Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("node flag terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("node flag projection terminal"),
+    };
+    let value = match selected_cookie_atom(args, 1) {
+        Ok(Some(atom)) if atom.as_str() == "true" => true,
+        Ok(Some(atom)) if atom.as_str() == "false" => false,
+        Ok(Some(_)) | Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("node value terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("node value projection terminal"),
+    };
+    let recipe = SetNodeFlagResumeRecipe {
+        vm: current_or_fallback(),
+        flag,
+        value,
+    };
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        dreamvm_error::TrapCompletion::Resume(Box::new(recipe))
+    }))
+}
+
 /// `erlang:get_node_flag(Flag)` -- read a distribution node flag.
 ///
 /// Returns the current value of the named flag as a boolean atom.
@@ -2074,6 +2196,7 @@ pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
 /// # Errors
 ///
 /// Raises `badarg` for an unrecognised flag.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
 pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
     let flag_name = match flag.view() {
@@ -2092,6 +2215,44 @@ pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Read one DREAM distribution flag through the selected lexical argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
+pub fn bif_get_node_flag_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let flag = match selected_cookie_atom(args, 0) {
+        Ok(Some(atom)) if atom.as_str() == "hidden" => SelectedNodeFlag::Hidden,
+        Ok(Some(atom)) if atom.as_str() == "listen" => SelectedNodeFlag::Listen,
+        Ok(Some(_)) | Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("node flag terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("node flag projection terminal"),
+    };
+    let vm = current_or_fallback();
+    let Ok(flags) = vm.node_flags.read() else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("node flags lock terminal");
+    };
+    let value = match flag {
+        SelectedNodeFlag::Hidden => flags.hidden,
+        SelectedNodeFlag::Listen => flags.listen,
+    };
+    drop(flags);
+    call.return_atom(
+        args,
+        erly_symbols::Atom::known(if value { "true" } else { "false" }),
+    )
+    .unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected node flag result leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3312,6 +3473,7 @@ mod tests {
 
     // ---- set_node_flag/2 + get_node_flag/1 ----
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_node_flag_hidden_returns_prev_and_stores() {
         with_test_vm(|| {
@@ -3348,6 +3510,7 @@ mod tests {
         });
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_node_flag_listen_false_implies_hidden_true() {
         with_test_vm(|| {
@@ -3377,24 +3540,28 @@ mod tests {
         });
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_node_flag_rejects_unknown_flag() {
         let result = bif_set_node_flag_2_inner(atom_term("unknown_flag"), atom_term("true"));
         assert!(result.is_err());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_node_flag_rejects_non_atom_flag() {
         let result = bif_set_node_flag_2_inner(Term::from(42i64), atom_term("true"));
         assert!(result.is_err());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn set_node_flag_rejects_non_boolean_value() {
         let result = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("yes"));
         assert!(result.is_err());
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn get_node_flag_rejects_unknown_flag() {
         let result = bif_get_node_flag_1_inner(atom_term("not_a_flag"));
