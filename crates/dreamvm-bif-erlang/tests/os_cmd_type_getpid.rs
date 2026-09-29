@@ -1,20 +1,18 @@
-//! Behavioural tests for `os:cmd/{1,2}`, `os:type/0`, `os:getpid/0`,
+//! Behavioural tests for native `os:cmd/1`, `os:type/0`, `os:getpid/0`,
 //! `os:version/0`, and `os:perf_counter/{0,1}`.
 //!
 //! All tests run only on Unix (Linux / macOS), where `sh` is guaranteed.
 //! Windows is excluded via `#[cfg(unix)]`.
 //!
 //! Behaviour is pinned against OTP 29.0.5 (the `mise.toml` oracle); the
-//! `os:cmd` option set is exactly `max_size` + `exception_on_failure` (there
-//! is no `return => binary`), unknown keys are ignored, and the command runs
-//! under an absolute `/bin/sh` wrapped as `(<cmd>\n) </dev/null` with stdin
-//! closed. The wrapper's EOT frame bounds the output read independently of
-//! pipe closure, and both output streams share the same pipe.
+//! native `os:cmd/1` runs the command under an absolute `/bin/sh` wrapped as
+//! `(<cmd>\n) </dev/null` with stdin closed. The wrapper's EOT frame bounds
+//! the output read independently of pipe closure, and both output streams
+//! share the same pipe.
 //!
 //! OTP sources consulted:
-//! - `lib/kernel/src/os.erl:521-621` -- `cmd/1`, `cmd/2`, `do_cmd/2`
+//! - `lib/kernel/src/os.erl:521-529` -- `cmd/1` and `do_cmd/2`
 //! - `lib/kernel/src/os.erl::mk_cmd/3` -- shell wrapping + stdin redirect
-//! - `lib/kernel/src/os.erl::get_option/3` -- option semantics
 //! - `lib/kernel/src/os.erl:383-384` -- `type/0`
 //! - `lib/kernel/src/os.erl:153-155` -- `getpid/0`
 //! - `lib/kernel/src/os.erl:401-402` -- `version/0` (delegates to `erlang:system_info(os_version)`)
@@ -43,10 +41,6 @@ fn charlist(s: &str) -> Term {
         acc = Term::cons(Term::from(ch as i64), acc);
     }
     acc
-}
-
-fn map_term(pairs: Vec<(Term, Term)>) -> Term {
-    Term::map_from_sorted_map(dreamvm_term::SortedMap::new(pairs))
 }
 
 fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
@@ -238,127 +232,6 @@ fn cmd_1_integer_arg_is_badarg() {
     let t = BifTable::new();
     let err = call_os(&t, "cmd", &[Term::from(42i64)]).expect_err("integer must be badarg");
     assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-// ---------------------------------------------------------------------------
-// os:cmd/2
-// ---------------------------------------------------------------------------
-
-/// `os:cmd/2` with empty options map behaves like `os:cmd/1`.
-#[cfg(unix)]
-#[test]
-fn cmd_2_empty_opts_behaves_like_cmd_1() {
-    let t = BifTable::new();
-    let opts = map_term(vec![]);
-    let got = call_os(&t, "cmd", &[charlist("echo same"), opts]).expect("cmd/2");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "same\n");
-}
-
-/// `{max_size, N}` bounds the read and returns at most N bytes.
-#[cfg(unix)]
-#[test]
-fn cmd_2_max_size_truncates_output() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("max_size"), Term::from(3i64))]);
-    // "hello\n" is 6 bytes; max_size 3 should give "hel".
-    let got = call_os(&t, "cmd", &[charlist("echo hello"), opts]).expect("cmd/2 max_size");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "hel");
-}
-
-/// `{max_size, infinity}` is the default -- no truncation.
-#[cfg(unix)]
-#[test]
-fn cmd_2_max_size_infinity_is_no_cap() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("max_size"), atom_term("infinity"))]);
-    let got = call_os(&t, "cmd", &[charlist("echo world"), opts]).expect("cmd/2 infinity");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "world\n");
-}
-
-/// There is NO `return => binary` option. OTP's `os_command_opts/0` only
-/// defines `max_size` and `exception_on_failure`; an unrecognised key (here
-/// `return`) is silently ignored and the result is always a charlist.
-///
-/// Verified against OTP 29.0.5: `os:cmd("echo x", #{return => binary})` returns
-/// the list `"x\n"`, not a binary.
-#[cfg(unix)]
-#[test]
-fn cmd_2_return_key_is_ignored_result_is_always_a_list() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("return"), atom_term("binary"))]);
-    let got = call_os(&t, "cmd", &[charlist("echo binout"), opts]).expect("cmd/2");
-    let s = flatten_charlist(&got).expect("result must be a charlist, not a binary");
-    assert_eq!(s, "binout\n");
-}
-
-/// Non-map opts arg is badarg (OTP's `get_option/3` `_ -> throw(badopt)` arm).
-#[cfg(unix)]
-#[test]
-fn cmd_2_non_map_opts_is_badarg() {
-    let t = BifTable::new();
-    let err = call_os(&t, "cmd", &[charlist("echo x"), charlist("not_a_map")]).expect_err("badarg");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-}
-
-/// An unknown opts key is silently ignored, NOT rejected with badarg.
-///
-/// OTP's `get_option(Opt, Options, Default)` matches any map (`#{}`) and falls
-/// back to the default when a key is absent, so an unrecognised key never
-/// raises. Verified against OTP 29.0.5: `os:cmd("echo x", #{bogus => 1})`
-/// returns `"x\n"`.
-#[cfg(unix)]
-#[test]
-fn cmd_2_unknown_opts_key_is_ignored() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("unknown_key"), atom_term("val"))]);
-    let got = call_os(&t, "cmd", &[charlist("echo kept"), opts]).expect("unknown key ignored");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "kept\n");
-}
-
-/// `exception_on_failure => true` raises `error({command_failed, Result, Exit})`
-/// on a non-zero exit, where `Result` is the captured (stderr-merged) output.
-///
-/// Verified against OTP 29.0.5:
-/// `os:cmd("echo out; exit 7", #{exception_on_failure => true})` raises
-/// `error({command_failed, "out\n", 7})`.
-#[cfg(unix)]
-#[test]
-fn cmd_2_exception_on_failure_raises_command_failed() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("exception_on_failure"), atom_term("true"))]);
-    let err = call_os(&t, "cmd", &[charlist("echo out; exit 7"), opts])
-        .expect_err("non-zero exit must raise");
-    assert_eq!(err.class, dreamvm_error::Class::Error);
-    match err.value.into_repr_owned() {
-        ReprOwned::Tuple(elems) if elems.len() == 3 => {
-            match elems[0].clone().into_repr_owned() {
-                ReprOwned::Atom(a) => assert_eq!(a.atom().as_str(), "command_failed"),
-                other => panic!("expected command_failed atom, got {other:?}"),
-            }
-            let result = flatten_charlist(&elems[1]).expect("Result must be a charlist");
-            assert_eq!(result, "out\n");
-            match elems[2].clone().into_repr_owned() {
-                ReprOwned::Int(n) => assert_eq!(n, 7),
-                other => panic!("expected exit code int, got {other:?}"),
-            }
-        }
-        other => panic!("expected {{command_failed, Result, Exit}} tuple, got {other:?}"),
-    }
-}
-
-/// `exception_on_failure => true` returns the output normally on a zero exit.
-#[cfg(unix)]
-#[test]
-fn cmd_2_exception_on_failure_returns_output_on_success() {
-    let t = BifTable::new();
-    let opts = map_term(vec![(atom_term("exception_on_failure"), atom_term("true"))]);
-    let got = call_os(&t, "cmd", &[charlist("echo ok"), opts]).expect("zero exit returns output");
-    let s = flatten_charlist(&got).expect("charlist");
-    assert_eq!(s, "ok\n");
 }
 
 /// A command that exits non-zero still returns its output; the exit code is

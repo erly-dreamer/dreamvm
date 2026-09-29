@@ -1440,34 +1440,21 @@ Port-spawned children begin with the VM snapshot and then apply per-port
 overrides. This keeps child behavior consistent with BEAM environment changes
 without using process-global `set_var` in a multi-VM host.
 
-On Unix, `os:cmd/{1,2}` validates both the option map and command chardata on
-the caller's scheduler before it starts a shell. A valid call then traps while
-a blocking worker owns the child and reads one pipe shared by standard output
-and standard error. The read stops at OTP's EOT marker or the `max_size` byte
-bound, so it neither accumulates an infinite producer before truncation nor
-waits for a background process that inherited the pipe. With
-`exception_on_failure`, the framed subshell status takes precedence over the
-wrapper shell's eventual status. OTP applies the same `max_size` bound while
-decoding that status remainder, including its `badarg` result when the bound is
-too small for the frame. The status remains an arbitrary-precision Erlang
-integer even when command output contains an EOT byte and supplies the framed
-decimal itself.
-
-A finite `max_size` bounds the output and status-remainder buffers
-independently. `infinity` intentionally removes both byte ceilings. A command
-that continuously produces bytes after an EOT without a closing marker can
-therefore keep the worker and its status buffer growing; callers running
-untrusted commands should choose a finite bound.
-
-Killing a caller parked in `os:cmd` closes its reader promptly. It does not
-kill the command, matching OTP port ownership: the child continues until its
-own exit and moves to a shared reaper without retaining the cancelled trap's
-blocking worker. Argument and option failures never enter that worker.
-The selected blocking future carries only `CmdRun` host buffers and flags.
-Its destination recipe constructs the Unicode charlist and arbitrary-precision
-`command_failed` reason after the caller is resident again. Cancellation still
-retires the parked future without publication, while worker death raises
+On Unix, native `os:cmd/1` validates command chardata before trapping to a
+blocking worker. The worker owns the shell and reads one pipe shared by
+standard output and standard error. OTP's EOT marker ends the read without
+waiting for a background process that inherited the pipe. Killing the parked
+caller closes its reader and retires the future; the child continues to its
+own exit and a shared reaper collects it. The destination recipe constructs
+the charlist when the caller is resident again. A worker failure raises
 `badarg` rather than fabricating an empty result.
+
+The pinned `os.erl` BEAM body owns `os:cmd/2`. It validates its option map
+and command, then uses the selected port open, command, and monitor path to
+run the shell. It accepts `max_size` and `exception_on_failure` and ignores
+unknown option keys as OTP does. The real BEAM differential covers the valid
+deep command and the argument-order failures. Port-open errors retain their
+private OTP result atoms before the public wrapper raises them.
 
 ## Stateful zlib streams
 

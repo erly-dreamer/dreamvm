@@ -8610,8 +8610,6 @@ fn build_native_env_charlist<'build>(
 ///
 /// The cause selects a whole branch of `erl_kernel_errors:format_os_error/3`,
 /// so it decides WHICH arguments get an explanation, not just the wording:
-/// `os:cmd/2` renders `*** argument 2: not a map` under `badopt` and
-/// `*** argument 1: not a list of characters` without it, and
 /// `os:set_signal/2` renders `*** argument 2: invalid signal handling option`
 /// under `badopt` and `*** argument 1: invalid signal name` without it. The two
 /// branches are mutually exclusive, so a missing cause does not merely lose a
@@ -9047,89 +9045,10 @@ fn flatten_cmd_chardata(term: &Term, out: &mut String) -> Result<(), Exception> 
     Ok(())
 }
 
-/// Options decoded from the `os:cmd/2` map argument.
+/// Options for the native `os:cmd/1` runner.
 struct CmdOpts {
     max_size: Option<usize>,    // None = infinity
     exception_on_failure: bool, // OTP 28+: throw on non-zero exit
-}
-
-/// Parse the `Options` map for `os:cmd/2`.
-///
-/// OTP's `os_command_opts()` (`os.erl:73`) has exactly two keys:
-/// `max_size => non_neg_integer() | infinity` and
-/// `exception_on_failure => boolean()`. Both are read through `get_option/3`,
-/// which matches *any* map and returns the per-key default when the key is
-/// absent:
-///
-/// ```erlang
-/// get_option(Opt, Options, Default) ->
-///     case Options of
-///         #{Opt := Value} -> Value;
-///         #{} -> Default;
-///         _ -> throw(badopt)
-///     end.
-/// ```
-///
-/// The consequences DREAM must mirror:
-///
-/// * an *unknown* key is silently ignored (the map still matches `#{}`), not
-///   rejected -- DREAM previously raised `badarg`;
-/// * there is **no** `return => binary` option -- the result is always a
-///   list. DREAM previously honoured a fabricated `return => binary` and
-///   returned a binary, an invented divergence;
-/// * only a non-map `Options` raises `badarg` (the `_ -> throw(badopt)` arm).
-///
-/// OTP source: `lib/kernel/src/os.erl::get_option/3` + `do_cmd/2`.
-fn parse_cmd_opts(opts_term: &Term) -> Result<CmdOpts, Exception> {
-    // os:cmd/2 opts is a map (OTP type os_command_opts/0).
-    // Collect into an owned vec so we can iterate uniformly regardless of
-    // whether the map is a SortedMap or a HamtMap.
-    let pairs: Vec<(Term, Term)> = match opts_term.view() {
-        ReprView::Map(sm) => sm.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        ReprView::HamtMap(hamt) => hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        // Only a non-map Options raises badarg (OTP's `_ -> throw(badopt)`),
-        // and it carries the `badopt` cause -- see [`os_badopt`].
-        _ => return Err(os_badopt()),
-    };
-
-    let mut max_size: Option<usize> = None; // default: infinity
-    let mut exception_on_failure = false; // default: false
-
-    for (k, v) in &pairs {
-        let key = match k.view() {
-            ReprView::Atom(a) => a.atom().as_str().to_owned(),
-            // A non-atom key cannot be one of the recognised options, so it is
-            // ignored just like any other unknown key (OTP never inspects it).
-            _ => continue,
-        };
-        match key.as_str() {
-            "max_size" => match v.view() {
-                ReprView::Atom(a) if a.atom().as_str() == "infinity" => {
-                    max_size = None;
-                }
-                ReprView::Int(n) if n >= 0 => {
-                    max_size = Some(n as usize);
-                }
-                // OTP feeds the raw value to get_data/7 with no parse-time
-                // validation; an out-of-domain value would surface there. We
-                // raise badarg rather than carry a malformed cap.
-                _ => return Err(Exception::badarg_no_interner()),
-            },
-            "exception_on_failure" => match v.view() {
-                ReprView::Atom(a) if a.atom().as_str() == "true" => exception_on_failure = true,
-                ReprView::Atom(a) if a.atom().as_str() == "false" => exception_on_failure = false,
-                _ => return Err(Exception::badarg_no_interner()),
-            },
-            // Any other key is silently ignored, matching OTP's get_option/3
-            // (the map still matches `#{}` so the default is used).
-            _ => {}
-        }
-    }
-
-    Ok(CmdOpts {
-        max_size,
-        exception_on_failure,
-    })
 }
 
 /// Select the shell `os:cmd` runs the command under.
@@ -10080,33 +9999,6 @@ pub fn bif_os_cmd_1(cmd: Term) -> Result<NativeOutcome, Exception> {
         max_size: None,
         exception_on_failure: false,
     };
-    run_cmd(&cmd_str, &opts)
-}
-
-/// `os:cmd/2` -- execute `Cmd` with an options map. The return value is always
-/// a charlist, matching OTP (there is no `return => binary` option).
-///
-/// Accepted options (OTP `os_command_opts/0`):
-/// - `max_size => infinity | non_neg_integer()` -- cap output length in bytes.
-/// - `exception_on_failure => boolean()` (OTP 28+) -- when `true`, a non-zero
-///   exit raises `error({command_failed, Result, ExitStatus})`.
-///   OTP applies `max_size` again while decoding this status frame, so a bound
-///   too small for the frame raises `badarg` before `command_failed`. The
-///   decoded status is an arbitrary-precision Erlang integer. With
-///   `max_size => infinity`, neither output nor status remainder has a byte
-///   ceiling; callers running untrusted commands should select a finite bound.
-///
-/// Unknown keys are ignored (OTP's `get_option/3` matches any map); only a
-/// non-map `Options` raises `badarg`.
-///
-/// OTP source: `lib/kernel/src/os.erl:582-597` (`cmd/2`); OTP 20.2.3+.
-#[dreamvm_bif_macro::bif(module = "os", name = "cmd", arity = 2, cost = 10)]
-pub fn bif_os_cmd_2(cmd: Term, opts_term: Term) -> Result<NativeOutcome, Exception> {
-    // Options FIRST: `do_cmd/2` reads `get_option/3` twice before it reaches
-    // `validate(Cmd)`, so a call wrong in both arguments is a `badopt` about
-    // argument 2, never a charlist complaint about argument 1.
-    let opts = parse_cmd_opts(&opts_term)?;
-    let cmd_str = term_to_cmd_string(&cmd)?;
     run_cmd(&cmd_str, &opts)
 }
 
