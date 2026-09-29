@@ -315,6 +315,8 @@ pub struct AliasRegistry {
     /// `Pid` aliases are ever priority aliases (channel aliases are not
     /// BEAM-visible).
     priority_aliases: HashSet<AliasRefKey>,
+    /// Process aliases consumed by their first admitted alias message.
+    reply_aliases: HashSet<AliasRefKey>,
     #[cfg(feature = "term-heap-kernel-migration")]
     next_channel_reservation: core::num::NonZeroU64,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -329,6 +331,7 @@ impl AliasRegistry {
             alias_to_target,
             channel_monitors_by_target,
             priority_aliases,
+            reply_aliases,
             #[cfg(feature = "term-heap-kernel-migration")]
             next_channel_reservation,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -338,6 +341,7 @@ impl AliasRegistry {
         let _: &HashMap<AliasRefKey, (Ref, AliasTarget)> = alias_to_target;
         let _: &HashMap<AliasPidKey, (Pid, HashSet<AliasRefKey>)> = channel_monitors_by_target;
         let _: &HashSet<AliasRefKey> = priority_aliases;
+        let _: &HashSet<AliasRefKey> = reply_aliases;
         #[cfg(feature = "term-heap-kernel-migration")]
         let _: &core::num::NonZeroU64 = next_channel_reservation;
         #[cfg(feature = "term-heap-kernel-migration")]
@@ -357,6 +361,7 @@ impl AliasRegistry {
             alias_to_target: HashMap::new(),
             channel_monitors_by_target: HashMap::new(),
             priority_aliases: HashSet::new(),
+            reply_aliases: HashSet::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             next_channel_reservation: core::num::NonZeroU64::MIN,
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -542,7 +547,7 @@ impl AliasRegistry {
     /// Whether `alias` is a live priority alias (created with `[priority]`).
     pub fn is_priority(&self, alias: &Ref) -> bool {
         self.alias_key(alias)
-            .is_some_and(|key| self.priority_aliases.contains(&key))
+            .is_some_and(|key| self.get(alias).is_some() && self.priority_aliases.contains(&key))
     }
 
     /// Resolve an alias ref to its owner pid, if it is a live *process* alias.
@@ -559,6 +564,16 @@ impl AliasRegistry {
             Some((_, AliasTarget::Channel(_))) | None => None,
             #[cfg(feature = "term-heap-kernel-migration")]
             Some((_, AliasTarget::ChannelReserved { .. })) => None,
+        }
+    }
+
+    /// Consume a reply alias after its first message installs on its owner.
+    /// Explicit aliases remain live. No metadata changes on a refused build.
+    #[doc(hidden)]
+    pub fn consume_reply(&mut self, alias: &Ref, owner: &Pid) {
+        let Some(key) = self.alias_key(alias) else { return; };
+        if self.reply_aliases.contains(&key) && self.get(alias).as_ref() == Some(owner) {
+            self.remove(alias);
         }
     }
 
@@ -688,6 +703,8 @@ impl AliasRegistry {
         shared: SharedAliasRegistry,
         alias: Ref,
         owner: Pid,
+        priority: bool,
+        reply: bool,
     ) -> Result<SelectedProcessAliasReservation, SelectedProcessAliasReservationRejection> {
         let key = self
             .alias_key(&alias)
@@ -706,6 +723,16 @@ impl AliasRegistry {
         self.alias_to_target
             .try_reserve(1)
             .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
+        if priority {
+            self.priority_aliases.try_reserve(1)
+                .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
+        }
+        if reply {
+            self.reply_aliases.try_reserve(1)
+                .map_err(|_| SelectedProcessAliasReservationRejection::Allocation)?;
+        }
+        if priority { self.priority_aliases.insert(key.clone()); }
+        if reply { self.reply_aliases.insert(key.clone()); }
         self.alias_to_target.insert(
             key,
             (
@@ -730,6 +757,7 @@ impl AliasRegistry {
     pub fn remove(&mut self, alias: &Ref) -> Option<Pid> {
         let key = self.alias_key(alias)?;
         self.priority_aliases.remove(&key);
+        self.reply_aliases.remove(&key);
         self.remove_channel_monitor(alias);
         match self.alias_to_target.remove(&key) {
             Some((_, AliasTarget::Pid(owner))) => Some(owner),
@@ -751,10 +779,20 @@ impl AliasRegistry {
             return;
         }
         self.priority_aliases.retain(|alias| {
-            matches!(
-                self.alias_to_target.get(alias),
-                Some((_, AliasTarget::Pid(o))) if o != owner
-            )
+            match self.alias_to_target.get(alias) {
+                Some((_, AliasTarget::Pid(pid))) => pid != owner,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
+                _ => false,
+            }
+        });
+        self.reply_aliases.retain(|alias| {
+            match self.alias_to_target.get(alias) {
+                Some((_, AliasTarget::Pid(pid))) => pid != owner,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                Some((_, AliasTarget::PidReserved { owner: pid, .. })) => pid != owner,
+                _ => false,
+            }
         });
         self.alias_to_target
             .retain(|_alias, (_, target)| match target {
@@ -977,6 +1015,8 @@ impl Drop for SelectedProcessAliasReservation {
         );
         if exact {
             registry.alias_to_target.remove(&key);
+            registry.priority_aliases.remove(&key);
+            registry.reply_aliases.remove(&key);
         }
     }
 }
@@ -1090,7 +1130,21 @@ pub fn reserve_selected_process_alias(
     registry
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reserve_process(Arc::clone(registry), alias, owner)
+        .reserve_process(Arc::clone(registry), alias, owner, false, false)
+}
+
+/// Reserve all seats for a process alias with validated delivery options.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn reserve_selected_process_alias_options(
+    registry: &SharedAliasRegistry,
+    alias: Ref,
+    owner: Pid,
+    priority: bool,
+    reply: bool,
+) -> Result<SelectedProcessAliasReservation, SelectedProcessAliasReservationRejection> {
+    registry.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reserve_process(Arc::clone(registry), alias, owner, priority, reply)
 }
 
 #[cfg(test)]
@@ -1104,6 +1158,49 @@ mod tests {
 
     fn alias_ref(domain: &VmIdentityDomain, n: u32) -> Ref {
         domain.mint_ref([n, 0, 0]).expect("valid local test ref")
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_reply_alias_admission_cancellation_and_first_message() {
+        let domain = VmIdentityDomain::new();
+        let registry = Arc::new(RwLock::new(AliasRegistry::new(domain.clone())));
+        let owner = pid(&domain, 53);
+        let alias = alias_ref(&domain, 71);
+        let reservation = reserve_selected_process_alias_options(
+            &registry, alias.clone(), owner.clone(), true, true,
+        ).expect("fresh alias seats admit");
+        {
+            let aliases = registry.read().unwrap();
+            assert_eq!(aliases.get(&alias), None);
+            assert!(!aliases.is_priority(&alias));
+        }
+        drop(reservation);
+        assert!(registry.read().unwrap().is_empty());
+        let reservation = reserve_selected_process_alias_options(
+            &registry, alias.clone(), owner.clone(), true, true,
+        ).expect("cancelled seats release");
+        assert!(reservation.commit());
+        {
+            let mut aliases = registry.write().unwrap();
+            assert_eq!(aliases.get(&alias), Some(owner.clone()));
+            assert!(aliases.is_priority(&alias));
+            aliases.consume_reply(&alias, &pid(&domain, 54));
+            assert_eq!(aliases.get(&alias), Some(owner.clone()));
+            aliases.consume_reply(&alias, &owner);
+            assert_eq!(aliases.get(&alias), None);
+            assert!(!aliases.is_priority(&alias));
+        }
+        let explicit = alias_ref(&domain, 72);
+        let reservation = reserve_selected_process_alias_options(
+            &registry, explicit.clone(), owner.clone(), false, false,
+        ).unwrap();
+        assert!(reservation.commit());
+        let mut aliases = registry.write().unwrap();
+        aliases.consume_reply(&explicit, &owner);
+        assert_eq!(aliases.get(&explicit), Some(owner.clone()));
+        aliases.remove_owned_by(&owner);
+        assert!(aliases.is_empty());
     }
 
     /// A channel alias is not a *process* alias: pid resolution (the BEAM send /

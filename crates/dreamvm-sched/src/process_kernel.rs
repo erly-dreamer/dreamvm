@@ -29956,6 +29956,80 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Prepare the exact alias return before publishing or withdrawing its seat.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn settle_running_selected_alias(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        call: dreamvm_interp::ResidentProcessBifCall,
+        operation: dreamvm_process::process_bif::SelectedProcessAliasOperation,
+    ) -> Result<RunningSelectedProcessBifSettlement, dreamvm_interp::ResidentStatelessBifFailure>
+    {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        use dreamvm_process::process_bif::SelectedProcessAliasOperation as Operation;
+        let owner = self.process().pid.clone();
+        let registry = self.context.state.alias_registry_handle();
+        match operation {
+            Operation::Create {
+                reference,
+                priority,
+                reply,
+            } => {
+                let reservation = dreamvm_process::reserve_selected_process_alias_options(
+                    &registry,
+                    reference.clone(),
+                    owner,
+                    priority,
+                    reply,
+                )
+                .map_err(|_| Failure::HolderAllocation)?;
+                let plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+                    let value = builder.reference(reference)?;
+                    builder.select_result(value)
+                })
+                .map_err(|_| Failure::TerminalInstall)?;
+                let RunningResidentStatelessBuild {
+                    built,
+                    retirement_incident,
+                } =
+                    self.build_running_resident_stateless_term(task, heap_scope, plan, Vec::new())?;
+                task.interp
+                    .finish_direct_process_bif_return_build(call, built)
+                    .expect("the alias caller retains its admitted return destination");
+                assert!(
+                    reservation.commit(),
+                    "a running alias owner cannot exit during its own transaction"
+                );
+                report_running_resident_stateless_build_retirement(retirement_incident, "alias");
+            }
+            Operation::Remove { reference } => {
+                let mut aliases = registry
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let active = reference
+                    .as_ref()
+                    .is_some_and(|reference| aliases.get(reference).as_ref() == Some(&owner));
+                let atom = erly_symbols::Atom::known(if active { "true" } else { "false" });
+                task.interp
+                    .finish_direct_process_bif_return_atom(heap_scope, call, &atom)?;
+                if active {
+                    let removed = aliases.remove(
+                        reference
+                            .as_ref()
+                            .expect("an active alias retains its reference"),
+                    );
+                    assert_eq!(
+                        removed.as_ref(),
+                        Some(&owner),
+                        "one registry lock owns alias withdrawal"
+                    );
+                }
+            }
+        }
+        Ok(RunningSelectedProcessBifSettlement::Continue)
+    }
+
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn settle_running_direct_process_bif(
         &mut self,
@@ -29975,6 +30049,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
 
         let (invocation, effect) = match (invocation, effect) {
+            (
+                ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                    retained_pins,
+                },
+                Some(dreamvm_process::SelectedProcessBifEffect::Alias(operation)),
+            ) if atom.as_str() == "ok" && retained_pins.is_empty() => {
+                return self.settle_running_selected_alias(task, heap_scope, call, operation);
+            }
             (
                 ResidentStatelessBifInvocation::Synchronous {
                     terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
@@ -33538,6 +33621,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 // preparation. A mismatched pair fails closed without reviving
                 // the retired direct-delivery path.
                 drop(ticket);
+                Err(ResidentStatelessBifFailure::Dispatch)
+            }
+            dreamvm_process::SelectedProcessBifEffect::Alias(_) => {
                 Err(ResidentStatelessBifFailure::Dispatch)
             }
             dreamvm_process::SelectedProcessBifEffect::NameRegistry(_) => {
@@ -55834,6 +55920,7 @@ impl ProcessKernel {
                             );
                             return SelectedSignalFoldService::Exited;
                         }
+                        self.state().consume_selected_reply_alias(&alias, resident_pid);
                         if retirement_incident {
                             self.exit_process(resident_pid, ExitReason::SystemLimit);
                             SelectedSignalFoldService::Exited

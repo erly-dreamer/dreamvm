@@ -9262,6 +9262,16 @@ impl ProcessState {
         crate::reserve_selected_process_alias(&self.alias_table, alias, owner)
     }
 
+    /// Retire a reply alias only after the first ordered alias message installs.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn consume_selected_reply_alias(&self, alias: &DreamRef, owner: &Pid) {
+        self.alias_table
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_reply(alias, owner);
+    }
+
     /// Reserve one exact off-VM monitor completion before building its reason.
     ///
     /// `Ok(None)` means cancellation, a previous completion, or a process

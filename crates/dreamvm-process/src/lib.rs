@@ -176,7 +176,7 @@ pub use alias_registry::{AliasRegistry, AliasTarget, CompletionSender, SharedAli
 pub use alias_registry::{
     SelectedChannelAliasReservation, SelectedEvalCompletion, SelectedProcessAliasReservation,
     SelectedProcessAliasReservationRejection, reserve_selected_channel_alias,
-    reserve_selected_process_alias,
+    reserve_selected_process_alias, reserve_selected_process_alias_options,
 };
 pub use dist_spawn_cleanup_limit::{
     DistributedSpawnCleanupLimit, DistributedSpawnCleanupLimitError,

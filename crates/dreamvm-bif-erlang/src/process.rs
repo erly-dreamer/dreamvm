@@ -7405,9 +7405,7 @@ fn bif_erts_internal_request_system_task_4_selected<'call>(
 // Options (OTP 24+, extended in OTP 28+):
 //  - `explicit_unalias` (default): only `unalias/1` deactivates the alias.
 //  - `reply`: alias auto-deactivates when a message received via this alias is
-//    matched in a `receive` block. Auto-deactivation on receive is NOT yet
-//    wired in DREAM (see Deferrals in the module doc); the alias behaves like
-//    `explicit_unalias` until `unalias/1` is called.
+//    admitted by the owner signal fold. Later alias messages drop.
 //  - `priority` (OTP 28+ / EEP-76): creates a *priority alias*. A message sent
 //    to it via `erlang:send(Alias, Msg, [priority])` is inserted ahead of
 //    ordinary mailbox traffic (FIFO within the priority class). Registered as a
@@ -7420,177 +7418,164 @@ fn bif_erts_internal_request_system_task_4_selected<'call>(
 //             `erts/emulator/beam/erl_proc_sig_queue.c` alias registration.
 //             `erts/emulator/beam/bif.c` `alias_1`.
 
-/// Reduction cost for `erlang:alias/{0,1}`.
-pub const ALIAS_COST: u32 = 2;
-
-/// Parse the options list from `erlang:alias/1`.
-///
-/// Returns `Ok(priority)` if all options are valid atoms from the set
-/// `{explicit_unalias, reply, priority}`, where `priority` reports whether the
-/// `priority` option was present (EEP-76 / OTP 28+ -- a *priority alias*).
-/// Returns `badarg` otherwise.
-///
-/// OTP: `erts/preloaded/src/erlang.erl` `alias/1` spec.
-fn parse_alias_opts(opts: &Term) -> Result<bool, Exception> {
+/// Validate alias options in source order. OTP's last explicit mode wins.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_alias_options(args: BifArgs<'_>) -> Result<(bool, bool), ExceptionSpec> {
     let mut priority = false;
-    let mut cur = opts;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                let head = &cell_h;
-                if is_atom_named(head, "priority") {
-                    priority = true;
-                } else if !is_atom_named(head, "explicit_unalias") && !is_atom_named(head, "reply")
-                {
-                    return Err(Exception::badarg_no_interner());
+    let mut reply = false;
+    let mut failure = None;
+    let end = args
+        .with_term_ref(0, |value| {
+            value.visit_list(usize::MAX, |item| {
+                let TermRefListItem::Element(value) = item else {
+                    failure = Some(ExceptionSpec::Badarg);
+                    return false;
+                };
+                match value.as_atom() {
+                    Ok(Some(atom)) => match atom.as_str() {
+                        "explicit_unalias" => reply = false,
+                        "reply" => reply = true,
+                        "priority" => priority = true,
+                        _ => {
+                            failure = Some(ExceptionSpec::Badarg);
+                            return false;
+                        }
+                    },
+                    Ok(None) => {
+                        failure = Some(ExceptionSpec::Badarg);
+                        return false;
+                    }
+                    Err(rejection) => {
+                        failure = Some(crate::arith::selected_projection_exception(rejection));
+                        return false;
+                    }
                 }
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
+                true
+            })
+        })
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(failure) = failure {
+        return Err(failure);
     }
-    Ok(priority)
+    if !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::Badarg);
+    }
+    Ok((priority, reply))
 }
 
-/// Core alias-creation logic: mint a fresh ref and register it in
-/// `alias_table` mapping to the caller. When `priority` is set the alias is
-/// registered as an EEP-76 *priority alias*, so a later
-/// `erlang:send(Alias, Msg, [priority])` inserts the message ahead of ordinary
-/// mailbox traffic.
-///
-/// Returns the alias as a `Repr::Ref` term.
-fn create_alias(
-    caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    priority: bool,
-) -> Term {
-    let reference = fresh_ref(table);
-    let alias_term = Term::reference(reference.clone());
-    if priority {
-        assert!(
-            table.insert_priority_alias(reference, caller.clone()),
-            "fresh priority alias and caller must share the table identity domain"
-        );
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_alias<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (priority, reply) = if options {
+        match selected_alias_options(args) {
+            Ok(options) => options,
+            Err(exception) => return selected_process_observation_raise(call, exception),
+        }
     } else {
-        assert!(
-            table.insert_alias(reference, caller.clone()),
-            "fresh alias and caller must share the table identity domain"
-        );
-    }
-    alias_term
-}
-
-/// `erlang:alias/0` -- equivalent to `erlang:alias([])`.
-///
-/// Creates a new alias for the calling process. Returns a `reference()`.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `alias/0`.
-fn shim_alias_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> NativeOutcome {
-    #[allow(clippy::redundant_closure_call)]
-    let __outcome: Result<NativeOutcome, Exception> = (|| {
-        debug_assert_eq!(args.len(), 0);
-        Ok(NativeOutcome::Return(create_alias(caller, table, false)))
-    })();
-    match __outcome {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-/// `erlang:alias/1` -- create a new alias with options.
-///
-/// Valid options: `explicit_unalias`, `reply`, `priority`.
-/// All are accepted; `reply` auto-deactivation and `priority` semantics are
-/// deferred (see module doc Deferrals).
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `alias/1`.
-fn shim_alias_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> NativeOutcome {
-    #[allow(clippy::redundant_closure_call)]
-    let __outcome: Result<NativeOutcome, Exception> = (|| {
-        debug_assert_eq!(args.len(), 1);
-        let priority = parse_alias_opts(&args[0])?;
-        Ok(NativeOutcome::Return(create_alias(caller, table, priority)))
-    })();
-    match __outcome {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:unalias/1  (OTP 24+)
-// ---------------------------------------------------------------------------
-//
-// Deactivates the alias `Ref`. Returns `true` if the alias was active and
-// owned by the calling process; `false` otherwise (already deactivated,
-// belongs to another process, or the argument is not an alias ref at all).
-//
-// `unalias/1` NEVER raises an error for invalid refs -- it just returns
-// `false`. This matches OTP semantics: a ref that was never an alias, or was
-// already deactivated, cleanly returns `false`.
-//
-// OTP source: `erts/preloaded/src/erlang.erl` `unalias/1`.
-//             `erts/emulator/beam/bif.c` `unalias_1`.
-
-/// Reduction cost for `erlang:unalias/1`.
-pub const UNALIAS_COST: u32 = 2;
-
-/// `erlang:unalias/1` -- deactivate an alias.
-///
-/// OTP contract:
-/// - Arg must be a `reference()` (raises `badarg` if not).
-/// - Returns `true` if the alias was active and owned by the calling process.
-/// - Returns `false` if the ref is not an active alias, or is owned by another
-///   process.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `unalias/1`;
-///             `erts/emulator/beam/bif.c` `unalias_1`.
-fn shim_unalias_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> NativeOutcome {
-    #[allow(clippy::redundant_closure_call)]
-    let __outcome: Result<NativeOutcome, Exception> = (|| {
-        debug_assert_eq!(args.len(), 1);
-        let reference = match args[0].view() {
-            ReprView::Ref(r) => match local_ref_key(r, table) {
-                Ok(_) => r.clone(),
-                Err(_) => return Ok(NativeOutcome::Return(cached_atom!("false"))),
+        (false, false)
+    };
+    let reference = process.mint_monitor_reference();
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_process_observation_install_failure(call, rejection),
+    };
+    process
+        .select_alias(
+            dreamvm_process::process_bif::SelectedProcessAliasOperation::Create {
+                reference,
+                priority,
+                reply,
             },
-            _ => return Err(Exception::badarg_no_interner()),
-        };
-        // Check if this ref is an active alias owned by the caller.
-        let caller_erl = local_pid_key(caller, table)?;
-        if let Some(owner) = table.resolve_alias(&reference)
-            && owner == *caller
-        {
-            // Standalone, pruning-immune unalias exit event.
-            if dreamvm_resources::alias_trace::enabled() {
-                dreamvm_resources::alias_trace::record_exit_event(
-                    "unalias",
-                    &reference,
-                    &format!("by={caller_erl} alias_in_table=true"),
-                );
+        )
+        .expect("one alias call stages one exact effect");
+    outcome
+}
+
+/// Create an explicit process alias using the calling VM's canonical registry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "alias",
+    arity = 0,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_alias_0_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_alias(call, args, process, false)
+}
+
+/// Create an alias whose final mode and priority follow OTP bif.c::alias_1.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "alias",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_alias_1_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_alias(call, args, process, true)
+}
+
+/// Deactivate a caller-owned alias after preparing its exact Boolean return.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "erlang",
+    name = "unalias",
+    arity = 1,
+    cost = 2,
+    wants_process = true
+)]
+fn bif_unalias_selected<'call>(
+    _caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reference = args
+        .with_term_ref(0, |value| {
+            match value
+                .class()
+                .map_err(crate::arith::selected_projection_exception)?
+            {
+                LexicalTermClass::Reference => value
+                    .with_ordinary_ref(Clone::clone)
+                    .map_err(crate::arith::selected_projection_exception),
+                LexicalTermClass::Resource => Ok(None),
+                _ => Err(ExceptionSpec::Badarg),
             }
-            table.remove_alias(&reference);
-            return Ok(NativeOutcome::Return(cached_atom!("true")));
-        }
-        Ok(NativeOutcome::Return(cached_atom!("false")))
-    })();
-    match __outcome {
-        Ok(o) => o,
-        Err(e) => NativeOutcome::Except(e),
-    }
+        })
+        .map_err(crate::arith::selected_access_exception)
+        .and_then(|value| value);
+    let reference = match reference {
+        Ok(reference) => reference,
+        Err(exception) => return selected_process_observation_raise(call, exception),
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_process_observation_install_failure(call, rejection),
+    };
+    process
+        .select_alias(
+            dreamvm_process::process_bif::SelectedProcessAliasOperation::Remove { reference },
+        )
+        .expect("one unalias call stages one exact effect");
+    outcome
 }
 
 // ---------------------------------------------------------------------------
@@ -8580,12 +8565,6 @@ submit_legacy_process_bif!("exit", 3, EXIT2_COST, shim_exit_3);
 submit_legacy_process_bif!("exit_signal", 2, EXIT_SIGNAL_COST, shim_exit_signal_2);
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 submit_legacy_process_bif!("exit_signal", 3, EXIT_SIGNAL_COST, shim_exit_signal_3);
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-submit_legacy_process_bif!("alias", 0, ALIAS_COST, shim_alias_0);
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-submit_legacy_process_bif!("alias", 1, ALIAS_COST, shim_alias_1);
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-submit_legacy_process_bif!("unalias", 1, UNALIAS_COST, shim_unalias_1);
 
 /// A resolved process-BIF slot: the dispatchable function and its flat or
 /// argument-dependent reduction cost.
@@ -11806,333 +11785,6 @@ mod tests {
             r1.ids(),
             r2.ids(),
             "consecutive fresh_refs must have different id words"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:alias/0,1  and  erlang:unalias/1
-    // -----------------------------------------------------------------------
-
-    /// `alias/0` creates a fresh ref and registers it in the alias table.
-    #[test]
-    fn alias_0_creates_ref_and_registers_in_alias_table() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let result = shim_alias_0(
-            &caller,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let alias_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!("alias/0 must return a Term"),
-        };
-
-        // Must be a Ref.
-        let erl_ref = match alias_term.view() {
-            ReprView::Ref(r) => r.clone(),
-            other => panic!("alias/0 must return a Ref, got {other:?}"),
-        };
-
-        // Must appear in alias_table pointing to the caller.
-        let owner = pt.resolve_alias(&erl_ref);
-        assert_eq!(
-            owner,
-            Some(caller_erl),
-            "alias ref must map to the calling process in alias_table"
-        );
-    }
-
-    /// `alias/1` with `explicit_unalias` behaves the same as `alias/0`.
-    #[test]
-    fn alias_1_explicit_unalias_creates_alias() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        // Build the options list: [explicit_unalias]
-        let opt =
-            Term::atom(erly_symbols::Atom::from_utf8(b"explicit_unalias").expect("valid atom"));
-        let opts = Term::cons(opt, Term::nil());
-
-        let result = shim_alias_1(
-            &caller,
-            &[opts],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let alias_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!("alias/1 must return a Term"),
-        };
-        assert!(
-            matches!(alias_term.view(), ReprView::Ref(_)),
-            "alias/1 must return a Ref"
-        );
-        let erl_ref = match alias_term.view() {
-            ReprView::Ref(r) => r.clone(),
-            _ => unreachable!(),
-        };
-        assert!(
-            pt.resolve_alias(&erl_ref).is_some(),
-            "alias ref must appear in alias_table"
-        );
-    }
-
-    /// `alias/1` with `reply` option still creates a usable alias.
-    #[test]
-    fn alias_1_reply_creates_alias() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let opt = Term::atom(erly_symbols::Atom::from_utf8(b"reply").expect("valid atom"));
-        let opts = Term::cons(opt, Term::nil());
-
-        let result = shim_alias_1(
-            &caller,
-            &[opts],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let alias_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!("alias/1 must return a Term"),
-        };
-        assert!(
-            matches!(alias_term.view(), ReprView::Ref(_)),
-            "alias/1 [reply] must return a Ref"
-        );
-    }
-
-    /// `alias/1` with an invalid option atom raises `badarg`.
-    #[test]
-    fn alias_1_unknown_option_raises_badarg() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let bad_opt = Term::atom(erly_symbols::Atom::from_utf8(b"bogus").expect("valid atom"));
-        let opts = Term::cons(bad_opt, Term::nil());
-
-        let err = shim_alias_1(
-            &caller,
-            &[opts],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .into_sync_result()
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "alias/1 with bad option must raise error:badarg"
-        );
-    }
-
-    /// `alias/1` with a non-list argument raises `badarg`.
-    #[test]
-    fn alias_1_non_list_arg_raises_badarg() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let err = shim_alias_1(
-            &caller,
-            &[Term::from(42i64)],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .into_sync_result()
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "alias/1 with non-list must raise error:badarg"
-        );
-    }
-
-    /// Two separate calls to `alias/0` return distinct refs.
-    #[test]
-    fn alias_0_returns_unique_refs() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let r1 = match shim_alias_0(
-            &caller,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        let r2 = match shim_alias_0(
-            &caller,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        assert_ne!(r1, r2, "each alias/0 call must return a unique ref");
-        assert_eq!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .len(),
-            2,
-            "two aliases must produce two alias_table entries"
-        );
-    }
-
-    /// `unalias/1` on an active alias owned by the caller returns `true`
-    /// and removes the alias from the table.
-    #[test]
-    fn unalias_1_owned_alias_returns_true_and_removes() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        // Create alias.
-        let alias_term = match shim_alias_0(
-            &caller,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        assert_eq!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .len(),
-            1,
-            "alias must be registered"
-        );
-
-        // Unalias.
-        let result = shim_unalias_1(
-            &caller,
-            std::slice::from_ref(&alias_term),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let result_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!("unalias/1 must return a Term"),
-        };
-        assert!(
-            is_atom_named(&result_term, "true"),
-            "unalias/1 on owned alias must return true"
-        );
-        assert!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .is_empty(),
-            "alias must be removed from alias_table after unalias/1"
-        );
-    }
-
-    /// `unalias/1` on an already-unaliased ref returns `false`.
-    #[test]
-    fn unalias_1_already_inactive_returns_false() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let alias_term = match shim_alias_0(
-            &caller,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-
-        // First unalias: should return true.
-        shim_unalias_1(
-            &caller,
-            std::slice::from_ref(&alias_term),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .into_sync_result()
-        .unwrap();
-
-        // Second unalias on same ref: should return false.
-        let result = shim_unalias_1(
-            &caller,
-            &[alias_term],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let result_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        assert!(
-            is_atom_named(&result_term, "false"),
-            "unalias/1 on already-inactive alias must return false"
-        );
-    }
-
-    /// `unalias/1` on a ref not owned by the caller returns `false`.
-    #[test]
-    fn unalias_1_unowned_alias_returns_false() {
-        let mut pt = make_table();
-        let a_erl = pt.spawn(SpawnOpts::default());
-        let b_erl = pt.spawn(SpawnOpts::default());
-        let a = a_erl.clone();
-        let b = b_erl.clone();
-
-        // A creates an alias.
-        let alias_term = match shim_alias_0(
-            &a,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-
-        // B tries to unalias A's alias.
-        let result = shim_unalias_1(
-            &b,
-            &[alias_term],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        );
-        let result_term = match result {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        assert!(
-            is_atom_named(&result_term, "false"),
-            "unalias/1 on another process's alias must return false"
-        );
-        // The alias must still be in the table (caller B cannot remove it).
-        assert_eq!(
-            pt.alias_registry_handle()
-                .read()
-                .expect("alias registry poisoned")
-                .len(),
-            1,
-            "alias must remain in alias_table when unaliased by non-owner"
-        );
-    }
-
-    /// `unalias/1` with a non-Ref argument raises `badarg`.
-    #[test]
-    fn unalias_1_non_ref_arg_raises_badarg() {
-        let mut pt = make_table();
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-
-        let err = shim_unalias_1(
-            &caller,
-            &[Term::from(42i64)],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .into_sync_result()
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "unalias/1 with non-Ref must raise error:badarg"
         );
     }
 

@@ -52,6 +52,20 @@ main(_) ->
     R2 = receive {via, V2} -> V2 after 200 -> timeout end,
     io:format("plain_alias|~p|~p~n", [R1, R2]),
 
+    %% Last explicit mode wins. Both sends precede the first receive, so
+    %% dropping the second reply must happen at signal admission.
+    AliasMode = fun(Options) ->
+        Ref = alias(Options),
+        Ref ! {mode, Ref, first},
+        Ref ! {mode, Ref, second},
+        First = receive {mode, Ref, first} -> first after 1000 -> timeout end,
+        Second = receive {mode, Ref, second} -> second after 0 -> dropped end,
+        {First, Second, unalias(Ref)}
+    end,
+    io:format("alias_mode_order|~0p~n", [{
+        AliasMode([reply]), AliasMode([reply, explicit_unalias]),
+        AliasMode([explicit_unalias, priority, reply]), unalias(make_ref())}]),
+
     %% reply_demonitor, reply wins: the first alias reply is delivered; the
     %% second (sent back-to-back before we received the first) is dropped because
     %% the alias deactivated on the first delivery; the monitor is auto-removed,
@@ -109,6 +123,7 @@ fn alias_reply_demonitor_matches_otp() {
         otp,
         vec![
             "plain_alias|1|timeout",
+            "alias_mode_order|{{first,dropped,false},{first,second,true},{first,dropped,false},false}",
             "reply_demonitor_reply|{reply,ok}|timeout|no_down",
             "reply_demonitor_down|{down,boom}|timeout",
         ],

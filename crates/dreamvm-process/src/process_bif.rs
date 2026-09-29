@@ -340,6 +340,8 @@ pub enum SelectedProcessBifEffect {
     /// Apply one fully validated current-process flag transition after its
     /// exact prior-value terminal has committed.
     ProcessFlag(SelectedProcessFlag),
+    /// Publish or deactivate one process alias after its exact return installs.
+    Alias(SelectedProcessAliasOperation),
     /// Adjudicate a canonical registration before the caller continues.
     NameRegistry(crate::name_registry::SelectedNameRegistryOperation),
     /// Start one VM-wide selected call/send trace delivery barrier after the
@@ -574,6 +576,22 @@ pub enum SelectedProcessFlag {
         options: crate::MonitorNodesOpts,
     },
     SaveCalls(usize),
+}
+
+/// Validated process-alias mutation under the calling VM's registry.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedProcessAliasOperation {
+    /// Create a fresh alias with OTP's final mode and priority option.
+    Create {
+        reference: dreamvm_term::Ref,
+        priority: bool,
+        reply: bool,
+    },
+    /// Remove a caller-owned alias, or return false for an inactive reference.
+    Remove {
+        reference: Option<dreamvm_term::Ref>,
+    },
 }
 
 /// Validated target retained by one selected `trace_delivered/1` request.
@@ -1223,6 +1241,16 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(())
     }
 
+    /// Stage a caller-owned process-alias transaction.
+    #[doc(hidden)]
+    pub fn select_alias(&mut self, operation: SelectedProcessAliasOperation) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::Alias(operation));
+        Ok(())
+    }
+
     /// Stage one validated current-process flag transition.
     #[doc(hidden)]
     pub fn select_process_flag(&mut self, flag: SelectedProcessFlag) -> Result<(), ()> {
@@ -1572,6 +1600,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     | SelectedProcessBifEffect::ProcessFlag(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
+                    | SelectedProcessBifEffect::Alias(_)
                     | SelectedProcessBifEffect::Monitor { .. }
                     | SelectedProcessBifEffect::Demonitor { .. }
                     | SelectedProcessBifEffect::SystemTask { .. }

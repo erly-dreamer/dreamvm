@@ -319,6 +319,17 @@ This cut covers process targets; `monitor/3`, port monitors, and time-offset
 monitors retain their own existing boundaries. OTP authority is
 `erts/emulator/beam/bif.c::monitor`.
 
+Selected `alias/{0,1}` and `unalias/1` use the existing VM alias registry.
+Creation reserves an invisible seat and all priority/reply metadata before
+building the caller's reference. Cancellation removes those seats. The last
+`reply` or `explicit_unalias` option determines the mode, while `priority`
+remains additive, as in OTP `bif.c::alias_1`. The first admitted alias message
+consumes a reply alias after destination build succeeds; refused builds leave
+it active. Caller-owned withdrawal installs its exact Boolean result before
+removing the entry under the same registry lock. Foreign and inactive
+references return false; nonreferences raise `badarg`. The inverse owning-term
+creation and withdrawal shims and their direct tests are deleted.
+
 Selected `demonitor/{1,2}` validates ordinary reference provenance and accepts
 magic and resource references as inactive, matching OTP `bif.c::demonitor`.
 Genuinely remote references raise `badarg`; stale references from this node are

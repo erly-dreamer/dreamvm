@@ -229,6 +229,12 @@ defaults and spawn options are inputs to heap construction, while
 `process_flag/2` replaces the heap-owned floor and process-info projects the
 same heap observation.
 
+Process-alias admission reserves the existing registry target and its
+priority/reply metadata while the reference remains invisible. Commit exposes
+that same entry without allocation; cancellation and owner exit remove all
+metadata. Reply aliases deactivate only after their first ordered alias
+message installs, so destination refusal cannot consume an alias prematurely.
+
 The selected `process_flag/2` boundary carries one validated rootless
 `SelectedProcessFlag` effect from the lexical BIF body to the active resident
 owner. The scheduler first constructs the old value in the caller's heap and
