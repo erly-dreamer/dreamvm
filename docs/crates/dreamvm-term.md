@@ -101,6 +101,10 @@ applies the same limit in the owner build.
 The lexical referenced-size projection reports complete bytes for inline
 bitstrings and the retained allocation charge for leased windows, including
 subbinaries and active writable binaries. It does not lend the backing.
+The selected term builder can stage a byte window over immutable host-owned
+`Arc<[u8]>` backing. A head through 64 bytes is copied inline; a larger head
+retains the full backing extent, matching the segment returned by OTP's
+`prim_buffer:peek_head/1` after front bytes have been skipped.
 
 Identity types retain canonical `erly-symbols` equality. `AtomIndex` keeps a
 process-wide registry index for immediate encoding, but equality follows its

@@ -13519,6 +13519,71 @@ impl<'build> TermBuilder<'build> {
         self.stage_binary(ObjectKind::Binary, bit_len, bytes)
     }
 
+    /// Stage one byte window over immutable host backing.
+    ///
+    /// `prim_buffer:peek_head/1` retains the entire original iovec segment
+    /// when its visible head is off-heap. An inline head is copied into its
+    /// exact visible extent, as OTP's `enif_ioq_peek_head` does for small
+    /// binaries. The large path retains the full backing for
+    /// `binary:referenced_byte_size/1` even after front bytes are skipped.
+    #[doc(hidden)]
+    pub fn shared_binary_window(
+        &mut self,
+        backing: Arc<[u8]>,
+        offset: usize,
+        len: usize,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let end = offset
+            .checked_add(len)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > backing.len() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let bit_len = u64::try_from(len)
+            .ok()
+            .and_then(|len| len.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if bit_len > BINARY_SYSTEM_LIMIT_BITS {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        if bit_len <= BINARY_INLINE_BITS_LIMIT {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(len)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            bytes.extend_from_slice(&backing[offset..end]);
+            return self.binary(OwnedBinaryBytes::from_vec(bytes));
+        }
+        let bit_start = u64::try_from(offset)
+            .ok()
+            .and_then(|offset| offset.checked_mul(8))
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let owner = BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(backing)).map_err(
+            |failure| match failure.rejection {
+                BinaryOwnerLeaseRejection::BitExtentOverflow
+                | BinaryOwnerLeaseRejection::BitExtentLimit => {
+                    RegionSetTermBuildRejection::Capacity
+                }
+                _ => RegionSetTermBuildRejection::OwnerStorageInvariant,
+            },
+        )?;
+        let descriptor = ResidentBinaryLeaseDescriptor::from_validated_owner(
+            BinaryLeaseGeneration::Young,
+            owner,
+        );
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::Binary {
+            kind: ObjectKind::Binary,
+            bit_start,
+            bit_len,
+            payload: Some(TermBuildBinaryPayload::Leased(descriptor)),
+        });
+        self.push_value(TermBuildValue::Node(node))
+    }
+
     /// Stage one whole-byte binary backed by an exact native-resource lease.
     ///
     /// The lease remains the resident binary owner. No byte copy or legacy
@@ -68018,6 +68083,72 @@ mod tests {
             Some(bytes)
         );
         success.owner.close();
+    }
+
+    #[test]
+    fn shared_binary_window_keeps_large_backing_and_copies_inline_head() {
+        let domain = Domain::new();
+        let source = (0..4096)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let backing = Arc::<[u8]>::from(source.clone());
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let window = builder.shared_binary_window(backing, 100, 1000)?;
+            builder.select_result(window)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |binary| {
+                assert_eq!(
+                    binary.as_binary_bytes().unwrap(),
+                    Some(source[100..1100].to_vec())
+                );
+                assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(4096));
+            })
+            .unwrap();
+        owner.close();
+
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let backing = Arc::<[u8]>::from(vec![7; 100]);
+        let plan = PreparedTermBuildPlan::build(0, move |builder, _roots| {
+            let window = builder.shared_binary_window(backing, 8, 4)?;
+            builder.select_result(window)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        owner
+            .with_owner_term_ref(commit.exported_root, |binary| {
+                assert_eq!(binary.as_binary_bytes().unwrap(), Some(vec![7; 4]));
+                assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(4));
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
