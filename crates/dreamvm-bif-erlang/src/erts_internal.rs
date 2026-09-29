@@ -1373,6 +1373,7 @@ pub fn bif_erts_internal_erase_persistent_terms_selected<'call>(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1131`.
 /// Note: `erlang.erl:3725` (`is_alive/0`) calls this when
 /// `node() =:= nonode@nohost`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "dynamic_node_name",
@@ -1384,6 +1385,28 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
         Ok(atom_true())
     } else {
         Ok(atom_false())
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "dynamic_node_name",
+    arity = 0,
+    cost = 1
+)]
+pub fn bif_erts_internal_dynamic_node_name_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let name = if crate::lifecycle::dynamic_node_name() {
+        "true"
+    } else {
+        "false"
+    };
+    match call.return_atom(args, Atom::known(name)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
     }
 }
 
@@ -1412,6 +1435,7 @@ pub fn bif_erts_internal_dynamic_node_name_0() -> Result<Term, Exception> {
 /// OTP source: `erts/preloaded/src/erts_internal.erl:1142-1148`.
 /// Called by: `net_kernel.erl:2604` (enable), `net_kernel.erl:1043,1382`
 /// (disable).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "dynamic_node_name",
@@ -1433,6 +1457,46 @@ pub fn bif_erts_internal_dynamic_node_name_1(enable: Term) -> Result<Term, Excep
     vm.is_alive
         .store(flag, std::sync::atomic::Ordering::Relaxed);
     Ok(ok())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "dynamic_node_name",
+    arity = 1,
+    cost = 1
+)]
+pub fn bif_erts_internal_dynamic_node_name_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let enable = match args.with_term_ref(0, |value| {
+        match value.as_atom().as_ref().map(Atom::as_str) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        }
+    }) {
+        Ok(Some(enable)) => enable,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::FunctionClause)
+                .expect("a rejected dynamic name argument leaves a terminal");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("a rejected dynamic name projection leaves a terminal");
+        }
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => return selected_scalar_install_failure(call, rejection),
+    };
+    let vm = crate::vm_registries::current_or_fallback();
+    vm.dynamic_node_name.store(enable, Ordering::Relaxed);
+    vm.is_alive.store(enable, Ordering::Relaxed);
+    outcome
 }
 
 // ---------------------------------------------------------------------------
