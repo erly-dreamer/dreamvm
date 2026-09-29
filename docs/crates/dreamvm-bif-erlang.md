@@ -332,11 +332,13 @@ negative seconds, including its extreme BCE result. Other inputs raise
 `badarg`.
 Selected `erlang:localtime_to_universaltime/1,2` reads the same lexical
 calendar fields and builds the UTC calendar directly in the selected result
-destination. On Unix, the shared inverse and selected conversion uses a
+destination. On Unix, the selected conversion uses a
 narrow host `mktime` and `gmtime_r` wrapper, matching OTP's forced DST hint,
 spring-gap normalization, and large-year handling. The wrapper initializes
 every C field, checks both return values, and is the crate's necessary-FFI
 exception for this host calendar contract.
+The raw callbacks and direct tests are retired. The fixed-timezone real BEAM
+differential also covers invalid hints, invalid dates, and the 1902 year floor.
 Selected `erlang:universaltime_to_localtime/1` uses the same lexical calendar
 validation and destination tuple builder. On Unix, a narrow `localtime_r`
 wrapper converts the validated UTC instant using the host timezone, including

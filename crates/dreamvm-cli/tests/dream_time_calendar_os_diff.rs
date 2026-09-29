@@ -626,6 +626,12 @@ main(_) ->
     p("spring_false", erlang:localtime_to_universaltime({{2024,3,10},{2,30,0}}, false)),
     p("ramadan_true", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, true)),
     p("ramadan_false", erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, false)),
+    p("invalid_dst_hint", try erlang:localtime_to_universaltime({{2024,3,20},{12,0,0}}, unknown)
+        catch error:badarg -> badarg end),
+    p("invalid_local_day", try erlang:localtime_to_universaltime({{2023,2,29},{0,0,0}})
+        catch error:badarg -> badarg end),
+    p("local_below_floor", try erlang:localtime_to_universaltime({{1901,1,1},{0,0,0}})
+        catch error:badarg -> badarg end),
     p("large_year", erlang:localtime_to_universaltime({{300000,1,1},{0,0,0}}, undefined)),
     p("utc_to_local_large", erlang:universaltime_to_localtime({{300000,1,1},{0,0,0}})).
 p(Key, Value) -> io:format("~s=~0p~n", [Key, Value]).

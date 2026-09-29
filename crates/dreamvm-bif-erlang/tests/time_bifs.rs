@@ -595,11 +595,10 @@ fn unique_integer_rejects_bad_modifiers() {
 }
 
 // ---------------------------------------------------------------------------
-// universaltime_to_posixtime/1 + localtime_to_universaltime/1,2 range
-// validation -- pinned to OTP 29.0.5 `erl_time_sup.c` `univ_to_seconds`
-// (year >= 1600) and `local_to_univ` (year >= BASEYEAR 1902). Both reject
-// any day past the real last-day-of-month (leap-aware), unlike a naive
-// `day in 1..31` check. Captured live against the mise.toml-pinned OTP.
+// universaltime_to_posixtime/1 range validation, pinned to OTP 29.0.5
+// `erl_time_sup.c` `univ_to_seconds` (year >= 1600). It rejects days past the
+// real last-day-of-month (leap-aware), unlike a naive `day in 1..31` check.
+// Captured live against the mise.toml-pinned OTP.
 // ---------------------------------------------------------------------------
 
 /// `{{Y,Mo,D},{H,Mi,S}}` nested tuple, matching OTP's calendar datetime shape.
@@ -668,143 +667,4 @@ fn universaltime_to_posixtime_rejects_year_below_1600() {
     )
     .expect("u2p year 1600 ok");
     assert_eq!(as_int(&got), -11676096000, "u2p year 1600");
-}
-
-#[test]
-fn localtime_to_universaltime_rejects_overflowing_day() {
-    let t = BifTable::new();
-    // OTP `local_to_univ` validates the real last-day-of-month before mktime.
-    for (y, mo, d) in [(2023, 2, 29), (2023, 2, 31), (2024, 2, 30), (2023, 4, 31)] {
-        let r = call(
-            &t,
-            "localtime_to_universaltime",
-            &[datetime(y, mo, d, 0, 0, 0)],
-        );
-        assert!(
-            r.is_err(),
-            "localtime_to_universaltime({{{{{y},{mo},{d}}},...}}) must be badarg (OTP), got {r:?}"
-        );
-    }
-}
-
-#[test]
-fn localtime_to_universaltime_rejects_year_below_1902() {
-    let t = BifTable::new();
-    // OTP `local_to_univ`: IN_RANGE(BASEYEAR=1902, year, INT_MAX-1).
-    for y in [1600, 1901] {
-        let r = call(
-            &t,
-            "localtime_to_universaltime",
-            &[datetime(y, 1, 1, 0, 0, 0)],
-        );
-        assert!(r.is_err(), "l2u year {y} must be badarg (OTP, < 1902)");
-    }
-    // 1902 is the first accepted year.
-    assert!(
-        call(
-            &t,
-            "localtime_to_universaltime",
-            &[datetime(1902, 1, 1, 0, 0, 0)]
-        )
-        .is_ok(),
-        "l2u year 1902 must be ok"
-    );
-}
-
-/// POSIX seconds for a `{{Y,Mo,D},{H,Mi,S}}` UTC tuple, via the
-/// `universaltime_to_posixtime` BIF -- a convenient way to turn a datetime
-/// result back into a comparable scalar for the DST-delta assertion.
-fn utc_tuple_to_secs(t: &BifTable, dt: &Term) -> i64 {
-    as_int(&call(t, "universaltime_to_posixtime", std::slice::from_ref(dt)).expect("u2p ok"))
-}
-
-#[test]
-fn localtime_to_universaltime_2_forces_dst_hint() {
-    // OTP `local_to_univ` forces the interpretation via `mktime(tm_isdst)`:
-    // `true` reads the wall clock as DST (summer-time), `false` as standard
-    // time, regardless of whether the date naturally falls in DST. So for the
-    // SAME local wall clock, the `false` (standard) UTC instant is later than
-    // the `true` (DST) instant by exactly the zone's DST delta -- and in a
-    // zone without DST the two are equal (the hint is a no-op).
-    //
-    // This invariant is timezone-agnostic: it holds for whatever zone the test
-    // process runs in (chrono::Local reads the host TZ). We assert the
-    // relationship, not absolute values, so the test is not flaky across CI
-    // timezones. Verified against OTP 29.0.5 in Europe/Berlin, America/New_York
-    // (delta 3600s, true earlier than false) and UTC (delta 0).
-    let t = BifTable::new();
-    let wall = datetime(2023, 6, 15, 12, 0, 0);
-    let on = call(
-        &t,
-        "localtime_to_universaltime",
-        &[wall.clone(), atom_term("true")],
-    )
-    .expect("hint true ok");
-    let off = call(
-        &t,
-        "localtime_to_universaltime",
-        &[wall.clone(), atom_term("false")],
-    )
-    .expect("hint false ok");
-    let on_secs = utc_tuple_to_secs(&t, &on);
-    let off_secs = utc_tuple_to_secs(&t, &off);
-    // DST offset is never behind standard time, so the forced-DST reading maps
-    // to an earlier-or-equal UTC instant than the forced-standard reading.
-    assert!(
-        on_secs <= off_secs,
-        "forced-DST UTC ({on_secs}) must be <= forced-standard UTC ({off_secs})"
-    );
-    // The gap is a whole number of seconds (a real DST delta, e.g. 3600), and
-    // the natural-date hint (`undefined`) must coincide with one of the two
-    // forced readings -- never some third value.
-    let nat = call(
-        &t,
-        "localtime_to_universaltime",
-        &[wall, atom_term("undefined")],
-    )
-    .expect("hint undefined ok");
-    let nat_secs = utc_tuple_to_secs(&t, &nat);
-    assert!(
-        nat_secs == on_secs || nat_secs == off_secs,
-        "undefined hint ({nat_secs}) must match the forced-DST ({on_secs}) or \
-         forced-standard ({off_secs}) reading"
-    );
-}
-
-#[test]
-fn localtime_to_universaltime_2_dst_hint_atoms_match_otp() {
-    let t = BifTable::new();
-    let dt = datetime(2023, 6, 15, 12, 0, 0);
-    // OTP `localtime_to_universaltime_2` accepts true | false | undefined.
-    for hint in ["true", "false", "undefined"] {
-        assert!(
-            call(
-                &t,
-                "localtime_to_universaltime",
-                &[dt.clone(), atom_term(hint)]
-            )
-            .is_ok(),
-            "l2u/2 hint `{hint}` must be accepted (OTP)"
-        );
-    }
-    // `unknown` is NOT an OTP hint atom -> badarg.
-    assert!(
-        call(
-            &t,
-            "localtime_to_universaltime",
-            &[dt.clone(), atom_term("unknown")]
-        )
-        .is_err(),
-        "l2u/2 hint `unknown` must be badarg (OTP accepts `undefined`, not `unknown`)"
-    );
-    // Any other atom -> badarg.
-    assert!(
-        call(
-            &t,
-            "localtime_to_universaltime",
-            &[dt, atom_term("perhaps")]
-        )
-        .is_err(),
-        "l2u/2 hint `perhaps` must be badarg"
-    );
 }

@@ -46,43 +46,12 @@ use chrono::TimeZone;
 use chrono::{Datelike, Local, Timelike, Utc};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-/// Build a `{Year, Month, Day}` tuple.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn date_tuple(y: i64, m: i64, d: i64) -> Term {
-    Term::tuple(vec![Term::int(y), Term::int(m), Term::int(d)])
-}
-
-/// Build a `{Hour, Minute, Second}` tuple.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn time_tuple(h: i64, mi: i64, s: i64) -> Term {
-    Term::tuple(vec![Term::int(h), Term::int(mi), Term::int(s)])
-}
-
-/// Build a `{{Y,M,D},{H,Mi,S}}` nested tuple.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn datetime_tuple(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Term {
-    Term::tuple(vec![date_tuple(y, mo, d), time_tuple(h, mi, s)])
-}
-
-/// Extract the six integer fields from a `{{Y,M,D},{H,Mi,S}}` term, returning
-/// `None` on any structural mismatch. Used by the localtime_to_universaltime
-/// BIFs to validate their datetime argument, and by `stdlib.rs`
-/// `universaltime_to_localtime_1` (now fixed to use real timezone data).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn extract_datetime_pub(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    extract_datetime(dt)
-}
 
 /// Whether `year` is a leap year in the proleptic Gregorian calendar.
 ///
@@ -103,59 +72,6 @@ fn last_day_of_month(year: i64, month: u32) -> u32 {
     } else {
         base
     }
-}
-
-/// Extract and range-validate the six fields of a `{{Y,M,D},{H,Mi,S}}` tuple.
-///
-/// Validates structure plus the field ranges OTP enforces in
-/// `erl_time_sup.c` (`univ_to_seconds` / `local_to_univ`): month 1-12, day
-/// `1..=last_day_of_month(year, month)` (leap-aware -- Feb 31 and Feb 30 on a
-/// leap year both fail), hour 0-23, minute/second 0-59. The year is *not*
-/// lower-bounded here because the two BIFs disagree on the floor
-/// (`universaltime_to_posixtime` allows >= 1600, `localtime_to_universaltime`
-/// >= 1902); each caller applies its own bound. Returns `None` on any mismatch.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn extract_datetime(dt: &Term) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let ReprView::Tuple(top) = dt.view() else {
-        return None;
-    };
-    if top.len() != 2 {
-        return None;
-    }
-    let ReprView::Tuple(date) = top[0].view() else {
-        return None;
-    };
-    let ReprView::Tuple(time) = top[1].view() else {
-        return None;
-    };
-    if date.len() != 3 || time.len() != 3 {
-        return None;
-    }
-    let yi = match date[0].view() {
-        ReprView::Int(n) => n,
-        _ => return None,
-    };
-    let mo = match date[1].view() {
-        ReprView::Int(n) if (1..=12).contains(&n) => n as u32,
-        _ => return None,
-    };
-    let dy = match date[2].view() {
-        ReprView::Int(n) if n >= 1 && n as u32 <= last_day_of_month(yi, mo) => n as u32,
-        _ => return None,
-    };
-    let h = match time[0].view() {
-        ReprView::Int(n) if (0..=23).contains(&n) => n as u32,
-        _ => return None,
-    };
-    let mi = match time[1].view() {
-        ReprView::Int(n) if (0..=59).contains(&n) => n as u32,
-        _ => return None,
-    };
-    let s = match time[2].view() {
-        ReprView::Int(n) if (0..=59).contains(&n) => n as u32,
-        _ => return None,
-    };
-    Some((yi, mo, dy, h, mi, s))
 }
 
 // ---------------------------------------------------------------------------
@@ -463,63 +379,10 @@ pub(crate) fn selected_datetime_result<'call>(
 // erlang:localtime_to_universaltime/1,2
 // ---------------------------------------------------------------------------
 
-/// `erlang:localtime_to_universaltime/1` -- convert a local calendar tuple
-/// `{{Y,M,D},{H,Mi,S}}` to UTC.
+/// Convert a local calendar tuple `{{Y,M,D},{H,Mi,S}}` to UTC.
 ///
-/// OTP source: `bif.c` `localtime_to_universaltime_1` (NIF stub
-/// `erlang.erl:5101`). The /1 form is equivalent to the /2 form with
-/// the second argument `unknown` (no DST disambiguation hint).
-///
-/// DREAM uses `chrono::Local` to convert the local datetime to UTC. For a
-/// datetime that is ambiguous due to DST transitions the `earliest`
-/// interpretation is taken -- the same default OTP uses (`bif.c` comment:
-/// "fall back to is_dst = false on ambiguity"). Raises `badarg` on a
-/// structurally invalid datetime tuple.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "localtime_to_universaltime",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erlang_localtime_to_universaltime_1(local_dt: Term) -> Result<Term, Exception> {
-    local_to_utc_tuple(&local_dt, DstHint::Unknown)
-}
-
-/// `erlang:localtime_to_universaltime/2` -- convert with an explicit DST hint.
-///
-/// OTP source: `bif.c` `localtime_to_universaltime_2` (NIF stub
-/// `erlang.erl:5103`). The second argument is `true` (DST active), `false`
-/// (DST not active), or `undefined` (no DST hint). Raises `badarg` on a
-/// structurally invalid datetime or an unrecognised DST hint.
-///
-/// DREAM uses the hint to select `earliest` vs `latest` in the ambiguous-time
-/// window, which matches OTP's `bif.c` `ERTS_WALL_CLOCK_IS_DST_ON/OFF` check.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "localtime_to_universaltime",
-    arity = 2,
-    cost = 1
-)]
-pub fn bif_erlang_localtime_to_universaltime_2(
-    local_dt: Term,
-    dst: Term,
-) -> Result<Term, Exception> {
-    // OTP `bif.c` `localtime_to_universaltime_2`: the hint atom is
-    // `true` | `false` | `undefined` (am_undefined). NOT `unknown`.
-    let hint = match dst.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => DstHint::On,
-            "false" => DstHint::Off,
-            "undefined" => DstHint::Unknown,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    local_to_utc_tuple(&local_dt, hint)
-}
-
+/// OTP's `erlang.erl` /1 wrapper calls the /2 BIF with `undefined`, which
+/// passes `tm_isdst = -1` to the host `mktime` conversion.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -534,6 +397,13 @@ pub fn bif_erlang_localtime_to_universaltime_1_selected<'call>(
     selected_localtime_to_universaltime(call, args, DstHint::Unknown)
 }
 
+/// Convert a local calendar tuple to UTC with an explicit DST hint.
+///
+/// OTP source: `bif.c` `localtime_to_universaltime_2`. The hint is `true`
+/// (DST active), `false` (DST inactive), or `undefined` (host decision).
+/// Invalid datetime tuples and unrecognized hints raise `badarg`.
+/// The selected provider passes the hint to host `mktime` through
+/// `time_calendar_ffi`, including forced DST and nonexistent local times.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -602,14 +472,6 @@ enum DstHint {
     On,
     Off,
     Unknown,
-}
-
-/// Convert a local `{{Y,M,D},{H,Mi,S}}` term to a UTC `{{Y,M,D},{H,Mi,S}}` term.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn local_to_utc_tuple(local_dt: &Term, hint: DstHint) -> Result<Term, Exception> {
-    let fields = extract_datetime(local_dt).ok_or_else(Exception::badarg_no_interner)?;
-    let utc_secs = local_to_utc_seconds(fields, hint).ok_or_else(Exception::badarg_no_interner)?;
-    Ok(posix_to_utc_tuple(utc_secs))
 }
 
 fn local_to_utc_seconds(
@@ -841,15 +703,6 @@ fn selected_calendar_triplet(
     Ok(Some((fields[0], fields[1], fields[2])))
 }
 
-/// Convert POSIX seconds to a `{{Y,M,D},{H,Mi,S}}` UTC tuple.
-///
-/// Shared helper -- inverse of `universaltime_to_posixtime`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn posix_to_utc_tuple(secs: i64) -> Term {
-    let [y, m, d, h, mi, s] = posix_to_utc_fields(secs);
-    datetime_tuple(y, m, d, h, mi, s)
-}
-
 fn posix_to_utc_fields(secs: i64) -> [i64; 6] {
     use crate::stdlib::days_to_civil_pub as dtc;
     let days = secs.div_euclid(86_400);
@@ -919,61 +772,6 @@ pub fn bif_erlang_is_builtin_3_selected<'call>(
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
-    use dreamvm_term::{ReprView, Term};
-    use erly_symbols::Atom;
-
-    fn atom_term(name: &str) -> Term {
-        let a = Atom::from_utf8(name.as_bytes()).expect("valid atom");
-        Term::atom_indexed(
-            dreamvm_atom_table::AtomTable::default()
-                .intern(a.as_str())
-                .expect("intern"),
-        )
-    }
-
-    // -- localtime_to_universaltime/1 --
-
-    #[test]
-    fn localtime_to_universaltime_1_returns_nested_tuple() {
-        // Use the epoch in UTC as input (UTC == local on most CI environments,
-        // but we only check the shape, not the exact value, since TZ varies).
-        let dt = datetime_tuple(2024, 1, 1, 12, 0, 0);
-        let result = bif_erlang_localtime_to_universaltime_1_inner(dt).expect("ok");
-        let ReprView::Tuple(top) = result.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(top.len(), 2, "{{Date,Time}}");
-        let ReprView::Tuple(date) = top[0].view() else {
-            panic!()
-        };
-        assert_eq!(date.len(), 3);
-    }
-
-    #[test]
-    fn localtime_to_universaltime_1_badarg_on_invalid() {
-        let bad = Term::int(42);
-        assert!(bif_erlang_localtime_to_universaltime_1_inner(bad).is_err());
-    }
-
-    // -- localtime_to_universaltime/2 --
-
-    #[test]
-    fn localtime_to_universaltime_2_returns_nested_tuple() {
-        let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
-        let dst = atom_term("undefined");
-        let result = bif_erlang_localtime_to_universaltime_2_inner(dt, dst).expect("ok");
-        let ReprView::Tuple(top) = result.view() else {
-            panic!()
-        };
-        assert_eq!(top.len(), 2);
-    }
-
-    #[test]
-    fn localtime_to_universaltime_2_badarg_on_bad_dst_hint() {
-        let dt = datetime_tuple(2024, 6, 15, 10, 30, 0);
-        let bad_dst = atom_term("maybe");
-        assert!(bif_erlang_localtime_to_universaltime_2_inner(dt, bad_dst).is_err());
-    }
 
     // -- civil_to_days round-trip --
 
