@@ -2830,6 +2830,7 @@ pub fn bif_io_columns_1(
 ///
 /// OTP source: `lib/kernel/src/prim_tty.erl:isatty/1` (NIF stub);
 /// `erts/emulator/nifs/common/prim_tty_nif.c::isatty_nif` and `tty_get_fd`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isatty(fd: Term) -> Result<Term, Exception> {
     let borrowed = match fd.view() {
@@ -2849,6 +2850,51 @@ pub fn bif_prim_tty_isatty(fd: Term) -> Result<Term, Exception> {
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(result).expect("isatty result is a valid atom"),
     ))
+}
+
+/// Query OTP's three standard descriptor names without detaching the argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "isatty", arity = 1, cost = 1)]
+pub fn bif_prim_tty_isatty_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let descriptor = match args.with_term_ref(0, |value| {
+        match value.as_atom().as_ref().map(erly_symbols::Atom::as_str) {
+            Some("stdin") => Some(0),
+            Some("stdout") => Some(1),
+            Some("stderr") => Some(2),
+            _ => None,
+        }
+    }) {
+        Ok(Some(descriptor)) => descriptor,
+        Ok(None) => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::Badarg)
+                .expect("invalid isatty descriptor leaves a terminal");
+        }
+        Err(_) => {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::RustPanic)
+                .expect("invalid isatty projection leaves a terminal");
+        }
+    };
+    let borrowed = match descriptor {
+        0 => rustix::stdio::stdin(),
+        1 => rustix::stdio::stdout(),
+        _ => rustix::stdio::stderr(),
+    };
+    let name = match rustix::termios::tcgetattr(borrowed) {
+        Ok(_) => "true",
+        Err(rustix::io::Errno::NOTTY | rustix::io::Errno::INVAL) => "false",
+        Err(_) => "ebadf",
+    };
+    match call.return_atom(args, erly_symbols::Atom::known(name)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected isatty result leaves a terminal"),
+    }
 }
 
 // ---------------------------------------------------------------------------
