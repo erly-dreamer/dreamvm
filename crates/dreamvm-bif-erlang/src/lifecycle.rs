@@ -989,56 +989,6 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
 // erlang:setnode/2 -- older distribution-setup form (local node activation)
 // ---------------------------------------------------------------------------
 
-/// `is_node_name(Name)` -- the `name@host` shape test OTP's `setnode/2` applies.
-///
-/// Mirrors `erts/emulator/beam/dist.c:815` `is_node_name`: the part before the
-/// `@` must be a non-empty run of `[-_A-Za-z0-9]`, the `@` must be present with
-/// text on both sides, and there must be no second `@`. (The host part after
-/// the `@` may contain any byte except a second `@`.) `nonode@nohost` passes
-/// this test -- OTP rejects it separately, which `bif_setnode_2` does too.
-fn is_node_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-    let mut c = 0u8;
-    while pos < len {
-        c = bytes[pos];
-        pos += 1;
-        let name_char = c == b'-'
-            || c == b'_'
-            || c.is_ascii_lowercase()
-            || c.is_ascii_uppercase()
-            || c.is_ascii_digit();
-        if !name_char {
-            break;
-        }
-    }
-    // Want a '@' with text before (pos >= 2) and after (pos != len) it.
-    if c != b'@' || pos < 2 || pos == len {
-        return false;
-    }
-    // No second '@' in the host part.
-    while pos < len {
-        c = bytes[pos];
-        pos += 1;
-        if c == b'@' {
-            return false;
-        }
-    }
-    true
-}
-
-/// `true` when `creation` is a non-negative integer that fits in a `u32`
-/// (OTP `term_to_Uint32`). A valid EPMD creation is always `< 2^32`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn valid_creation_u32(creation: &Term) -> bool {
-    match creation.view() {
-        ReprView::Int(n) => (0..=(u32::MAX as i64)).contains(&n),
-        // A bignum creation is always out of u32 range -> invalid.
-        _ => false,
-    }
-}
-
 /// `erlang:setnode(NodeName, Creation) -> true`.
 ///
 /// The older distribution-setup form: it activates *this* node, giving it a
@@ -1063,38 +1013,12 @@ fn valid_creation_u32(creation: &Term) -> bool {
 /// non-distributed OTP node, where `whereis(net_kernel) == undefined` and
 /// `setnode/2` therefore raises `badarg`; and when the node *is* alive
 /// (daemon-driven), OTP's `erts_is_alive` guard likewise raises `badarg`.
-/// Both user-reachable states raise `badarg`, so DREAM mirrors OTP observably
-/// by validating the argument shape and then raising `badarg` -- the
-/// `net_kernel`-handoff success path is unreachable from DREAM bytecode.
+/// Both user-reachable states raise `badarg`, so DREAM mirrors OTP observably.
+/// The `net_kernel` handoff success path is unreachable from DREAM bytecode.
 ///
 /// OTP source: `erts/emulator/beam/dist.c:4977` (`setnode_2`),
 /// `dist.c:815` (`is_node_name`); `lib/kernel/src/net_kernel.erl`,
 /// `lib/kernel/src/dist_util.erl` (callers).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "setnode", arity = 2, cost = 2)]
-pub fn bif_setnode_2(node_name: Term, creation: Term) -> Result<Term, Exception> {
-    // OTP guard order: Creation first, then NodeName.
-    if !valid_creation_u32(&creation) {
-        return Err(Exception::badarg_no_interner());
-    }
-    let name_ok = match node_name.view() {
-        ReprView::Atom(a) => {
-            let s = a.atom().as_str();
-            // `name@host` shape, and not the `nonode@nohost` sentinel.
-            is_node_name(s) && s != "nonode@nohost"
-        }
-        _ => false,
-    };
-    if !name_ok {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Shape is valid, but DREAM has no live `net_kernel` process to receive the
-    // `F_DISTRIBUTION` handoff (node activation is daemon-driven), so the
-    // success path is unreachable -- raise `badarg`, matching OTP on a node
-    // without a started `net_kernel` (and on an already-alive node).
-    Err(Exception::badarg_no_interner())
-}
-
 /// DREAM's daemon owns node activation, so this BEAM handoff always raises
 /// `badarg` for an application caller on the selected runtime as well.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3044,51 +2968,6 @@ mod tests {
     #[test]
     fn parse_halt_options_rejects_non_list() {
         assert!(parse_halt_options(&atom_term("flush")).is_err());
-    }
-
-    // ---- setnode/2 ----
-
-    #[test]
-    fn is_node_name_shape_matches_otp() {
-        // Valid: name@host, both parts present, single '@'.
-        assert!(is_node_name("foo@bar"));
-        assert!(is_node_name("nonode@nohost")); // valid SHAPE (rejected separately)
-        assert!(is_node_name("a@127.0.0.1")); // host part may contain '.'
-        // Invalid: empty name, empty host, no '@', or a second '@'.
-        assert!(!is_node_name("foo"));
-        assert!(!is_node_name("@host"));
-        assert!(!is_node_name("name@"));
-        assert!(!is_node_name("a@b@c"));
-        assert!(!is_node_name(""));
-        // Name part rejects non-[-_A-Za-z0-9] before the '@'.
-        assert!(!is_node_name("na me@host"));
-    }
-
-    #[test]
-    fn setnode_2_valid_shape_raises_badarg() {
-        // DREAM has no live net_kernel handoff target, so a well-formed call
-        // still raises badarg -- matching OTP on a node without net_kernel.
-        let result = bif_setnode_2_inner(atom_term("foo@bar"), Term::from(1i64));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn setnode_2_rejects_nonode_sentinel() {
-        let result = bif_setnode_2_inner(atom_term("nonode@nohost"), Term::from(0i64));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn setnode_2_rejects_bad_node_name_and_creation() {
-        // Non-atom node name.
-        assert!(bif_setnode_2_inner(Term::from(42i64), Term::from(1i64)).is_err());
-        // Atom without '@'.
-        assert!(bif_setnode_2_inner(atom_term("notanode"), Term::from(1i64)).is_err());
-        // Negative / out-of-u32-range creation.
-        assert!(bif_setnode_2_inner(atom_term("foo@bar"), Term::from(-1i64)).is_err());
-        assert!(bif_setnode_2_inner(atom_term("foo@bar"), Term::from(1i64 << 40)).is_err());
-        // Non-integer creation.
-        assert!(bif_setnode_2_inner(atom_term("foo@bar"), atom_term("nope")).is_err());
     }
 
     // ---- update_node_pool + nodes BIFs ----

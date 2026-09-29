@@ -26,6 +26,7 @@
 //!   returned `true` (OTP: `{error, distribution_not_started}`) and a later
 //!   `get_cookie/0` returned `foo` (OTP: `nocookie`).
 //! - `erlang:disconnect_node/1` -> `ignored`.
+//! - `erlang:setnode/2` -> `badarg` without a distribution handoff target.
 //! - `net_adm:ping/1` of a bogus node -> `pang`.
 //!
 //! The single probe escript prints one deterministic `key=value` line per
@@ -105,6 +106,9 @@ const PROBE_BODY: &str = r#"
        SF(fun() -> erlang:set_cookie('nonode@nohost', c) end)),
     Pr("disconnect_self", erlang:disconnect_node(node())),
     Pr("disconnect_bogus", erlang:disconnect_node('bogus@nohost')),
+    Pr("setnode_valid", S(fun() -> erlang:setnode('foo@bar', 1) end)),
+    Pr("setnode_sentinel", S(fun() -> erlang:setnode('nonode@nohost', 0) end)),
+    Pr("setnode_bad_creation", S(fun() -> erlang:setnode('foo@bar', -1) end)),
     Pr("ping_bogus", net_adm:ping('bogus@nohost')),
     halt(0).
 "#;
@@ -206,6 +210,10 @@ fn dream_node_introspection_matches_otp_non_distributed() {
         otp.contains("monitor_node_msg=none\n"),
         "OTP sanity: monitor_node(node(), true) must NOT deliver a nodedown for \
          the self-node; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("setnode_valid={error,badarg}\n"),
+        "OTP sanity: setnode/2 needs a distribution handoff target; got:\n{otp}"
     );
 
     let dream = run_dream(&otp_root, &script);
