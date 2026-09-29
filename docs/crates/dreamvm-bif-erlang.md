@@ -682,6 +682,13 @@ OTP's file layout exactly:
   driver-queue changes together. Disabling listen also enables hidden mode,
   following OTP's `net_kernel` option rule. The selected BIF keeps no raw
   owning term across the parked completion.
+  OTP's BEAM `erlang:halt/0,1` wrappers reach the selected `/2` interpreter
+  intercept. The lexical lifecycle parser validates options before status,
+  including the installed OTP 29 `term_to_Uint32` timeout cast. A flushing
+  integer status arms the scheduler's existing `HaltCalled` cleanup and
+  VM-wide immediate halt; nonflushing, abort, and slogan forms use a validated
+  source-free immediate exit. Invalid options retain the `badopt` error_info
+  cause, while an invalid status raises plain `badarg`.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
 - The selected interpreter owns `erts_internal` port lifecycle, info, command,

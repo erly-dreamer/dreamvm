@@ -73,6 +73,38 @@ main(_) ->
     halt(0).
 "#;
 
+/// Option parsing precedes status parsing, including the 64-bit Uint32 cast.
+const OPTION_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-mode(compile).
+
+main(_) ->
+    Probe = fun(Tag, Options) ->
+        try erlang:halt(bad, Options)
+        catch error:Reason:Stack ->
+            [{erlang, halt, [bad, Options], Info} | _] = Stack,
+            Cause = case Info of
+                [{error_info, #{cause := badopt}}] -> badopt;
+                [{error_info, _}] -> plain
+            end,
+            io:format("~p=~p:~p~n", [Tag, Reason, Cause])
+        end
+    end,
+    Probe(unknown, [{wat, true}]),
+    Probe(infinity, [{flush_timeout, infinity}]),
+    Probe(wrapped, [{flush_timeout, 4294967296}]),
+    halt(0).
+"#;
+
+/// A validated nonflushing halt exits at its site with the masked status.
+const STATUS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-mode(compile).
+
+main(_) ->
+    erlang:halt(9, [{flush, false}]).
+"#;
+
 struct Run {
     status: ExitStatus,
     stdout: String,
@@ -273,4 +305,31 @@ fn halt_flushes_pending_output_like_pinned_otp() {
         "DREAM dropped stderr written immediately before halt/0\nstderr:\n{}",
         dream.stderr
     );
+}
+
+#[test]
+fn halt_status_and_option_order_match_pinned_otp() {
+    let otp_root = required_otp_root();
+    let option_script = tempfile("halt-options", ".escript", OPTION_PROBE);
+    let otp_options = run_otp(&otp_root, &option_script);
+    otp_options.assert_success("pinned OTP options");
+    assert_eq!(
+        otp_options.markers(),
+        vec![
+            "unknown=badarg:badopt",
+            "infinity=badarg:badopt",
+            "wrapped=badarg:plain",
+        ],
+    );
+    let dream_options = run_dream(&otp_root, &option_script);
+    dream_options.assert_success("DREAM options");
+    assert_eq!(dream_options.markers(), otp_options.markers());
+
+    let status_script = tempfile("halt-status", ".escript", STATUS_PROBE);
+    let otp_status = run_otp(&otp_root, &status_script);
+    assert!(!otp_status.timed_out, "pinned OTP status probe timed out");
+    assert_eq!(otp_status.status.code(), Some(9));
+    let dream_status = run_dream(&otp_root, &status_script);
+    assert!(!dream_status.timed_out, "DREAM status probe timed out");
+    assert_eq!(dream_status.status.code(), otp_status.status.code());
 }

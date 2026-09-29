@@ -431,9 +431,11 @@ pub use lifecycle::{
     NetKernelStartReq, NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NetTicktimeReply,
     NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState, NodeFlagChange,
     connected_peers_snapshot, drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
-    get_default_cookie, parse_halt_options, parse_halt_status, request_net_kernel_start,
+    get_default_cookie, request_net_kernel_start,
     request_net_kernel_stop, update_node_pool,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+pub use lifecycle::{parse_halt_options, parse_halt_status};
 /// The scheduler-callable OS-signal watcher arming used by `Env::trap_signal`.
 pub use stdlib::arm_signal_watcher;
 /// Wall-clock microseconds since the Unix epoch, honouring a test VM's virtual

@@ -98,6 +98,8 @@ pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
 };
 use dreamvm_term::{Pid, ReprView, Term};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::{RegionSetListItem, RegionSetListVisit, RegionSetNumber, RegionSetTermRef};
 
 use crate::vm_registries::current_or_fallback;
 
@@ -498,6 +500,176 @@ pub enum HaltAction {
     SloganExit(String),
 }
 
+/// OTP's selected halt argument failure, before any VM-wide effect is armed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedHaltParseError {
+    BadOptions,
+    BadStatus,
+    Projection,
+}
+
+/// Parse the C BIF's option list before reading the status argument.
+///
+/// `bif.c::halt_2` accepts `flush_timeout` through `term_to_Uint32`. On
+/// 64-bit OTP that accepts every nonnegative small, truncating to 32 bits,
+/// and rejects bignums and `infinity`.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn parse_selected_halt_options(
+    options: RegionSetTermRef<'_>,
+) -> Result<bool, SelectedHaltParseError> {
+    let mut flush = true;
+    let mut failure = None;
+    let visit = options
+        .visit_list(usize::MAX, |item| {
+            let RegionSetListItem::Element(option) = item else {
+                failure = Some(SelectedHaltParseError::BadOptions);
+                return false;
+            };
+            let parsed = (|| {
+                if option.tuple_arity().map_err(|_| SelectedHaltParseError::Projection)? != Some(2) {
+                    return Err(SelectedHaltParseError::BadOptions);
+                }
+                let key = option
+                    .with_tuple_element(0, |key| {
+                        if key.atom_name_is("flush")? {
+                            Ok(0_u8)
+                        } else if key.atom_name_is("flush_timeout")? {
+                            Ok(1_u8)
+                        } else {
+                            Ok(2_u8)
+                        }
+                    })
+                    .map_err(|_| SelectedHaltParseError::Projection)?
+                    .ok_or(SelectedHaltParseError::Projection)?
+                    .map_err(|_| SelectedHaltParseError::Projection)?;
+                match key {
+                    0 => {
+                        let value = option
+                            .with_tuple_element(1, |value| {
+                                if value.atom_name_is("true")? {
+                                    Ok(Some(true))
+                                } else if value.atom_name_is("false")? {
+                                    Ok(Some(false))
+                                } else {
+                                    Ok(None)
+                                }
+                            })
+                            .map_err(|_| SelectedHaltParseError::Projection)?
+                            .ok_or(SelectedHaltParseError::Projection)?
+                            .map_err(|_| SelectedHaltParseError::Projection)?
+                            .ok_or(SelectedHaltParseError::BadOptions)?;
+                        flush = value;
+                    }
+                    1 => {
+                        let value = option
+                            .with_tuple_element(1, |value| {
+                                if cfg!(target_pointer_width = "64") {
+                                    Ok(value.as_small().is_some_and(|number| number >= 0))
+                                } else {
+                                    Ok(matches!(
+                                        value.integer_sign_magnitude()?,
+                                        dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(number)
+                                            if number <= u64::from(u32::MAX)
+                                    ))
+                                }
+                            })
+                            .map_err(|_| SelectedHaltParseError::Projection)?
+                            .ok_or(SelectedHaltParseError::Projection)?
+                            .map_err(|_| SelectedHaltParseError::Projection)?;
+                        if !value {
+                            return Err(SelectedHaltParseError::BadOptions);
+                        }
+                    }
+                    _ => return Err(SelectedHaltParseError::BadOptions),
+                }
+                Ok(())
+            })();
+            if let Err(error) = parsed {
+                failure = Some(error);
+                return false;
+            }
+            true
+        })
+        .map_err(|_| SelectedHaltParseError::Projection)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if !matches!(visit, RegionSetListVisit::Proper { .. }) {
+        return Err(SelectedHaltParseError::BadOptions);
+    }
+    Ok(flush)
+}
+
+/// Parse OTP's nonnegative status, `abort`, or bounded Unicode slogan.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn parse_selected_halt_status(
+    status: RegionSetTermRef<'_>,
+) -> Result<HaltAction, SelectedHaltParseError> {
+    let number = status
+        .as_number()
+        .map_err(|_| SelectedHaltParseError::Projection)?;
+    match number {
+        Some(RegionSetNumber::Small(value)) if value >= 0 => {
+            return Ok(HaltAction::ExitCode((value & i64::from(i32::MAX)) as i32));
+        }
+        Some(RegionSetNumber::BigInt(value)) if value.sign() != num_bigint::Sign::Minus => {
+            let (_, bytes) = value.to_bytes_le();
+            let mut low = [0_u8; 4];
+            let len = bytes.len().min(low.len());
+            low[..len].copy_from_slice(&bytes[..len]);
+            return Ok(HaltAction::ExitCode(
+                (u32::from_le_bytes(low) & i32::MAX as u32) as i32,
+            ));
+        }
+        Some(_) => return Err(SelectedHaltParseError::BadStatus),
+        None => {}
+    }
+    if status
+        .atom_name_is("abort")
+        .map_err(|_| SelectedHaltParseError::Projection)?
+    {
+        return Ok(HaltAction::Abort);
+    }
+    let mut slogan = String::new();
+    let mut failure = None;
+    // `bif.c::halt_2` passes HALT_MSG_SIZE=1023 to
+    // `erts_unicode_list_to_buf`. Its `-2` length result is accepted as a
+    // truncated slogan, so bytes past that prefix are not validated.
+    let visit = status
+        .visit_list(1023, |item| {
+            let RegionSetListItem::Element(value) = item else {
+                failure = Some(SelectedHaltParseError::BadStatus);
+                return false;
+            };
+            let Some(character) = value
+                .as_small()
+                .and_then(|value| u32::try_from(value).ok())
+                .and_then(char::from_u32)
+            else {
+                failure = Some(SelectedHaltParseError::BadStatus);
+                return false;
+            };
+            if slogan.try_reserve(character.len_utf8()).is_err() {
+                failure = Some(SelectedHaltParseError::Projection);
+                return false;
+            }
+            slogan.push(character);
+            true
+        })
+        .map_err(|_| SelectedHaltParseError::Projection)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if !matches!(
+        visit,
+        RegionSetListVisit::Proper { .. } | RegionSetListVisit::Limit { .. }
+    ) {
+        return Err(SelectedHaltParseError::BadStatus);
+    }
+    Ok(HaltAction::SloganExit(slogan))
+}
+
 /// Parse and validate the `Status` argument to `erlang:halt/{1,2}`.
 ///
 /// Implements OTP's `halt_2` argument semantics from
@@ -663,6 +835,32 @@ fn flush_std_io() {
     let _ = std::io::stderr().flush();
 }
 
+/// Complete an already validated immediate halt without returning to BEAM.
+///
+/// The interpreter uses the scheduler terminal for the flushing integer path.
+/// These remaining paths are OTP's `_exit`, abort, and crash-dump exits.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn execute_selected_halt_immediate(action: HaltAction, flush: bool) -> ! {
+    crate::prim_tty::force_restore_tty();
+    match action {
+        HaltAction::ExitCode(code) => {
+            if flush {
+                flush_std_io();
+            }
+            dreamvm_resources::process_exit::exit(code)
+        }
+        HaltAction::Abort => dreamvm_resources::process_exit::abort(),
+        HaltAction::SloganExit(slogan) => {
+            tracing::warn!(
+                slogan = %slogan,
+                "erlang:halt/2 requested a crash dump slogan; DREAM exits without a dump"
+            );
+            flush_std_io();
+            dreamvm_resources::process_exit::exit(1)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // erlang:halt/0
 // ---------------------------------------------------------------------------
@@ -682,6 +880,7 @@ fn flush_std_io() {
 // The interp's dispatch_erlang_runtime_bif intercept routes the flush=true
 // integer path through the scheduler halt-drain; this BIF body is the
 // immediate-exit fallthrough for off-slot callers.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "halt", arity = 0, cost = 1)]
 pub fn bif_halt_0() -> Result<Term, Exception> {
     crate::prim_tty::force_restore_tty();
@@ -714,6 +913,7 @@ pub fn bif_halt_0() -> Result<Term, Exception> {
 // The interp intercept routes flush=true integer status through the scheduler
 // halt-drain; this body handles the immediate exit (abort / slogan / off-slot)
 // fallthrough.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "halt", arity = 1, cost = 1)]
 pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
     match parse_halt_status(&status)? {
@@ -770,6 +970,7 @@ pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
 // The interp intercept routes the flush=true integer path through the
 // scheduler halt-drain; this body handles flush=false / abort / slogan /
 // off-slot immediate exits.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "halt", arity = 2, cost = 1)]
 pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
     // Validate options before dispatching on status (OTP order). The returned

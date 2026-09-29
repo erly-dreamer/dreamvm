@@ -20570,6 +20570,10 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 | ("notify_breakpoint_hit", 3)
         ),
         "erlang" => {
+            if func_name == "halt" {
+                return arity == 2
+                    || (cfg!(not(feature = "term-heap-kernel-migration")) && arity <= 1);
+            }
             if (func_name, arity) == ("list_to_atom", 1) {
                 return cfg!(not(feature = "term-heap-kernel-migration"));
             }
@@ -22007,8 +22011,11 @@ fn dispatch_erlang_runtime_bif_complete(
         // OTP source: `erts/emulator/beam/bif.c` `halt_2`;
         //             `erts/emulator/beam/erl_process.c` `erts_halt`;
         //             `erts/emulator/beam/erl_init.c` `system_cleanup`.
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("halt", 0) => maybe_arm_halt_drain(ctx, &Term::int(0), &Term::nil()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("halt", 1) => maybe_arm_halt_drain(ctx, &args[0], &Term::nil()),
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         ("halt", 2) => maybe_arm_halt_drain(ctx, &args[0], &args[1]),
         _ => None,
     }
@@ -22030,6 +22037,7 @@ fn dispatch_erlang_runtime_bif_complete(
 ///   killing the VM.
 /// - `None` -- flush=false / `abort` / slogan, or no scheduler drain handle:
 ///   fall through to the registered `erlang:halt` BIF for an immediate exit.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn maybe_arm_halt_drain(
     ctx: &mut ProcessBifCtx<'_>,
     status: &Term,
@@ -63261,6 +63269,67 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         if self.inline_apply_active() && module_name == "erlang" && func_name == "halt" {
             return Some(Err(InterpError::InlineApplyContinuationRequired));
+        }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if module_name == "erlang" && func_name == "halt" && arity == 2 {
+            let terms = self.proc_ctx.as_deref()?.term_context?;
+            let options = with_selected_resident_term(terms, self.process.x_regs[1], |value| {
+                Ok(dreamvm_bif_erlang::lifecycle::parse_selected_halt_options(
+                    value,
+                ))
+            });
+            let flush = match options {
+                Ok(Ok(flush)) => flush,
+                Ok(Err(dreamvm_bif_erlang::lifecycle::SelectedHaltParseError::BadOptions)) => {
+                    trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                    return Some(Err(self
+                        .process
+                        .request_bif_badopt_materialization("erlang", "halt", 2)
+                        .unwrap_or(InterpError::ResidentExceptionMaterializationFailed)));
+                }
+                Ok(Err(_)) | Err(()) => {
+                    return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+                }
+            };
+            let status = with_selected_resident_term(terms, self.process.x_regs[0], |value| {
+                Ok(dreamvm_bif_erlang::lifecycle::parse_selected_halt_status(
+                    value,
+                ))
+            });
+            let action = match status {
+                Ok(Ok(action)) => action,
+                Ok(Err(dreamvm_bif_erlang::lifecycle::SelectedHaltParseError::BadStatus)) => {
+                    trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+                    return Some(Err(self
+                        .process
+                        .request_bif_badarg_materialization("erlang", "halt", 2)
+                        .unwrap_or(InterpError::ResidentExceptionMaterializationFailed)));
+                }
+                Ok(Err(_)) | Err(()) => {
+                    return Some(Err(ResidentStatelessBifFailure::Dispatch.into()));
+                }
+            };
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+            return match action {
+                dreamvm_bif_erlang::HaltAction::ExitCode(code) if flush => {
+                    let ctx = self
+                        .proc_ctx
+                        .as_deref_mut()
+                        .expect("selected halt intercept retains its scheduler context");
+                    let request = ctx
+                        .halt_request
+                        .as_deref_mut()
+                        .expect("selected halt intercept retains its scheduler halt request");
+                    if request.is_none() {
+                        *request = Some(code);
+                    }
+                    ctx.halt_caller = true;
+                    Some(self.terminate_caller_at_halt_site())
+                }
+                immediate => {
+                    dreamvm_bif_erlang::lifecycle::execute_selected_halt_immediate(immediate, flush)
+                }
+            };
         }
         #[cfg(feature = "term-heap-kernel-migration")]
         if module_name == "erlang" && func_name == "system_info" && arity == 1 {
