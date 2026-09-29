@@ -31,7 +31,7 @@
 //! - `isprint/1` - POSIX printability test (libc-equivalent via
 //!   Rust's `char::is_alphanumeric` family)
 //! - `wcwidth/1` - single-codepoint terminal width
-//! - `wcswidth/1` - list-of-codepoints terminal width
+//! - `wcswidth/1` - native-wchar byte iolist terminal width
 //!
 //! Terminfo NIFs backed by the pure-Rust `terminfo` crate:
 //!
@@ -96,7 +96,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, NativeCall};
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
@@ -529,6 +529,7 @@ where
 ///
 /// `prim_tty:tty_create/1` is called with one of these atoms by
 /// `prim_tty:init/1` (`{ofd, stdout}` in the options map).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn fd_atom_to_streams(t: &Term) -> Option<(StdStream, StdStream)> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -551,6 +552,7 @@ fn fd_atom_to_streams(t: &Term) -> Option<(StdStream, StdStream)> {
 ///
 /// Allocates a `ShellState` resource bound to the given output fd. The
 /// resource is opaque to Erlang; `tty_init/2` is the next step.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_create", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
     let Some((fd_in, fd_out)) = fd_atom_to_streams(&ofd) else {
@@ -558,6 +560,82 @@ pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
     };
     let state = ShellState::on_std(fd_in, fd_out).into_resource_ref();
     Ok(ok_tuple(Term::resource(state)))
+}
+
+/// Build the Unix TTY resource at the selected caller destination.
+///
+/// Pinned `tty_create_nif` rejects `stdin` and unknown atoms with `badarg`.
+/// `stdout` reads stdin and writes stdout; `stderr` reads stdin and writes
+/// stderr. No terminal mode changes until `tty_init/2`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_create", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tty_create_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let output = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) if atom.as_str() == "stdout" => StdStream::Out,
+        Ok(Ok(Some(atom))) if atom.as_str() == "stderr" => StdStream::Err,
+        Ok(Ok(_)) => return selected_tty_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => return selected_tty_raise(call, selected_tty_projection(rejection)),
+        Err(rejection) => return selected_tty_raise(call, selected_tty_access(rejection)),
+    };
+    let state = ShellState::on_std(StdStream::In, output).into_resource_ref();
+    match call.return_built(args, &[], move |builder| {
+        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+        let resource = builder.resource(state)?;
+        let result = builder.tuple(&[ok, resource])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_tty_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("one prim_tty BIF installs one terminal")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_access(rejection: dreamvm_bif_traits::BifArgAccessRejection) -> ExceptionSpec {
+    match rejection {
+        dreamvm_bif_traits::BifArgAccessRejection::Projection(
+            dreamvm_term::RegionSetTermProjectionRejection::Allocation,
+        ) => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_projection(
+    rejection: dreamvm_term::RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match rejection {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_state<R>(
+    args: BifArgs<'_>,
+    read: impl FnOnce(&ShellState) -> R,
+) -> Result<R, ExceptionSpec> {
+    match args.with_term_ref(0, |value| {
+        value.with_resource(|resource| resource.with_downcast::<ShellState, _>(read))
+    }) {
+        Ok(Ok(Some(Some(result)))) => Ok(result),
+        Ok(Ok(_)) => Err(ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => Err(selected_tty_projection(rejection)),
+        Err(rejection) => Err(selected_tty_access(rejection)),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +781,7 @@ fn map_get_atom(m: &SortedMap, key: &str) -> Option<String> {
 /// `tty_get_fd` (prim_tty_nif.c:228-239) which maps the atom to a raw
 /// fd via `atom_stdin -> fileno(stdin)` etc.  `stdin` maps to `fd_in`;
 /// `stdout` and `stderr` map to `fd_out`. Any other value is `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
 pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -741,6 +820,72 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
     })
 }
 
+/// Poll the named standard fd, as pinned `tty_is_open` does on Unix.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
+pub fn bif_prim_tty_tty_is_open_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    if let Err(reason) = selected_tty_state(args, |_| ()) {
+        return selected_tty_raise(call, reason);
+    }
+    let stream = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => match atom.as_str() {
+            "stdin" => StdStream::In,
+            "stdout" => StdStream::Out,
+            "stderr" => StdStream::Err,
+            _ => return selected_tty_raise(call, ExceptionSpec::Badarg),
+        },
+        Ok(Ok(None)) => return selected_tty_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => return selected_tty_raise(call, selected_tty_projection(rejection)),
+        Err(rejection) => return selected_tty_raise(call, selected_tty_access(rejection)),
+    };
+    let fd = stream.borrowed();
+    let mut pollfds = [PollFd::new(&fd, PollFlags::HUP)];
+    let zero = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let result = match poll(&mut pollfds, Some(&zero)) {
+        Ok(0) => "true",
+        Ok(1) if pollfds[0].revents().contains(PollFlags::HUP) => "false",
+        Ok(_) => return selected_tty_raise(call, ExceptionSpec::Badarg),
+        Err(error) => {
+            let posix = erly_file_host_core::posix::io_error_to_posix(
+                &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            );
+            return match call.return_built(args, &[], |builder| {
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let function = builder.atom(
+                    erly_symbols::Atom::from_utf8(b"tty_is_open")
+                        .expect("NIF function name is an atom"),
+                )?;
+                let reason = builder.atom(
+                    erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+                        .expect("POSIX error name is an atom"),
+                )?;
+                let detail = builder.tuple(&[function, reason])?;
+                let result = builder.tuple(&[error, detail])?;
+                builder.select(result)
+            }) {
+                Ok(outcome) => outcome,
+                Err(rejection) => {
+                    selected_tty_raise(call, crate::arith::selected_install_exception(rejection))
+                }
+            };
+        }
+    };
+    match call.return_atom(args, erly_symbols::Atom::known(result)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_tty_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tty_window_size/1
 // ---------------------------------------------------------------------------
@@ -760,6 +905,7 @@ pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> 
 /// listings still render. Returning `{ok, {0, 0}}` instead breaks the
 /// fallback and `edlin_expand:format_matches/2` is handed `Width = 0`,
 /// collapsing the multi-column listing to an empty `"\n"`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
     with_state(&tty, |state| {
@@ -790,6 +936,59 @@ pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
     })
 }
 
+/// Read terminal dimensions from the input fd, then the output fd if the
+/// first ioctl fails. A successful zero-by-zero response becomes `enotsup`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tty_window_size_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let dimensions = match selected_tty_state(args, |state| {
+        [state.fd_in(), state.fd_out()]
+            .into_iter()
+            .find_map(|fd| termios::tcgetwinsize(fd).ok())
+            .map(|size| {
+                let width = if size.ws_col > 0 {
+                    i64::from(size.ws_col)
+                } else {
+                    -1
+                };
+                let height = if size.ws_row > 0 {
+                    i64::from(size.ws_row)
+                } else {
+                    -1
+                };
+                (width, height)
+            })
+            .filter(|(width, height)| *width != -1 || *height != -1)
+    }) {
+        Ok(value) => value,
+        Err(reason) => return selected_tty_raise(call, reason),
+    };
+    match call.return_built(args, &[], move |builder| {
+        let label = builder.atom(erly_symbols::Atom::known(if dimensions.is_some() {
+            "ok"
+        } else {
+            "error"
+        }))?;
+        let value = if let Some((width, height)) = dimensions {
+            let width = builder.signed_integer(width)?;
+            let height = builder.signed_integer(height)?;
+            builder.tuple(&[width, height])?
+        } else {
+            builder.atom(erly_symbols::Atom::known("enotsup"))?
+        };
+        let result = builder.tuple(&[label, value])?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_tty_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tty_encoding/1
 // ---------------------------------------------------------------------------
@@ -801,9 +1000,25 @@ pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
 /// DREAM is UTF-8 internally; we report `utf8` unconditionally. The
 /// `setlocale/1` NIF additionally validates the host's LC_CTYPE -- if
 /// it disagrees, the `prim_tty.erl` code falls back via its own logic.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]
 pub fn bif_prim_tty_tty_encoding(tty: Term) -> Result<Term, Exception> {
     with_state(&tty, |_state| Ok(atom_utf8()))
+}
+
+/// The pinned Unix NIF returns `utf8` without inspecting its argument.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tty_encoding_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, erly_symbols::Atom::known("utf8")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_tty_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

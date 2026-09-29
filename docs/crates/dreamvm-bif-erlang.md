@@ -1218,7 +1218,17 @@ actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes
 (`true`, `false` for `ENOTTY` or `EINVAL`, and `ebadf` for any other errno)
 and raises `badarg` for an argument that names no stream at all.
 The selected `isatty/1` leaf keeps that three-way result. Selected
-`prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a scalar.
+`tty_create/1` constructs the opaque handle in the caller destination for
+`stdout` or `stderr`; pinned Unix OTP raises `badarg` for `stdin` or another
+value. Selected `tty_is_open/2` validates that handle, then polls the named
+standard descriptor for hangup, independent of the handle's output choice.
+Selected `tty_window_size/1` queries input then output and discards zero
+dimensions as the NIF does. On Unix, `tty_encoding/1` returns `utf8` without
+inspecting its argument.
+The raw-mode `tty_init/2` effect and `tty_select`/read/write host actions
+remain separate producer and terminal boundaries.
+Selected `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a
+scalar.
 Selected `prim_tty:isprint/1` reads the host libc byte classification in the
 same locale that the terminal NIF uses for width calculations.
 Selected `prim_tty:wcwidth/1` reads the host libc column width and installs
