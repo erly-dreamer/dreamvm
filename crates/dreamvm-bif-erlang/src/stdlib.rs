@@ -11855,33 +11855,6 @@ pub fn bif_binary_to_existing_atom_1(_binary: Term) -> Result<Term, Exception> {
 }
 
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
-pub fn bif_atom_to_binary_2(atom: Term, encoding: Term) -> Result<Term, Exception> {
-    let name = match atom.view() {
-        ReprView::Atom(idx) => idx.atom().as_str().to_owned(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    match encoding.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "utf8" | "unicode" => Ok(Term::binary(name.into_bytes())),
-            "latin1" => {
-                // Latin-1: each codepoint must fit in a single byte.
-                let mut out = Vec::new();
-                for ch in name.chars() {
-                    if (ch as u32) > 0xFF {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    out.push(ch as u8);
-                }
-                Ok(Term::binary(out))
-            }
-            _ => Err(Exception::badarg_no_interner()),
-        },
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected `erlang:atom_to_binary/2` preserves OTP's atom-first validation
 /// and supports `utf8`, `unicode`, and `latin1`. The canonical atom's name is
 /// copied into a source-free byte buffer before destination installation.
@@ -11950,14 +11923,6 @@ pub fn bif_atom_to_binary_2_selected<'call>(
             crate::arith::selected_install_exception(rejection),
         ),
     }
-}
-
-/// `erlang:atom_to_binary(Atom) -> binary()` -- defaults to `utf8`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 1, cost = 1)]
-pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
-    let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").expect("utf8 atom"));
-    bif_atom_to_binary_2_inner(atom, utf8)
 }
 
 // ---------------------------------------------------------------------------
@@ -13009,28 +12974,6 @@ mod phase4_iter_tests {
             .iter()
             .rev()
             .fold(Term::nil(), |acc, &n| Term::cons(Term::int(n), acc))
-    }
-
-    // ---- atom_to_binary ----
-    //
-    // `binary_to_atom`/`binary_to_existing_atom` moved to the interp runtime
-    // intercept (`dreamvm-interp`, `dispatch::runtime_atom`) so they observe
-    // the node-global atom table; their tests live with that dispatch.
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn atom_to_binary_2_utf8_roundtrips() {
-        let r = bif_atom_to_binary_2_inner(atom("hello"), atom("utf8")).unwrap();
-        assert_eq!(r, bin("hello"));
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn atom_to_binary_2_latin1_outside_range_raises_badarg() {
-        // Codepoint 0x100 doesn't fit in latin1.
-        let big_atom = atom("\u{0100}");
-        let r = bif_atom_to_binary_2_inner(big_atom, atom("latin1"));
-        assert!(r.is_err());
     }
 
     // ---- erts_internal:list_to_integer/2 ----
