@@ -99,7 +99,11 @@ ordering, integer classification, binary windows, and list traversal delegate
 to selected RegionSet semantics. Cost metadata distinguishes explicit source
 costs from macro defaults and permits a reviewed embedded override only for
 an eligible normal descriptor-owned default. The dispatch table validates
-exact overlay keys before use.
+exact overlay keys before use. `NativeCall` owns a saturating scalar receipt
+for actual work beyond that descriptor. It survives a caught body panic or
+refusal, drains to zero once, and never retains a process root or runtime
+owner. The interpreter scales and charges that receipt before handling the
+selected outcome; terminal installation retries do not repeat its charge.
 
 The selected callback signature is intentionally distinct from Rustler's
 external ABI. The Rustler bridge converts source-free documents and native

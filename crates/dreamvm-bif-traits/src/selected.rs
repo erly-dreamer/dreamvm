@@ -1691,6 +1691,7 @@ pub struct NativeCall<'call> {
     brand: &'call NativeCallBrand,
     backend: &'call mut dyn NativeCallBackend,
     terminal_installed: bool,
+    extra_reductions: u32,
     _invariant: PhantomData<fn(&'call mut ()) -> &'call mut ()>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
@@ -1707,9 +1708,29 @@ impl<'call> NativeCall<'call> {
             brand,
             backend,
             terminal_installed: false,
+            extra_reductions: 0,
             _invariant: PhantomData,
             _thread_bound: PhantomData,
         }
+    }
+
+    /// Record work beyond the dispatch descriptor's reduction charge.
+    ///
+    /// The receipt belongs to this exact call, including work performed before
+    /// an exception or a caught native panic. The dispatch owner drains and
+    /// scales it once; result installation retries do not charge it again.
+    pub fn charge_extra_reductions(&mut self, reductions: u32) {
+        self.extra_reductions = self.extra_reductions.saturating_add(reductions);
+    }
+
+    /// Drain this call's post-body reduction receipt.
+    ///
+    /// The runtime invokes this after panic-isolated dispatch and before
+    /// propagating a refusal or publishing a terminal. Repeated drains are zero.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_extra_reductions(&mut self) -> u32 {
+        core::mem::take(&mut self.extra_reductions)
     }
 
     fn begin_terminal(&mut self) -> Result<(), NativeCallInstallRejection> {
@@ -3349,6 +3370,17 @@ mod tests {
 
         let mut recording = RecordingCall::default();
         let mut call = NativeCall::from_backend(&argument_brand, &mut recording);
+        call.charge_extra_reductions(7);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            call.charge_extra_reductions(11);
+            panic!("native body fails after recording work");
+        }));
+        assert!(panic.is_err());
+        assert_eq!(call.take_extra_reductions(), 18);
+        assert_eq!(call.take_extra_reductions(), 0);
+        call.charge_extra_reductions(u32::MAX);
+        call.charge_extra_reductions(1);
+        assert_eq!(call.take_extra_reductions(), u32::MAX);
         assert!(matches!(
             call.return_argument(args, 0),
             Ok(NativeOutcome::Return(_))

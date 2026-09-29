@@ -7372,7 +7372,7 @@ impl TermScopeBackend for ResidentStatelessBifTermBackend<'_, '_> {
         self.scope
             .borrow_mut()
             .with_term_ref(word, |value| {
-                value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT)
+                value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT)
             })
             .map_err(BifArgAccessRejection::Resident)?
             .map_err(BifArgAccessRejection::Projection)
@@ -7456,7 +7456,7 @@ impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
         self.context
             .with_term_ref(word, &mut |value| {
                 measured =
-                    Some(value.bounded_structural_len(dreamvm_error::BIF_COST_LIST_CELL_LIMIT));
+                    Some(value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT));
             })
             .map_err(BifArgAccessRejection::Resident)?;
         measured
@@ -39591,6 +39591,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             ResidentStatelessBifCallBackend::with_prepared_fixed_atom(prepared_fixed_atom);
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
+        let extra = call.take_extra_reductions();
+        let scaled_extra = extra
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        *fcalls = fcalls.saturating_sub(scaled_extra);
         let asynchronous = match dispatch {
             Ok(SelectedNativeOutcome::NotHandled) => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
@@ -39606,17 +39613,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | Ok(SelectedNativeOutcome::ExitBuild(_)) => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
             }
-            Err(_) => {
-                drop(call);
-                let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-                let scaled_extra = extra
-                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                    .unwrap_or(0)
-                    .min(i32::MAX as u32) as i32;
-                *fcalls = fcalls.saturating_sub(scaled_extra);
-                return Err(ResidentStatelessBifFailure::Dispatch);
-            }
+            Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
         };
         drop(call);
         let invocation = match asynchronous {
@@ -39632,13 +39629,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         };
-        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-        let scaled_extra = extra
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-            .min(i32::MAX as u32) as i32;
-        *fcalls = fcalls.saturating_sub(scaled_extra);
         Ok(invocation)
     }
 
@@ -39701,8 +39691,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .min(i32::MAX as u32) as i32;
                 let mut native_call = NativeCall::from_backend(&brand, &mut call_backend);
                 let dispatch = table
-                    .dispatch_selected(call.bif, caller, &mut native_call, args, process)
-                    .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
+                    .dispatch_selected(call.bif, caller, &mut native_call, args, process);
+                let extra = native_call.take_extra_reductions();
+                let scaled_extra = extra
+                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32;
+                *fcalls = fcalls.saturating_sub(scaled_extra);
+                let dispatch = dispatch.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
                 if matches!(dispatch, SelectedNativeOutcome::NotHandled) {
                     return Ok((ResidentStatelessBifInvocation::NotHandled, None));
                 }
@@ -39739,13 +39736,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             };
             Ok((invocation, process.take_effect()))
         })();
-        let extra = dreamvm_error::extra_reductions::take_extra_reductions();
-        let scaled_extra = extra
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-            .min(i32::MAX as u32) as i32;
-        *fcalls = fcalls.saturating_sub(scaled_extra);
         if transaction.is_err() {
             let _ = process.take_effect();
         }

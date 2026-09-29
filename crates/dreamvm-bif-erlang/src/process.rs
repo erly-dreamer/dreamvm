@@ -6206,7 +6206,10 @@ pub const TIMER_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
 const TIMER_MONOTONIC_START_MS: i64 = -576_460_752_000;
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_timer_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+fn selected_timer_options(
+    call: &mut NativeCall<'_>,
+    args: BifArgs<'_>,
+) -> Result<bool, ExceptionSpec> {
     let mut absolute = false;
     let mut failure = None;
     let mut visited = 0u32;
@@ -6257,8 +6260,8 @@ fn selected_timer_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
     });
     // The dynamic descriptor charges its bounded prefix. Account for the
     // remaining actual parser work, including a terminal validation failure.
-    dreamvm_error::extra_reductions::charge_extra_reductions(
-        visited.saturating_sub(dreamvm_error::BIF_COST_LIST_CELL_LIMIT),
+    call.charge_extra_reductions(
+        visited.saturating_sub(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
     );
     let end = end
         .map_err(crate::arith::selected_access_exception)?
@@ -6316,7 +6319,7 @@ fn selected_arm_timer<'call>(
     }
     // OTP erl_hl_timer.c validates options, then Time, then Dest.
     let absolute = if options {
-        match selected_timer_options(args) {
+        match selected_timer_options(call, args) {
             Ok(absolute) => absolute,
             Err(error) => return selected_process_observation_raise(call, error),
         }
