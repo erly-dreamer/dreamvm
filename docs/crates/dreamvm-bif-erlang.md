@@ -245,6 +245,8 @@ scheduler's exact current process identity against its caller and returns that
 canonical PID through the ordinary destination-scoped build transaction. Cost,
 body, synchronous terminal, and panic contracts match the selected stateless
 table without merging the process capability pole into the stateless registry.
+These lexical rows are the only linked implementations of their MFAs; the
+former owning-Term callbacks and their raw-only unit test are removed.
 
 Selected `erlang:whereis/1` observes the VM-local name registry through the
 heapless process capability and returns the exact registered PID or port

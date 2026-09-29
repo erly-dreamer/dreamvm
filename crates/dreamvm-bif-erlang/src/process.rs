@@ -288,27 +288,10 @@ macro_rules! cached_atom {
 // erlang:self/0
 // ---------------------------------------------------------------------------
 
-/// `erlang:self/0` -- return the calling process's Pid.
+/// `erlang:self/0` returns the calling process's canonical PID.
 ///
-/// Returns `caller` wrapped as a `Term::Pid`. Never raises.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `self_0` -- returns `BIF_P->common.id`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "self",
-    arity = 0,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_self(
-    caller: &Pid,
-    _table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    Ok(Term::pid(caller.clone()))
-}
-
-/// Selected lexical `erlang:self/0` implementation.
+/// OTP source: `erts/emulator/beam/bif.c` `self_0` returns
+/// `BIF_P->common.id`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -343,43 +326,11 @@ fn bif_self_selected<'call>(
 // erlang:node/0
 // ---------------------------------------------------------------------------
 
-/// `erlang:node/0` -- return the live node atom for the calling VM.
+/// `erlang:node/0` returns the live node atom for the calling VM.
 ///
-/// Reads the VM's live node atom. A scheduler starts node-neutral; explicit
-/// distribution activation publishes the configured node through the shared
-/// identity domain. Returns `nonode@nohost` on a non-distributed VM (matching
-/// OTP), and the activated name on a distributed one.
-///
-/// pg.erl's `handle_info({nodeup, Node}, _) when Node =:= node() ->`
-/// guard, `global` / `global_group`'s self-checks, and every
-/// `{Mod, node()}` registered-name shape rely on this being the live
-/// name.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `node_0` / `erts_this_node`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "node",
-    arity = 0,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_node_0(
-    _caller: &Pid,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // OTP `node/0` returns `erts_this_node->name`. DREAM seeds the live node
-    // atom on the per-VM registries when the shared identity domain activates,
-    // both on the daemon boot path and through on-demand `net_kernel:start`.
-    // Existing VM-domain pids retain their local authority while their wire
-    // projection begins reporting the activated node. Prefer the published
-    // live node; fall back to resident state's non-distributed identity when
-    // distribution has not started.
-    let node = crate::lifecycle::live_node_atom().unwrap_or_else(|| table.local_node().clone());
-    Ok(Term::atom(node))
-}
-
-/// Selected lexical `erlang:node/0` implementation.
+/// A scheduler starts node-neutral. Distribution activation publishes the
+/// configured node through the shared identity domain. OTP source:
+/// `erts/emulator/beam/bif.c` `node_0` / `erts_this_node`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -13915,26 +13866,6 @@ mod tests {
             assert_eq!(exception, Some(ExceptionSpec::Badarg));
             assert!(cleared);
         }
-    }
-
-    // -----------------------------------------------------------------------
-    // erlang:self/0
-    // -----------------------------------------------------------------------
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn self_returns_caller_pid() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let result = bif_self_inner(
-            &caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(result.view(), ReprView::Pid(p) if p == &caller),
-            "self/0 must return the caller's pid"
-        );
     }
 
     #[test]
