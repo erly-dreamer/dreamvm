@@ -27,6 +27,7 @@ main(_) ->
     zlib_gzip(Data),
     zlib_raw(Data),
     zlib_large(),
+    zlib_params(),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -75,6 +76,22 @@ zlib_large() ->
     emit("large_zlib_sha", hex(crypto:hash(sha256, C))),
     emit("large_gzip_sha", hex(crypto:hash(sha256, Gz))),
     emit("large_zip_sha", hex(crypto:hash(sha256, Z))).
+
+%% A parameter change must preserve one live deflate stream and its bytes.
+zlib_params() ->
+    First = binary:copy(<<"AAAABBBBCCCCDDDD">>, 256),
+    Second = binary:copy(<<"abcdefghijklmnopqrstuvwxyz">>, 256),
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, best_compression),
+    A = b(zlib:deflate(Z, First, sync)),
+    ok = zlib:deflateParams(Z, best_speed, huffman_only),
+    B = b(zlib:deflate(Z, Second, finish)),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    Compressed = <<A/binary, B/binary>>,
+    emit("params_roundtrip", atom_to_list(
+        zlib:uncompress(Compressed) =:= <<First/binary, Second/binary>>)),
+    emit("params_compressed_sha", hex(crypto:hash(sha256, Compressed))).
 "##;
 
 /// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
@@ -101,6 +118,7 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "large_zlib_roundtrip|true")
             && otp.iter().any(|l| l == "large_gzip_roundtrip|true")
             && otp.iter().any(|l| l == "large_zip_roundtrip|true")
+            && otp.iter().any(|l| l == "params_roundtrip|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
         "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")

@@ -1521,6 +1521,9 @@ this path, so their raw callbacks still serve the inverse composition.
 Selected `deflateReset_nif/1` and `inflateReset_nif/1` reset the live codecs,
 clear queued input and progress stash, and retain each libz result for retry.
 The preloaded reset wrappers replace their raw public callbacks.
+Selected `deflateParams_nif/3` changes the live stream after the wrapper's
+sync flush and retains the libz status across refusal. The wrapper saves the
+flush progress for the next deflate call, and its raw callback is deleted.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters
@@ -1936,9 +1939,10 @@ The most useful focused suites are:
   runs the CRC32 observable projection unchanged on pinned C BEAM and DREAM;
 - `arith_bifs`, `cmp_bifs`, `type_test_bifs`, `data_bifs`, and the integer,
   binary, iolist, math, and string differential sweeps for term behavior;
-- `zlib_oracle`, `zlib_edge_gaps`, `zlib_deflate_params_oracle`, and
-  `zlib_arg_family` for stream compatibility, argument rejection, and MemLevel
-  byte-identity;
+- `zlib_oracle`, `zlib_edge_gaps`, and `zlib_arg_family` for inverse stream
+  compatibility, argument rejection, and MemLevel byte-identity;
+  `dream_compression_pkg_diff` checks selected one-shot and parameter-change
+  compressed bytes against pinned OTP;
 - `re_oracle`, `re_differential_sweep`, and
   `re_c_pcre2_differential` for regex behavior;
 - `process_introspection_differential`, `erts_internal_bifs`,
