@@ -499,6 +499,7 @@ enum SelectedEtfRuntime {
     DecodeCopy {
         bytes: Vec<u8>,
         copied: usize,
+        target_len: usize,
     },
     Decoding(dreamvm_etf::SelectedEtfDecodeSession),
     DecodeReady(dreamvm_etf::SelectedEtfTermBuildRecipe),
@@ -1814,11 +1815,16 @@ impl SelectedEtfContinuation {
                     let mut bytes = Vec::new();
                     if bytes.try_reserve_exact(len).is_err() {
                         self.runtime = SelectedEtfRuntime::New;
-                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
-                    bytes.resize(len, 0);
-                    self.runtime = SelectedEtfRuntime::DecodeCopy { bytes, copied: 0 };
-                    Ok(YieldingBifStep::Yielded { reductions: 0 })
+                    // Reserve once while empty, then initialize and copy only
+                    // one charged window per scheduler activation.
+                    self.runtime = SelectedEtfRuntime::DecodeCopy {
+                        bytes,
+                        copied: 0,
+                        target_len: len,
+                    };
+                    Ok(YieldingBifStep::Yielded { reductions: 1 })
                 }
             },
             SelectedEtfRuntime::Encoding {
@@ -2036,22 +2042,43 @@ impl SelectedEtfContinuation {
                     }
                 }
             },
-            SelectedEtfRuntime::DecodeCopy { mut bytes, copied } => {
-                let take = (bytes.len() - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
-                if take != 0
-                    && !context.copy_binary_window(
-                        self.source,
-                        copied,
-                        &mut bytes[copied..copied + take],
-                    )?
-                {
-                    context.raise_badarg()?;
-                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+            SelectedEtfRuntime::DecodeCopy {
+                mut bytes,
+                copied,
+                target_len,
+            } => {
+                let take = (target_len - copied).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
+                let end = copied + take;
+                bytes.resize(end, 0);
+                if take != 0 {
+                    match context.copy_binary_window(self.source, copied, &mut bytes[copied..end]) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            context.raise_badarg()?;
+                            return Ok(YieldingBifStep::Complete { reductions: 1 });
+                        }
+                        Err(
+                            YieldingResumeFailure::Allocation
+                            | YieldingResumeFailure::Build
+                            | YieldingResumeFailure::RootInventory,
+                        ) => {
+                            self.runtime = SelectedEtfRuntime::DecodeCopy {
+                                bytes,
+                                copied,
+                                target_len,
+                            };
+                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                let copied = copied + take;
                 let reductions = self.reductions_for(take, 128, false);
-                if copied < bytes.len() {
-                    self.runtime = SelectedEtfRuntime::DecodeCopy { bytes, copied };
+                if end < target_len {
+                    self.runtime = SelectedEtfRuntime::DecodeCopy {
+                        bytes,
+                        copied: end,
+                        target_len,
+                    };
                     return Ok(YieldingBifStep::Yielded { reductions });
                 }
                 let domain = context.etf_identity_domain()?;
@@ -2179,7 +2206,7 @@ impl SelectedEtfContinuation {
                     Ok(plan) => plan,
                     Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                         self.runtime = SelectedEtfRuntime::DecodeReady(recipe);
-                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     Err(_) => {
                         context.raise_badarg()?;
@@ -2194,7 +2221,7 @@ impl SelectedEtfContinuation {
                             | YieldingResumeFailure::RootInventory
                     ) {
                         self.runtime = SelectedEtfRuntime::DecodeReady(recipe);
-                        return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
                     }
                     return Err(error);
                 }

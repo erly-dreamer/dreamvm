@@ -453,6 +453,9 @@ Arguments are rooted once, and each bounded continuation retains its encode or
 decode cursor across scheduler yields, allocation retry, and moving
 collection. Completed atom, export, MagicRef, result, and exception effects
 publish through the typed yielding destination without replaying the BIF.
+The decode input copy initializes and reads bounded byte windows. Recoverable
+source or destination refusal consumes a reduction while retaining the same
+cursor and recipe for retry.
 The pinned-OTP real-BEAM oracle covers both ordinary and tail calls, every
 supported option and normalized error family, both counters backends,
 cross-owner live aliases, expired fallback, large interleaved work, and forced
