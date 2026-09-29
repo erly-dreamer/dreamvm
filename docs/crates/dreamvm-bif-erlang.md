@@ -865,7 +865,11 @@ overlapping pattern still wins. The result is built in the destination as
 after each nonoverlapping match from its end. It retains the subject and a
 growing list as resident roots, scans bounded byte windows, and builds the
 ordered result in bounded, retry-safe list chunks. Compiled-pattern creation
-remains a separate selected boundary.
+uses a lexical `binary:compile_pattern/1` provider. It accepts the same raw
+nonempty binary or proper nonempty binary list as OTP and installs `{bm, Ref}`
+or `{ac, Ref}` with a VM-local magic reference retaining the compiled program.
+The selected match and matches providers verify both the tag and payload type
+before using that program.
 
 ### Longest common binaries
 

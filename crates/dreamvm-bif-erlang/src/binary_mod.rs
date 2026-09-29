@@ -610,12 +610,59 @@ pub fn bif_binary_compile_pattern_1(
     ]))
 }
 
+/// Compile an OTP-shaped pattern under the current VM's magic-reference
+/// identity and install the tagged pair in one resident return transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "compile_pattern", arity = 1, cost = 1)]
+pub fn bif_binary_compile_pattern_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let compiled = args
+        .with_term_ref(0, |pattern| {
+            // A compiled pair is valid input to match/matches, but OTP's
+            // compile_pattern accepts only a raw bitstring or list.
+            if pattern
+                .tuple_arity()
+                .map_err(crate::arith::selected_projection_exception)?
+                .is_some()
+            {
+                return Err(ExceptionSpec::Badarg);
+            }
+            selected_match_pattern(pattern)
+        })
+        .map_err(crate::arith::selected_access_exception)
+        .and_then(core::convert::identity);
+    let compiled = match compiled {
+        Ok(compiled) => compiled,
+        Err(error) => {
+            return call
+                .raise(error)
+                .expect("rejected compile pattern leaves the terminal available");
+        }
+    };
+    let tag = compiled.tag;
+    let identity = crate::vm_registries::with_current_or_fallback(|vm| vm.mint_magic_ref());
+    match call.return_built(args, &[], move |builder| {
+        let tag = builder.atom(erly_symbols::Atom::known(tag))?;
+        let reference = builder.magic_reference(identity, MagicPayload::new(compiled))?;
+        let pair = builder.tuple(&[tag, reference])?;
+        builder.select(pair)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected compile pattern return leaves the terminal available"),
+    }
+}
+
 /// Decompose the compile_pattern argument into a tag and raw byte patterns.
 ///
 /// Single binary -> `("bm", [bytes])`.
 /// List of 1     -> `("bm", [bytes])`.
 /// List of N>=2  -> `("ac", [bytes, ...])`.
 /// Any empty or malformed input -> `Err(badarg)`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn normalise_compile_pattern_arg(
     pattern: &Term,
 ) -> Result<(&'static str, Vec<Vec<u8>>), Exception> {
