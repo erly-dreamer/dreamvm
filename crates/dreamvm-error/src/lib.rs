@@ -3760,6 +3760,8 @@ impl<'resume> YieldingResumeContext<'resume> {
     }
 
     /// Atomically raise one generic `error:Reason` built from retained roots.
+    /// A rejected build or destination publication leaves the context active
+    /// so a continuation can retry the same retained reason.
     ///
     /// # Errors
     ///
@@ -3774,12 +3776,19 @@ impl<'resume> YieldingResumeContext<'resume> {
         ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
     ) -> Result<(), YieldingResumeFailure> {
         self.require_active()?;
-        self.terminal = YieldingResumeTerminal::Failed;
         let plan = dreamvm_term::PreparedTermBuildPlan::build(local_roots.len(), build)
             .map_err(|_| YieldingResumeFailure::Build)?;
-        self.destination.install_error_plan(plan, local_roots)?;
-        self.terminal = YieldingResumeTerminal::Raised;
-        Ok(())
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self.destination.install_error_plan(plan, local_roots) {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Raised;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
     }
 
     /// Atomically raise one exact streaming-hash private-NIF failure.
@@ -4827,7 +4836,7 @@ mod selected_yielding_resume_tests {
     }
 
     #[test]
-    fn generic_late_error_rejection_marks_the_context_failed_without_double_install() {
+    fn generic_late_error_rejection_retains_active_context_for_exact_retry() {
         let root = root(1, 0, 1);
         let mut destination = SemanticDestination {
             root,
@@ -4840,14 +4849,35 @@ mod selected_yielding_resume_tests {
         };
         let mut context = YieldingResumeContext::new(&mut destination);
         assert_eq!(
+            context.raise_error(&[root], |_, _| {
+                Err(dreamvm_term::RegionSetTermBuildRejection::Allocation)
+            }),
+            Err(YieldingResumeFailure::Build)
+        );
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
+        assert_eq!(destination.error_calls, 0);
+
+        let mut context = YieldingResumeContext::new(&mut destination);
+        assert_eq!(
             context.raise_error(&[root], |builder, roots| {
                 let reason = builder.existing(roots.get(0).unwrap())?;
                 builder.select_result(reason)
             }),
             Err(YieldingResumeFailure::Build)
         );
-        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Failed);
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Active);
         assert_eq!(destination.error_calls, 1);
+
+        destination.reject_error = false;
+        let mut context = YieldingResumeContext::new(&mut destination);
+        context
+            .raise_error(&[root], |builder, roots| {
+                let reason = builder.existing(roots.get(0).unwrap())?;
+                builder.select_result(reason)
+            })
+            .unwrap();
+        assert_eq!(context.into_terminal(), YieldingResumeTerminal::Raised);
+        assert_eq!(destination.error_calls, 2);
     }
 
     #[test]
