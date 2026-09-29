@@ -7723,44 +7723,6 @@ pub fn bif_bitstring_to_list(bitstring: Term) -> Result<Term, Exception> {
 /// is scalar state. Invalid input and non-byte-aligned match contexts fail
 /// before any continuation is installed, matching OTP's up-front bitstring
 /// validation.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erlang",
-    name = "binary_to_list",
-    arity = 1,
-    cost = 0,
-    charge_owner = "continuation"
-)]
-pub fn bif_binary_to_list(binary: Term) -> Result<NativeOutcome, Exception> {
-    let binary = match binary.view() {
-        ReprView::Binary(_) => binary,
-        // Sub-binary / match-context: convert remaining bytes to list.
-        // Same alignment requirement as byte_size: non-byte-aligned = badarg.
-        // `get_tail` produces a canonical binary for a whole-byte remainder.
-        ReprView::MatchContext(ctx) => {
-            let bits = ctx.bits_remaining();
-            if bits % 8 != 0 {
-                return Err(Exception::badarg_no_interner());
-            }
-            let mut cloned = (*ctx).clone();
-            cloned
-                .get_tail()
-                .expect("byte-aligned context tail always succeeds")
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let remaining = match binary.view() {
-        ReprView::Binary(bytes) => bytes.len(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    if remaining == 0 {
-        return Ok(NativeOutcome::Return(Term::nil()));
-    }
-
-    Ok(start_binary_to_list(binary, remaining))
-}
-
 /// Selected lexical `erlang:binary_to_list/1` admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
@@ -7781,87 +7743,6 @@ const BINARY_TO_LIST_BYTES_PER_REDUCTION: usize = 256;
 const BINARY_TO_LIST_REDUCTIONS_PER_SLICE: usize = 4_000;
 const BINARY_TO_LIST_BYTES_PER_SLICE: usize =
     (BINARY_TO_LIST_REDUCTIONS_PER_SLICE + 1) * BINARY_TO_LIST_BYTES_PER_REDUCTION;
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn start_binary_to_list(binary: Term, remaining: usize) -> NativeOutcome {
-    let mut continuation = Box::new(BinaryToListContinuation {
-        binary,
-        acc: Term::nil(),
-        remaining,
-    });
-    match continuation.resume() {
-        YieldingBifStep::Yielded { reductions } => {
-            charge_extra_reductions(reductions);
-            NativeOutcome::Yielding(continuation)
-        }
-        YieldingBifStep::Complete { result, reductions } => {
-            charge_extra_reductions(reductions);
-            match result {
-                Ok(value) => NativeOutcome::Return(value),
-                Err(exception) => NativeOutcome::Except(exception),
-            }
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct BinaryToListContinuation {
-    binary: Term,
-    acc: Term,
-    remaining: usize,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl BinaryToListContinuation {
-    fn reductions_for(bytes: usize) -> u32 {
-        bytes
-            .div_ceil(BINARY_TO_LIST_BYTES_PER_REDUCTION)
-            .try_into()
-            .expect("one binary_to_list slice is bounded to 4,001 reductions")
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl YieldingBifContinuation for BinaryToListContinuation {
-    fn resume(&mut self) -> YieldingBifStep {
-        let chunk_size = self.remaining.min(BINARY_TO_LIST_BYTES_PER_SLICE);
-        let chunk_start = self.remaining - chunk_size;
-        let mut acc = std::mem::replace(&mut self.acc, Term::nil());
-        match self.binary.view() {
-            ReprView::Binary(bytes) => {
-                for &byte in bytes[chunk_start..self.remaining].iter().rev() {
-                    acc = Term::cons(Term::int(byte as i64), acc);
-                }
-            }
-            _ => {
-                return YieldingBifStep::Complete {
-                    result: Err(Exception::badarg_no_interner()),
-                    reductions: 0,
-                };
-            }
-        }
-        self.acc = acc;
-        self.remaining = chunk_start;
-
-        let reductions = Self::reductions_for(chunk_size);
-        if self.remaining == 0 {
-            YieldingBifStep::Complete {
-                result: Ok(std::mem::replace(&mut self.acc, Term::nil())),
-                reductions,
-            }
-        } else {
-            YieldingBifStep::Yielded { reductions }
-        }
-    }
-
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-        Box::new([&mut self.binary, &mut self.acc].into_iter())
-    }
-
-    fn term_root_count(&self) -> usize {
-        2
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn start_binary_to_list() -> YieldingBifStart {
@@ -12801,29 +12682,6 @@ mod phase4_iter_tests {
         let outer = Term::cons(bin("he"), Term::cons(mid, Term::nil()));
         let r = bif_list_to_binary_inner(outer).unwrap();
         assert_eq!(r, bin("hello"));
-    }
-
-    #[test]
-    fn binary_to_list_basic() {
-        let NativeOutcome::Return(r) = bif_binary_to_list_inner(bin("abc")).unwrap() else {
-            panic!("small binary_to_list must return synchronously");
-        };
-        let expected = list_of_ints(&[97, 98, 99]);
-        assert_eq!(r, expected);
-    }
-
-    #[test]
-    fn binary_to_list_empty() {
-        let NativeOutcome::Return(r) = bif_binary_to_list_inner(bin("")).unwrap() else {
-            panic!("empty binary_to_list must return synchronously");
-        };
-        assert_eq!(r, Term::nil());
-    }
-
-    #[test]
-    fn binary_to_list_rejects_non_binary() {
-        let r = bif_binary_to_list_inner(Term::int(42));
-        assert!(r.is_err());
     }
 
     #[test]
