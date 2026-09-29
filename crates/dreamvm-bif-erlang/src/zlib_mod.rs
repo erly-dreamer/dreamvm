@@ -75,6 +75,11 @@ use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::Read;
 use std::os::raw::c_int;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermProjectionRejection;
+
 use crate::zlib_deflate_ffi::{
     DEFAULT_MEM_LEVEL, DEFAULT_WINDOW_BITS, DeflateFlush, LEVEL_DEFAULT, RawDeflate,
     STRATEGY_DEFAULT, STRATEGY_FILTERED, STRATEGY_HUFFMAN_ONLY, STRATEGY_RLE,
@@ -688,6 +693,102 @@ pub fn bif_zlib_gunzip(data: Term) -> Result<Term, Exception> {
 // ---------------------------------------------------------------------------
 // Streaming operations
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_raise<'call>(
+    call: &mut NativeCall<'call>,
+    reason: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(reason)
+        .expect("one zlib NIF installs one exception terminal")
+}
+
+/// OTP's `open_nif/0` creates the resource for the preloaded `zlib:open/0`
+/// wrapper. Retain the exact caller as its initial controller before exposing
+/// the resource; every later stream operation checks that identity.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "open_nif",
+    arity = 0,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_open_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let Some(owner) = caller_pid() else {
+        return selected_zlib_raise(call, ExceptionSpec::RustPanic);
+    };
+    let stream = ZlibStreamResource::new();
+    *stream.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner);
+    let resource = stream.into_resource_ref();
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.resource(resource)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+        }
+    }
+}
+
+/// OTP's `close_nif/1` closes only a resource owned by the current process.
+/// Keep the state lock through result installation: a rejected destination
+/// leaves the resource open, so replay can retry the same close.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "close_nif",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_close_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match args.with_term_ref(0, |term| term.retain_resource()) {
+        Ok(Ok(Some(resource))) => resource,
+        Ok(Ok(None)) => return selected_zlib_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_zlib_raise(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => return selected_zlib_raise(call, ExceptionSpec::RustPanic),
+    };
+    let Some(stream) = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+    else {
+        return selected_zlib_raise(call, ExceptionSpec::Badarg);
+    };
+    let Some(caller) = caller_pid() else {
+        return selected_zlib_raise(call, ExceptionSpec::RustPanic);
+    };
+    if stream
+        .owner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        != Some(&caller)
+    {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_on_controlling_process"));
+    }
+    let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+    if matches!(&*state, StreamState::Closed) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_install_exception(rejection));
+        }
+    };
+    *state = StreamState::Closed;
+    outcome
+}
 
 /// `zlib:open/0 -> zstream()`
 ///

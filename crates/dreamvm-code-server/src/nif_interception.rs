@@ -225,6 +225,19 @@ pub static BUILT_IN_INTERCEPTIONS: &[NifInterception] = &[
         },
     },
     NifInterception {
+        package: "zlib",
+        modules: &["zlib"],
+        so_basename: "zlib",
+        native_impl: "dreamvm-bif-erlang",
+        functions: &[],
+        fake_load: FakeLoad::AlreadyLoaded,
+        verified_against: VerifiedAgainst {
+            provenance: "OTP 29.0.5",
+            min: "29.0.5",
+            max: "29.0.5",
+        },
+    },
+    NifInterception {
         package: "asn1",
         modules: &["asn1rt_nif"],
         so_basename: "asn1rt_nif",

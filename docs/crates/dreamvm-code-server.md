@@ -563,6 +563,11 @@ no process heap.
 This registry is metadata and diagnostics. The interpreter owns the actual
 `load_nif/2` interception and native dispatch.
 
+The built-in `zlib` interception answers the preloaded module's `on_load/0`
+with `ok`. Its private `open_nif/0` and `close_nif/1` rows own resource
+creation and teardown. The remaining private queue and codec NIFs still need
+selected providers before the public streaming wrappers can run.
+
 Module-keyed Rustler declarations use a second, narrower path because no shared
 library basename exists. The exact executing `ActivatedExecutionModule`
 identifies pending, current, or old code. While an `on_load` candidate exists,

@@ -1460,6 +1460,14 @@ private OTP result atoms before the public wrapper raises them.
 
 ## Stateful zlib streams
 
+The selected private `zlib:open_nif/0` and `close_nif/1` leaves admit the
+preloaded `zlib.erl` resource lifetime through its NIF loader. The resource
+records the caller as controller; close checks that controller and commits the
+closed state only after its `ok` result is installed. The queue, stash, and
+codec leaves remain to be selected before the public one-shot or streaming
+BEAM wrappers can execute through this path. The raw public callbacks still
+serve the inverse composition until that producer and consumer cut is complete.
+
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters
 cannot be compared directly with the current chunk. Unconsumed bytes remain in
