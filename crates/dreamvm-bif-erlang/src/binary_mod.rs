@@ -3638,52 +3638,6 @@ mod selected_binary_join_tests {
 //     to `return 1`).
 //   - Non-zero: minimum-width encoding, MSB first (big) or LSB first (little).
 
-/// `binary:encode_unsigned(Unsigned) -> binary()`. Defaults to big endian.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_encode_unsigned_1` (~line 2818).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 1, cost = 1)]
-pub fn bif_binary_encode_unsigned_1(unsigned: Term) -> Result<Term, Exception> {
-    encode_unsigned_inner(&unsigned, true)
-}
-
-/// `binary:encode_unsigned(Unsigned, Endianness) -> binary()`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_encode_unsigned_2` (~line 2823).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "encode_unsigned", arity = 2, cost = 1)]
-pub fn bif_binary_encode_unsigned_2(unsigned: Term, endianness: Term) -> Result<Term, Exception> {
-    let big = parse_endianness(&endianness)?;
-    encode_unsigned_inner(&unsigned, big)
-}
-
-/// Core encode_unsigned implementation.
-///
-/// Accepts `Repr::Int` (non-negative) or `Repr::BigInt` (positive).
-/// Returns a minimum-width big- or little-endian binary.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn encode_unsigned_inner(unsigned: &Term, big_endian: bool) -> Result<Term, Exception> {
-    let magnitude: NumBigInt = match unsigned.view() {
-        ReprView::Int(n) if n >= 0 => NumBigInt::from(n),
-        ReprView::BigInt(n) if n.sign() != Sign::Minus => (*n).clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // 0 -> <<0>> (one byte, per OTP `get_need(0) == 1`).
-    if magnitude == NumBigInt::ZERO {
-        return Ok(Term::binary(vec![0u8]));
-    }
-
-    // `to_bytes_be` returns a minimal big-endian encoding with no leading zeros.
-    let (_, mut bytes) = magnitude.to_bytes_be();
-    if !big_endian {
-        bytes.reverse();
-    }
-    Ok(Term::binary(bytes))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 struct EncodeUnsignedSeed {
     has_endianness: bool,
@@ -4475,81 +4429,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // binary:encode_unsigned/{1,2}
-    // -----------------------------------------------------------------------
-
-    /// `binary:encode_unsigned(0) -> <<0>>`.
-    ///
-    /// OTP: `get_need(0) == 1` -> one-byte encoding.
-    /// `erl_bif_binary.c` ~line 2568: the function returns 1 for u == 0.
-    #[test]
-    fn encode_unsigned_1_zero() {
-        let result = bif_binary_encode_unsigned_1_inner(Term::int(0)).unwrap();
-        assert_eq!(result, bin(&[0u8]));
-    }
-
-    /// `binary:encode_unsigned(255) -> <<255>>`.
-    ///
-    /// OTP: single-byte value.
-    #[test]
-    fn encode_unsigned_1_single_byte() {
-        let result = bif_binary_encode_unsigned_1_inner(Term::int(255)).unwrap();
-        assert_eq!(result, bin(&[255u8]));
-    }
-
-    /// `binary:encode_unsigned(256) -> <<1, 0>>` (big endian default).
-    ///
-    /// OTP: `binary:encode_unsigned(256, big) -> <<1, 0>>`.
-    #[test]
-    fn encode_unsigned_1_two_bytes_big() {
-        let result = bif_binary_encode_unsigned_1_inner(Term::int(256)).unwrap();
-        assert_eq!(result, bin(&[1u8, 0u8]));
-    }
-
-    /// `binary:encode_unsigned(256, little) -> <<0, 1>>`.
-    ///
-    /// OTP: `binary:encode_unsigned(256, little) -> <<0, 1>>`.
-    #[test]
-    fn encode_unsigned_2_little_endian() {
-        let result = bif_binary_encode_unsigned_2_inner(Term::int(256), little_opt()).unwrap();
-        assert_eq!(result, bin(&[0u8, 1u8]));
-    }
-
-    /// Negative integer is badarg.
-    ///
-    /// OTP: `do_encode_unsigned` ~line 2585: `if (x < 0) goto badarg`.
-    #[test]
-    fn encode_unsigned_1_negative_is_badarg() {
-        assert!(bif_binary_encode_unsigned_1_inner(Term::int(-1)).is_err());
-    }
-
-    /// Non-integer is badarg.
-    #[test]
-    fn encode_unsigned_1_non_integer_is_badarg() {
-        assert!(bif_binary_encode_unsigned_1_inner(bin(b"oops")).is_err());
-    }
-
-    /// Unknown endianness atom is badarg.
-    #[test]
-    fn encode_unsigned_2_bad_endianness_is_badarg() {
-        assert!(bif_binary_encode_unsigned_2_inner(Term::int(1), atom_named("middle")).is_err());
-    }
-
-    /// Large value that exceeds i64: encodes correctly via BigInt path.
-    ///
-    /// `binary:encode_unsigned(1 bsl 64)` -> `<<1, 0, 0, 0, 0, 0, 0, 0, 0>>`.
-    #[test]
-    fn encode_unsigned_1_bigint_value() {
-        use num_bigint::BigInt as NumBigInt;
-        let big = NumBigInt::from(1u64) << 64u32;
-        let result = bif_binary_encode_unsigned_1_inner(Term::bigint_or_int(big)).unwrap();
-        let expected: Vec<u8> = std::iter::once(1u8)
-            .chain(std::iter::repeat_n(0u8, 8))
-            .collect();
-        assert_eq!(result, bin(&expected));
-    }
-
-    // -----------------------------------------------------------------------
     // binary:decode_unsigned/{1,2}
     // -----------------------------------------------------------------------
 
@@ -4613,28 +4492,4 @@ mod tests {
     fn decode_unsigned_1_non_binary_is_badarg() {
         assert!(bif_binary_decode_unsigned_1_inner(Term::int(42)).is_err());
     }
-
-    /// Round-trip: encode then decode gives back the original value.
-    ///
-    /// OTP: `binary:decode_unsigned(binary:encode_unsigned(N)) == N` for any
-    /// non-negative integer N.
-    #[test]
-    fn encode_decode_round_trip() {
-        for n in [0i64, 1, 127, 128, 255, 256, 65535, 65536, i64::MAX] {
-            let encoded = bif_binary_encode_unsigned_1_inner(Term::int(n)).unwrap();
-            let decoded = bif_binary_decode_unsigned_1_inner(encoded).unwrap();
-            assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
-        }
-    }
-
-    /// Little-endian round-trip.
-    #[test]
-    fn encode_decode_round_trip_little() {
-        for n in [0i64, 1, 256, 65536, i64::MAX] {
-            let encoded = bif_binary_encode_unsigned_2_inner(Term::int(n), little_opt()).unwrap();
-            let decoded = bif_binary_decode_unsigned_2_inner(encoded, little_opt()).unwrap();
-            assert_eq!(decoded, Term::int(n), "round-trip failed for {n}");
-        }
-    }
-
 }

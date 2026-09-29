@@ -1087,12 +1087,12 @@ first buys nothing and costs the whole payload. `binary:split/2,3`,
 borrow. Where an owned value is genuinely the result (`binary:copy/1`), the
 copy stays on that arm alone.
 
-Selected `binary:encode_unsigned/1,2` projects the source integer through a
-lexical argument, validates the optional `big` or `little` atom, and installs
-the minimal byte sequence in the caller's destination. Zero produces `<<0>>`;
-negative integers and other terms raise `badarg`. The pinned binary differential
-covers byte order, zero, bignums, and invalid arguments. The old owning-term
-encoder is isolated to the inverse profile while the selected provider is live.
+Selected `binary:encode_unsigned/1,2` retains the integer root, validates the
+optional `big` or `little` atom, and reads bounded limb windows to emit minimal
+bytes in the requested order. A prepared destination terminal keeps the root
+and completed output for retry on transient refusal. Zero produces `<<0>>`;
+negative integers and other terms raise `badarg`. The pinned binary
+differential covers byte order, zero, bignums, and invalid arguments.
 
 Selected `binary:decode_unsigned/1,2` borrows the exact whole-byte source
 window, including a byte-sized view at an unaligned backing bit offset. It

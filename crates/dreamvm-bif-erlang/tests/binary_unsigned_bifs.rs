@@ -1,8 +1,7 @@
-//! Differential tests for the native `binary:encode_unsigned/{1,2}` and
-//! `binary:decode_unsigned/{1,2}` BIFs.
+//! Direct tests for the native `binary:decode_unsigned/{1,2}` BIFs.
 //!
-//! These four are genuine NIFs in OTP (`erl_bif_binary.c`,
-//! `do_encode_unsigned` / `do_decode_unsigned`); `binary.erl` bodies are
+//! These are genuine NIFs in OTP (`erl_bif_binary.c`,
+//! `do_decode_unsigned`); `binary.erl` bodies are
 //! `erlang:nif_error(undef)`. DREAM reimplements them natively in
 //! `src/binary_mod.rs`, so a divergence here is a BIF bug, not bytecode.
 //!
@@ -10,23 +9,19 @@
 //! `escript`, running the identical call on the reference VM:
 //!
 //! ```erlang
-//! binary:encode_unsigned(11111111)            => <<169,138,199>>
-//! binary:encode_unsigned(256, little)         => <<0,1>>
-//! binary:encode_unsigned(0)                   => <<0>>
 //! binary:decode_unsigned(<<169,138,199>>)     => 11111111
 //! binary:decode_unsigned(<<169,138,199>>, little) => 13077161
 //! binary:decode_unsigned(<<>>)                => 0
 //! ```
 //!
-//! Coverage: happy paths, both endiannesses, the `0 -> <<0>>` corner, bignum
-//! round-trips that exceed `i64`, MSB leading-zero stripping on decode, and
-//! the badarg edges (negative, float, non-binary, bad endianness atom).
+//! Coverage: both endiannesses, empty input, bignum results, leading-zero
+//! stripping, and invalid input or endianness.
 
 mod mock_interner;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
 use dreamvm_error::Class;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::Term;
 use erly_symbols::Atom;
 use num_bigint::BigInt as NumBigInt;
 
@@ -36,10 +31,6 @@ use num_bigint::BigInt as NumBigInt;
 
 fn int(n: i64) -> Term {
     Term::int(n)
-}
-
-fn float(v: f64) -> Term {
-    Term::from(v)
 }
 
 fn atom_term(name: &str) -> Term {
@@ -63,114 +54,6 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
     (find_bif(function, arity).func)(args).into_sync_result()
-}
-
-/// Extract the byte payload of a binary Term for assertions.
-fn bytes_of(t: &Term) -> Vec<u8> {
-    match t.view() {
-        ReprView::Binary(b) => b.to_vec(),
-        other => panic!("expected a binary Term, got {other:?}"),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// encode_unsigned/1 -- defaults to big endian
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_unsigned_1_minimal_width_big_endian() {
-    // OTP: binary:encode_unsigned(11111111) => <<169,138,199>>
-    let r = call("encode_unsigned", 1, &[int(11_111_111)]).unwrap();
-    assert_eq!(bytes_of(&r), vec![169, 138, 199]);
-}
-
-#[test]
-fn encode_unsigned_1_single_byte() {
-    // OTP: binary:encode_unsigned(255) => <<255>>
-    let r = call("encode_unsigned", 1, &[int(255)]).unwrap();
-    assert_eq!(bytes_of(&r), vec![255]);
-}
-
-#[test]
-fn encode_unsigned_1_crosses_byte_boundary() {
-    // OTP: binary:encode_unsigned(256) => <<1,0>>
-    let r = call("encode_unsigned", 1, &[int(256)]).unwrap();
-    assert_eq!(bytes_of(&r), vec![1, 0]);
-}
-
-#[test]
-fn encode_unsigned_1_zero_is_single_zero_byte() {
-    // OTP: binary:encode_unsigned(0) => <<0>> (get_need(0) == 1), NOT <<>>.
-    let r = call("encode_unsigned", 1, &[int(0)]).unwrap();
-    assert_eq!(bytes_of(&r), vec![0]);
-}
-
-#[test]
-fn encode_unsigned_1_bignum_round_trip() {
-    // OTP: binary:encode_unsigned(1 bsl 80) => <<1,0,0,0,0,0,0,0,0,0,0>>
-    let n = NumBigInt::from(1u8) << 80;
-    let r = call("encode_unsigned", 1, &[bignum(n)]).unwrap();
-    let mut expected = vec![1u8];
-    expected.extend(std::iter::repeat_n(0u8, 10));
-    assert_eq!(bytes_of(&r), expected);
-}
-
-// ---------------------------------------------------------------------------
-// encode_unsigned/2 -- explicit endianness
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_unsigned_2_big_endian_matches_arity_1() {
-    // OTP: binary:encode_unsigned(300, big) => <<1,44>>
-    let r = call("encode_unsigned", 2, &[int(300), atom_term("big")]).unwrap();
-    assert_eq!(bytes_of(&r), vec![1, 44]);
-}
-
-#[test]
-fn encode_unsigned_2_little_endian_reverses_bytes() {
-    // OTP: binary:encode_unsigned(256, little) => <<0,1>>
-    let r = call("encode_unsigned", 2, &[int(256), atom_term("little")]).unwrap();
-    assert_eq!(bytes_of(&r), vec![0, 1]);
-}
-
-#[test]
-fn encode_unsigned_2_little_endian_zero() {
-    // OTP: binary:encode_unsigned(0, little) => <<0>>
-    let r = call("encode_unsigned", 2, &[int(0), atom_term("little")]).unwrap();
-    assert_eq!(bytes_of(&r), vec![0]);
-}
-
-// ---------------------------------------------------------------------------
-// encode_unsigned badarg edges
-// ---------------------------------------------------------------------------
-
-#[test]
-fn encode_unsigned_1_negative_is_badarg() {
-    // OTP: binary:encode_unsigned(-1) => badarg
-    let err = call("encode_unsigned", 1, &[int(-1)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn encode_unsigned_1_float_is_badarg() {
-    // OTP: binary:encode_unsigned(2.0) => badarg
-    let err = call("encode_unsigned", 1, &[float(2.0)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn encode_unsigned_1_negative_bignum_is_badarg() {
-    // A negative bignum must reject the same as a small negative int.
-    let n = NumBigInt::from(-1) << 80;
-    let err = call("encode_unsigned", 1, &[bignum(n)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn encode_unsigned_2_bad_endianness_atom_is_badarg() {
-    // OTP: binary:encode_unsigned(5, middle) => badarg
-    let err = call("encode_unsigned", 2, &[int(5), atom_term("middle")]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
 }
 
 // ---------------------------------------------------------------------------
