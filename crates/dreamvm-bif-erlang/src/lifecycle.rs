@@ -2199,13 +2199,13 @@ pub fn bif_set_cookie_1_selected<'call>(
             .raise(ExceptionSpec::RustPanic)
             .expect("poisoned cookie store terminal");
     };
-    let outcome = match call.return_atom(args, erly_symbols::Atom::known("true")) {
+    let outcome = match call.return_prepared_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => outcome,
         Err(_) => {
             drop(store);
             return call
-                .raise(ExceptionSpec::SystemLimit)
-                .expect("cookie result terminal");
+                .raise(ExceptionSpec::RustPanic)
+                .expect("prepared cookie result terminal");
         }
     };
     store.default_cookie = cookie_value;
@@ -2340,13 +2340,13 @@ pub fn bif_set_cookie_2_selected<'call>(
             .raise(ExceptionSpec::SystemLimit)
             .expect("cookie override allocation terminal");
     }
-    let outcome = match call.return_atom(args, erly_symbols::Atom::known("true")) {
+    let outcome = match call.return_prepared_atom(args, erly_symbols::Atom::known("true")) {
         Ok(outcome) => outcome,
         Err(_) => {
             drop(store);
             return call
-                .raise(ExceptionSpec::SystemLimit)
-                .expect("cookie result terminal");
+                .raise(ExceptionSpec::RustPanic)
+                .expect("prepared cookie result terminal");
         }
     };
     if local {
