@@ -28,8 +28,6 @@ use dreamvm_error::{
     MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
     MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure as MailboxResumeFailure,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_resources::{ApplicationBuildInfo, NativeCrate, build_info};
 use dreamvm_resources::{resource_info_all, resource_info_one};
 use dreamvm_term::Pid;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -44,15 +42,6 @@ use erly_symbols::Atom;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom(name: &str) -> Term {
     Term::atom(Atom::known(name))
-}
-
-/// A UTF-8 binary term from a Rust string. The `dreamvm:build_info/0` payload
-/// carries hashes, crate names, and version strings as binaries (the modern
-/// Elixir-facing convention) rather than charlists or atoms -- 64-char hex
-/// hashes have no business in the atom table.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn binary(s: &str) -> Term {
-    Term::binary(s.as_bytes().to_vec())
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -382,82 +371,6 @@ pub fn bif_dreamvm_resource_info_1_selected<'call>(
     }
 }
 
-/// `dreamvm:build_info/0` -- describe an assembled executable's inputs.
-///
-/// A binary built with `dreamvm build` records its manifest, resolved lockfile,
-/// application archives, and compiled-in native crates before the CLI runs.
-/// This BIF projects that record as a map:
-///
-/// ```erlang
-/// #{generated => true,
-///   runtime_profile => <<"elixir">>,
-///   otp_archive_sha256 => <<"...">> | undefined,
-///   elixir_archive_sha256 => <<"...">> | undefined,
-///   rust_target => <<"x86_64-unknown-linux-gnu">>,
-///   manifest_sha256 => <<"...">>,
-///   lockfile_sha256 => <<"...">>,
-///   application_bundle_sha256 => <<"...">> | undefined,
-///   applications => [#{name => <<"my_app">>, version => <<"1.2.3">>, sha256 => <<"...">>}],
-///   natives => [#{name => <<"ex_tokenize_native">>,
-///                 source => <<"1.3.0">>,
-///                 rustler_shim => false}]}
-/// ```
-///
-/// A plain distribution binary reports `generated => false`, `undefined`
-/// hashes, and empty application and native lists. This is a DREAM extension;
-/// OTP has no corresponding BIF.
-///
-/// stability: experimental
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "dreamvm", name = "build_info", arity = 0, cost = 1)]
-pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
-    let pairs = match build_info() {
-        None => vec![
-            (atom("generated"), atom("false")),
-            (atom("runtime_profile"), atom("undefined")),
-            (atom("otp_archive_sha256"), atom("undefined")),
-            (atom("elixir_archive_sha256"), atom("undefined")),
-            (atom("rust_target"), atom("undefined")),
-            (atom("manifest_sha256"), atom("undefined")),
-            (atom("lockfile_sha256"), atom("undefined")),
-            (atom("application_bundle_sha256"), atom("undefined")),
-            (atom("applications"), Term::nil()),
-            (atom("natives"), Term::nil()),
-        ],
-        Some(info) => vec![
-            (atom("generated"), atom("true")),
-            (atom("runtime_profile"), binary(&info.runtime_profile)),
-            (
-                atom("otp_archive_sha256"),
-                info.otp_archive_sha256
-                    .as_deref()
-                    .map(binary)
-                    .unwrap_or_else(|| atom("undefined")),
-            ),
-            (
-                atom("elixir_archive_sha256"),
-                info.elixir_archive_sha256
-                    .as_deref()
-                    .map(binary)
-                    .unwrap_or_else(|| atom("undefined")),
-            ),
-            (atom("rust_target"), binary(&info.rust_target)),
-            (atom("manifest_sha256"), binary(&info.manifest_sha256)),
-            (atom("lockfile_sha256"), binary(&info.lockfile_sha256)),
-            (
-                atom("application_bundle_sha256"),
-                info.application_bundle_sha256
-                    .as_deref()
-                    .map(binary)
-                    .unwrap_or_else(|| atom("undefined")),
-            ),
-            (atom("applications"), application_list(&info.applications)),
-            (atom("natives"), native_list(&info.natives)),
-        ],
-    };
-    Ok(Term::map_from_pairs(pairs))
-}
-
 /// `dreamvm:blocking_pool_info/0` -- the in-flight dirty/offload trap count and
 /// the offload pool size.
 ///
@@ -713,59 +626,9 @@ fn error_tuple(reason: Term) -> Term {
     Term::tuple2(atom("error"), reason)
 }
 
-/// Build the `natives` list: a proper list of
-/// `#{name => B, source => B, rustler_shim => boolean()}` maps in manifest
-/// order. Folded from the tail so the emitted list preserves the declared
-/// order.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn native_list(natives: &[NativeCrate]) -> Term {
-    let mut list = Term::nil();
-    for nc in natives.iter().rev() {
-        let entry = Term::map_from_pairs(vec![
-            (atom("name"), binary(&nc.name)),
-            (atom("source"), binary(&nc.source)),
-            (
-                atom("rustler_shim"),
-                atom(if nc.rustler_shim { "true" } else { "false" }),
-            ),
-        ]);
-        list = Term::cons(entry, list);
-    }
-    list
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn application_list(applications: &[ApplicationBuildInfo]) -> Term {
-    let mut list = Term::nil();
-    for application in applications.iter().rev() {
-        let entry = Term::map_from_pairs(vec![
-            (atom("name"), binary(&application.name)),
-            (atom("version"), binary(&application.version)),
-            (atom("sha256"), binary(&application.sha256)),
-        ]);
-        list = Term::cons(entry, list);
-    }
-    list
-}
-
 #[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 mod tests {
     use super::*;
-    use dreamvm_term::ReprView;
-
-    /// Look up `key` in a map term, returning its value.
-    fn map_get(map: &Term, key: &str) -> Term {
-        let wanted = atom(key);
-        match map.view() {
-            ReprView::Map(sm) => sm
-                .as_slice()
-                .iter()
-                .find(|(k, _)| *k == wanted)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_else(|| panic!("key {key:?} not in map")),
-            other => panic!("expected a map, got {other:?}"),
-        }
-    }
 
     #[test]
     fn native_spawn_returns_the_exact_factory_reason() {
@@ -782,61 +645,5 @@ mod tests {
             .block_on(await_native_spawn(spawn))
             .expect("native spawn reply is a value");
         assert_eq!(reply, error_tuple(reason));
-    }
-
-    // nextest isolates each test in its own process, so the build-info registry
-    // is unstamped here: the BIF must report a plain, non-generated binary.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn build_info_reports_non_generated_binary_when_unstamped() {
-        let info = bif_dreamvm_build_info_0_inner().expect("build_info/0 never raises");
-        assert!(
-            map_get(&info, "generated") == atom("false"),
-            "an unstamped binary is not a `dreamvm build` output"
-        );
-        assert!(
-            map_get(&info, "manifest_sha256") == atom("undefined"),
-            "no manifest hash without a manifest"
-        );
-        assert_eq!(map_get(&info, "rust_target"), atom("undefined"));
-        assert_eq!(map_get(&info, "otp_archive_sha256"), atom("undefined"));
-        assert_eq!(map_get(&info, "elixir_archive_sha256"), atom("undefined"));
-        assert!(
-            map_get(&info, "application_bundle_sha256") == atom("undefined"),
-            "no application hash without embedded applications"
-        );
-        assert_eq!(map_get(&info, "applications"), Term::nil());
-        assert!(
-            map_get(&info, "natives") == Term::nil(),
-            "nothing third-party is compiled in"
-        );
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn native_build_info_preserves_the_rustler_shim_choice() {
-        let entries = native_list(&[
-            NativeCrate {
-                name: "ported".into(),
-                source: "path:native/ported".into(),
-                rustler_shim: true,
-            },
-            NativeCrate {
-                name: "native".into(),
-                source: "1.0.0".into(),
-                rustler_shim: false,
-            },
-        ]);
-        let values = match entries.view() {
-            ReprView::Cons(first, tail) => match tail.view() {
-                ReprView::Cons(second, tail) if tail.is_nil() => {
-                    vec![first.clone(), second.clone()]
-                }
-                other => panic!("expected two native entries, got tail {other:?}"),
-            },
-            other => panic!("expected native list, got {other:?}"),
-        };
-        assert_eq!(map_get(&values[0], "rustler_shim"), atom("true"));
-        assert_eq!(map_get(&values[1], "rustler_shim"), atom("false"));
     }
 }
