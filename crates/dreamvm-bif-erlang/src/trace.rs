@@ -2785,7 +2785,7 @@ fn selected_trace4_raise(
     wants_process = true
 )]
 pub fn bif_erts_internal_trace_4_selected<'call>(
-    caller: &DreamPid,
+    caller: &dreamvm_term::Pid,
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
     _process: &mut ProcessBifContext<'_>,
