@@ -1470,8 +1470,10 @@ preloaded `zlib.erl` resource lifetime through its NIF loader. The resource
 records the caller as controller; close checks that controller and commits the
 closed state only after its `ok` result is installed. `deflateInit_nif/6`
 validates the wrapper's numeric options and prepares the live zlib stream
-before its state commit. The queue, stash, and codec leaves remain to be
-selected before the public one-shot or streaming BEAM wrappers can execute
+before its state commit. Selected `enqueue_nif/2` consumes the wrapper's
+iovec in bounded slices and queues source-free bytes only after its `ok`
+result installs. Stash and codec leaves remain to be selected before the
+public one-shot or streaming BEAM wrappers can execute
 through this path. The raw public callbacks still serve the inverse
 composition until that producer and consumer cut is complete.
 

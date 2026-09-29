@@ -65,6 +65,8 @@
 //!     on `Z_NEED_DICT`.
 
 use std::any::Any;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -77,6 +79,11 @@ use std::os::raw::c_int;
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermProjectionRejection;
 
@@ -412,6 +419,11 @@ impl std::fmt::Debug for InflateStream {
 /// single-owner.
 pub(crate) struct ZlibStreamResource {
     state: Mutex<StreamState>,
+    /// Selected `enqueue_nif/2` owns complete source-free byte chunks until a
+    /// codec NIF consumes them. The FIFO is independent of the inverse raw
+    /// stream buffer and shares this resource's controller/state lifetime.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_input: Mutex<VecDeque<Vec<u8>>>,
     /// The controlling process, recorded at `open/0` and updated by
     /// `set_controlling_process/2`. `None` when the stream was opened off a
     /// scheduler slot (unit tests) where no caller pid is attributable; in that
@@ -425,6 +437,8 @@ impl ZlibStreamResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StreamState::Uninit),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_input: Mutex::new(VecDeque::new()),
             owner: Mutex::new(None),
         })
     }
@@ -446,6 +460,11 @@ impl ErasedResource for ZlibStreamResource {
     fn force_close(&self) {
         if let Ok(mut g) = self.state.lock() {
             *g = StreamState::Closed;
+            #[cfg(feature = "term-heap-kernel-migration")]
+            self.selected_input
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
         }
     }
 
@@ -789,6 +808,11 @@ pub fn bif_zlib_close_nif_selected<'call>(
         }
     };
     *state = StreamState::Closed;
+    stream
+        .selected_input
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
     outcome
 }
 
@@ -932,6 +956,286 @@ pub fn bif_zlib_deflate_init_nif_selected<'call>(
     };
     *state = prepared;
     outcome
+}
+
+/// Enqueue the binary vector produced by `erlang:iolist_to_iovec/1` in the
+/// preloaded wrapper. The selected iovec producer yields while flattening
+/// nested iodata, and this continuation copies its binary into a source-free
+/// resource FIFO in bounded windows. A refused `ok` terminal leaves both the
+/// FIFO and the completed bytes unchanged for retry.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "enqueue_nif",
+    arity = 2,
+    cost = 1,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_enqueue_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    if !matches!(
+        &*stream.state.lock().unwrap_or_else(|p| p.into_inner()),
+        StreamState::Deflate(_) | StreamState::Inflate(_)
+    ) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    }
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibEnqueueSeed { resource }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibEnqueueSeed {
+    resource: ResourceRef,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedZlibEnqueueSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(1))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [iovec] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedZlibEnqueue {
+            resource: self.resource,
+            iovec: *iovec,
+            current: None,
+            bytes: Vec::new(),
+            complete: false,
+            failure: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibEnqueue {
+    resource: ResourceRef,
+    iovec: YieldingRootId,
+    current: Option<SelectedZlibInputPart>,
+    bytes: Vec<u8>,
+    complete: bool,
+    failure: Option<SelectedZlibEnqueueFailure>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedZlibEnqueueFailure {
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedZlibInputPart {
+    Unmeasured(YieldingRootId),
+    Measured {
+        root: YieldingRootId,
+        len: usize,
+        offset: usize,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedZlibEnqueue {
+    const WORK_PER_SLICE: usize = 32_000;
+
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one zlib enqueue slice has bounded work")
+    }
+
+    fn raise_failure(
+        context: &mut YieldingResumeContext<'_>,
+        failure: SelectedZlibEnqueueFailure,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match failure {
+            SelectedZlibEnqueueFailure::Badarg => context.raise_badarg()?,
+            SelectedZlibEnqueueFailure::SystemLimit => context.raise_system_limit()?,
+        }
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0usize;
+        if let Some(failure) = self.failure {
+            return Self::raise_failure(context, failure, work);
+        }
+        while !self.complete && work < Self::WORK_PER_SLICE {
+            if let Some(SelectedZlibInputPart::Unmeasured(root)) = self.current {
+                let Some(len) = context.binary_len(root)? else {
+                    self.failure = Some(SelectedZlibEnqueueFailure::Badarg);
+                    return Self::raise_failure(context, SelectedZlibEnqueueFailure::Badarg, work);
+                };
+                let Some(total) = self.bytes.len().checked_add(len) else {
+                    self.failure = Some(SelectedZlibEnqueueFailure::SystemLimit);
+                    return Self::raise_failure(
+                        context,
+                        SelectedZlibEnqueueFailure::SystemLimit,
+                        work,
+                    );
+                };
+                let Some(bits) = total
+                    .checked_mul(8)
+                    .and_then(|bits| u64::try_from(bits).ok())
+                else {
+                    self.failure = Some(SelectedZlibEnqueueFailure::SystemLimit);
+                    return Self::raise_failure(
+                        context,
+                        SelectedZlibEnqueueFailure::SystemLimit,
+                        work,
+                    );
+                };
+                if !dreamvm_term::resident_binary_bit_extent_supported(bits) {
+                    self.failure = Some(SelectedZlibEnqueueFailure::SystemLimit);
+                    return Self::raise_failure(
+                        context,
+                        SelectedZlibEnqueueFailure::SystemLimit,
+                        work,
+                    );
+                }
+                self.current = Some(SelectedZlibInputPart::Measured {
+                    root,
+                    len,
+                    offset: 0,
+                });
+                work += 4;
+                continue;
+            }
+            if let Some(SelectedZlibInputPart::Measured { root, len, offset }) = self.current {
+                if offset == len {
+                    context.release_root(root)?;
+                    self.current = None;
+                    work += 4;
+                    continue;
+                }
+                let take = (len - offset).min(Self::WORK_PER_SLICE - work);
+                self.bytes
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let before = self.bytes.len();
+                match context.with_binary_window(root, offset, take, |window| {
+                    self.bytes.extend_from_slice(window);
+                }) {
+                    Ok(Some(())) => {
+                        self.current = Some(SelectedZlibInputPart::Measured {
+                            root,
+                            len,
+                            offset: offset + take,
+                        })
+                    }
+                    Ok(None) => {
+                        self.bytes.truncate(before);
+                        self.failure = Some(SelectedZlibEnqueueFailure::Badarg);
+                        return Self::raise_failure(
+                            context,
+                            SelectedZlibEnqueueFailure::Badarg,
+                            work,
+                        );
+                    }
+                    Err(error) => {
+                        self.bytes.truncate(before);
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+            match context.pop_list_root(self.iovec)? {
+                YieldingListCell::Nil => {
+                    context.release_root(self.iovec)?;
+                    self.complete = true;
+                }
+                YieldingListCell::Improper => {
+                    self.failure = Some(SelectedZlibEnqueueFailure::Badarg);
+                    return Self::raise_failure(context, SelectedZlibEnqueueFailure::Badarg, work);
+                }
+                YieldingListCell::Cons { head } => {
+                    self.current = Some(SelectedZlibInputPart::Unmeasured(head));
+                }
+            }
+            work += 4;
+        }
+        if !self.complete {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: Self::reductions(work),
+            });
+        }
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !matches!(&*state, StreamState::Deflate(_) | StreamState::Inflate(_)) {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let mut queue = stream
+            .selected_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if !self.bytes.is_empty() {
+            queue
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+        }
+        context.return_term(&[], |builder, _| {
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(ok)
+        })?;
+        if !self.bytes.is_empty() {
+            queue.push_back(std::mem::take(&mut self.bytes));
+        }
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedZlibEnqueue {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
+    }
 }
 
 /// `zlib:open/0 -> zstream()`
