@@ -1011,6 +1011,13 @@ impl Port {
         self.profile_activity = Some(journal);
     }
 
+    /// Shared runnable-port count for command, reader, and immediate driver
+    /// callbacks on this exact OS port.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn profile_active_workers(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.profile_active_workers)
+    }
+
     /// Prepare a generic local OS port as one `enif_port_command` trace sink.
     /// No process attribution or lexical trap is needed for this NIF command.
     /// The host worker stays behind a private start latch until the complete

@@ -424,28 +424,30 @@ pub struct PreparedPortUnlink<'table> {
 /// Allocation-complete selected port-owner replacement.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-#[must_use = "a prepared port connect must commit or release its table borrow"]
-pub struct PreparedPortConnect<'table> {
-    table: &'table mut PortTable,
+#[must_use = "a prepared port connect must commit or release its reservation"]
+pub struct PreparedPortConnect {
     port_id: u64,
     port: DreamPort,
     old_owner: DreamPid,
     new_owner: DreamPid,
     deliver_connected: bool,
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl PreparedPortConnect<'_> {
-    /// Replace the exact validated owner without allocation or failure.
-    pub fn commit(self) {
+impl PreparedPortConnect {
+    /// Replace the exact validated owner after the caller's terminal installs.
+    /// Returns whether this callback captured a runnable-port profile edge.
+    pub fn commit(self, table: &mut PortTable) -> bool {
         let Self {
-            table,
             port_id,
             port,
             old_owner,
             new_owner,
             deliver_connected,
+            profile_activity,
         } = self;
+        let captured = profile_activity.activate();
         if let Some(port) = table.ports.get_mut(&port_id) {
             port.connect(new_owner);
         } else if let Some((_, _, owner)) = table.ram_files.get_mut(&port_id) {
@@ -471,6 +473,7 @@ impl PreparedPortConnect<'_> {
                     message: PortMessage::Connected,
                 });
         }
+        captured
     }
 }
 
@@ -4755,6 +4758,23 @@ impl PortTable {
         Ok(false)
     }
 
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_profile_workers_for_port(&self, port_id: u64) -> Arc<AtomicUsize> {
+        if let Some(port) = self.ports.get(&port_id) {
+            return port.profile_active_workers();
+        }
+        if let Some((file, _, _)) = self.ram_files.get(&port_id) {
+            return Arc::clone(&file.profile_active_workers);
+        }
+        if let Some((driver, _, _)) = self.inet_drivers.get(&port_id) {
+            return driver.profile_active_workers();
+        }
+        if let Some((tracer, _, _, _)) = self.ip_tracers.get(&port_id) {
+            return Arc::clone(&tracer.profile_active_workers);
+        }
+        unreachable!("one live selected Port keeps one driver slot")
+    }
+
     /// Validate and retain one selected ownership transfer through commit.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -4762,7 +4782,7 @@ impl PortTable {
         &mut self,
         port: &DreamPort,
         new_owner: DreamPid,
-    ) -> Result<Option<PreparedPortConnect<'_>>, PortIdentityError> {
+    ) -> Result<Option<PreparedPortConnect>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.require_local_pid(&new_owner)?;
         if !self.port_exists(port_id) {
@@ -4771,13 +4791,20 @@ impl PortTable {
         let old_owner = self
             .owner_snapshot(port)?
             .expect("a prepared connect retains one live owner");
+        let profile_activity = self
+            .profile_activity
+            .reserve(
+                port.clone(),
+                self.selected_profile_workers_for_port(port_id),
+            )
+            .map_err(|()| PortIdentityError::Storage)?;
         Ok(Some(PreparedPortConnect {
-            table: self,
             port_id,
             port: port.clone(),
             old_owner,
             new_owner,
             deliver_connected: false,
+            profile_activity,
         }))
     }
 
@@ -4789,7 +4816,7 @@ impl PortTable {
         port: &DreamPort,
         connected: &DreamPid,
         new_owner: DreamPid,
-    ) -> Result<Option<PreparedPortConnect<'_>>, PortIdentityError> {
+    ) -> Result<Option<PreparedPortConnect>, PortIdentityError> {
         let port_id = self.require_local_port(port)?;
         self.require_local_pid(connected)?;
         self.require_local_pid(&new_owner)?;
@@ -4802,13 +4829,20 @@ impl PortTable {
         self.pending_port_deliveries
             .try_reserve(1)
             .map_err(|_| PortIdentityError::Storage)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(
+                port.clone(),
+                self.selected_profile_workers_for_port(port_id),
+            )
+            .map_err(|()| PortIdentityError::Storage)?;
         Ok(Some(PreparedPortConnect {
-            table: self,
             port_id,
             port: port.clone(),
             old_owner,
             new_owner,
             deliver_connected: true,
+            profile_activity,
         }))
     }
 
@@ -7463,6 +7497,68 @@ mod tests {
         assert!(active.sequence < inactive.sequence);
         table.selected_port_profile_pop();
         assert!(table.selected_port_profile_front().is_none());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_port_connect_profiles_only_committed_owner_changes() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let first = make_pid(&table, 1);
+        let second = make_pid(&table, 2);
+        let port = table
+            .register_ram_file(true, first.clone())
+            .expect("open selected RAM port");
+
+        drop(
+            table
+                .prepare_port_connect(&port, second.clone())
+                .expect("local identities")
+                .expect("live port"),
+        );
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(first.clone())));
+        assert!(table.selected_port_profile_front().is_none());
+
+        let prepared = table
+            .prepare_port_connect(&port, second.clone())
+            .expect("local identities")
+            .expect("live port");
+        assert!(prepared.commit(&mut table));
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(second.clone())));
+        for expected in [true, false] {
+            let edge = table.selected_port_profile_front().expect("connect edge");
+            assert_eq!(edge.port, port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
+
+        let prepared = table
+            .prepare_port_bang_connect(&port, &second, first.clone())
+            .expect("local identities")
+            .expect("live old owner");
+        assert!(prepared.commit(&mut table));
+        assert_eq!(table.owner_snapshot(&port), Ok(Some(first)));
+        for expected in [true, false] {
+            let edge = table
+                .selected_port_profile_front()
+                .expect("bang connect edge");
+            assert_eq!(edge.port, port);
+            assert_eq!(edge.active, expected);
+            table.selected_port_profile_pop();
+        }
+        assert!(table.selected_port_profile_front().is_none());
+        assert_eq!(table.pending_port_deliveries.len(), 1);
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

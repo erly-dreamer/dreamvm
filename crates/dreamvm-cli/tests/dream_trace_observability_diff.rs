@@ -289,6 +289,29 @@ const PROBE_BODY: &str = r#"
     Pr("sp_bind_listen_edges", BindEdges),
     erlang:port_close(BindProfilePort),
 
+    %% Both direct and bang ownership transfer enter an immediate Port
+    %% callback. The bang form also acknowledges its old owner.
+    ConnectProfilePort = erlang:open_port({spawn, "ram_file_drv"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    DirectConnect = erlang:port_connect(ConnectProfilePort, self()),
+    BangConnect = (ConnectProfilePort ! {self(), {connect, self()}}),
+    ConnectDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                       F(N, Acc) ->
+                           receive
+                               {profile, ConnectProfilePort, Activity, 0, _Stamp} ->
+                                   F(N - 1, [Activity | Acc])
+                           after 30 -> lists:reverse(Acc)
+                           end
+                   end,
+    ConnectEdges = ConnectDrain(4, []),
+    ConnectedAck = receive {ConnectProfilePort, connected} -> true
+                   after 30 -> false end,
+    erlang:system_profile(undefined, []),
+    Pr("sp_connect_returns", {DirectConnect,
+        BangConnect =:= {self(), {connect, self()}}, ConnectedAck}),
+    Pr("sp_connect_edges", ConnectEdges),
+    erlang:port_close(ConnectProfilePort),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -435,6 +458,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_bind_listen_reply_shape=true\nsp_bind_listen_edges=[active,inactive,active,inactive,active,inactive,active,inactive,active,inactive]\n"),
         "OTP sanity: linked inet BIND and LISTEN callbacks include private errors; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_connect_returns={true,true,true}\nsp_connect_edges=[active,inactive,active,inactive]\n"),
+        "OTP sanity: direct and bang port connect each enter one driver callback; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

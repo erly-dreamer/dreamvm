@@ -449,6 +449,12 @@ command records the pair around the callback even though it sends no reply.
 The scheduler brackets this immediate callback with the caller's `inactive`
 and `active` edges when `exclusive` and `runnable_procs` are both enabled,
 then drains the VM-wide event order before more BEAM work.
+Direct `port_connect/2` and the port bang `{connect, Pid}` request reserve
+the same per-port activity pair before changing the owner. The pair enters
+the profile stream only after the caller's return or send terminal installs;
+an abandoned preparation changes neither ownership nor activity. The bang
+request also queues `connected` for the old owner. These immediate callbacks
+do not suspend their calling process, so they add no exclusive process pair.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.

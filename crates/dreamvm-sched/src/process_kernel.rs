@@ -20711,22 +20711,28 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .unwrap_or(Failure::Publication);
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
-                if let Some(prepared) = prepared {
-                    prepared.commit();
-                }
+                let profiled = prepared.is_some_and(|prepared| prepared.commit(port_table));
                 for source in [command_data, return_message].into_iter().flatten() {
                     retain_first_panic(
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(source))),
                         &mut containment.terminal.holder_drop_panic,
                     );
                 }
-                self.finish_selected_beam_send_after_publication(
+                let settlement = self.finish_selected_beam_send_after_publication(
                     task,
                     heap_scope,
                     request,
                     normal_result,
                     containment,
-                )
+                );
+                match settlement {
+                    RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::BeamContinue,
+                    ) if profiled => RunningResidentSendSettlement::Installed(
+                        crate::task::PendingResidentSendOutcome::BeamYield,
+                    ),
+                    other => other,
+                }
             }
             dreamvm_port::ResidentPortBang::BadSignal => {
                 unreachable!("a bad port signal is selected by the owner-mismatch terminal")
@@ -31118,8 +31124,14 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 task.interp.finish_direct_port_return_word(armed, word);
-                prepared.commit();
-                return Ok(RunningSelectedPortSettlement::Continue);
+                let profiled = prepared.commit(port_table);
+                return Ok(if profiled {
+                    RunningSelectedPortSettlement::ProfiledContinue {
+                        resume_ip: task.interp.ip,
+                    }
+                } else {
+                    RunningSelectedPortSettlement::Continue
+                });
             }
             ResidentPortCallRecipe::SetData {
                 target,
