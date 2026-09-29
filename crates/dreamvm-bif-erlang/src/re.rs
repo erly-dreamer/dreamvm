@@ -1962,9 +1962,10 @@ pub fn bif_re_run_3_selected<'call>(
     selected::start(selected::Operation::Run, call, args)
 }
 
-/// Match one step of OTP's existing global matching wrapper. This backend's
-/// matching drive is stateless; the `FirstCall` argument does not own a second
-/// compiled program or execution context.
+/// Match one step of OTP's existing global matching wrapper. `FirstCall`
+/// must be a boolean describing the wrapper's subject validation state.
+/// Invalid booleans or options raise `badarg`; matching uses the same live
+/// compiled program as `re:run/3`.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "re", name = "internal_run", arity = 4, cost = 10)]
 pub fn bif_re_internal_run_4_selected<'call>(

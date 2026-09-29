@@ -116,6 +116,14 @@ main(_) ->
     Pr("byte_utf8", re:run(<<195,169>>,ByteDot)),
     Pr("unicode_chars", re:run([233],UnicodeDot,[{capture,all,list}])),
     ModifiedUnicode = setelement(3,ByteDot,2),
+    {ok, OptionalGroup} = re:compile(<<"(a)?b">>),
+    Pr("count_cast", {re:run(<<"a">>,setelement(2,ByteDot,-1)),
+                      re:run(<<"ab">>,setelement(2,MP,-2)),
+                      re:run(<<"ab">>,setelement(2,MP,4294967295)),
+                      re:run(<<"b">>,setelement(2,OptionalGroup,0))}),
+    Pr("internal_boolean", Bg(fun() -> re:internal_run(<<"a">>,ByteDot,[],invalid) end)),
+    Pr("internal_unknown_option", Bg(fun() -> re:internal_run(<<"a">>,ByteDot,[unknown],true) end)),
+    Pr("internal_valid", {re:internal_run(<<"a">>,ByteDot,[],true),re:internal_run(<<"a">>,ByteDot,[],false)}),
     Pr("modified_unicode", re:run([233],ModifiedUnicode)),
     Pr("modified_unicode_list", re:run(<<195,169>>,ModifiedUnicode,[{capture,all,list}])),
     {ok, CRLF} = re:compile(<<"a">>,[{newline,anycrlf}]),
@@ -168,6 +176,13 @@ const OPTIONAL_PROBE: &str = r#"
     Pr("pcre2_replace_recursion", re:replace(<<"x(a(b)c)y">>,<<"\\((?:[^()]|(?R))*\\)">>,<<"<>">>,[{return,binary}])),
     {ok, DirectiveMP} = re:compile(<<"(*UTF)(*CRLF)\\X">>),
     Pr("pcre2_directive_metadata", {element(3,DirectiveMP),element(4,DirectiveMP),re:run(<<195,169>>,DirectiveMP)}),
+    {ok, PcreDot} = re:compile(<<".">>,[{newline,crlf}]),
+    {ok, PcreGroups} = re:compile(<<"(a)(b)">>,[{newline,crlf}]),
+    {ok, PcreOptional} = re:compile(<<"(a)?b">>,[{newline,crlf}]),
+    Pr("pcre2_count_cast", {re:run(<<"a">>,setelement(2,PcreDot,-1)),
+                            re:run(<<"ab">>,setelement(2,PcreGroups,0)),
+                            re:run(<<"ab">>,setelement(2,PcreGroups,4294967295)),
+                            re:run(<<"b">>,setelement(2,PcreOptional,0))}),
     Pr("pcre2_byte_utf8_pattern", re:run(<<195,169>>,<<195,169>>,[{newline,crlf}])),
 "#;
 #[cfg(not(feature = "c-pcre2"))]
@@ -216,6 +231,10 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
         "replace_nomatch_original=true",
         "deep_iodata={match,[{0,1}]}",
         "long_list_capture=5000",
+        "count_cast={{match,[{0,1}]},{match,[{0,2},{0,1},{1,1}]},nomatch,{match,[{0,1}]}}",
+        "internal_boolean=badarg",
+        "internal_unknown_option=badarg",
+        "internal_valid={{match,[{0,1}]},{match,[{0,1}]}}",
         "trailing_unset={match,[{0,1},{0,1}]}",
         "named_unset={match,[{-1,0},{0,1}]}",
         "all_but_first={match,[{0,1},{1,1},{2,1}]}",
@@ -253,6 +272,7 @@ fn re_run_with_no_captures_answers_the_bare_match_atom_like_otp() {
 
     #[cfg(feature = "c-pcre2")]
     for expected in [
+        "pcre2_count_cast={{match,[{0,1}]},nomatch,nomatch,{match,[{0,1}]}}",
         "pcre2_split_grapheme=[]",
         "pcre2_replace_recursion=<<120,60,62,121>>",
         "pcre2_directive_metadata={0,1,{match,[{0,2}]}}",

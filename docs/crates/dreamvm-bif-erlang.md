@@ -1732,6 +1732,12 @@ Latin-1 projection, and accepted leading UTF/newline directives retain their
 compiled metadata. Directives unsupported by the default backend continue to
 produce its explicit compile error or `badarg`.
 
+Edited capture-count metadata follows `erl_bif_re.c`'s scalar `int`/u32
+conversion and `pcre2_match_data.c`'s ovector clamp. A match whose highest
+participating capture exceeds that vector returns `nomatch` on both engines.
+The internal wrapper entry validates its boolean before pattern projection
+and shares public run option admission. Named-capture atom copies charge their
+UTF-8 bytes before advancing the option cursor.
 The host worker retains the whole typed payload and returns plain capture
 spans, names, or compile errors. The same parked holder resumes bounded list
 and fixed-shape result construction. Resource retries preserve its cursor,

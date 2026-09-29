@@ -413,9 +413,6 @@ pub(super) fn run_selected(
     opts: &RunOptions,
     count: Option<i64>,
 ) -> Result<RunResult, WorkerFailure> {
-    if count.is_some_and(|count| count < 0) {
-        return Err(WorkerFailure::SystemLimit);
-    }
     let spec = resolve_spec(&opts.capture_spec, prog);
     let mut output = Vec::new();
     let mut matched = false;
@@ -428,7 +425,9 @@ pub(super) fn run_selected(
         };
         let Some(spans) = spans else { break };
         let Some((start, end)) = spans[0] else { break };
-        if count.is_some_and(|count| participating(&spans) > (count as usize).saturating_add(1)) {
+        if super::selected::capture_capacity(count)
+            .is_some_and(|capacity| participating(&spans) > capacity)
+        {
             break;
         }
         let empty = start == end;

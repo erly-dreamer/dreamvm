@@ -105,6 +105,26 @@ pub(super) fn start<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
+    if matches!(operation, Operation::InternalRun) {
+        let valid = match args.with_term_ref(3, |value| value.as_atom()) {
+            Ok(Ok(atom)) => atom.is_some_and(|atom| matches!(atom.as_str(), "true" | "false")),
+            Ok(Err(error)) => {
+                return call
+                    .raise(crate::arith::selected_projection_exception(error))
+                    .expect("one internal regex projection installs one exception");
+            }
+            Err(error) => {
+                return call
+                    .raise(crate::arith::selected_access_exception(error))
+                    .expect("one internal regex access installs one exception");
+            }
+        };
+        if !valid {
+            return call
+                .raise(dreamvm_bif_traits::ExceptionSpec::Badarg)
+                .expect("one internal regex admission installs one exception");
+        }
+    }
     let vm = crate::vm_registries::current_or_fallback();
     let pattern = if matches!(
         operation,
@@ -380,7 +400,7 @@ impl OptionParser {
             };
             if let Some(atom) = context.atom_identity(head)? {
                 let accepted = apply_atom_option(options, atom.as_str(), operation);
-                if !accepted && !matches!(operation, Operation::InternalRun) {
+                if !accepted {
                     return Ok(Some(false));
                 }
             } else if let Some(arity) = context.tuple_arity(head)? {
@@ -490,6 +510,7 @@ impl OptionParser {
                                             .try_reserve_exact(atom.as_str().len())
                                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                                         bytes.extend_from_slice(atom.as_str().as_bytes());
+                                        *work = work.saturating_add(bytes.len() as u32);
                                         keys.push(InputCaptureKey::Name(bytes));
                                     } else if let Some(index) = context.small_integer(element)? {
                                         let Some(index) = i32::try_from(index)
@@ -535,10 +556,9 @@ impl OptionParser {
                             return Ok(Some(false));
                         }
                     }
-                    _ if matches!(operation, Operation::InternalRun) => {}
                     _ => return Ok(Some(false)),
                 }
-            } else if !matches!(operation, Operation::InternalRun) {
+            } else {
                 return Ok(Some(false));
             }
             for field in &mut self.fields {
@@ -724,7 +744,7 @@ impl InputContinuation {
                 self.parser = Some(OptionParser::new(
                     context,
                     options,
-                    matches!(self.operation, Operation::Run),
+                    matches!(self.operation, Operation::Run | Operation::InternalRun),
                 )?);
             }
         } else {
@@ -1200,6 +1220,13 @@ fn error_message(error: &RegexError) -> (String, i64) {
     }
 }
 
+/// OTP casts the editable small metadata through `int` into PCRE2's u32
+/// count. PCRE2 then clamps its ovector count to 1..UINT16_MAX. This is the
+/// engine's accepted metadata rule, independent of resident output sizing.
+pub(super) fn capture_capacity(count: Option<i64>) -> Option<usize> {
+    count.map(|count| (count as u32).wrapping_add(1).clamp(1, u32::from(u16::MAX)) as usize)
+}
+
 fn run_engine(
     engine: &Engine,
     subject: &Arc<[u8]>,
@@ -1267,10 +1294,7 @@ fn run_fancy(
             break;
         }
         let participating = super::participating_group_count(&caps);
-        if count.is_some_and(|count| count < 0) {
-            return Err(WorkerFailure::SystemLimit);
-        }
-        if count.is_some_and(|count| participating > (count as usize).saturating_add(1)) {
+        if capture_capacity(count).is_some_and(|capacity| participating > capacity) {
             break;
         }
         let empty = full.start() == full.end();
