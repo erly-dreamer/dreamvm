@@ -1254,8 +1254,10 @@ pub enum NativeCallBackendRejection {
 pub enum ExceptionSpec {
     /// `badarg` with the current call arguments.
     Badarg,
-    /// `badarg` with the `counters:new/2` bad-option error-info cause.
+    /// `badarg` with OTP's bad-option error-info cause.
     BadOption,
+    /// `badarg` with the timer arming BIFs' time error-info cause.
+    TimerTime,
     /// `badarg` with the trace-session error-info cause from OTP's
     /// `erts_internal:trace/4` session validation.
     Session,

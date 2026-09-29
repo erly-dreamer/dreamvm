@@ -17938,7 +17938,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if !task.interp.selected_send_requires_badarg(request)? {
             return Err(dreamvm_interp::SelectedSendFailure::StaleRequest);
         }
-        let plan = match PreparedTermBuildPlan::build(2, |builder, roots| {
+        let (function, arity) = task.interp.selected_send_badarg_signature(request)?;
+        let plan = match PreparedTermBuildPlan::build(arity, |builder, roots| {
             let target = builder.existing(
                 roots
                     .first()
@@ -17950,11 +17951,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let nil = builder.nil()?;
-            let tail = builder.cons(message, nil)?;
+            let tail = if arity == 3 {
+                let options = builder.existing(
+                    roots
+                        .get(2)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                builder.cons(options, nil)?
+            } else {
+                nil
+            };
+            let tail = builder.cons(message, tail)?;
             let args = builder.cons(target, tail)?;
             let reason = builder.atom(erly_symbols::Atom::known("badarg"))?;
             let module = builder.atom(erly_symbols::Atom::known("erlang"))?;
-            let function = builder.atom(erly_symbols::Atom::known("send"))?;
+            let function = builder.atom(erly_symbols::Atom::known(function))?;
             let key = builder.atom(erly_symbols::Atom::known("module"))?;
             let error_module = builder.atom(erly_symbols::Atom::known("erl_erts_errors"))?;
             let error_info = builder.singleton_map(key, error_module)?;
@@ -17966,7 +17977,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         };
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
-        let root_map = match root_plan.x_register_prefix_term_build_root_map(2) {
+        let root_map = match root_plan.x_register_prefix_term_build_root_map(arity) {
             Ok(root_map) => root_map,
             Err(_) => return Err(dreamvm_interp::SelectedSendFailure::StaleRequest),
         };
@@ -28481,6 +28492,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                            dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4, false),
                             dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
@@ -28615,6 +28627,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         let cause = builder.atom(erly_symbols::Atom::known(
                                             if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                                                 "session"
+                                            } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
+                                                "time"
                                             } else {
                                                 "badopt"
                                             },
@@ -29375,7 +29389,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             request.deadline,
             request.destination,
             payload,
-            dreamvm_timer::DeliveryKind::Wrapped,
+            request.kind,
         ) {
             Ok(()) => {}
             Err((_reference, _destination, payload)) => {
@@ -29941,6 +29955,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                                dreamvm_bif_traits::ExceptionSpec::TimerTime => ("badarg", 3, true),
                                 dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                                 dreamvm_bif_traits::ExceptionSpec::Badarith => {
                                     ("badarith", 4, false)
@@ -30071,6 +30086,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                             let cause = builder.atom(erly_symbols::Atom::known(
                                                 if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
                                                     "session"
+                                                } else if matches!(spec, dreamvm_bif_traits::ExceptionSpec::TimerTime) {
+                                                    "time"
                                                 } else {
                                                     "badopt"
                                                 },

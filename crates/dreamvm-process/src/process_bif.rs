@@ -463,7 +463,8 @@ pub enum SelectedTimerAccessRoute {
     Remote(usize),
 }
 
-/// Validated lexical request for `erlang:start_timer/3`.
+/// Validated lexical request for `erlang:start_timer/{3,4}` or
+/// `erlang:send_after/{3,4}`.
 ///
 /// The message remains in the caller's complete root inventory until the
 /// scheduler detaches it. The timer wheel owns that detached value thereafter.
@@ -475,6 +476,8 @@ pub struct SelectedStartTimerRequest {
     pub destination: dreamvm_timer::SelectedTimerDestination,
     /// Still-rooted lexical message argument, zero-based.
     pub message_argument: usize,
+    /// Wrapped timeout tuple or bare message delivery.
+    pub kind: dreamvm_timer::DeliveryKind,
 }
 
 /// Lexical path to a custom tag in `spawn_opt/4`'s option argument.

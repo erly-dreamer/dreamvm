@@ -19,11 +19,11 @@
 //! need the running interpreter's call stack or dictionary are completed by a
 //! narrow interpreter intercept over the same underlying process data.
 //!
-//! A synchronous body returns a [`Term`] or [`Exception`]. Work that must wait
-//! returns a [`NativeOutcome`] so the scheduler can park and resume the caller
-//! without blocking its OS thread. Successful sends and other proportional
-//! operations record any post-body reduction charge through the shared
-//! accounting channel.
+//! A synchronous body borrows arguments through [`BifArgs`] and publishes its
+//! return or exception through [`NativeCall`]. Work that waits parks under the
+//! scheduler's trap owner, which installs completion against the same resident.
+//! Successful sends and other proportional operations record any post-body
+//! reduction charge through the shared accounting channel.
 //!
 //! Compatibility details and OTP source references live beside the operation
 //! they describe. Cross-process and distributed behavior is covered with real
@@ -868,354 +868,8 @@ fn bif_list_to_pid_proc(
     Ok(Term::pid(pid))
 }
 
-// ---------------------------------------------------------------------------
-// erlang:send/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:send/2` -- enqueue `msg` into `to`'s mailbox.
-///
-/// Returns `msg` whether the destination is live or a dead pid. Local pids,
-/// registered names, aliases, and distributed destinations all use scoped
-/// resident-operation routing. Port destinations are completed by the
-/// interpreter, which has access to the VM's port table. An unregistered local
-/// atom or a value that is not a valid destination raises `error:badarg`.
-///
-/// OTP source: `erts/emulator/beam/bif.c::erl_send` and `do_send`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "send",
-    arity = 2,
-    cost = 0,
-    charge_owner = "body",
-    wants_process = true
-)]
-fn bif_send(
-    caller: &Pid,
-    to: Term,
-    msg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let result = route_send(caller, to, msg, table)?;
-    dreamvm_error::extra_reductions::charge_extra_reductions(SEND_COST);
-    Ok(result)
-}
-
-/// `erlang:'!'/2` -- the send operator in callable-function form.
-///
-/// In compiled module code `A ! B` lowers to `Instruction::Send` (`op_send`),
-/// but `erl_eval` (the shell / `-eval` path) evaluates the `!` operator by
-/// APPLYING `erlang:'!'/2` (`erl_eval.erl::eval_op/7` -> `do_apply(erlang, '!',
-/// [L, R])`). The function form must therefore exist and behave exactly like
-/// `erlang:send/2`. OTP exports it as `bif.c::ebif_bang_2`, which is `erl_send`
-/// -- the same path `send/2` takes. Without this registration every
-/// interpreted `A ! B` raises `undefined`, so shell / `-eval` message passing
-/// (and any spawned `fun () -> Pid ! Msg end`) silently breaks.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "!",
-    arity = 2,
-    cost = 0,
-    charge_owner = "body",
-    wants_process = true
-)]
-fn bif_bang(
-    caller: &Pid,
-    to: Term,
-    msg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let result = route_send(caller, to, msg, table)?;
-    dreamvm_error::extra_reductions::charge_extra_reductions(SEND_COST);
-    Ok(result)
-}
-
-/// Pid-home routing for `erlang:send/2,3` (multi-scheduler R1 + R2).
-///
-/// Consults the pid-home routing predicate before delivering. A `Pid` target
-/// whose home is a *different* local scheduler is routed through that
-/// scheduler's cross-scheduler inbox as a `CrossSchedSignal::Send` (R2's
-/// transport); a self-owned target falls through to the direct `deliver_send`
-/// fast path. Non-`Pid` targets (registered names, `{Name, Node}`, aliases) are
-/// resolved inside `deliver_send` and are unaffected by the routing seam.
-///
-/// At N=1 every route resolves to "self": resident ownership is per-scheduler
-/// and the VM constructs exactly one scheduler (no cross-scheduler outbox is
-/// installed), so every local-node pid is self-owned and `home_is_local` is true
-/// for it. A remote-*node* pid is not a cross-scheduler case at all -- it routes
-/// via the dist queue inside `deliver_send` -- so it also takes the
-/// fall-through. The cross-scheduler arm is therefore never taken at N=1; the
-/// net behaviour is byte-identical to the pre-R1 path. The arm becomes live only
-/// when an outbox is installed (N>1, R6) or in the R2 routing unit test.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn route_send(
-    caller: &Pid,
-    to: Term,
-    msg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // The `!` operator / `send/2` never carry the EEP-76 `[priority]` option.
-    //
-    // Cross-scheduler routing (a local-node pid owned by a sibling) is handled
-    // INSIDE `deliver_send` -> `deliver_send_prio` -> `deliver_to_local_pid_routed`,
-    // which ships the message onto the home scheduler's inbox with the sender's
-    // full three-state seq_trace token (tokenless USER send -> RESET) AND emits
-    // the seq_trace SEND event. A prior bespoke fast-path here re-implemented the
-    // routing but dropped the token (delivering PRESERVE, the #96b residual) and
-    // skipped the SEND event; delegating to the single `deliver_send` seam closes
-    // both. At N=1 there is no outbox and the whole path is the direct local
-    // delivery it always was.
-    deliver_send(caller, &to, &msg, table, false)?;
-    Ok(msg)
-}
-
-/// Delegate to [`ProcessTable::deliver_send`] and convert the
-/// shape-error into a `badarg` exception. The shared resolver in
-/// `dreamvm-process` lets the BEAM `!` operator (`Instruction::Send` in
-/// `dreamvm-interp`) call the same logic without crossing a layer
-/// boundary back through this crate.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn deliver_send(
-    caller: &Pid,
-    to: &Term,
-    msg: &Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-    priority: bool,
-) -> Result<(), Exception> {
-    let caller_pid = local_pid_key(caller, table)?;
-    let delivered = table
-        .deliver_send_prio(&caller_pid, to, msg, true, priority)
-        .map_err(|_| Exception::badarg_no_interner())?;
-
-    // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the target
-    // is a *bare atom* with no registered process or port: sending to an
-    // unregistered local name raises `error:badarg`, it is NOT a silent drop.
-    // `deliver_send` resolves that case to `Ok(None)` (no live registration),
-    // so we have to distinguish it here. The `!` operator's `op_send`
-    // (dreamvm-interp) carries the identical guard; this keeps the
-    // `erlang:send/2,3` BIF entry points (and the `erlang:'!'/2` function form)
-    // byte-identical to it. Pid / `{Name, Node}` / alias-ref misses are BEAM's
-    // silent drop (the inner pid / remote peer / alias is just gone) -- only
-    // the bare-atom case raises. Verified differentially vs OTP 29.0.5.
-    if delivered.is_none() && matches!(to.view(), ReprView::Atom(_)) {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Seq_trace SEND event for `erlang:send/2,3` (the BIF path; the `!`
-    // operator emits from `op_send` in dreamvm-interp). `deliver_send` already
-    // advanced the sender's token serial, so the token now carries the
-    // post-increment {Lastcnt, Serial} the event reports. Gated on the system
-    // seq tracer + the token's `send` flag inside the emit helper.
-    // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
-    if let Some(token) = table.seq_trace_token(&caller_pid) {
-        let receiver = match &delivered {
-            Some(target_pid) => Term::pid(target_pid.clone()),
-            None => to.clone(),
-        };
-        crate::seq_trace::emit_seq_trace_send(table, &token, caller, receiver, msg.clone());
-    }
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// erlang:send/3
-// ---------------------------------------------------------------------------
-
-/// `erlang:send/3` -- send with options list.
-///
-/// Accepts `noconnect`, `nosuspend`, and `priority`. `noconnect` returns that
-/// atom instead of starting a new distributed connection, while still allowing
-/// a message onto a connection that is already pending. `priority` takes
-/// effect for an active priority alias. Unknown options and improper option
-/// lists raise `badarg`.
-///
-/// OTP source: `erts/emulator/beam/bif.c::send_3` and `do_send`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "send",
-    arity = 3,
-    cost = 0,
-    charge_owner = "body",
-    wants_process = true
-)]
-fn bif_send_3(
-    caller: &Pid,
-    to: Term,
-    msg: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let _ = caller;
-    // Parse options list: [noconnect], [nosuspend], and/or [priority] (EEP-76)
-    // are valid. Unknown options raise badarg per OTP semantics.
-    let (noconnect, _nosuspend, priority) = parse_send_opts(&opts)?;
-
-    // `noconnect`: when the destination is on a remote node that is NOT already
-    // connected, OTP does not auto-connect -- it returns the atom `noconnect`
-    // and delivers nothing (`erts_send_message` `ERTS_SND_FLG_NO_AUTO_CONNECT` ->
-    // `SEND_NOCONNECT` -> `am_noconnect`; `bif.c::do_send` returns it). On a
-    // non-distributed VM every non-local node is unconnected, so a
-    // `{Name, RemoteNode}` / remote-pid target with `noconnect` set short-
-    // circuits here. (A local target, or a connected remote, falls through to
-    // the normal send.) `noconnect` is checked before `nosuspend`, matching OTP.
-    // OTP source: `erts/emulator/beam/erl_message.c` `erts_send_message` +
-    // `erts/emulator/beam/bif.c:2526` `do_send` (`SEND_NOCONNECT` arm).
-    if noconnect && send_target_unconnected_remote(&to, table) {
-        // OTP's `[noconnect]` does not AUTO-connect, but it DOES buffer onto a
-        // connection that is already being set up (PENDING) rather than drop.
-        // `gen:call` relies on this: it monitors `{Name, Node}` (which triggers
-        // the connect, marking the node pending) then sends `[noconnect]`,
-        // expecting the message to ride the pending connection. So if an
-        // auto-connect to the target node is in flight, fall through to
-        // `deliver_send` (which queues a `pending_dist_sends` entry the daemon
-        // flushes once the dial completes); only short-circuit to the atom
-        // `noconnect` when no connection is pending. This is the leg that makes
-        // `net_adm:ping/1` round-trip the `{is_auth, _}` call. OTP source:
-        // `erts/emulator/beam/erl_message.c` `erts_send_message` (the
-        // `ERTS_DSP_NO_LOCK` / pending-connection buffer path).
-        if !send_target_connect_pending(&to) {
-            return Ok(cached_atom!("noconnect"));
-        }
-    }
-
-    // Perform the send via the shared resolver (mirrors bif_send/2 logic,
-    // including remote-pid + {Name, Node} dist routing). `priority` (EEP-76) is
-    // honoured only when `to` resolves to an active priority alias -- otherwise
-    // it delivers an ordinary message, matching OTP.
-    deliver_send(caller, &to, &msg, table, priority)?;
-
-    dreamvm_error::extra_reductions::charge_extra_reductions(SEND3_COST);
-    Ok(cached_atom!("ok"))
-}
-
-/// Whether `to` names a destination on a remote node that is not currently
-/// connected -- the condition under which `erlang:send/3`'s `noconnect` option
-/// returns the atom `noconnect` instead of delivering.
-///
-/// Recognises the dist-routable target shapes: a `{Name, Node}` 2-tuple, a Pid,
-/// and a Port. A node atom is "remote" when it differs from `node()`; it is
-/// "unconnected" when it is absent from the connection pool snapshot (always
-/// the case on a non-distributed / escript VM).
-///
-/// `nonode@nohost` needs no special case: it equals `node()` exactly while the
-/// node is not alive, which is when it must route locally. On a live node it is
-/// an ordinary never-connectable peer, and OTP's `bif.c::do_send` returns
-/// `SEND_NOCONNECT` -> the atom `noconnect` for it like any other. Exempting it
-/// here made `erlang:send/3` answer `ok` while still dropping the message.
-fn send_target_unconnected_remote(to: &Term, table: &dreamvm_process::ResidentOps<'_>) -> bool {
-    let node_atom = match to.view() {
-        // `{Name, Node}` registered-name-on-node form.
-        ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
-            ReprView::Atom(a) => a.atom().clone(),
-            _ => return false,
-        },
-        ReprView::Pid(p) => p.node_atom(),
-        ReprView::Port(p) => p.node_atom(),
-        _ => return false,
-    };
-    if table.is_local_node(&node_atom) {
-        return false;
-    }
-    !crate::lifecycle::is_node_connected_bif(node_atom.as_str())
-}
-
-/// Whether `to`'s target node has an auto-connect in flight -- the condition
-/// under which an `erlang:send/3 [noconnect]` to an otherwise-unconnected remote
-/// BUFFERS (queues a pending dist send) rather than returning the atom
-/// `noconnect`, matching OTP's `[noconnect]`-on-a-pending-connection semantics.
-///
-/// Same target shapes as [`send_target_unconnected_remote`]; consults the
-/// BIF-layer pending-auto-connect set (set by the monitor auto-connect hook).
-fn send_target_connect_pending(to: &Term) -> bool {
-    let node_atom = match to.view() {
-        ReprView::Tuple(elems) if elems.len() == 2 => match elems[1].view() {
-            ReprView::Atom(a) => a.atom().clone(),
-            _ => return false,
-        },
-        ReprView::Pid(p) => p.node_atom(),
-        ReprView::Port(p) => p.node_atom(),
-        _ => return false,
-    };
-    crate::lifecycle::is_connect_pending(node_atom.as_str())
-}
-
-/// Parse the `erlang:send/3` options list into `(noconnect, nosuspend, priority)`.
-///
-/// `[noconnect]`, `[nosuspend]`, and `[priority]` (EEP-76 / OTP 28+) are the
-/// valid options; any other element (or an improper list) raises `badarg` per
-/// OTP `send_3` (`bif.c:2687`). Exposed so the interpreter's port-routing
-/// intercept can validate `send(Port, Msg, Opts)` options before dispatching to
-/// the port, keeping a single source of truth for the parse.
-///
-/// The `priority` option is only *honoured* when the destination is an active
-/// priority alias (see `bif_send_3`); passing it to any other destination is
-/// accepted (not a `badarg`) but delivers an ordinary message, matching OTP.
-///
-/// # Errors
-///
-/// Returns `Err` with a `badarg` [`Exception`] if `opts` is not a proper
-/// list, or contains an element that is not one of the atoms `noconnect`,
-/// `nosuspend`, or `priority`.
-///
-/// # Panics
-///
-/// The internal `"is a valid atom"` `.expect()`s cannot actually fail: each
-/// literal (`noconnect`, `nosuspend`, `priority`) is a fixed ASCII string.
-pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool, bool), Exception> {
-    let mut noconnect = false;
-    let mut nosuspend = false;
-    let mut priority = false;
-    let mut cur = opts;
-    loop {
-        match cur.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(cell_h, cell_t) => {
-                match cell_h.view() {
-                    ReprView::Atom(a) => {
-                        // AtomIndex equality is on the canonical erly_symbols::Atom
-                        // (per ADR 0004 + dreamvm-term::atom_index::PartialEq), so
-                        // we synthesise the comparison atoms directly without an
-                        // intermediary AtomTable -- saving the per-init throwaway-
-                        // table allocation the old shape paid.
-                        static NOCONNECT: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-                        static NOSUSPEND: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-                        static PRIORITY: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
-                        let nc = NOCONNECT.get_or_init(|| {
-                            let atom = erly_symbols::Atom::from_utf8(b"noconnect")
-                                .expect("noconnect is a valid atom");
-                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
-                        });
-                        let ns = NOSUSPEND.get_or_init(|| {
-                            let atom = erly_symbols::Atom::from_utf8(b"nosuspend")
-                                .expect("nosuspend is a valid atom");
-                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
-                        });
-                        let pr = PRIORITY.get_or_init(|| {
-                            let atom = erly_symbols::Atom::from_utf8(b"priority")
-                                .expect("priority is a valid atom");
-                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
-                        });
-                        if a == nc {
-                            noconnect = true;
-                        } else if a == ns {
-                            nosuspend = true;
-                        } else if a == pr {
-                            priority = true;
-                        } else {
-                            return Err(Exception::badarg_no_interner());
-                        }
-                    }
-                    _ => return Err(Exception::badarg_no_interner()),
-                }
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    Ok((noconnect, nosuspend, priority))
-}
+// erlang:send/2,3 and callable !/2 enter the same selected interpreter
+// transaction as the send opcode. There is no owning-Term callback route.
 
 // ---------------------------------------------------------------------------
 // Chain B trace helper: emit spawn event
@@ -6541,57 +6195,191 @@ impl Default for TimerInfoOpts {
     }
 }
 
-/// Validate a timer `Dest` against OTP's `setup_bif_timer` arm-time guard.
+/// Inclusive external monotonic millisecond bounds advertised by
+/// `erlang:system_info(start_time/end_time)` on the nanosecond runtime.
 ///
-/// `erlang:start_timer/{3,4}` and `erlang:send_after/{3,4}` accept only a
-/// **local** pid or an atom (a locally registered name). OTP rejects anything
-/// else -- crucially including a *remote* (external) pid -- with `badarg` at
-/// arm time, not at fire time:
-///
-/// - `erl_hl_timer.c::setup_bif_timer`:
-///   `if (is_not_internal_pid(rcvr) && is_not_atom(rcvr)) goto badarg;`
-///   An external pid is `is_not_internal_pid`, so it takes the `badarg` arm.
-/// - `erlang.erl` `start_timer/4` doc: "If `Dest` is a `pid/0`, it must be a
-///   `pid/0` of a process created on the current runtime system instance." and
-///   "If `Dest` is an `atom/0`, it is interpreted as the name of a *locally*
-///   registered process."
-///
-/// The fired message is therefore *always* a local delivery (or a local-name
-/// lookup at fire time) -- the BIF timer service has no cross-node send path.
-/// A program that wants a delayed message to a remote pid composes
-/// `start_timer`/`send_after` to a *local* relay pid, never a raw remote pid.
-///
-/// Returns `Ok(())` for a local pid or any atom; `Err(badarg)` for a remote
-/// pid or any non-pid/non-atom term.
-fn validate_timer_dest(
-    dest: &Term,
-    table: &dreamvm_process::ResidentOps<'_>,
-) -> Result<(), Exception> {
-    match dest.view() {
-        ReprView::Pid(p) => {
-            if p.local_parts(table.identity_domain()).is_some() {
-                Ok(())
-            } else {
-                // Remote (external) pid: OTP's `is_not_internal_pid` badarg arm.
-                Err(Exception::badarg_no_interner())
+/// OTP `erl_time.h` derives the external interval from its internal time
+/// interval and epoch offset. These are the same signed bounds exposed by
+/// DREAM's system information; they are not the unsigned wheel's epoch.
+pub const TIMER_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
+#[cfg(feature = "term-heap-kernel-migration")]
+const TIMER_MONOTONIC_START_MS: i64 = -576_460_752_000;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_options(args: BifArgs<'_>) -> Result<bool, ExceptionSpec> {
+    let mut absolute = false;
+    let mut failure = None;
+    let mut visited = 0u32;
+    let end = args.with_term_ref(3, |options| {
+        options.visit_list(usize::MAX, |item| match item {
+            TermRefListItem::Element(option) => {
+                visited = visited.saturating_add(1);
+                let parsed = (|| {
+                    if option
+                        .tuple_arity()
+                        .map_err(crate::arith::selected_projection_exception)?
+                        != Some(2)
+                    {
+                        return Err(ExceptionSpec::BadOption);
+                    }
+                    let key = option
+                        .with_tuple_element(0, |key| key.as_atom())
+                        .map_err(crate::arith::selected_projection_exception)?
+                        .ok_or(ExceptionSpec::RustPanic)?
+                        .map_err(crate::arith::selected_projection_exception)?;
+                    if !key.is_some_and(|key| key.as_str() == "abs") {
+                        return Err(ExceptionSpec::BadOption);
+                    }
+                    let value = option
+                        .with_tuple_element(1, |value| value.as_atom())
+                        .map_err(crate::arith::selected_projection_exception)?
+                        .ok_or(ExceptionSpec::RustPanic)?
+                        .map_err(crate::arith::selected_projection_exception)?;
+                    match value.as_ref().map(Atom::as_str) {
+                        Some("true") => absolute = true,
+                        Some("false") => absolute = false,
+                        _ => return Err(ExceptionSpec::BadOption),
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = parsed {
+                    failure = Some(error);
+                    false
+                } else {
+                    true
+                }
             }
+            TermRefListItem::ImproperTail(_) => {
+                failure = Some(ExceptionSpec::BadOption);
+                false
+            }
+        })
+    });
+    // The dynamic descriptor charges its bounded prefix. Account for the
+    // remaining actual parser work, including a terminal validation failure.
+    dreamvm_error::extra_reductions::charge_extra_reductions(
+        visited.saturating_sub(dreamvm_error::BIF_COST_LIST_CELL_LIMIT),
+    );
+    let end = end
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if !matches!(end, TermRefListVisit::Proper { .. }) {
+        return Err(ExceptionSpec::BadOption);
+    }
+    Ok(absolute)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_timer_deadline(args: BifArgs<'_>, absolute: bool) -> Result<u64, ExceptionSpec> {
+    use dreamvm_bif_traits::TermIntegerSignMagnitude;
+    let integer = args
+        .with_term_ref(0, |time| time.integer_sign_magnitude())
+        .map_err(crate::arith::selected_access_exception)?
+        .map_err(crate::arith::selected_projection_exception)?;
+    let time = match integer {
+        TermIntegerSignMagnitude::Nonnegative(value) => i64::try_from(value).ok(),
+        TermIntegerSignMagnitude::Negative(value) => i64::try_from(-(i128::from(value))).ok(),
+        _ => None,
+    }
+    .ok_or(ExceptionSpec::TimerTime)?;
+    if absolute {
+        if time < TIMER_MONOTONIC_START_MS || time > TIMER_MONOTONIC_END_MS as i64 {
+            return Err(ExceptionSpec::TimerTime);
         }
-        // Any atom is accepted: a locally registered name resolved at fire time
-        // (no error if it does not currently name a process).
-        ReprView::Atom(_) => Ok(()),
-        _ => Err(Exception::badarg_no_interner()),
+        // The canonical monotonic clock starts near zero. A valid negative
+        // external deadline is already past, so it expires on the next sweep.
+        Ok(u64::try_from(time).unwrap_or(0))
+    } else {
+        let delay = u64::try_from(time).map_err(|_| ExceptionSpec::TimerTime)?;
+        dreamvm_timer::now_ms()
+            .checked_add(delay)
+            .filter(|deadline| *deadline <= TIMER_MONOTONIC_END_MS)
+            .ok_or(ExceptionSpec::TimerTime)
     }
 }
 
-// ---------------------------------------------------------------------------
-// erlang:start_timer/3 and /4
-// ---------------------------------------------------------------------------
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_arm_timer<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    options: bool,
+    kind: dreamvm_timer::DeliveryKind,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    use dreamvm_timer::SelectedTimerDestination;
+    if process.current_pid() != Some(caller) {
+        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
+    }
+    // OTP erl_hl_timer.c validates options, then Time, then Dest.
+    let absolute = if options {
+        match selected_timer_options(args) {
+            Ok(absolute) => absolute,
+            Err(error) => return selected_process_observation_raise(call, error),
+        }
+    } else {
+        false
+    };
+    let deadline = match selected_timer_deadline(args, absolute) {
+        Ok(deadline) => deadline,
+        Err(error) => return selected_process_observation_raise(call, error),
+    };
+    let destination = match args.with_term_ref(1, |value| {
+        match value
+            .class()
+            .map_err(crate::arith::selected_projection_exception)?
+        {
+            LexicalTermClass::Pid => value
+                .with_pid(Clone::clone)
+                .map_err(crate::arith::selected_projection_exception)?
+                .map(SelectedTimerDestination::Pid)
+                .ok_or(ExceptionSpec::RustPanic),
+            LexicalTermClass::Atom => value
+                .as_atom()
+                .map_err(crate::arith::selected_projection_exception)?
+                .map(SelectedTimerDestination::Name)
+                .ok_or(ExceptionSpec::RustPanic),
+            _ => Err(ExceptionSpec::Badarg),
+        }
+    }) {
+        Ok(Ok(SelectedTimerDestination::Pid(pid))) if !process.is_local_pid(&pid) => {
+            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
+        }
+        Ok(Ok(destination)) => destination,
+        Ok(Err(error)) => return selected_process_observation_raise(call, error),
+        Err(error) => {
+            return selected_process_observation_raise(
+                call,
+                crate::arith::selected_access_exception(error),
+            );
+        }
+    };
+    let outcome = match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(failure) => return selected_process_observation_install_failure(call, failure),
+    };
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_start_timer(dreamvm_process::process_bif::SelectedStartTimerRequest {
+                deadline,
+                destination,
+                message_argument: 2,
+                kind,
+            })
+            .expect("one selected process BIF installs at most one effect");
+    }
+    outcome
+}
 
-/// Start a wrapped selected timer from the lexical caller arguments.
+/// Start a timer delivering `{timeout, Ref, Msg}` to a local PID or name.
 ///
-/// OTP `erl_hl_timer.c::start_timer_3` validates `Time` before `Dest`.
-/// The scheduler detaches `Msg` under the complete running inventory, builds
-/// the exact reference terminal, then publishes the timer to its wheel.
+/// `Time` is a nonnegative relative delay in milliseconds. The returned
+/// reference identifies the timer for `read_timer` and `cancel_timer`.
+/// `Msg` remains rooted until the scheduler gives its detached payload to
+/// the timer wheel. Names are resolved when the timer fires.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
@@ -6606,137 +6394,54 @@ fn bif_start_timer_3_selected<'call>(
     args: BifArgs<'call>,
     process: &mut ProcessBifContext<'_>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    use dreamvm_bif_traits::TermIntegerSignMagnitude;
-    use dreamvm_timer::SelectedTimerDestination;
-
-    if process.current_pid() != Some(caller) {
-        return selected_process_observation_raise(call, ExceptionSpec::RustPanic);
-    }
-    let now = dreamvm_timer::now_ms();
-    let delay = match args.with_term_ref(0, |value| value.integer_sign_magnitude()) {
-        Ok(Ok(TermIntegerSignMagnitude::Nonnegative(delay)))
-            if delay <= i64::MAX as u64
-                && now
-                    .checked_add(delay)
-                    .is_some_and(|deadline| deadline <= TIMER_MONOTONIC_END_MS) =>
-        {
-            delay
-        }
-        Ok(Ok(_)) => return selected_process_observation_raise(call, ExceptionSpec::Badarg),
-        _ => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-    };
-    let destination = match args.with_term_ref(1, |value| {
-        match value.class().map_err(|_| ExceptionSpec::RustPanic)? {
-            LexicalTermClass::Pid => value
-                .with_pid(Clone::clone)
-                .map_err(|_| ExceptionSpec::RustPanic)?
-                .map(SelectedTimerDestination::Pid)
-                .ok_or(ExceptionSpec::RustPanic),
-            LexicalTermClass::Atom => value
-                .as_atom()
-                .map_err(|_| ExceptionSpec::RustPanic)?
-                .map(SelectedTimerDestination::Name)
-                .ok_or(ExceptionSpec::RustPanic),
-            _ => Err(ExceptionSpec::Badarg),
-        }
-    }) {
-        Ok(Ok(SelectedTimerDestination::Pid(pid))) if !process.is_local_pid(&pid) => {
-            return selected_process_observation_raise(call, ExceptionSpec::Badarg);
-        }
-        Ok(Ok(destination)) => destination,
-        Ok(Err(exception)) => return selected_process_observation_raise(call, exception),
-        Err(_) => return selected_process_observation_raise(call, ExceptionSpec::RustPanic),
-    };
-    let outcome = match call.return_atom(args, Atom::known("ok")) {
-        Ok(outcome) => outcome,
-        Err(failure) => return selected_process_observation_install_failure(call, failure),
-    };
-    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
-        process
-            .select_start_timer(dreamvm_process::process_bif::SelectedStartTimerRequest {
-                deadline: now + delay,
-                destination,
-                message_argument: 2,
-            })
-            .expect("one selected process BIF installs at most one effect");
-    }
-    outcome
+    selected_arm_timer(
+        caller,
+        call,
+        args,
+        process,
+        false,
+        dreamvm_timer::DeliveryKind::Wrapped,
+    )
 }
 
-/// `erlang:start_timer/4` -- start a timer with options
-/// (`{abs, Bool}` is the only documented option).
+/// Start a wrapped timer with an optional absolute monotonic deadline.
 ///
-/// Only `{abs, _}` is recognised; unknown options, a non-bool value, or an
-/// improper list raise `badarg` per OTP. With `{abs, true}` `Time` is an
-/// absolute monotonic-ms deadline (in the shared `dreamvm_timer` epoch, the
-/// same clock `erlang:monotonic_time` reads); with `{abs, false}` / absent it
-/// is a non-negative relative delay, identical to `start_timer/3`. A deadline
-/// outside the valid monotonic range `[BEGIN=0, END]` raises `badarg` (OTP does
-/// not clamp). Delivers `{timeout, Ref, Msg}` on expiry. gen_server uses this
-/// in the `Abs == true` branch of `handle_timer`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_timer.c` `start_timer_4`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// `Options` is a proper list of `{abs, Bool}` pairs; the last pair wins.
+/// With `abs=true`, `Time` is a signed millisecond deadline within the
+/// `system_info(start_time/end_time)` interval. A valid past deadline fires
+/// immediately. Otherwise `Time` is a nonnegative relative delay.
+/// Invalid options and time raise `badarg` with `badopt` and `time` error-info
+/// causes respectively. Options are validated before time and destination.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "start_timer",
     arity = 4,
-    cost = 1,
+    cost = "1 + len(arg4)",
     wants_process = true
 )]
-fn bif_start_timer_4(
-    _caller: &Pid,
-    time: Term,
-    dest: Term,
-    msg: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let abs_opt = is_abs_true(&opts)?;
-    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
-    validate_timer_dest(&dest, table)?;
-
-    // Resolve + range-check `Time` BEFORE detaching: OTP validates the timeout
-    // position (`parse_timeout_pos`) before `setup_bif_timer`, rejecting a
-    // deadline past `ERTS_MONOTONIC_END` with badarg.
-    let now = dreamvm_timer::now_ms();
-    let deadline = if abs_opt {
-        // {abs, true}: Time is an absolute monotonic-ms deadline.
-        let Some(d) = abs_deadline_ms(&time) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        d
-    } else {
-        // {abs, false} / absent: Time is a non-negative relative delay.
-        let Some(delay_ms) = relative_delay_ms(&time, now) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        now.saturating_add(delay_ms)
-    };
-
-    // Detach Dest/Msg off-heap before the wheel stores them (non-root storage
-    // outliving this slot's GC; `OffHeapTerm` makes the detach unskippable).
-    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let r = table.start_timer_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Wrapped);
-    Ok(Term::reference(r))
+fn bif_start_timer_4_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_arm_timer(
+        caller,
+        call,
+        args,
+        process,
+        true,
+        dreamvm_timer::DeliveryKind::Wrapped,
+    )
 }
 
-// ---------------------------------------------------------------------------
-// erlang:send_after/3 and /4
-// ---------------------------------------------------------------------------
-
-/// `erlang:send_after/3` -- start a one-shot timer that sends the bare `Msg`
-/// to `Dest` after `Time` milliseconds (no `{timeout, ...}` wrapper).
+/// Start a relative timer delivering `Msg` directly to a local PID or name.
 ///
-/// Like `start_timer/3` but delivers `Msg` directly rather than
-/// `{timeout, Ref, Msg}`. Returns a fresh `Ref` immediately.
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `send_after_3`.
-/// Calls `setup_bif_timer` with the wrap flag cleared (bare delivery).
-/// Signature: `send_after(Time :: non_neg_integer(),
-///                        Dest :: pid() | atom(),
-///                        Msg :: term()) -> reference()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// The delay and destination have the same contracts as `start_timer/3`.
+/// The returned reference supports `read_timer` and `cancel_timer`; the
+/// delivered message contains no timer wrapper.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "send_after",
@@ -6744,218 +6449,48 @@ fn bif_start_timer_4(
     cost = 1,
     wants_process = true
 )]
-fn bif_send_after_3(
-    _caller: &Pid,
-    time: Term,
-    dest: Term,
-    msg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let now = dreamvm_timer::now_ms();
-    let Some(delay_ms) = relative_delay_ms(&time, now) else {
-        return Err(Exception::badarg_no_interner());
-    };
-    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
-    validate_timer_dest(&dest, table)?;
-    // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
-    // the detach unskippable -- the wheel cannot take a raw arena `Term`).
-    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let r = table.start_timer(now, delay_ms, dest, msg, dreamvm_timer::DeliveryKind::Bare);
-    Ok(Term::reference(r))
+fn bif_send_after_3_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_arm_timer(
+        caller,
+        call,
+        args,
+        process,
+        false,
+        dreamvm_timer::DeliveryKind::Bare,
+    )
 }
 
-/// `erlang:send_after/4` -- start a bare-delivery timer with options.
+/// Start a bare-message timer with `{abs, Bool}` options.
 ///
-/// Only `{abs, Bool}` is recognised; all other options raise `badarg`.
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `send_after_4`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// The last option wins. Signed absolute deadlines, relative delays,
+/// validation order, and error-info causes follow `start_timer/4`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "send_after",
     arity = 4,
-    cost = 1,
+    cost = "1 + len(arg4)",
     wants_process = true
 )]
-fn bif_send_after_4(
-    _caller: &Pid,
-    time: Term,
-    dest: Term,
-    msg: Term,
-    opts: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let abs_opt = is_abs_true(&opts)?;
-    // Local pid or atom only; remote pid is badarg (see `validate_timer_dest`).
-    validate_timer_dest(&dest, table)?;
-
-    // Resolve + range-check `Time` BEFORE detaching (OTP validates the timeout
-    // position before `setup_bif_timer`; a deadline past `ERTS_MONOTONIC_END`
-    // is badarg).
-    let now = dreamvm_timer::now_ms();
-    let deadline = if abs_opt {
-        let Some(d) = abs_deadline_ms(&time) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        d
-    } else {
-        let Some(delay_ms) = relative_delay_ms(&time, now) else {
-            return Err(Exception::badarg_no_interner());
-        };
-        now.saturating_add(delay_ms)
-    };
-
-    // Detach Dest/Msg off-heap before the wheel stores them (`OffHeapTerm` makes
-    // the detach unskippable -- the wheel cannot take a raw arena `Term`).
-    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let r = table.start_timer_abs(deadline, dest, msg, dreamvm_timer::DeliveryKind::Bare);
-    Ok(Term::reference(r))
-}
-
-/// The upper bound on a BIF-timer deadline, in monotonic milliseconds.
-///
-/// OTP rejects a timer (relative `Time` or absolute deadline) whose monotonic
-/// position would exceed `ERTS_MONOTONIC_END` with `badarg`
-/// (`erl_hl_timer.c::parse_timeout_pos`: `t > ERTS_MONOTONIC_TO_MSEC(
-/// ERTS_MONOTONIC_END) -> return 1`, turned into `BADARG | EXF_HAS_EXT_INFO`
-/// with `fvalue = am_time` by the calling BIFs). The boundary is *inclusive*
-/// (`> END`, not `>= END`): a deadline exactly at `END` is accepted.
-///
-/// The value is `ERTS_MONOTONIC_END` converted to milliseconds, measured on
-/// the `mise.toml`-pinned OTP via
-/// `erlang:convert_time_unit(erlang:system_info(end_time), native,
-/// millisecond)` = `8_646_911_283_000`. It is an architectural constant
-/// (`(2^63 - 1) ns / 10^6` floored to the unit), stable across runs.
-///
-/// DREAM's monotonic clock (`dreamvm_timer::now_ms`) starts near 0 at VM boot,
-/// so for the relative form the effective span before `END` is essentially the
-/// whole constant; the check uses `now + Time <= END`, mirroring OTP whose
-/// relative bound likewise moves with `now`. Practically a program only trips
-/// this on absurd (~274-year) delays -- but the *observable contract* is that
-/// such a call raises `badarg`, never a silently-saturated never-firing timer.
-pub const TIMER_MONOTONIC_END_MS: u64 = 8_646_911_283_000;
-
-/// Resolve a non-negative relative-delay (ms) from a `Time` term, rejecting a
-/// delay whose resulting deadline (`now + Time`) would exceed
-/// [`TIMER_MONOTONIC_END_MS`].
-///
-/// Returns `None` (caller raises badarg) for a negative or non-integer value,
-/// or for a deadline (`now + Time`, computed with a saturating add so a huge
-/// value cannot wrap) past the end bound.
-///
-/// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the non-`abs` arm: `t < 0
-/// -> badarg`; then `ticks = MSEC_TO_CLKTCKS(t) + now ...`; then `ticks >
-/// MONOTONIC_TO_CLKTCKS(ERTS_MONOTONIC_END) -> badarg`).
-fn relative_delay_ms(time: &Term, now: u64) -> Option<u64> {
-    let raw = non_neg_delay_ms(time)?;
-    if now.saturating_add(raw) > TIMER_MONOTONIC_END_MS {
-        return None;
-    }
-    Some(raw)
-}
-
-/// Extract a non-negative relative-delay (ms) from a `Time` term.
-///
-/// Returns `None` (caller raises badarg) for a negative or non-integer value.
-/// A bigint delay is saturated to `u64::MAX`; the upper-bound check lives in
-/// the caller ([`relative_delay_ms`]), so this helper handles only the
-/// sign/type guard. OTP caps at `ERTS_MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END)`.
-fn non_neg_delay_ms(time: &Term) -> Option<u64> {
-    match time.view() {
-        ReprView::Int(n) => {
-            if n >= 0 {
-                Some(n as u64)
-            } else {
-                None
-            }
-        }
-        ReprView::BigInt(b) => {
-            if b.sign() != num_bigint::Sign::Minus {
-                Some(bigint_to_u64_saturating(b))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Resolve an absolute-deadline `Time` term (the `{abs, true}` form) to a
-/// monotonic-ms deadline, or `None` (caller raises badarg) for a non-integer
-/// value or a deadline outside the valid monotonic range `[BEGIN, END]`.
-///
-/// OTP rejects an absolute deadline below `ERTS_MONOTONIC_BEGIN` or above
-/// `ERTS_MONOTONIC_END` with `badarg` -- it does NOT clamp. DREAM's shared
-/// monotonic epoch (`dreamvm_timer::now_ms` / `now_ns`, the same clock
-/// `erlang:monotonic_time` reads) starts at 0, so DREAM's `BEGIN` is 0: a
-/// negative absolute deadline is below `BEGIN` and is `badarg`, matching OTP's
-/// out-of-range rejection (verified live against OTP 29.0.5:
-/// `erlang:start_timer(NegBelowBegin, self(), m, [{abs, true}])` raises
-/// `{error, badarg}`). A deadline of exactly 0 equals `BEGIN` and is accepted
-/// (fires on the next sweep). This is the lower-bound complement to the
-/// existing upper-bound (`> END -> badarg`) check.
-///
-/// OTP source: `erl_hl_timer.c::parse_timeout_pos` (the `abs` arm: `t < BEGIN
-/// -> badarg`, `t > MONOTONIC_TO_MSEC(ERTS_MONOTONIC_END) -> badarg`).
-fn abs_deadline_ms(time: &Term) -> Option<u64> {
-    let deadline = match time.view() {
-        ReprView::Int(n) => {
-            if n < 0 {
-                // Below DREAM's monotonic BEGIN (0): OTP out-of-range badarg.
-                return None;
-            }
-            n as u64
-        }
-        ReprView::BigInt(b) => {
-            if b.sign() == num_bigint::Sign::Minus {
-                // Below BEGIN: badarg, not a clamp.
-                return None;
-            }
-            bigint_to_u64_saturating(b)
-        }
-        _ => return None,
-    };
-    if deadline > TIMER_MONOTONIC_END_MS {
-        return None;
-    }
-    Some(deadline)
-}
-
-/// Saturating conversion of a non-negative bigint to `u64`.
-fn bigint_to_u64_saturating(b: &num_bigint::BigInt) -> u64 {
-    use num_traits::ToPrimitive;
-    b.to_u64().unwrap_or(u64::MAX)
-}
-
-/// Walk an options list looking for `{abs, true}`. Returns `Ok(true)` if
-/// found, `Ok(false)` if absent or `{abs, false}`, `Err(badarg)` on a
-/// malformed list / unknown option.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_timer.c` `parse_bif_timer_options`.
-fn is_abs_true(opts: &Term) -> Result<bool, Exception> {
-    let mut cur = opts;
-    let mut abs = false;
-    loop {
-        match cur.view() {
-            ReprView::Nil => return Ok(abs),
-            ReprView::Cons(cell_h, cell_t) => {
-                if let ReprView::Tuple(elems) = cell_h.view()
-                    && elems.len() == 2
-                    && is_atom_named(&elems[0], "abs")
-                {
-                    if is_atom_named(&elems[1], "true") {
-                        abs = true;
-                    } else if !is_atom_named(&elems[1], "false") {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                } else {
-                    return Err(Exception::badarg_no_interner());
-                }
-                cur = cell_t;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
+fn bif_send_after_4_selected<'call>(
+    caller: &Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_arm_timer(
+        caller,
+        call,
+        args,
+        process,
+        true,
+        dreamvm_timer::DeliveryKind::Bare,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -12741,290 +12276,19 @@ mod tests {
     // erlang:send/2
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn send_2_enqueues_message_and_returns_msg() {
-        let mut pt = make_table();
-        let caller = pt.spawn(SpawnOpts::default());
-        let target_erl_pid = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl_pid.clone());
-        let msg = Term::from(42i64);
 
-        let result = bif_send_inner(
-            &caller,
-            target_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(result, msg, "send/2 must return the message");
 
-        let proc = pt.get(&target_erl_pid).unwrap();
-        assert_eq!(proc.inbox.message_len(), 1, "mailbox must have the message");
-    }
 
-    #[test]
-    fn send_2_to_dead_pid_returns_msg_silently() {
-        let mut pt = make_table();
-        let caller = pt.spawn(SpawnOpts::default());
-        let ghost_pid = make_pid();
-        let ghost_term = Term::pid(ghost_pid.clone());
-        let msg = Term::from(99i64);
 
-        let result = bif_send_inner(
-            &caller,
-            ghost_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(
-            result, msg,
-            "send to dead PID must still return the message"
-        );
-    }
 
-    #[test]
-    fn send_2_to_unregistered_atom_name_raises_badarg() {
-        // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the
-        // target is a *bare atom* with no registered process or port: sending
-        // to an unregistered local name raises `error:badarg`, it is NOT a
-        // silent drop. The `!` operator (`op_send` in dreamvm-interp) already
-        // enforces this; this pins the `erlang:send/2` BIF path to the same
-        // semantics (it previously dropped the unresolved-name case silently
-        // and returned the message). Verified differentially vs OTP 29.0.5:
-        //   erlang:send(no_such_name, hi) -> error:badarg.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let target_term = atom_term(&at, "no_such_registered_name_xyz");
-        let msg = Term::from(1i64);
 
-        let err = bif_send_inner(
-            &caller,
-            target_term,
-            msg,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect_err(
-            "send/2 to an unregistered atom name must raise error:badarg (OTP do_send \
-             SEND_BADARG), not silently drop",
-        );
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-        assert!(
-            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-            "unregistered-atom send must raise error:badarg, got {:?}",
-            err.value.view()
-        );
-    }
-
-    #[test]
-    fn send_2_non_pid_target_raises_badarg() {
-        let mut pt = make_table();
-        let caller = pt.spawn(SpawnOpts::default());
-        let non_pid = Term::from(123i64);
-        let msg = Term::from(1i64);
-        let err = bif_send_inner(
-            &caller,
-            non_pid,
-            msg,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    #[test]
-    fn send_2_to_remote_pid_enqueues_pending_dist_send() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-
-        let remote_node: erly_symbols::Atom = "n2@host".parse().unwrap();
-        let remote_pid = erly_symbols::Pid::new(remote_node, 42, 0, 1);
-        let target_term = Term::pid(external_pid(remote_pid.clone()));
-        let msg = Term::from(7i64);
-
-        let result = bif_send_inner(
-            &caller,
-            target_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(result, msg, "send/2 must return the message");
-
-        let pending = pt.take_pending_dist_sends();
-        assert_eq!(pending.len(), 1, "remote pid must enqueue a dist send");
-        match &pending[0].target {
-            dreamvm_process::DistSendTarget::Pid { pid: p, priority } => {
-                assert_eq!(p.to_erly(), remote_pid);
-                assert!(!priority);
-            }
-            other => panic!("expected Pid target, got {other:?}"),
-        }
-        assert_eq!(pending[0].msg, msg);
-        assert_eq!(
-            pt.take_pending_wakeups().len(),
-            0,
-            "remote send must not wake locally"
-        );
-    }
-
-    #[test]
-    fn send_2_to_remote_reg_name_tuple_enqueues_pending_dist_send() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-
-        let name_idx = at.intern("phoenix_pubsub").unwrap();
-        let node_idx = at.intern("n2@host").unwrap();
-        let target_term = Term::tuple(vec![
-            Term::atom_indexed(name_idx.clone()),
-            Term::atom_indexed(node_idx.clone()),
-        ]);
-        let msg = Term::from(11i64);
-
-        let _ = bif_send_inner(
-            &caller,
-            target_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let pending = pt.take_pending_dist_sends();
-        assert_eq!(pending.len(), 1, "{{Name, Node}} must enqueue a dist send");
-        match &pending[0].target {
-            dreamvm_process::DistSendTarget::RegName {
-                name,
-                node,
-                priority,
-            } => {
-                assert_eq!(name, &name_idx);
-                assert_eq!(node, &node_idx);
-                assert!(!priority);
-            }
-            other => panic!("expected RegName target, got {other:?}"),
-        }
-        assert_eq!(pending[0].msg, msg);
-    }
-
-    #[test]
-    fn send_2_to_local_reg_name_tuple_routes_via_local_registry() {
-        // The local node's atom needs to be interned so the {Name, Node}
-        // form can recognise "this is local". `ProcessTable::local_node`
-        // is `nonode@nohost` for a default PidGenerator::local.
-        let at = Arc::new(AtomTable::default());
-        let node_idx = at.intern("nonode@nohost").unwrap();
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let name_idx = at.intern("registered_local").unwrap();
-        pt.register_name(name_idx.clone(), target_erl.clone())
-            .unwrap();
-
-        let target_term = Term::tuple(vec![
-            Term::atom_indexed(name_idx),
-            Term::atom_indexed(node_idx),
-        ]);
-        let msg = Term::from(13i64);
-
-        let _ = bif_send_inner(
-            &caller,
-            target_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // Local routing: message goes into the local mailbox, not the
-        // outbound dist queue.
-        let pending = pt.take_pending_dist_sends();
-        assert!(
-            pending.is_empty(),
-            "local {{Name, Node}} must route locally"
-        );
-        assert_eq!(pt.get(&target_erl).unwrap().inbox.message_len(), 1);
-    }
 
     // -----------------------------------------------------------------------
     // erlang:send/3
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn send_3_with_noconnect_delivers_and_returns_ok() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl.clone());
-        let msg = Term::from(7i64);
-        let noconnect = atom_term(&at, "noconnect");
-        let opts = Term::cons(noconnect, Term::nil());
 
-        let result = bif_send_3_inner(
-            &caller,
-            target_term,
-            msg.clone(),
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(is_atom_named(&result, "ok"), "send/3 must return ok");
-        assert_eq!(pt.get(&target_erl).unwrap().inbox.message_len(), 1);
-    }
 
-    #[test]
-    fn send_3_unknown_option_raises_badarg() {
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let target_erl = pt.spawn(SpawnOpts::default());
-        let target_term = Term::pid(target_erl.clone());
-        let msg = Term::from(1i64);
-        let bad_opt = atom_term(&at, "bogus_option");
-        let opts = Term::cons(bad_opt, Term::nil());
-
-        let err = bif_send_3_inner(
-            &caller,
-            target_term,
-            msg,
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    #[test]
-    fn send_3_to_unregistered_atom_name_raises_badarg() {
-        // send/3 shares OTP's `do_send` path with send/2: a bare-atom target
-        // with no registered process raises `error:badarg`, not a silent
-        // ok-return. Verified differentially vs OTP 29.0.5.
-        let at = Arc::new(AtomTable::default());
-        let mut pt = make_table_with_atoms(Arc::clone(&at));
-        let caller = pt.spawn(SpawnOpts::default());
-        let target_term = atom_term(&at, "no_such_registered_name_xyz");
-        let msg = Term::from(1i64);
-
-        let err = bif_send_3_inner(
-            &caller,
-            target_term,
-            msg,
-            Term::nil(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect_err(
-            "send/3 to an unregistered atom name must raise error:badarg (same do_send path as \
-             send/2)",
-        );
-        assert!(
-            matches!(err.value.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
-            "unregistered-atom send/3 must raise error:badarg, got {:?}",
-            err.value.view()
-        );
-    }
 
     // -----------------------------------------------------------------------
     // erlang:spawn/3
@@ -15653,120 +14917,6 @@ mod tests {
         Term::pid(make_pid())
     }
 
-    /// A *local* pid `Term` for a timer armed on a table whose node is `node`.
-    ///
-    /// `make_named_table` builds a table with a non-`nonode@nohost` node; a
-    /// plain `dest_pid_term()` (node `nonode@nohost`) would be *remote* relative
-    /// to it and now rejected with badarg at arm time (the local-only timer-dest
-    /// guard). Tests that exercise the ref-cancel/read paths need a dest on the
-    /// *same* node so the timer actually arms.
-    fn dest_pid_on(node: &str) -> Term {
-        let node: Atom = node.parse().expect("valid node atom");
-        Term::pid(internal_pid(ErlPid::new(node, 1, 0, 0)))
-    }
-
-    #[test]
-    fn send_after_accepts_a_delay_above_the_receive_limit() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let delay = Term::from(1_i64 << 32);
-
-        let send_ref = bif_send_after_3_inner(
-            &caller,
-            delay,
-            dest_pid_term(),
-            Term::from(7_i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("send_after must use its wider monotonic-clock bound");
-
-        assert!(matches!(send_ref.view(), ReprView::Ref(_)));
-    }
-
-    /// A pid `Term` on a node OTHER than this table's local node.
-    ///
-    /// OTP's BIF timer service stores only a *local* receiver: an external pid
-    /// is rejected with `badarg` at arm time
-    /// (`erl_hl_timer.c::setup_bif_timer`: `is_not_internal_pid(rcvr)` arm).
-    fn remote_pid_term() -> Term {
-        let other_node = "peer@otherhost".parse::<Atom>().expect("valid node atom");
-        Term::pid(external_pid(ErlPid::new(other_node, 99, 0, 1)))
-    }
-
-    /// `send_after/3` to a remote pid raises `badarg` (same arm-time guard as
-    /// `start_timer`).
-    #[test]
-    fn send_after_remote_pid_dest_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_send_after_3_inner(
-            &caller,
-            Term::from(10_000i64),
-            remote_pid_term(),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "remote-pid dest must raise error:badarg"
-        );
-    }
-
-    #[test]
-    fn read_timer_returns_remaining_then_cancel_removes() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        // A long timer so it does not expire during the test.
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_term(),
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // read_timer/1: a non-negative integer remaining (close to the delay).
-        let remaining = ret(bif_read_timer_1_inner(
-            &caller,
-            r.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        match remaining.view() {
-            ReprView::Int(ms) => assert!(
-                ms > 3_000_000 && ms <= 3_600_000,
-                "read_timer must report remaining ms, got {ms}"
-            ),
-            other => panic!("expected integer remaining, got {other:?}"),
-        }
-
-        // cancel_timer/1: returns remaining ms and removes the timer.
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            r.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel returns remaining ms"
-        );
-
-        // A second read after cancel: `false` (timer gone).
-        let after = ret(bif_read_timer_1_inner(
-            &caller,
-            r,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            is_atom_named(&after, "false"),
-            "read_timer on a cancelled timer must be false"
-        );
-    }
-
     #[test]
     fn cancel_timer_async_info_delivers_info_message_to_caller() {
         // {async, true} with default info=true: returns `ok` synchronously and
@@ -15929,490 +15079,6 @@ mod tests {
         assert_eq!(parts[1], timer_ref);
         assert!(is_atom_named(&parts[2], "false"));
     }
-
-    // -----------------------------------------------------------------------
-    // erlang:send_after/3,4
-    // -----------------------------------------------------------------------
-
-    /// `send_after/3` registers a bare-delivery timer and returns a fresh Ref.
-    ///
-    /// OTP source: `erl_hl_timer.c send_after_3` -- calls `setup_bif_timer`
-    /// with the wrap flag cleared. The wheel entry carries `DeliveryKind::Bare`.
-    #[test]
-    fn send_after_3_registers_timer_and_returns_ref() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let before = pt.timers_mut().len();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(10_000i64),
-            dest_pid_term(),
-            Term::from(99i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(r.view(), ReprView::Ref(_)),
-            "send_after/3 must return a fresh Ref"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            before + 1,
-            "send_after must install one live timer"
-        );
-    }
-
-    #[test]
-    fn send_after_3_negative_time_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_send_after_3_inner(
-            &caller,
-            Term::from(-1i64),
-            dest_pid_term(),
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    #[test]
-    fn send_after_3_non_pid_atom_dest_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        // An integer Dest is not a valid send_after target.
-        let err = bif_send_after_3_inner(
-            &caller,
-            Term::from(100i64),
-            Term::from(0i64), // not pid/atom
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
-    }
-
-    #[test]
-    fn send_after_4_abs_true_registers_timer() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let at = AtomTable::default();
-        let abs_opt = Term::tuple(vec![
-            Term::atom_indexed(at.intern("abs").unwrap()),
-            Term::atom_indexed(at.intern("true").unwrap()),
-        ]);
-        let opts = Term::cons(abs_opt, Term::nil());
-        let before = pt.timers_mut().len();
-        let r = bif_send_after_4_inner(
-            &caller,
-            Term::from(9_999_999i64), // absolute deadline far in the future
-            dest_pid_term(),
-            Term::from(1i64),
-            opts,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(matches!(r.view(), ReprView::Ref(_)));
-        assert_eq!(pt.timers_mut().len(), before + 1);
-    }
-
-    #[test]
-    fn send_after_cancel_works() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_term(),
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // cancel_timer/1 must see the timer and return remaining ms.
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            r,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel after send_after must return remaining ms"
-        );
-        assert!(
-            pt.timers_mut().is_empty(),
-            "timer must be removed after cancel"
-        );
-    }
-
-    #[test]
-    fn send_after_timer_kind_is_bare() {
-        // Expiry preserves the bare-delivery kind selected by send_after.
-        let mut pt = make_table();
-        let caller = make_pid();
-        // Zero delay so it fires immediately on expire.
-        let _r = bif_send_after_3_inner(
-            &caller,
-            Term::from(0i64),
-            dest_pid_term(),
-            Term::from(42i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let now = dreamvm_timer::now_ms();
-        let fired = pt.timers_mut().expire(now);
-        assert_eq!(fired.len(), 1);
-        let kind = fired[0].kind;
-        assert_eq!(
-            kind,
-            dreamvm_timer::DeliveryKind::Bare,
-            "send_after must yield DeliveryKind::Bare on expiry"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Timer ref provenance: local cancellation regression
-    //
-    // Timer lookup validates the wrapper's VM domain and stable reference
-    // words. It does not rewrite a projected node atom before consulting the
-    // wheel.
-    //
-    // OTP analogue: `access_sched_local_btm` (`erl_hl_timer.c:2077`) looks
-    // up the timer by the raw ref content; there is no rewrite because OTP
-    // internal refs already carry `erts_this_node` at mint time.
-    // -----------------------------------------------------------------------
-
-    /// Before distribution, send_after + cancel_timer round-trips through an
-    /// Internal ref whose canonical projection is `nonode@nohost`.
-    #[test]
-    fn cancel_timer_round_trips_on_sentinel_wheel() {
-        let mut pt = make_table(); // uses ProcessTable::new -> nonode@nohost wheel
-        let caller = make_pid();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_term(),
-            Term::from(99i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // Timer ref must carry nonode@nohost (the sentinel).
-        match r.view() {
-            ReprView::Ref(wrapped) => assert_eq!(
-                wrapped.to_erly().node().as_str(),
-                "nonode@nohost",
-                "pre-dist timer ref must carry nonode@nohost"
-            ),
-            other => panic!("send_after must return a Ref, got {other:?}"),
-        }
-        // cancel_timer/1 must find and remove the timer.
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            r,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel_timer on a sentinel-wheel ref must return remaining ms, got {cancelled:?}"
-        );
-        assert!(
-            pt.timers_mut().is_empty(),
-            "timer must be gone after cancel"
-        );
-    }
-
-    /// After distribution, send_after + cancel_timer round-trips through the
-    /// same provenance-bearing local ref contract.
-    ///
-    /// The current live-node projection is not used as local authority; the
-    /// wrapper's identity domain is.
-    #[test]
-    fn cancel_timer_round_trips_on_live_node_wheel() {
-        // Build a table with a live node name (as a distributed daemon would).
-        let mut pt = make_named_table("canceltest@host");
-        let caller_erl = pt.spawn(SpawnOpts::default());
-        let caller = caller_erl.clone();
-        let dest = Term::pid(caller_erl.clone());
-
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest,
-            Term::from(42i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // Timer ref must carry the live node atom.
-        match r.view() {
-            ReprView::Ref(wrapped) => assert_eq!(
-                wrapped.to_erly().node().as_str(),
-                "canceltest@host",
-                "live-node timer ref must carry the live node atom"
-            ),
-            other => panic!("send_after must return a Ref, got {other:?}"),
-        }
-        // cancel_timer/1 must find and remove the timer (was broken before fix).
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            r,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel_timer on a live-node-wheel ref must return remaining ms \
-             (not false), got {cancelled:?}"
-        );
-        assert!(
-            pt.timers_mut().is_empty(),
-            "timer must be removed after cancel on live-node wheel"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Timer ref classification: cross-node (wire round-trip) cancellation
-    //
-    // An Internal timer ref projects the identity domain's current node and
-    // creation on the wire. When a peer echoes that exact-current value,
-    // VM-bound decode classifies it back into the Internal wrapper, preserving
-    // the domain and reference-word key used by the wheel. Stale or foreign
-    // incarnations remain External and cannot cancel a local timer.
-    //
-    // OTP analogue: `dec_is_this_node` (`external.c:3107`) accepts an inbound
-    // ref as *internal* iff `sysname == erts_this_node->sysname && creation ==
-    // erts_this_node->creation`; an internal ref then matches the timer in
-    // `access_sched_local_btm` (`erl_hl_timer.c:2077`). A stale creation makes
-    // the ref external, which never matches a live timer.
-    //
-    // The simulation below constructs the wire projection by hand because this
-    // crate (layer 6) cannot depend on dreamvm-distribution (layer 8); a real
-    // two-node `.beam` exercise of this path uses the acceptance cluster.
-    // -----------------------------------------------------------------------
-
-    /// Construct and classify the source-erased wire shape for `r`, preserving
-    /// its node atom and reference words.
-    fn wire_round_trip_ref(
-        r: &Term,
-        creation: u32,
-        domain: &dreamvm_term::VmIdentityDomain,
-    ) -> Term {
-        let ReprView::Ref(wrapped) = r.view() else {
-            panic!("expected a Ref term, got {r:?}");
-        };
-        let inner = wrapped.to_erly();
-        let stamped = erly_symbols::Ref::new(inner.node().clone(), creation, inner.ids())
-            .expect("re-minting with the same id words must succeed");
-        Term::reference(
-            domain
-                .classify_ref(stamped, None)
-                .expect("the wire reference shape must be valid"),
-        )
-    }
-
-    /// An exact-current timer ref echoed through distribution must be
-    /// classified as Internal and still cancel the local timer.
-    #[test]
-    fn cancel_timer_accepts_wire_round_tripped_ref() {
-        let mut pt = make_named_table_with_creation("n1@127.0.0.1", 4);
-        let caller = make_pid();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_on("n1@127.0.0.1"),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let bounced = wire_round_trip_ref(&r, 4, pt.identity_domain());
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            bounced,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel_timer on a wire-round-tripped ref must return remaining ms \
-             (not false), got {cancelled:?}"
-        );
-        assert!(
-            pt.timers_mut().is_empty(),
-            "timer must be removed after cancel via the round-tripped ref"
-        );
-    }
-
-    #[test]
-    fn cancel_timer_accepts_an_exact_current_source_erased_ref() {
-        let mut pt = make_named_table_with_creation("embedded@host", 7);
-        let caller = make_pid();
-        let timer_ref = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_on("embedded@host"),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        let ReprView::Ref(internal) = timer_ref.view() else {
-            panic!("start_timer must return a ref");
-        };
-        let alias = erly_symbols::Atom::known("embedded@host");
-        let from_wire = erly_symbols::Ref::new(alias, 7, internal.to_erly().ids())
-            .expect("same ref words remain valid");
-
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            Term::reference(internal_ref(from_wire)),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(matches!(cancelled.view(), ReprView::Int(_)));
-        assert!(pt.timers_mut().is_empty());
-    }
-
-    /// `read_timer/1` must likewise accept the exact-current wire shape
-    /// (non-destructive peek).
-    #[test]
-    fn read_timer_accepts_wire_round_tripped_ref() {
-        let mut pt = make_named_table_with_creation("n2@127.0.0.1", 5);
-        let caller = make_pid();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_on("n2@127.0.0.1"),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        let bounced = wire_round_trip_ref(&r, 5, pt.identity_domain());
-        let read = ret(bif_read_timer_1_inner(
-            &caller,
-            bounced,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(read.view(), ReprView::Int(_)),
-            "read_timer on a wire-round-tripped ref must return remaining ms \
-             (not false), got {read:?}"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            1,
-            "read_timer must be non-destructive"
-        );
-    }
-
-    /// A ref from a previous node incarnation (creation mismatch) must NOT
-    /// match a live timer, even if its id words collide with a current one
-    /// (the ref counter restarts on VM restart, so collisions are real).
-    ///
-    /// OTP: `dec_is_this_node` rejects the stale creation, the ref stays
-    /// external, and `cancel_timer` returns `false`.
-    #[test]
-    fn cancel_timer_rejects_stale_incarnation_ref() {
-        let mut pt = make_named_table_with_creation("n3@127.0.0.1", 6);
-        let caller = make_pid();
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_on("n3@127.0.0.1"),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // Same node name + id words, but a creation from an older incarnation.
-        let stale = wire_round_trip_ref(&r, 5, pt.identity_domain());
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            stale,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            is_atom_named(&cancelled, "false"),
-            "cancel_timer on a stale-incarnation ref must return false, got {cancelled:?}"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            1,
-            "the live timer must survive a stale-incarnation cancel attempt"
-        );
-    }
-
-    /// On-demand distribution: a timer armed before `net_kernel:start` must
-    /// still read and cancel by its original Internal ref after distribution
-    /// comes up. The ref retains its `VmIdentityDomain`, while canonical
-    /// projection follows the domain's atomic lifecycle. This mirrors OTP,
-    /// whose internal timer refs survive `setnode`: the wheel is keyed on the
-    /// ref number words (`btm_rbt_lookup`, `erl_hl_timer.c:2106`) and guarded
-    /// by internal-reference provenance (`erl_hl_timer.c:2245`).
-    #[test]
-    fn timer_armed_pre_dist_survives_on_demand_distribution() {
-        let mut pt = make_table(); // nonode@nohost: booted without a name
-        let caller = make_pid();
-
-        // Arm a long timer BEFORE distribution exists.
-        let r = bif_send_after_3_inner(
-            &caller,
-            Term::from(3_600_000i64),
-            dest_pid_term(),
-            Term::from(99i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-
-        // `net_kernel:start` brings distribution up by publishing the complete
-        // node/creation snapshot. The previously minted timer ref retains the
-        // same VM domain and wheel key while its canonical projection follows
-        // that lifecycle.
-        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::lifecycle::seed_node_creation(&vm, 7);
-        crate::lifecycle::seed_live_node(&vm, "dream@host");
-        crate::vm_registries::set_current_vm(vm);
-
-        // read_timer/1 on the pre-dist ref must still see the timer.
-        let read = ret(bif_read_timer_1_inner(
-            &caller,
-            r.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(read.view(), ReprView::Int(_)),
-            "read_timer on a pre-dist ref must survive dist bring-up, got {read:?}"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            1,
-            "read_timer must be non-destructive"
-        );
-
-        // cancel_timer/1 on the same pre-dist ref must find and remove it.
-        let cancelled = ret(bif_cancel_timer_1_inner(
-            &caller,
-            r,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap());
-        assert!(
-            matches!(cancelled.view(), ReprView::Int(_)),
-            "cancel_timer on a pre-dist ref must survive dist bring-up, got {cancelled:?}"
-        );
-        assert!(
-            pt.timers_mut().is_empty(),
-            "the pre-dist timer must be gone after cancel"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // ProcessBifTable
-    // -----------------------------------------------------------------------
 
     #[test]
     fn process_bif_table_lookup_finds_migrated_bifs() {
@@ -18031,106 +16697,7 @@ mod tests {
         );
     }
 
-    /// Sending a message to an active alias ref enqueues it as an `AliasMsg`
-    /// signal on the owner (the RECEIVER-SIDE alias model): the sender routes to
-    /// the owner but the alias-active decision + mailbox conversion happen at the
-    /// owner's drain, matching OTP's `handle_altact_msg`. This is how
-    /// gen_server:call's reply routing works.
-    ///
-    /// This tests the `Repr::Ref` arm of `ProcessTable::deliver_send` (the alias
-    /// delivery path). The signal->message conversion is an interp-drain test
-    /// (`dreamvm-interp` `alias_msg_signal_with_active_alias_converts_to_mailbox_message`).
-    #[test]
-    fn send_to_alias_ref_enqueues_alias_signal_on_owner() {
-        let mut pt = make_table();
-        let owner_erl = pt.spawn(SpawnOpts::default());
-        let owner = owner_erl.clone();
 
-        // Owner creates an alias.
-        let alias_term = match shim_alias_0(
-            &owner,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-
-        // A different process (the sender) sends to the alias.
-        let sender = pt.spawn(SpawnOpts::default());
-        let msg = Term::from(42i64);
-        let result = bif_send_inner(
-            &sender,
-            alias_term,
-            msg.clone(),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert_eq!(result, msg, "send to alias must return the message");
-
-        // The reply is queued as an AliasMsg signal, not committed to the mailbox.
-        let owner_proc = pt.get(&owner_erl).unwrap();
-        assert!(
-            owner_proc.inbox.peek_all().is_empty(),
-            "the reply must NOT be a committed mailbox message at send time"
-        );
-        assert_eq!(
-            owner_proc.inbox.signal_len(),
-            1,
-            "the reply must be queued as one AliasMsg signal for the owner's drain"
-        );
-        match owner_proc.inbox.signal_iter().next() {
-            Some(dreamvm_process::signal_queue::Signal::AliasMsg { msg: queued, .. }) => {
-                assert_eq!(*queued, msg, "the AliasMsg carries the sent message");
-            }
-            other => panic!("expected an AliasMsg signal, got {other:?}"),
-        }
-    }
-
-    /// Sending to an unaliased ref is silently dropped (no error, no delivery).
-    #[test]
-    fn send_to_unaliased_ref_is_silent_noop() {
-        let mut pt = make_table();
-        let owner_erl = pt.spawn(SpawnOpts::default());
-        let owner = owner_erl.clone();
-
-        // Create and immediately unalias.
-        let alias_term = match shim_alias_0(
-            &owner,
-            &[],
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        ) {
-            NativeOutcome::Return(t) => t,
-            _ => panic!(),
-        };
-        shim_unalias_1(
-            &owner,
-            std::slice::from_ref(&alias_term),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .into_sync_result()
-        .unwrap();
-
-        // Send to the now-inactive alias.
-        let sender = pt.spawn(SpawnOpts::default());
-        let msg = Term::from(99i64);
-        let result = bif_send_inner(
-            &sender,
-            alias_term,
-            msg,
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        // send/2 returns the message even for silent drops.
-        assert_eq!(result, Term::from(99i64));
-
-        // Owner's mailbox must be empty.
-        let owner_proc = pt.get(&owner_erl).unwrap();
-        assert!(
-            owner_proc.inbox.message_is_empty(),
-            "send to unaliased ref must not deliver"
-        );
-    }
 
     #[test]
     fn parse_monitor_opts_accepts_alias_demonitor_gen_call_shape() {

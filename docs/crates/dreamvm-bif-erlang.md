@@ -826,18 +826,34 @@ OTP's file layout exactly:
   three-or-five shape, 18-bit first-word limit, fixed ordinary-scheduler
   bound, and five-word pid-before-magic precedence. A missing magic payload
   becomes an ordinary local reference with the same first three encoded words.
+  The selected interpreter owns `erlang:send/2,3`, callable `erlang:'!'/2`,
+  and the send opcode through the same rooted send transaction. Callable bang
+  shares the two-argument send continuation. OTP `bif.c::ebif_bang_2`
+  delegates to `erl_send`, while runtime apply retains its authored bang
+  error-frame identity. The send opcode keeps its canonical send frame.
+  Synthetic errors retain the complete original argument list, including the authored
+  options of `send/3`, in the same root inventory. The displaced owning-Term
+  callbacks, their callback-only tests, and the old port-only interpreter
+  intercept are deleted.
   Timer access keeps OTP's asymmetric option surface: `cancel_timer/2` accepts
   `{async, Bool}` and `{info, Bool}`, while `read_timer/2` accepts only
   `{async, Bool}` and rejects `{info, Bool}` with `badarg`.
-  The selected `start_timer/3` row follows `erl_hl_timer.c::start_timer_3`:
-  it validates a nonnegative signed 64-bit millisecond delay before checking
-  that the destination is a local PID or atom. The lexical message remains
-  rooted until the scheduler detaches it, builds the returned reference, and
-  commits a wrapped timer to the same wheel used by native timers. This lexical
-  row is the sole `start_timer/3` BIF authority; its displaced owning-Term
-  callback and callback-only tests are removed. The real process-edge and
-  receive-timeout differentials cover timer arming, cancellation, and the wider
-  delay domain against pinned OTP.
+  Selected `start_timer/{3,4}` and `send_after/{3,4}` follow
+  `erl_hl_timer.c`: options precede time and destination validation, only
+  `{abs, Bool}` is accepted, and the last duplicate wins. Relative delays are
+  nonnegative signed 64-bit milliseconds whose deadline fits the advertised
+  monotonic interval. Absolute deadlines use the signed bounds exposed by
+  `system_info(start_time/end_time)`; a valid past deadline fires immediately
+  on the same canonical monotonic clock, including negative values. Invalid
+  options and time retain EEP 54 `badopt` and `time` causes with original call
+  arguments. The dynamic `/4` descriptor charges its bounded options prefix;
+  the parser records actual work beyond that cap through the existing extra
+  reduction receipt, including validation failure.
+  The lexical message remains rooted until the scheduler detaches it, builds
+  the returned reference, and commits wrapped or bare delivery to the sole
+  selected wheel. The displaced owning-Term arming callbacks and helpers are
+  removed. Real process-edge and receive-timeout differentials cover arming,
+  delivery, cancellation, signed bounds, and the wider delay domain.
   The selected synchronous `read_timer/1` and `cancel_timer/1` rows accept
   reference arguments, return `false` for missing or external references, and
   return remaining milliseconds for live local timers. A sibling-home timer

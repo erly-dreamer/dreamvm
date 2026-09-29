@@ -115,6 +115,7 @@ mod selected_tests {
     #[test]
     fn selected_cancel_removes_the_owned_timer_before_expiry() {
         let mut wheel = timer_wheel();
+        wheel.set_arming_home(3);
         let destination = wheel.identity_domain.mint_pid(13, 0).unwrap();
         let timer_ref = wheel.reserve_selected_ref();
         wheel.reserve_selected_insertion().unwrap();
@@ -128,8 +129,50 @@ mod selected_tests {
             )
             .unwrap();
 
+        assert_eq!(timer_ref.node_atom().as_str(), "nonode@nohost");
+        assert_eq!(arming_home_of_ref(&timer_ref), Some(3));
         assert_eq!(wheel.read(&timer_ref, 19), Some(10));
-        assert_eq!(wheel.cancel(&timer_ref, 19), Some(10));
+        assert_eq!(wheel.len(), 1);
+
+        // A timer's local key survives the same VM's node publication.
+        let incarnation = wheel
+            .identity_domain
+            .begin_distribution_incarnation()
+            .unwrap();
+        let mut reservation = dreamvm_term::NodeIdentityReservation::exact(
+            erly_symbols::NodeName::from_atom(Atom::known("selected_timer_identity@host"))
+                .expect("valid fixture node name"),
+            7,
+        )
+        .unwrap();
+        wheel
+            .identity_domain
+            .activate_distribution(&incarnation, &mut reservation)
+            .unwrap();
+        assert_eq!(
+            timer_ref.node_atom().as_str(),
+            "selected_timer_identity@host"
+        );
+        assert_eq!(wheel.read(&timer_ref, 19), Some(10));
+        let wire = timer_ref.to_erly();
+        assert_eq!(wire.creation(), 7);
+        let current = wheel
+            .identity_domain
+            .classify_ref(wire.clone(), None)
+            .unwrap();
+        assert_eq!(current, timer_ref);
+        assert_eq!(arming_home_of_ref(&current), Some(3));
+        assert_eq!(wheel.read(&current, 19), Some(10));
+        assert_eq!(wheel.len(), 1);
+        let stale_wire = erly_symbols::Ref::new(wire.node().clone(), 6, wire.ids()).unwrap();
+        let stale = wheel
+            .identity_domain
+            .classify_ref(stale_wire, None)
+            .unwrap();
+        assert_eq!(wheel.read(&stale, 19), None);
+        assert_eq!(wheel.cancel(&stale, 19), None);
+        assert_eq!(wheel.len(), 1);
+        assert_eq!(wheel.cancel(&current, 19), Some(10));
         assert_eq!(wheel.read(&timer_ref, 19), None);
         assert!(wheel.take_next_expired(29).is_none());
     }

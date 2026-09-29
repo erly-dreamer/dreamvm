@@ -2255,10 +2255,12 @@ entries are harmless because delivery checks the current ref and state.
 runtime owners whose wait lives outside the scheduler, including the
 distribution coordinator's peer read.
 
-Selected `erlang:start_timer/3` uses the direct process-BIF transaction. The
+Selected `erlang:start_timer/{3,4}` and `erlang:send_after/{3,4}` use the
+direct process-BIF transaction. The
 wheel reserves an insertion before the running inventory detaches the lexical
 message. The scheduler builds the exact reference in the caller destination,
-commits the detached wrapped payload to the wheel, then publishes that return
+commits the detached payload and requested wrapped or bare kind to the wheel,
+then publishes that return
 without another fallible step. A failed build retires the detached message
 under panic containment and leaves no live wheel entry. Destination names are
 resolved at fire time by the existing timer-delivery FIFO.

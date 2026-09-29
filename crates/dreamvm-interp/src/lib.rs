@@ -6838,8 +6838,9 @@ enum SelectedSendOptionsStep {
 enum SelectedSendSite {
     /// The dedicated BEAM `send` instruction returns its message and advances.
     Opcode,
-    /// An `erlang:send/2,3` intercept preserves the external-call continuation.
+    /// A send or callable bang intercept preserves the authored external call.
     External {
+        function: &'static str,
         tail: bool,
         return_role: SelectedSendReturnRole,
         arity: u8,
@@ -38617,7 +38618,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
-    /// Whether this send must install the public `erlang:send/2` badarg.
+    /// Original function identity and argument extent for the selected send error frame.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_send_badarg_signature(
+        &self,
+        request: &SelectedSendRequest,
+    ) -> Result<(&'static str, usize), SelectedSendFailure> {
+        let holder = self.validate_selected_send_request(request)?;
+        match holder.site {
+            SelectedSendSite::Opcode => Ok(("send", 2)),
+            SelectedSendSite::External { function, arity, .. } if matches!(arity, 2 | 3) => {
+                Ok((function, usize::from(arity)))
+            }
+            _ => Err(SelectedSendFailure::StaleRequest),
+        }
+    }
+
+    /// Whether this send must install its public send badarg.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
     pub fn selected_send_requires_badarg(
@@ -65920,141 +65938,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         request_ref
     }
 
-    /// Try the `erlang:open_port/2`, `port_command/2,3`, `port_close/1`,
-    /// `port_connect/2`, `port_info/1,2` intercept, and the corresponding
-    /// `erts_internal:*` forms that back them.
-    ///
-    /// Returns `None` for non-port MFAs (fast path: only fires when
-    /// `module_name` is `"erlang"` or `"erts_internal"` and `func_name` is a
-    /// port BIF). Returns `Some(Ok(step))` when handled; `Some(Err(_))` on
-    /// failure.
-    ///
-    /// ## Two-module surface
-    ///
-    /// OTP's `erlang.erl` port wrappers (`erlang:open_port/2`,
-    /// `erlang:port_command/2,3`, etc.) call the corresponding
-    /// `erts_internal:*` NIFs which carry the same names and semantics.
-    /// DREAM routes *both* module names through the same `dreamvm_port::ops`
-    /// implementations so that:
-    ///
-    /// - `erlang.beam` calling `erts_internal:open_port/2` works.
-    /// - Any future call to `erlang:open_port/2` directly still works.
-    ///
-    /// `erts_internal:port_control/3` is handled here because the in-VM IP
-    /// trace driver implements OTP's get-listen-port callback. Other supported
-    /// ports return OTP's `badarg` sentinel. `port_call/3` remains in the flat
-    /// BIF table because no DREAM port implements a call callback.
-    ///
-    /// Requires `ctx.port_table` to be `Some`; returns `None` otherwise
-    /// (falls through to the BIF table stub which returns badarg, which is the
-    /// correct pre-v0.6 behaviour for schedulers that do not wire a port table).
-    ///
-    /// `port_command` may return `NativeOutcome::Trap`; in that case this method
-    /// surfaces it as `InterpError::Trapped` with `resume_ip = ip + 1` (or
-    /// tail-return-equivalent).
-    ///
-    /// Intercept `erlang:send/2,3` when the target is a port.
-    ///
-    /// OTP `erlang:send(To, Msg)` and `To ! Msg` share `do_send` (`bif.c`), so
-    /// a port target takes the same `port_common` -> `erts_port_command` path
-    /// either way. The generic `bif_send` / `bif_send_3` (dreamvm-bif-erlang)
-    /// has no `port_table` and would route a port target into `deliver_send`'s
-    /// `BadTarget` -> `badarg`; this intercept handles the port case via the
-    /// shared [`Self::dispatch_port_bang_op`] so `erlang:send(Port, Msg)`
-    /// behaves identically to `Port ! Msg`.
-    ///
-    /// Resolves both a literal `Port` target and a registered atom name that
-    /// `whereis` resolves to a port (OTP `do_send`'s `is_atom(to)` arm falls
-    /// through to `erts_port_lookup` -> `port_common`).
-    ///
-    /// Returns `None` (fall-through to the generic BIF) for every non-port
-    /// target -- pids, refs, unregistered names, `{Name, Node}` tuples -- so the
-    /// process-mailbox + distribution paths are untouched. `send/3` validates
-    /// its options list first (`parse_send_opts`); a bad option raises `badarg`
-    /// even for a port target, matching OTP's parse-before-dispatch order.
-    ///
-    /// Returns the message term for `send/2` and `ok` for `send/3`, mirroring
-    /// `bif_send` / `bif_send_3`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn try_intercept_send(
-        &mut self,
-        module_name: &str,
-        func_name: &str,
-        _dest_arity: u32,
-        arity: u32,
-        is_tail: bool,
-        entry: &mut Option<InterceptCallEntry>,
-    ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" || func_name != "send" || !(arity == 2 || arity == 3) {
-            return None;
-        }
-        // A literal Port, or a registered atom name whose `whereis` is a port.
-        // Everything else -- pids, refs, `{Name, Node}`, an unregistered name,
-        // and every target on a scheduler that wires no port table -- is the
-        // generic BIF's. One resolver, shared with the `send` opcode, because
-        // OTP reaches the same `port_common` branch from both.
-        let port = self.resolve_bang_port_target(&self.process.x_regs[0])?;
-
-        let msg_term = self.process.x_regs[1].clone();
-
-        // The claim is decided: a live port target is this arm's, and no other
-        // arm or table will serve the call. Deliver the `call` event here, at
-        // the point OTP's export-entry breakpoint would have fired, rather than
-        // at the chain's closing seam -- the body below delivers a `send` event
-        // of its own, and OTP orders the two the other way round.
-        self.commit_intercept_call_event(entry, module_name, func_name, arity);
-
-        // send/3: validate the options list before dispatching, raising badarg
-        // on an unknown option exactly as `bif_send_3` does. The parsed
-        // noconnect/nosuspend flags are inert for a local port (no dist hop).
-        let ret_term = if arity == 3 {
-            let opts = self.process.x_regs[2].clone();
-            if let Err(exc) = dreamvm_bif_erlang::process::parse_send_opts(&opts) {
-                return Some(Err(InterpError::Exception(exc)));
-            }
-            // erlang:send/3 returns ok.
-            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("ok atom"))
-        } else {
-            // erlang:send/2 returns the message.
-            msg_term.clone()
-        };
-
-        // A CallExt has already paid the ordinary one-reduction call cost.
-        // OTP's send_2/send_3 add four virtual reductions after `do_send`
-        // succeeds (`bif.c`), including the port branch intercepted here.
-        // This path bypasses the registered BIF body, so charge its share
-        // explicitly and keep the total at five reductions.
-        let send_cost = if arity == 3 {
-            dreamvm_bif_erlang::SEND3_COST
-        } else {
-            dreamvm_bif_erlang::SEND_COST
-        };
-        // OTP's `do_send` port branch traces the send before it hands the
-        // command to `erts_port_command` (`bif.c`), and it traces the resolved
-        // PORT rather than the registered name the caller may have written
-        // (`portid` is assigned from the `whereis` result before the branch
-        // reaches `port_common`). `Port ! Msg` shares that branch, which is why
-        // both entry points reach the same emitter here.
-        self.emit_send_trace_event(&Term::port(port.clone()), &msg_term);
-
-        let step = match self.dispatch_port_bang_op(&port, msg_term, &ret_term) {
-            Ok(step) => step,
-            Err(error) => return Some(Err(error)),
-        };
-        match step {
-            PortBangStep::Done(port_cost) => {
-                self.process
-                    .charge_raw_reductions(send_cost.saturating_add(port_cost));
-                Some(self.finish_intercept_value(ret_term, is_tail))
-            }
-            // A busy port suspends the sender; the send's value arrives in X[0]
-            // when the trap resolves.
-            PortBangStep::Suspend { trap } => {
-                self.process.charge_raw_reductions(send_cost);
-                Some(self.bif_trap_step(trap, is_tail))
-            }
-        }
-    }
 
     /// Decode a selected port-targeted `send/2,3` without allocating under the
     /// resident term lender. The message and options remain lexical argument
@@ -66133,10 +66016,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
         _entry: &mut Option<InterceptCallEntry>,
     ) -> Option<Result<DispatchStep, InterpError>> {
-        if module_name != "erlang" || func_name != "send" || !(arity == 2 || arity == 3) {
+        if module_name != "erlang" || !matches!((func_name, arity), ("send", 2 | 3) | ("!", 2)) {
             return None;
         }
+        let function = if func_name == "!" { "!" } else { "send" };
         let site = SelectedSendSite::External {
+            function,
             tail: is_tail,
             return_role: if arity == 3 {
                 SelectedSendReturnRole::Ok
@@ -66235,7 +66120,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 SelectedSendDesignator::MalformedTuple => Err(self
                     .process
-                    .request_bif_badarg_materialization("erlang", "send", arity as usize)
+                    .request_bif_badarg_materialization("erlang", function, arity as usize)
                     .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)),
                 SelectedSendDesignator::InvalidTraceable => self.selected_process_send_opcode(
                     Some(SelectedSendTarget::InvalidTraceable {
