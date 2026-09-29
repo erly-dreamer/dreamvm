@@ -43685,6 +43685,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Copy one bounded integer magnitude window from a retained root.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_integer_limb_window(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        root: dreamvm_error::YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(root)?;
+        scope
+            .with_term_ref(word, |term| {
+                term.copy_integer_limb_window(start, destination)
+            })
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Project one retained yielding root as a canonical atom identity.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]

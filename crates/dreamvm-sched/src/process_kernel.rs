@@ -34726,6 +34726,20 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_integer_sign_magnitude(self.heap_scope, root)
     }
 
+    fn copy_integer_limb_window(
+        &mut self,
+        root: dreamvm_error::YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, dreamvm_error::YieldingResumeFailure> {
+        self.task.interp.resident_yielding_integer_limb_window(
+            self.heap_scope,
+            root,
+            start,
+            destination,
+        )
+    }
+
     fn atom_identity(
         &mut self,
         root: dreamvm_error::YieldingRootId,

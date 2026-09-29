@@ -11249,6 +11249,38 @@ impl RegionSetTermRef<'_> {
         })
     }
 
+    /// Copy a bounded little-endian magnitude window from one integer.
+    ///
+    /// The returned length is the complete limb count. A caller may request
+    /// windows of that retained value across reductions without allocating a
+    /// host-owned bignum or exposing its resident descriptor. A noninteger
+    /// returns `None`, and a window past the end copies no limbs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the resident descriptor is malformed.
+    pub fn copy_integer_limb_window(
+        &self,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
+        if let Some(value) = self.as_small() {
+            if start == 0 && !destination.is_empty() {
+                destination[0] = value.unsigned_abs();
+            }
+            return Ok(Some(1));
+        }
+        let Some(ResidentDescriptorView::BigInt(value)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        let limbs = value.limbs.as_ref();
+        if let Some(remaining) = limbs.get(start..) {
+            let copied = remaining.len().min(destination.len());
+            destination[..copied].copy_from_slice(&remaining[..copied]);
+        }
+        Ok(Some(limbs.len()))
+    }
+
     fn is_positive_integer(&self) -> Result<bool, RegionSetTermProjectionRejection> {
         if let Some(value) = self.as_small() {
             return Ok(value > 0);
@@ -14063,6 +14095,63 @@ impl<'build> TermBuilder<'build> {
         value: NumBigInt,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         self.stage_bigint(&value)
+    }
+
+    /// Stage an exact signed integer from checked, little-endian u64 limbs.
+    ///
+    /// The caller keeps its scratch buffer across a rejected terminal. This
+    /// method copies into the destination plan with fallible admission and
+    /// normalizes machine-size values to the canonical scalar representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a build rejection for noncanonical limbs or allocation refusal.
+    pub fn integer_from_magnitude(
+        &mut self,
+        negative: bool,
+        limbs: &[u64],
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let Some(&highest) = limbs.last() else {
+            return self.small(0);
+        };
+        if highest == 0 {
+            return Err(RegionSetTermBuildRejection::Capacity);
+        }
+        if limbs.len() == 1 {
+            let magnitude = limbs[0];
+            if !negative {
+                if let Ok(value) = i64::try_from(magnitude) {
+                    return self.signed_integer(value);
+                }
+            } else if magnitude == 1_u64 << 63 {
+                return self.signed_integer(i64::MIN);
+            } else if let Ok(value) = i64::try_from(magnitude) {
+                return self.signed_integer(-value);
+            }
+        }
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(limbs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        if !has_exact_capacity(&owned, limbs.len()) {
+            return Err(RegionSetTermBuildRejection::Allocation);
+        }
+        owned.extend_from_slice(limbs);
+        let limbs = finish_exact_box(owned, limbs.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.nodes
+            .try_reserve(1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let node = self.nodes.len();
+        self.nodes.push(TermBuildNode::BigInt {
+            sign: if negative {
+                ResidentBigIntSign::Negative
+            } else {
+                ResidentBigIntSign::Positive
+            },
+            limbs,
+        });
+        self.push_value(TermBuildValue::Node(node))
     }
 
     /// Stage one exact signed machine integer.

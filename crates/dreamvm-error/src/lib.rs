@@ -2727,6 +2727,20 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Copy a bounded little-endian integer magnitude window.
+    ///
+    /// The returned count is the complete limb count. A rejected projection
+    /// leaves the retained root unchanged for the next reduction slice.
+    fn copy_integer_limb_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        let _ = (root, start, destination);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Project one retained root as a canonical atom identity.
     fn atom_identity(
         &mut self,
@@ -3417,6 +3431,23 @@ impl<'resume> YieldingResumeContext<'resume> {
     ) -> Result<dreamvm_term::RegionSetIntegerSignMagnitude, YieldingResumeFailure> {
         self.require_active()?;
         self.destination.integer_sign_magnitude(root)
+    }
+
+    /// Copy one bounded integer magnitude window without detaching the root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection while keeping the root and context
+    /// active for exact retry.
+    pub fn copy_integer_limb_window(
+        &mut self,
+        root: YieldingRootId,
+        start: usize,
+        destination: &mut [u64],
+    ) -> Result<Option<usize>, YieldingResumeFailure> {
+        self.require_active()?;
+        self.destination
+            .copy_integer_limb_window(root, start, destination)
     }
 
     /// Project one retained root as a canonical atom identity.
