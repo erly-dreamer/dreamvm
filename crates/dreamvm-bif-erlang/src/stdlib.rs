@@ -9142,6 +9142,7 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`,
 /// `erts/preloaded/src/erlang.erl::pre_loaded/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
 pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
     // Alphabetical order matches `lists:sort/1` output (verified OTP 29.0.5).
@@ -9177,6 +9178,56 @@ pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
         acc = Term::cons(Term::atom(atom), acc);
     }
     Ok(acc)
+}
+
+/// The pinned OTP image returns its preload table in reverse build order.
+/// `erts_preloaded` in `erl_init.c` conses each `sys_preloaded()` entry, and
+/// the installed OTP 29.0.5 oracle fixes the resulting order below.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
+pub fn bif_erlang_pre_loaded_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    const PRELOADED: &[&str] = &[
+        "persistent_term",
+        "counters",
+        "atomics",
+        "erts_dirty_process_signal_handler",
+        "erts_trace_cleaner",
+        "erts_literal_area_collector",
+        "erl_tracer",
+        "erts_internal",
+        "erlang",
+        "erl_prim_loader",
+        "prim_zip",
+        "prim_net",
+        "prim_socket",
+        "socket_registry",
+        "zlib",
+        "prim_file",
+        "prim_inet",
+        "prim_eval",
+        "prim_buffer",
+        "init",
+        "erl_init",
+        "erts_code_purger",
+    ];
+    match call.return_built(args, &[], |builder| {
+        let mut list = builder.nil()?;
+        for name in PRELOADED.iter().rev() {
+            let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
+                .expect("pinned preloaded module name is a valid atom");
+            let head = builder.atom(atom)?;
+            list = builder.cons(head, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected preload build leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------
