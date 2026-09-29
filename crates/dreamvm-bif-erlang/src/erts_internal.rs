@@ -1519,17 +1519,22 @@ pub fn bif_erts_internal_create_dist_channel(
 /// OTP source: `erts/preloaded/src/erts_internal.erl:375`
 /// (`wait_release_literal_area_switch/1`); triggered by
 /// `erts/emulator/beam/erl_bif_code.c` `release_literal_area_switch_helper`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "wait_release_literal_area_switch",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_wait_release_literal_area_switch(
-    _wait_msg: Term,
-) -> Result<Term, Exception> {
+pub fn bif_erts_internal_wait_release_literal_area_switch_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // No literal area tracking; code reloads are atomic in DREAM.
-    Ok(ok())
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1552,11 +1557,18 @@ pub fn bif_erts_internal_wait_release_literal_area_switch(
 ///   (`erts_internal_system_check_1`);
 ///   `erts/preloaded/src/erts_internal.erl:390` (NIF stub spec);
 ///   `lib/kernel/src/heart.erl:511` (caller -- calls `erts_internal:system_check(schedulers)`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_check", arity = 1, cost = 1)]
-pub fn bif_erts_internal_system_check(_type: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_system_check_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // If this BIF executes, the scheduler is responsive. No scheduler work
     // items to dispatch; return ok immediately.
-    Ok(ok())
+    match call.return_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // `erts_internal:spawn_init/1` is ordinary OTP BEAM code. Its preloaded body
@@ -1653,14 +1665,21 @@ pub fn bif_erts_internal_system_flag_scheduler_wall_time(enable: Term) -> Result
 /// `erts/emulator/beam/erl_bif_info.c:4356`
 /// (C `statistics(scheduler_wall_time, ...)` traps into this via
 /// `get_internal_state_blocked`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "get_internal_state_blocked",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, Exception> {
-    Ok(atom_named("not_implemented"))
+pub fn bif_erts_internal_get_internal_state_blocked_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("not_implemented")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // OTP's `erts_internal:crasher/6` is an ordinary preloaded BEAM function.
@@ -1697,15 +1716,22 @@ pub fn bif_erts_internal_get_internal_state_blocked(_arg: Term) -> Result<Term, 
 /// (code reloads are handled atomically by the code server without dedicated
 /// background processes).  Returns `[]` as the old-priority keyword list.
 /// OTP source: `erts/preloaded/src/erts_internal.erl:564`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "set_code_and_literal_cleaner_prio",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_set_code_and_literal_cleaner_prio_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // No code purger or literal area collector in DREAM; return empty list.
-    Ok(Term::nil())
+    match call.return_nil(args) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------

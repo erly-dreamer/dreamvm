@@ -344,6 +344,12 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_check_process_code_self_selected_shim as *const (),
         erts_internal::bif_erts_internal_gather_alloc_histograms_selected_shim as *const (),
         erts_internal::bif_erts_internal_gather_carrier_info_selected_shim as *const (),
+        erts_internal::bif_erts_internal_wait_release_literal_area_switch_selected_shim
+            as *const (),
+        erts_internal::bif_erts_internal_system_check_selected_shim as *const (),
+        erts_internal::bif_erts_internal_get_internal_state_blocked_selected_shim as *const (),
+        erts_internal::bif_erts_internal_set_code_and_literal_cleaner_prio_selected_shim
+            as *const (),
         erts_internal::bif_erts_internal_get_dflags_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),
         erts_internal::bif_erts_internal_port_control_selected_shim as *const (),
