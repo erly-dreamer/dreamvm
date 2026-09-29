@@ -1802,6 +1802,13 @@ pub struct SelectedOwnedEtfTerm {
 }
 
 impl SelectedOwnedEtfTerm {
+    /// Borrow completed version-free segments while retaining their source
+    /// and deferred MagicRef publications through destination admission.
+    #[must_use]
+    pub fn chunks(&self) -> &[Box<[u8]>] {
+        &self.chunks
+    }
+
     /// Number of already bounded version-free wire segments.
     #[must_use]
     pub fn chunk_count(&self) -> usize {

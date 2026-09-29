@@ -360,9 +360,11 @@ Two OTP linked-in drivers have native DREAM implementations:
   A multi-route batch reserves every referenced live tracer queue, retains
   exact payloads on refusal, and commits frames in source order only after
   every frame is ready. Duplicate routes to one port share that admission.
-  The upper trace emitter still needs to encode its selected event and retain
-  the prepared delivery through the scheduler's multi-route terminal. The
-  inverse raw-term trace drain remains inverse-only.
+  A skipped closed tracer retains its exact input until the whole batch admits,
+  so later refusal can restore every payload and commit statuses stay aligned
+  with source routes. The selected scheduler encodes call and exception events
+  through this terminal; send fanout and exit fanout remain upper integration
+  work. The inverse raw-term trace drain remains inverse-only.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.

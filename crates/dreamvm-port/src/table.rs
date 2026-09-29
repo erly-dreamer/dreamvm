@@ -248,24 +248,34 @@ impl PreparedSelectedIpTrace<'_> {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a prepared IP trace batch must commit or retire"]
-pub struct PreparedSelectedIpTraceBatch<'table> {
-    table: &'table mut PortTable,
+pub struct PreparedSelectedIpTraceBatch {
     // Built in reverse by popping input; commit restores source order.
-    entries: Vec<(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace)>,
+    entries: Vec<PreparedSelectedIpTraceBatchEntry>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-impl PreparedSelectedIpTraceBatch<'_> {
+enum PreparedSelectedIpTraceBatchEntry {
+    Skipped(DreamPort, Vec<u8>),
+    Ready(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedSelectedIpTraceBatch {
+    /// Commit the next port route in the frozen fanout order.
+    pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
+        let (_port, id, frame) = match self.entries.pop()? {
+            PreparedSelectedIpTraceBatchEntry::Skipped(_port, _payload) => return Some(false),
+            PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame) => (port, id, frame),
+        };
+        let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
+            return Some(false);
+        };
+        Some(frame.commit(tracer))
+    }
+
     /// Publish each frozen frame or drop notice in source order without growth.
-    pub fn commit(self) {
-        let Self { table, entries } = self;
-        for (_port, id, frame) in entries.into_iter().rev() {
-            let (tracer, _, _, _) = table
-                .ip_tracers
-                .get_mut(&id)
-                .expect("an exclusively borrowed table retains admitted tracer slots");
-            frame.commit(tracer);
-        }
+    pub fn commit(mut self, table: &mut PortTable) {
+        while self.commit_next(table).is_some() {}
     }
 }
 
@@ -2045,8 +2055,7 @@ impl PortTable {
     pub fn prepare_selected_encoded_ip_trace_batch(
         &mut self,
         mut payloads: Vec<(DreamPort, Vec<u8>)>,
-    ) -> Result<PreparedSelectedIpTraceBatch<'_>, (PortIdentityError, Vec<(DreamPort, Vec<u8>)>)>
-    {
+    ) -> Result<PreparedSelectedIpTraceBatch, (PortIdentityError, Vec<(DreamPort, Vec<u8>)>)> {
         let mut counts = HashMap::<u64, usize>::new();
         if counts.try_reserve(payloads.len()).is_err() {
             return Err((PortIdentityError::Storage, payloads));
@@ -2084,23 +2093,30 @@ impl PortTable {
                 .expect("one preflighted port keeps its local identity");
             let Some((tracer, _, _, _)) = self.ip_tracers.get_mut(&id) else {
                 // A closed tracer consumes its event without queue publication.
+                entries.push(PreparedSelectedIpTraceBatchEntry::Skipped(port, payload));
                 continue;
             };
             match tracer.prepare_encoded(payload) {
-                Ok(frame) => entries.push((port, id, frame)),
+                Ok(frame) => {
+                    entries.push(PreparedSelectedIpTraceBatchEntry::Ready(port, id, frame))
+                }
                 Err(payload) => {
                     payloads.push((port, payload));
-                    while let Some((port, _, frame)) = entries.pop() {
-                        payloads.push((port, frame.into_payload()));
+                    while let Some(entry) = entries.pop() {
+                        match entry {
+                            PreparedSelectedIpTraceBatchEntry::Skipped(port, payload) => {
+                                payloads.push((port, payload));
+                            }
+                            PreparedSelectedIpTraceBatchEntry::Ready(port, _, frame) => {
+                                payloads.push((port, frame.into_payload()));
+                            }
+                        }
                     }
                     return Err((PortIdentityError::Storage, payloads));
                 }
             }
         }
-        Ok(PreparedSelectedIpTraceBatch {
-            table: self,
-            entries,
-        })
+        Ok(PreparedSelectedIpTraceBatch { entries })
     }
 
     /// `true` if the VM-owned identifier names a registered IP-tracer port.
@@ -5806,7 +5822,7 @@ mod tests {
                 (port.clone(), vec![131, 97, 9]),
             ])
             .expect("admit the complete valid batch")
-            .commit();
+            .commit(&mut table);
         let closed = table
             .close_port(&port, &local_handle())
             .expect("local selected close")

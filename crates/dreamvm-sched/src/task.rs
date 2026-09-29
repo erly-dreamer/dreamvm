@@ -55,7 +55,7 @@ pub(crate) enum PendingResidentMaterialization {
     WritableInitialization(WritableInitializationRequest),
     DistSpawn(PendingResidentDistSpawn),
     TracePatternSource(SelectedTracePatternSourceRequest),
-    CallTrace(SelectedCallTraceEmissionRequest),
+    CallTrace(PendingResidentCallTrace),
     FiberEval(PendingResidentFiberEval),
     FiberResolver(PendingResidentFiberResolver),
     FiberExit(PendingResidentFiberExit),
@@ -426,7 +426,9 @@ pub(crate) enum PendingResidentFiberExitPayload {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-pub(crate) use crate::selected_timer_arm::{PendingResidentFiberTimerArm, PendingResidentFiberTimerSource};
+pub(crate) use crate::selected_timer_arm::{
+    PendingResidentFiberTimerArm, PendingResidentFiberTimerSource,
+};
 
 /// Move-only selected BEAM-fiber receive state.
 ///
@@ -552,10 +554,16 @@ impl PendingResidentMailboxAwaitSeed {
         Option<u64>,
     ) {
         (
-            self.call.take().expect("one mailbox await retains its lexical call"),
-            self.target.take().expect("one mailbox await retains its target"),
+            self.call
+                .take()
+                .expect("one mailbox await retains its lexical call"),
+            self.target
+                .take()
+                .expect("one mailbox await retains its target"),
             self.timeout_ms,
-            self.recipe.take().expect("one mailbox await retains its recipe"),
+            self.recipe
+                .take()
+                .expect("one mailbox await retains its recipe"),
             self.reply_alias.clone(),
             self.monitor_ref.clone(),
             self.timeout_ref.clone(),
@@ -1136,8 +1144,12 @@ pub(crate) enum PendingResidentExceptionFromEvent {
     },
     Prepared {
         expected_generation: u64,
-        tracer: Pid,
+        tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentExceptionFromTraceRecipe,
+    },
+    PortEncoding {
+        expected_generation: u64,
+        event: PendingSelectedPortTrace,
     },
 }
 
@@ -1445,10 +1457,7 @@ impl PendingResidentSend {
             target: if disconnected {
                 PendingResidentSendTarget::DisconnectedRemotePidGenCall { target }
             } else if remote {
-                PendingResidentSendTarget::RemotePidGenCall {
-                    target,
-                    reply_ref,
-                }
+                PendingResidentSendTarget::RemotePidGenCall { target, reply_ref }
             } else {
                 PendingResidentSendTarget::Pid(target)
             },
@@ -1649,9 +1658,7 @@ impl PendingResidentSendTarget {
             | Self::RemoteRegistered { .. }
             | Self::MissingRegistered { .. }
             | Self::InvalidTraceable { .. }
-            | Self::Port { .. }) => {
-                Err(registered)
-            }
+            | Self::Port { .. }) => Err(registered),
         }
     }
 
@@ -1694,21 +1701,19 @@ impl PendingResidentSendTarget {
         &self,
     ) -> Option<dreamvm_process::ResidentSeqTraceSendReceiver> {
         match self {
-            Self::Pid(pid) | Self::RemotePidGenCall { target: pid, .. } => {
-                Some(dreamvm_process::ResidentSeqTraceSendReceiver::Pid(
-                    pid.clone(),
-                ))
-            }
-            Self::DisconnectedRemotePidGenCall { .. } => None,
-            Self::Alias(alias) => Some(
-                dreamvm_process::ResidentSeqTraceSendReceiver::Alias(alias.clone()),
+            Self::Pid(pid) | Self::RemotePidGenCall { target: pid, .. } => Some(
+                dreamvm_process::ResidentSeqTraceSendReceiver::Pid(pid.clone()),
             ),
+            Self::DisconnectedRemotePidGenCall { .. } => None,
+            Self::Alias(alias) => Some(dreamvm_process::ResidentSeqTraceSendReceiver::Alias(
+                alias.clone(),
+            )),
             Self::Registered { target, .. } => Some(
                 dreamvm_process::ResidentSeqTraceSendReceiver::Pid(target.clone()),
             ),
-            Self::LocalRegistered { target, .. } => target.as_ref().map(|target| {
-                dreamvm_process::ResidentSeqTraceSendReceiver::Pid(target.clone())
-            }),
+            Self::LocalRegistered { target, .. } => target
+                .as_ref()
+                .map(|target| dreamvm_process::ResidentSeqTraceSendReceiver::Pid(target.clone())),
             Self::RemoteRegistered { name, node, .. } => Some(
                 dreamvm_process::ResidentSeqTraceSendReceiver::RegisteredAtNode {
                     name: name.atom().clone(),
@@ -1717,9 +1722,9 @@ impl PendingResidentSendTarget {
             ),
             Self::MissingRegistered { .. } => None,
             Self::InvalidTraceable { .. } => None,
-            Self::Port { port, .. } => Some(
-                dreamvm_process::ResidentSeqTraceSendReceiver::Port(port.clone()),
-            ),
+            Self::Port { port, .. } => Some(dreamvm_process::ResidentSeqTraceSendReceiver::Port(
+                port.clone(),
+            )),
         }
     }
 }
@@ -1999,11 +2004,483 @@ pub(crate) enum PendingNativeFiberSendSuccess {
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) enum PendingResidentOrdinarySendTrace {
     Recipe {
-        tracer: Pid,
+        tracer: dreamvm_trace::registry::SelectedTraceDestination,
         recipe: dreamvm_process::ResidentSendTraceRecipe,
     },
     Ready(dreamvm_process::PreparedResidentSignalDelivery),
+    Port(PendingSelectedPortTrace),
     Dropped,
+}
+
+/// One same-IP selected call trace with an optional bounded IP port encoder.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingResidentCallTrace {
+    pub(crate) request: SelectedCallTraceEmissionRequest,
+    pub(crate) port: Option<PendingSelectedPortTrace>,
+    pub(crate) provider_generation: Option<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingResidentCallTrace {
+    pub(crate) fn new(request: SelectedCallTraceEmissionRequest) -> Self {
+        Self {
+            request,
+            port: None,
+            provider_generation: None,
+        }
+    }
+}
+
+/// One source-free IP port event retained while its detached roles encode and
+/// its complete ETF frame is copied in bounded slices. The original parts
+/// remain owned here until queue admission commits or the event retires.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedPortTrace {
+    pub(crate) port: dreamvm_term::Port,
+    pub(crate) parts: dreamvm_process::inbox::ResidentTracePortParts,
+    pub(crate) first: Option<dreamvm_etf::SelectedOwnedEtfTerm>,
+    pub(crate) second: Option<dreamvm_etf::SelectedOwnedEtfTerm>,
+    pub(crate) encoding: Option<dreamvm_etf::SelectedOwnedEtfEncodeSession>,
+    pub(crate) flatten: Option<PendingSelectedPortTraceFlatten>,
+    pub(crate) ready: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedPortTraceFlatten {
+    pub(crate) segments: Vec<SelectedPortTraceWireSegment>,
+    pub(crate) segment_index: usize,
+    pub(crate) segment_offset: usize,
+    pub(crate) output: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedPortTraceWireSegment {
+    Header(Box<[u8]>),
+    FirstOwned(usize),
+    SecondOwned(usize),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedPortTrace {
+    pub(crate) fn new(
+        port: dreamvm_term::Port,
+        parts: dreamvm_process::inbox::ResidentTracePortParts,
+    ) -> Self {
+        Self {
+            port,
+            parts,
+            first: None,
+            second: None,
+            encoding: None,
+            flatten: None,
+            ready: None,
+        }
+    }
+
+    pub(crate) fn role(&self, index: usize) -> Option<&dreamvm_term::OwnedTerm> {
+        use dreamvm_process::inbox::{ResidentTracePortParts, ResidentTracePortTarget};
+        match (&self.parts, index) {
+            (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
+            (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
+            (
+                ResidentTracePortParts::Send {
+                    target: ResidentTracePortTarget::Owned(target),
+                    ..
+                },
+                1,
+            ) => Some(target),
+            _ => None,
+        }
+    }
+
+    /// Publish deferred same-VM MagicRef recovery only after the port queue
+    /// owns the complete frame, then retire every exact detached source.
+    pub(crate) fn finish_after_port_commit(self) -> std::thread::Result<()> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Self {
+                first,
+                second,
+                parts,
+                ..
+            } = self;
+            for encoded in [first, second].into_iter().flatten() {
+                let (source, _chunks, saves) = encoded.into_parts();
+                for save in saves {
+                    if save.publish().is_err() {
+                        return Err(Box::new("selected IP trace MagicRef save rejected")
+                            as Box<dyn std::any::Any + Send>);
+                    }
+                }
+                drop(source);
+            }
+            drop(parts);
+            Ok(())
+        }))
+        .unwrap_or_else(Err)
+    }
+
+    /// Advance at most one detached role or one bounded byte-copy window.
+    pub(crate) fn advance(&mut self, work_budget: usize) -> SelectedPortTraceAdvance {
+        use dreamvm_etf::SelectedOwnedEtfEncodeProgress as Progress;
+
+        if self.ready.is_some() {
+            return SelectedPortTraceAdvance::Ready { work_charged: 0 };
+        }
+        for index in 0..2 {
+            if self.role(index).is_none()
+                || match index {
+                    0 => self.first.is_some(),
+                    _ => self.second.is_some(),
+                }
+            {
+                continue;
+            }
+            let session = self.encoding.take().unwrap_or_else(|| {
+                dreamvm_etf::SelectedOwnedEtfEncodeSession::new(
+                    self.role(index)
+                        .expect("one selected port trace role remains retained")
+                        .clone(),
+                )
+            });
+            return match session.resume(work_budget.max(1)) {
+                Progress::Pending {
+                    session,
+                    work_charged,
+                } => {
+                    self.encoding = Some(session);
+                    SelectedPortTraceAdvance::Pending { work_charged }
+                }
+                Progress::NeedCapacity {
+                    mut session,
+                    work_charged,
+                    required,
+                } => {
+                    let _ = session.reserve_work_capacity(required);
+                    self.encoding = Some(session);
+                    SelectedPortTraceAdvance::Pending { work_charged }
+                }
+                Progress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    if index == 0 {
+                        self.first = Some(encoded);
+                    } else {
+                        self.second = Some(encoded);
+                    }
+                    SelectedPortTraceAdvance::Pending { work_charged }
+                }
+                Progress::Failed {
+                    source,
+                    error,
+                    work_charged,
+                } => {
+                    drop(source);
+                    SelectedPortTraceAdvance::Fatal {
+                        error: dreamvm_etf::SelectedEtfEncodeFailure::Etf(error),
+                        work_charged,
+                    }
+                }
+            };
+        }
+        if self.flatten.is_none() {
+            match self.prepare_flatten() {
+                Ok(flatten) => self.flatten = Some(flatten),
+                Err(dreamvm_etf::SelectedEtfEncodeFailure::Capacity) => {
+                    return SelectedPortTraceAdvance::Pending { work_charged: 0 };
+                }
+                Err(error) => {
+                    return SelectedPortTraceAdvance::Fatal {
+                        error,
+                        work_charged: 0,
+                    };
+                }
+            }
+        }
+        let flatten = self
+            .flatten
+            .as_mut()
+            .expect("one prepared port trace has a flatten cursor");
+        let mut work_charged = 0;
+        while work_charged < work_budget.max(1) && flatten.segment_index < flatten.segments.len() {
+            let segment = &flatten.segments[flatten.segment_index];
+            let bytes: &[u8] = match segment {
+                SelectedPortTraceWireSegment::Header(bytes) => bytes,
+                SelectedPortTraceWireSegment::FirstOwned(index) => &self
+                    .first
+                    .as_ref()
+                    .expect("one referenced first role is encoded")
+                    .chunks()[*index],
+                SelectedPortTraceWireSegment::SecondOwned(index) => &self
+                    .second
+                    .as_ref()
+                    .expect("one referenced second role is encoded")
+                    .chunks()[*index],
+            };
+            let remaining = bytes.len() - flatten.segment_offset;
+            let count = remaining.min(work_budget.max(1) - work_charged);
+            flatten
+                .output
+                .extend_from_slice(&bytes[flatten.segment_offset..flatten.segment_offset + count]);
+            flatten.segment_offset += count;
+            work_charged += count;
+            if flatten.segment_offset == bytes.len() {
+                flatten.segment_index += 1;
+                flatten.segment_offset = 0;
+            }
+        }
+        if flatten.segment_index == flatten.segments.len() {
+            self.ready = Some(std::mem::take(&mut flatten.output));
+            self.flatten = None;
+            SelectedPortTraceAdvance::Ready { work_charged }
+        } else {
+            SelectedPortTraceAdvance::Pending { work_charged }
+        }
+    }
+
+    fn prepare_flatten(
+        &self,
+    ) -> Result<PendingSelectedPortTraceFlatten, dreamvm_etf::SelectedEtfEncodeFailure> {
+        use dreamvm_etf::SelectedEtfEncodeEvent as Event;
+        use dreamvm_process::inbox::{ResidentTracePortParts as Parts, ResidentTracePortTarget};
+        use dreamvm_trace::message::TraceTimestampSnapshot;
+
+        let mut segments = Vec::new();
+        let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::Call {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 4, "call"),
+            Parts::ExceptionFrom {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 5, "exception_from"),
+            Parts::Send {
+                tracee,
+                timestamp,
+                operation,
+                ..
+            } => (
+                tracee,
+                *timestamp,
+                5,
+                match operation {
+                    dreamvm_process::ResidentSendTraceOperation::Send => "send",
+                    dreamvm_process::ResidentSendTraceOperation::SendToNonExistingProcess => {
+                        "send_to_non_existing_process"
+                    }
+                },
+            ),
+        };
+        let has_timestamp = !matches!(timestamp, TraceTimestampSnapshot::None);
+        push_port_trace_header(&mut segments, &[131])?;
+        push_port_trace_tuple(&mut segments, arity + usize::from(has_timestamp))?;
+        push_port_trace_scalar(
+            &mut segments,
+            Event::Atom(erly_symbols::Atom::known(if has_timestamp {
+                "trace_ts"
+            } else {
+                "trace"
+            })),
+        )?;
+        push_port_trace_scalar(&mut segments, Event::Pid(tracee.clone()))?;
+        push_port_trace_scalar(
+            &mut segments,
+            Event::Atom(erly_symbols::Atom::known(operation)),
+        )?;
+        match &self.parts {
+            Parts::Call {
+                module,
+                function,
+                arity,
+                ..
+            }
+            | Parts::ExceptionFrom {
+                module,
+                function,
+                arity,
+                ..
+            } => {
+                push_port_trace_tuple(&mut segments, 3)?;
+                push_port_trace_scalar(&mut segments, Event::Atom(module.clone()))?;
+                push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
+                push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
+            }
+            Parts::Send { .. } => {}
+        }
+        match &self.parts {
+            Parts::Call { .. } => {}
+            Parts::ExceptionFrom { class, .. } => {
+                push_port_trace_tuple(&mut segments, 2)?;
+                push_port_trace_scalar(
+                    &mut segments,
+                    Event::Atom(erly_symbols::Atom::known(class.as_str())),
+                )?;
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
+            Parts::Send { target, .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+                match target {
+                    ResidentTracePortTarget::Owned(_) => {
+                        push_port_trace_owned(&mut segments, self.second.as_ref(), true)?;
+                    }
+                    ResidentTracePortTarget::Rootless(target) => match target {
+                        dreamvm_process::ResidentSendTraceTarget::Pid(pid) => {
+                            push_port_trace_scalar(&mut segments, Event::Pid(pid.clone()))?
+                        }
+                        dreamvm_process::ResidentSendTraceTarget::Alias(reference) => {
+                            push_port_trace_scalar(
+                                &mut segments,
+                                Event::Reference(reference.clone()),
+                            )?
+                        }
+                        dreamvm_process::ResidentSendTraceTarget::Port(port) => {
+                            push_port_trace_scalar(&mut segments, Event::Port(port.clone()))?
+                        }
+                        dreamvm_process::ResidentSendTraceTarget::Registered(atom) => {
+                            push_port_trace_scalar(&mut segments, Event::Atom(atom.clone()))?
+                        }
+                        dreamvm_process::ResidentSendTraceTarget::RegisteredAtNode {
+                            name,
+                            node,
+                        } => {
+                            push_port_trace_tuple(&mut segments, 2)?;
+                            push_port_trace_scalar(&mut segments, Event::Atom(name.clone()))?;
+                            push_port_trace_scalar(&mut segments, Event::Atom(node.clone()))?;
+                        }
+                    },
+                }
+            }
+        }
+        match timestamp {
+            TraceTimestampSnapshot::None => {}
+            TraceTimestampSnapshot::Now {
+                mega_seconds,
+                seconds,
+                microseconds,
+            } => {
+                push_port_trace_tuple(&mut segments, 3)?;
+                for value in [mega_seconds, seconds, microseconds] {
+                    push_port_trace_scalar(&mut segments, Event::Small(value))?;
+                }
+            }
+            TraceTimestampSnapshot::Monotonic(value) => {
+                push_port_trace_scalar(&mut segments, Event::Small(value))?;
+            }
+            TraceTimestampSnapshot::StrictMonotonic { time, unique } => {
+                push_port_trace_tuple(&mut segments, 2)?;
+                push_port_trace_scalar(&mut segments, Event::Small(time))?;
+                push_port_trace_scalar(&mut segments, Event::Small(unique))?;
+            }
+        }
+        let mut total = 0usize;
+        for segment in &segments {
+            let length = match segment {
+                SelectedPortTraceWireSegment::Header(bytes) => bytes.len(),
+                SelectedPortTraceWireSegment::FirstOwned(index) => self
+                    .first
+                    .as_ref()
+                    .expect("one first owned role was encoded")
+                    .chunks()[*index]
+                    .len(),
+                SelectedPortTraceWireSegment::SecondOwned(index) => self
+                    .second
+                    .as_ref()
+                    .expect("one second owned role was encoded")
+                    .chunks()[*index]
+                    .len(),
+            };
+            total = total
+                .checked_add(length)
+                .ok_or(dreamvm_etf::SelectedEtfEncodeFailure::WireLimit)?;
+        }
+        if total > u32::MAX as usize {
+            return Err(dreamvm_etf::SelectedEtfEncodeFailure::WireLimit);
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(total)
+            .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
+        Ok(PendingSelectedPortTraceFlatten {
+            segments,
+            segment_index: 0,
+            segment_offset: 0,
+            output,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) enum SelectedPortTraceAdvance {
+    Pending {
+        work_charged: usize,
+    },
+    Ready {
+        work_charged: usize,
+    },
+    Fatal {
+        error: dreamvm_etf::SelectedEtfEncodeFailure,
+        work_charged: usize,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn push_port_trace_header(
+    segments: &mut Vec<SelectedPortTraceWireSegment>,
+    bytes: &[u8],
+) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(bytes.len())
+        .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
+    chunk.extend_from_slice(bytes);
+    segments
+        .try_reserve(1)
+        .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
+    segments.push(SelectedPortTraceWireSegment::Header(
+        chunk.into_boxed_slice(),
+    ));
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn push_port_trace_tuple(
+    segments: &mut Vec<SelectedPortTraceWireSegment>,
+    arity: usize,
+) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
+    let arity = u8::try_from(arity).expect("selected trace tuple arity is at most six");
+    push_port_trace_header(segments, &[104, arity])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn push_port_trace_scalar(
+    segments: &mut Vec<SelectedPortTraceWireSegment>,
+    scalar: dreamvm_etf::SelectedEtfEncodeEvent,
+) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
+    let chunks = dreamvm_etf::selected_encode_scalar_body(scalar)?;
+    segments
+        .try_reserve(chunks.len())
+        .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
+    segments.extend(chunks.into_iter().map(SelectedPortTraceWireSegment::Header));
+    Ok(())
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn push_port_trace_owned(
+    segments: &mut Vec<SelectedPortTraceWireSegment>,
+    encoded: Option<&dreamvm_etf::SelectedOwnedEtfTerm>,
+    second: bool,
+) -> Result<(), dreamvm_etf::SelectedEtfEncodeFailure> {
+    let encoded = encoded.expect("one retained owned trace role has a completed ETF body");
+    segments
+        .try_reserve(encoded.chunk_count())
+        .map_err(|_| dreamvm_etf::SelectedEtfEncodeFailure::Capacity)?;
+    for index in 0..encoded.chunk_count() {
+        segments.push(if second {
+            SelectedPortTraceWireSegment::SecondOwned(index)
+        } else {
+            SelectedPortTraceWireSegment::FirstOwned(index)
+        });
+    }
+    Ok(())
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]

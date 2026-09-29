@@ -1270,7 +1270,11 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::CallTrace(request) => {
-            match active_kernel.publish_running_selected_call_trace(task, request) {
+            match active_kernel.publish_running_selected_call_trace(
+                task,
+                &mut slot.io.port_table,
+                request,
+            ) {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -1486,7 +1490,9 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::ExceptionFrom(pending) => {
-            match active_kernel.settle_running_exception_from_sequence(pending) {
+            match active_kernel
+                .settle_running_exception_from_sequence(&mut slot.io.port_table, pending)
+            {
                 crate::process_kernel::RunningResidentExceptionFromSequenceSettlement::Complete(
                     completed,
                 ) => PendingResidentMaterializationAttempt::ExceptionFrom(completed),
@@ -6677,7 +6683,11 @@ impl Scheduler {
                         if let Some(elapsed) = iteration_elapsed {
                             operand_materialization_elapsed += elapsed;
                         }
-                        match active_kernel.publish_running_selected_call_trace(task, request) {
+                        match active_kernel.publish_running_selected_call_trace(
+                            task,
+                            &mut slot.io.port_table,
+                            crate::task::PendingResidentCallTrace::new(request),
+                        ) {
                             RunningResidentMaterialization::Installed => continue,
                             RunningResidentMaterialization::Retry(request) => {
                                 task.pending_resident_materialization =

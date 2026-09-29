@@ -1829,16 +1829,19 @@ apply/eval cleanup, port and resource teardown, relationship retirement, and
 physical PID close. Ordinary and contained exits use the same prepared
 process-tracer delivery. The scheduler retains the tracee's exact VM registry
 authority and snapshots the route and timestamp once, so retries cannot
-retarget an event or resample time. Process tracer publication is the current
-supported route; module and IP trace enablement is explicitly rejected at the
-BIF boundary until their owned transports migrate.
+retarget an event or resample time. The selected exit terminal still publishes
+only to a process tracer. Typed per-session port and module exit fanout remains
+a scheduler integration gap.
 
 Selected local call tracing uses the same destination-owned publication law.
 The interpreter yields a move-only call recipe at the call instruction. The
 scheduler either commits it to the exact stable tracer producer and
 acknowledges that instruction, restores the exact recipe for retry, drops it
 when the tracer is already dead, or contains a fatal publication failure. The
-callee body cannot run until one of those terminal outcomes settles.
+callee body cannot run until one of those terminal outcomes settles. For an IP
+tracer port, the scheduler encodes the frozen source-free call event in bounded
+slices, admits the complete ETF frame to the port queue, and only then
+acknowledges the instruction and publishes deferred magic references.
 
 OTP authority: `erl_process.c` `schedule()` treats `ERTS_PSFLG_ACTIVE_SYS`
 as overriding `ERTS_PSFLG_SUSPENDED`, so a suspended process is still picked
@@ -2680,7 +2683,10 @@ advances the sequence once and is never rebuilt. Caught handler execution and
 uncaught reporting, transient delivery, exit fanout, and physical close all
 remain behind this sequence. A publication incident is retained as the
 chronological first payload of fail-closed owner exit rather than returning to
-the handler or replaying a durable event.
+the handler or replaying a durable event. An IP tracer destination retains the
+same exception source while ETF encoding and port admission retry. The mark
+advances only after the port event commits, the tracer is gone, or the provider
+generation becomes stale.
 
 The ProcessState bundle carries resident-independent process, outbound
 distribution, and timer authorities. Store collection joins that bundle with
