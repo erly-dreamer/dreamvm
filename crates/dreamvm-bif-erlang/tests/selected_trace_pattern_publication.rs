@@ -25,6 +25,10 @@ use dreamvm_trace::registry::{
 struct FixtureProgram(u8);
 
 impl SelectedTraceMatchProgram for FixtureProgram {
+    fn source_for_trace_info(&self) -> dreamvm_term::OwnedTerm {
+        panic!("the publication identity fixture does not expose match source")
+    }
+
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }

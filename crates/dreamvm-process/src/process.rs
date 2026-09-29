@@ -829,6 +829,28 @@ impl PendingIntrospect {
         crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
     }
 
+    /// Select immutable trace state and retain the same reply retirement order.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn select_trace_info(
+        self,
+        snapshot: Result<
+            dreamvm_resources::ResidentTraceInfoSnapshot,
+            dreamvm_resources::ResidentTraceInfoFailure,
+        >,
+    ) -> (
+        crate::PreparedResidentSignalDelivery,
+        crate::SelectedIntrospectSourceRetirement,
+    ) {
+        let Self {
+            items,
+            mut reply,
+            observed_status: _,
+        } = self;
+        reply.select_trace_info_result(snapshot);
+        crate::inbox::RetiredSelectedIntrospectRequest::new(reply, items).into_reply_and_source()
+    }
+
     /// Split an unserved request's prepared default reply from its source.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -2650,6 +2672,29 @@ impl SpawnDefaultsStore {
         })
     }
 
+    /// Prepare a system-flag default snapshot before admitting its prior result.
+    ///
+    /// The writer lock orders this call with every default update. A failed
+    /// result leaves the current snapshot and generation unchanged.
+    pub fn commit_system_flag_after<R, E>(
+        &self,
+        update: impl FnOnce(&mut SpawnDefaults),
+        admit_prior: impl FnOnce(&SpawnDefaults) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let _writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prior = self.current.load_full();
+        let mut next = prior.as_ref().clone();
+        update(&mut next);
+        let next = Arc::new(next);
+        let result = admit_prior(&prior)?;
+        self.current.store(next);
+        self.generation.fetch_add(1, Ordering::Release);
+        Ok(result)
+    }
+
     /// Mutate and publish one coherent snapshot.
     pub fn with_mut<T>(&self, f: impl FnOnce(&mut SpawnDefaults) -> T) -> T {
         let _writer = self
@@ -2684,6 +2729,7 @@ impl Default for SpawnDefaultsStore {
 // ---------------------------------------------------------------------------
 
 static TRACE_CONTROL_WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TRACE_CONTROL_WORD_SETTER: Mutex<()> = Mutex::new(());
 
 /// Read the current trace control word (OTP `db_get_trace_control_word`).
 ///
@@ -2700,7 +2746,21 @@ pub fn trace_control_word() -> u32 {
 /// match-spec `set_tcw` opcode. Callers are responsible for validating that
 /// `value` fits in 32 bits before calling (OTP raises `badarg` otherwise).
 pub fn set_trace_control_word(value: u32) -> u32 {
+    let _setter = TRACE_CONTROL_WORD_SETTER.lock().expect("trace control word setter lock poisoned");
     TRACE_CONTROL_WORD.swap(value, std::sync::atomic::Ordering::Release)
+}
+
+/// Admit the exact previous trace control word before replacing its value.
+/// All setters, including match-spec `set_tcw`, share this publication order.
+pub fn commit_trace_control_word_after<R, E>(
+    value: u32,
+    admit_prior: impl FnOnce(u32) -> Result<R, E>,
+) -> Result<R, E> {
+    let _setter = TRACE_CONTROL_WORD_SETTER.lock().expect("trace control word setter lock poisoned");
+    let prior = trace_control_word();
+    let result = admit_prior(prior)?;
+    TRACE_CONTROL_WORD.store(value, Ordering::Release);
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -2734,6 +2794,7 @@ pub fn set_trace_control_word(value: u32) -> u32 {
 
 static SCHEDULER_BIND_TYPE: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(SCHED_BIND_UNBOUND);
+static SCHEDULER_BIND_TYPE_SETTER: Mutex<()> = Mutex::new(());
 
 const SCHED_BIND_UNBOUND: u8 = 0;
 const SCHED_BIND_SPREAD: u8 = 1;
@@ -2798,8 +2859,26 @@ pub fn scheduler_bind_type_atom_name() -> &'static str {
 /// is accepted and stored as `thread_no_node_processor_spread`.
 pub fn set_scheduler_bind_type(name: &str) -> Option<&'static str> {
     let new = scheduler_bind_order_from_name(name)?;
+    let _setter = SCHEDULER_BIND_TYPE_SETTER.lock().expect("scheduler bind type setter lock poisoned");
     let prev = SCHEDULER_BIND_TYPE.swap(new, std::sync::atomic::Ordering::Release);
     Some(scheduler_bind_order_name(prev))
+}
+
+/// Admit the exact previous binding policy before replacing its value.
+/// Invalid policy names return `None` without calling the admission function.
+pub fn commit_scheduler_bind_type_after<R, E>(
+    name: &str,
+    admit_prior: impl FnOnce(&'static str) -> Result<R, E>,
+) -> Option<Result<R, E>> {
+    let next = scheduler_bind_order_from_name(name)?;
+    let _setter = SCHEDULER_BIND_TYPE_SETTER.lock().expect("scheduler bind type setter lock poisoned");
+    let prior = scheduler_bind_type_atom_name();
+    let result = match admit_prior(prior) {
+        Ok(result) => result,
+        Err(error) => return Some(Err(error)),
+    };
+    SCHEDULER_BIND_TYPE.store(next, Ordering::Release);
+    Some(Ok(result))
 }
 
 /// True when a non-`unbound` scheduler bind type is in effect (i.e. `+stbt` /
@@ -3831,6 +3910,35 @@ pub enum ResidentSignalFoldSnapshot {
     },
 }
 
+/// Closed refusal from selected suspension relationship admission.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedSuspendRejection {
+    /// The count bound or allocation admission rejects another hold.
+    SystemLimit,
+}
+
+/// Unique admitted increment of one target-owned suspension count.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedSelectedSuspendHold {
+    suspender: Pid,
+    previous: u32,
+    count: u32,
+    total: u32,
+}
+
+/// Admitted caller-owned count change for one selected suspend request.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub struct PreparedSelectedSuspendOrigin {
+    target: Pid,
+    previous: u32,
+    next: u32,
+    remote: bool,
+}
+
 /// Rootless exit-reason class retained by a signal-fold snapshot.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4084,7 +4192,7 @@ pub struct ProcessRareState {
     /// Origin-side mirror of `suspenders`: targets this process is currently
     /// suspending. Kept so a suspender's exit can release its outstanding
     /// suspends without an O(N) table walk.
-    pub suspending: PidRegistrySet,
+    pub suspending: PidRegistryMap<u32>,
 
     /// Cross-scheduler origin half of `suspending` (#138): targets on a
     /// sibling scheduler this process is suspending. An over-approximation
@@ -4302,7 +4410,7 @@ impl ProcessRareState {
         let _: &RefRegistryMap<AtomIndex> = name_monitors_in;
         let _: &PidRegistryMap<u64> = links_unlinking;
         let _: &PidRegistryMap<u32> = suspenders;
-        let _: &PidRegistrySet = suspending;
+        let _: &PidRegistryMap<u32> = suspending;
         let _: &PidRegistrySet = suspending_remote;
         let _: &PortRegistrySet = dist_busy_ports;
 
@@ -4405,7 +4513,7 @@ impl ProcessRareState {
             name_monitors_in: RefRegistryMap::new(identity_domain.clone()),
             links_unlinking: PidRegistryMap::new(identity_domain.clone()),
             suspenders: PidRegistryMap::new(identity_domain.clone()),
-            suspending: PidRegistrySet::new(identity_domain.clone()),
+            suspending: PidRegistryMap::new(identity_domain.clone()),
             suspending_remote: PidRegistrySet::new(identity_domain.clone()),
             dist_busy_ports: PortRegistrySet::new(identity_domain.clone()),
             io_opts: HashMap::new(),
@@ -8734,6 +8842,167 @@ impl Process {
             .is_some_and(|r| r.suspenders.contains_key(suspender))
     }
 
+    /// Read the caller-owned nested count without consulting another owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_suspend_origin_count(&self, target: &Pid) -> u32 {
+        self.rare_opt()
+            .and_then(|rare| rare.suspending.get(target))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Admit one origin increment and its exact exit-release routing marker.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_suspend_origin(
+        &mut self,
+        target: Pid,
+        unless_suspending: bool,
+        remote: bool,
+    ) -> Result<Option<PreparedSelectedSuspendOrigin>, SelectedSuspendRejection> {
+        let previous = self.selected_suspend_origin_count(&target);
+        if unless_suspending && previous != 0 {
+            return Ok(None);
+        }
+        let next = previous
+            .checked_add(1)
+            .ok_or(SelectedSuspendRejection::SystemLimit)?;
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(|_| SelectedSuspendRejection::SystemLimit)?,
+            );
+        }
+        let rare = self
+            .rare
+            .as_deref_mut()
+            .expect("admitted origin retains its cold state");
+        if previous == 0 {
+            rare.suspending
+                .try_reserve(1)
+                .map_err(|_| SelectedSuspendRejection::SystemLimit)?;
+        }
+        if remote && !rare.suspending_remote.contains(&target) {
+            rare.suspending_remote
+                .try_reserve(1)
+                .map_err(|_| SelectedSuspendRejection::SystemLimit)?;
+        }
+        Ok(Some(PreparedSelectedSuspendOrigin {
+            target,
+            previous,
+            next,
+            remote,
+        }))
+    }
+
+    /// Publish an admitted caller count before its target request becomes visible.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_suspend_origin(&mut self, origin: PreparedSelectedSuspendOrigin) {
+        assert_eq!(
+            self.selected_suspend_origin_count(&origin.target),
+            origin.previous
+        );
+        let rare = self.rare_mut();
+        if origin.remote {
+            rare.suspending_remote.insert(origin.target.clone());
+        }
+        rare.suspending.insert(origin.target, origin.next);
+    }
+
+    /// Release one caller count after resume or a refused target increment.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn release_selected_suspend_origin(&mut self, target: &Pid) {
+        let Some(rare) = self.rare_opt_mut() else {
+            return;
+        };
+        let Some(count) = rare.suspending.get_mut(target) else {
+            return;
+        };
+        assert!(*count != 0, "published suspension counts are positive");
+        *count -= 1;
+        if *count == 0 {
+            rare.suspending.remove(target);
+            rare.suspending_remote.remove(target);
+        }
+    }
+
+    /// Retire every caller count when the canonical target is gone.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn retire_selected_suspend_origin(&mut self, target: &Pid) {
+        if let Some(rare) = self.rare_opt_mut() {
+            rare.suspending.remove(target);
+            rare.suspending_remote.remove(target);
+        }
+    }
+
+    /// Prepare one target-owned suspend hold without publishing its count.
+    ///
+    /// The receipt retains only canonical identity and scalar counts. Allocation
+    /// failure and counter exhaustion both leave the relationship unchanged.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_selected_suspend_hold(
+        &mut self,
+        suspender: Pid,
+    ) -> Result<PreparedSelectedSuspendHold, SelectedSuspendRejection> {
+        let previous = self
+            .rare_opt()
+            .and_then(|rare| rare.suspenders.get(&suspender))
+            .copied()
+            .unwrap_or(0);
+        let count = previous
+            .checked_add(1)
+            .ok_or(SelectedSuspendRejection::SystemLimit)?;
+        let total = self
+            .suspend_count()
+            .checked_add(1)
+            .ok_or(SelectedSuspendRejection::SystemLimit)?;
+        if self.rare.is_none() {
+            self.rare = Some(
+                ProcessRareStateBox::try_new(self.identity_domain.clone())
+                    .map_err(|_| SelectedSuspendRejection::SystemLimit)?,
+            );
+        }
+        if previous == 0 {
+            self.rare
+                .as_deref_mut()
+                .expect("successful cold-state admission installs its box")
+                .suspenders
+                .try_reserve(1)
+                .map_err(|_| SelectedSuspendRejection::SystemLimit)?;
+        }
+        Ok(PreparedSelectedSuspendHold {
+            suspender,
+            previous,
+            count,
+            total,
+        })
+    }
+
+    /// Publish one admitted hold under the same target owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn commit_selected_suspend_hold(&mut self, hold: PreparedSelectedSuspendHold) -> u32 {
+        let current = self
+            .rare_opt()
+            .and_then(|rare| rare.suspenders.get(&hold.suspender))
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            current, hold.previous,
+            "suspend admission retains its exact owner"
+        );
+        assert_eq!(self.suspend_count() + 1, hold.total);
+        self.rare_mut()
+            .suspenders
+            .insert(hold.suspender, hold.count);
+        hold.total
+    }
+
     /// Record one more suspend from `suspender`, returning the new total.
     ///
     /// Increments `suspender`'s nested count (inserting at `1` on first
@@ -9060,6 +9329,32 @@ mod migration_tests {
     use super::*;
     use crate::{ProcessTermContext, ResidentSignalExitOrigin, SelectedInboundDistExitReasonKind};
     use dreamvm_term::OwnedTermCohort;
+
+    #[test]
+    fn system_flag_default_result_refusal_preserves_snapshot_and_generation() {
+        let defaults = SpawnDefaultsStore::new();
+        let before = defaults.get();
+        let generation = defaults.generation.load(Ordering::Acquire);
+        let refused = defaults.commit_system_flag_after(
+            |next| next.backtrace_depth = 11,
+            |prior| {
+                assert_eq!(prior.backtrace_depth, before.backtrace_depth);
+                Err::<(), _>("terminal refusal")
+            },
+        );
+        assert_eq!(refused, Err("terminal refusal"));
+        assert_eq!(defaults.get().backtrace_depth, before.backtrace_depth);
+        assert_eq!(defaults.generation.load(Ordering::Acquire), generation);
+        let accepted = defaults
+            .commit_system_flag_after(
+                |next| next.backtrace_depth = 11,
+                |prior| Ok::<_, Infallible>(prior.backtrace_depth),
+            )
+            .expect("accepted prior value");
+        assert_eq!(accepted, before.backtrace_depth);
+        assert_eq!(defaults.get().backtrace_depth, 11);
+        assert_eq!(defaults.generation.load(Ordering::Acquire), generation + 1);
+    }
 
     fn publish_signal_recipe(
         process: &mut Process,

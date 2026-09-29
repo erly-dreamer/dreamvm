@@ -3226,6 +3226,39 @@ impl PreparedResidentSignalDelivery {
         batch.mark_process_liveness_alive();
     }
 
+    /// Select the owner result of an admitted suspension reply.
+    #[doc(hidden)]
+    pub fn select_process_suspension_result(&mut self, result: dreamvm_resources::ProcessSuspensionResult) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("a suspension reply retains one identity signal")
+        };
+        batch.select_process_suspension_result(result);
+    }
+
+    /// Select the scalar status of the already admitted asynchronous tag reply.
+    #[doc(hidden)]
+    pub fn select_suspension_tag_status(&mut self, status: erly_symbols::Atom) {
+        let PreparedResidentDeliveryBatch::SystemTaskReply(batch) = &mut self.batch else {
+            unreachable!("a prepared suspension tag retains one canonical caller reply")
+        };
+        batch.select_suspension_status(status);
+    }
+
+    /// Select immutable trace state before the reply enters caller ingress.
+    #[doc(hidden)]
+    pub fn select_trace_info_result(
+        &mut self,
+        snapshot: Result<
+            dreamvm_resources::ResidentTraceInfoSnapshot,
+            dreamvm_resources::ResidentTraceInfoFailure,
+        >,
+    ) {
+        let PreparedResidentDeliveryBatch::Signal(batch) = &mut self.batch else {
+            unreachable!("an introspection reply retains one signal batch")
+        };
+        batch.select_trace_info_result(snapshot);
+    }
+
     /// Select one served introspection result immediately before publication.
     #[doc(hidden)]
     pub fn select_introspect_result(&mut self, result: dreamvm_term::DetachedTerm) {
@@ -3626,6 +3659,37 @@ impl PreparedResidentDeliveryRoute {
         })
     }
 
+    /// Admit one default-dead control reply into the caller's ordered ingress.
+    #[doc(hidden)]
+    pub fn prepare_process_suspension_reply(
+        self,
+        target: Pid,
+        control: crate::signal_queue::ProcessSuspensionControl,
+        ack: dreamvm_resources::ProcessSuspensionAck,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let mut fence = ack.into_reply_fence();
+        fence.select(dreamvm_resources::ProcessSuspensionResult::Badarg);
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::ProcessSuspensionReply { target, control, fence },
+        ).map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    }
+
+    /// Admit one exact target-owned suspension request and its caller replies.
+    #[doc(hidden)]
+    pub fn prepare_process_suspension_request(
+        self,
+        requester: Pid,
+        control: crate::signal_queue::ProcessSuspensionControl,
+        reply: PreparedResidentSignalDelivery,
+        tag_reply: Option<PreparedResidentSignalDelivery>,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch = crate::inbox::PreparedResidentSignalBatch::try_identity(
+            crate::Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply },
+        ).map_err(|_| ())?;
+        Ok(PreparedResidentSignalDelivery { route: self.0, batch: PreparedResidentDeliveryBatch::Signal(batch) })
+    }
+
     /// Bind one ordered liveness request to this stable target route.
     #[doc(hidden)]
     pub fn prepare_process_liveness_request(
@@ -3750,6 +3814,21 @@ impl PreparedResidentDeliveryRoute {
         let batch =
             crate::inbox::PreparedResidentSystemTaskReplyBatch::try_new(request_id, kind, result)
                 .map_err(PreparedResidentSystemTaskReplyFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
+        })
+    }
+
+    /// Admit a tuple reply containing only the final unrestricted async tag.
+    #[doc(hidden)]
+    pub fn prepare_suspension_tag_reply(
+        self,
+        tag: OwnedTerm,
+        status: erly_symbols::Atom,
+    ) -> Result<PreparedResidentSignalDelivery, PreparedResidentSystemTaskReplyFailure> {
+        let batch = crate::inbox::PreparedResidentSystemTaskReplyBatch::try_suspension_tag(tag, status)
+            .map_err(PreparedResidentSystemTaskReplyFailure)?;
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
@@ -4744,7 +4823,7 @@ pub fn prepare_selected_owner_exit<DetachError>(
                 .map_or_else(Vec::new, |rare| rare.suspenders.keys().cloned().collect());
             let suspending = process
                 .rare_opt()
-                .map_or_else(Vec::new, |rare| rare.suspending.iter().cloned().collect());
+                .map_or_else(Vec::new, |rare| rare.suspending.keys().cloned().collect());
             let suspending_remote = process.rare_opt().map_or_else(Vec::new, |rare| {
                 rare.suspending_remote.iter().cloned().collect()
             });
@@ -13417,7 +13496,7 @@ impl ProcessTable {
         };
         // Origin half: remember that `suspender` is suspending `target`.
         if let Some(origin) = self.get_mut(suspender) {
-            origin.rare_mut().suspending.insert(target.clone());
+            origin.rare_mut().suspending.insert(target.clone(), 1);
         }
         total
     }
@@ -15075,7 +15154,11 @@ fn release_suspend_of_without_wake(
 /// Drop every suspend `suspender` holds over a co-resident target.
 pub(crate) fn release_suspends_by(owner: &mut impl ResidentOwner, suspender: &Pid) {
     let Some(targets) = owner.with_resident_mut(suspender, |proc| {
-        proc.rare_mut().suspending.drain().collect::<Vec<Pid>>()
+        proc.rare_mut()
+            .suspending
+            .drain()
+            .map(|(pid, _)| pid)
+            .collect::<Vec<Pid>>()
     }) else {
         return;
     };

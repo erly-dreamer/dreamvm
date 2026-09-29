@@ -280,8 +280,12 @@ impl SlotAccumulator {
 /// OTP source: `bif.c::system_flag_2` `am_microstate_accounting` ->
 /// `erts_msacc_set_status` / `reset_msacc`.
 pub fn set_enabled(new_state: Option<bool>) -> bool {
+    set_enabled_on(&current_or_fallback(), new_state)
+}
+
+/// Change microstate accounting for the explicitly owning VM.
+pub fn set_enabled_on(vm: &crate::vm_registries::VmRegistries, new_state: Option<bool>) -> bool {
     use std::sync::atomic::Ordering;
-    let vm = current_or_fallback();
     let prev = vm.msacc_enabled.load(Ordering::Relaxed);
     match new_state {
         Some(enable) => {
@@ -290,12 +294,12 @@ pub fn set_enabled(new_state: Option<bool>) -> bool {
             // reports time accumulated since this point (OTP allocates fresh
             // zeroed counters on enable).
             if enable {
-                reset_counters(&vm);
+                reset_counters(vm);
             }
         }
         None => {
             // `reset`: zero the counters, leave the enable flag as-is.
-            reset_counters(&vm);
+            reset_counters(vm);
         }
     }
     prev

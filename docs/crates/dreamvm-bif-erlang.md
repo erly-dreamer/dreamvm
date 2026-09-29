@@ -1505,13 +1505,22 @@ prior count, and changes the value read by `system_info`; normal-scheduler
 online changes apply OTP's proportional adjustment. These transitions do not
 claim or alter a dirty execution topology.
 
-The old `SystemFlagState` CPU-topology value is an inverse-only detached
-`Term` store for the old `system_flag/2` callback. Selected `VmRegistries`
-does not retain that store. The selected topology boundary still needs the
-OTP `erlang:set_cpu_topology/1` wrapper and `internal_cpu_topology` validation,
-a typed defined/used/detected topology read for `system_info/1`, and a single
-scheduler binding owner shared with boot `+sct`. A raw term swap cannot stand
-in for those effects or their prior-value and `badarg` behavior.
+The selected `system_flag/2` provider validates lexical values and sends one
+rootless `SelectedSystemFlag` request to the active scheduler. The canonical
+VM state supplies the exact prior value, and the scheduler installs that
+return before publishing any flag mutation. Heap defaults, scheduler counts,
+accounting, sequential tracer identity, binding policy, and trace control
+retain their existing owners. The minimum heap and binary-vheap defaults use
+OTP's heap-table ceiling, including the prior value returned by a later setter. CPU topology retains one canonical `OwnedTerm`
+in `SystemFlagState`; the unrestricted value argument detaches through the
+running root inventory, and replacing the holder first imports and installs
+the exact previous value. Allocation or result admission refusal leaves the
+retained topology unchanged.
+
+The topology value preserves the existing logical read-back policy. Physical
+CPU binding, the OTP `erlang:set_cpu_topology/1` wrapper and
+`internal_cpu_topology` validation, and typed defined/used/detected topology
+reads remain separate boundaries shared with boot `+sct`.
 
 Trace-session fast-path counters are VM-owned derived state. Pattern updates
 maintain them on empty/non-empty transitions, and destroying a custom session
@@ -1571,6 +1580,20 @@ natively without ever loading their `.beam`: `io:printable_range/0` is a NIF
 stub, so it exists through the selected native registration. The item name is
 validated before the function is looked up, so an unknown item raises `badarg`
 whether or not the target exists.
+
+Selected `trace_info/{2,3}` reads the same canonical session registries as
+selected trace setters. PID requests use the existing ordered owner receipt
+and return an immutable snapshot of flags, tracer identity, and weak session
+identities. Dead local PIDs return `undefined`; foreign PIDs raise `badarg`.
+The caller builds its result through the existing destination term transaction.
+On-load and event match sources retain their existing semantic owners; an
+`all` result can import sources from distinct owners in one transaction.
+Rejected destination builds retry the retained snapshot without querying again.
+Loaded private functions and native BIF registrations both establish MFA
+existence. Live port targets currently have no selected tracing association,
+so their flags and tracer queries report the untraced state; `new_ports` has
+the same existing selected setter limitation. Port queries require exact VM
+port liveness rather than a process-wide fallback.
 
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;

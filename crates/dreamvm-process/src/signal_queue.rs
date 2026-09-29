@@ -34,6 +34,17 @@ pub enum ProcessBooleanQuery {
     SystemProcess,
 }
 
+/// Rootless suspension operation served by the target's sole owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum ProcessSuspensionControl {
+    /// A caller-side `unless_suspending` decision selects the increment once.
+    Suspend { increment: bool },
+    /// Release one caller hold.
+    Resume,
+}
+
 /// Opaque resident slot retained by one accepted process signal.
 ///
 /// The word has no public projection or constructor. The future destination
@@ -412,6 +423,23 @@ pub enum Signal {
         reply: crate::PreparedResidentSignalDelivery,
     },
 
+    /// Ordered suspension control carrying only preadmitted caller replies.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessSuspensionRequest {
+        requester: Pid,
+        control: ProcessSuspensionControl,
+        reply: crate::PreparedResidentSignalDelivery,
+        tag_reply: Option<crate::PreparedResidentSignalDelivery>,
+    },
+
+    /// Caller-ingress settlement of one exact origin count change.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessSuspensionReply {
+        target: Pid,
+        control: ProcessSuspensionControl,
+        fence: dreamvm_resources::ProcessSuspensionReplyFence,
+    },
+
     /// Caller-owned completion of one selected ordered liveness request.
     ///
     /// This signal is admitted through the requester's arrival authority. Its
@@ -615,6 +643,17 @@ impl Signal {
             Self::ProcessBooleanQuery { reply, query: _ } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
             }
+            Self::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+                let _: &Pid = requester;
+                let _: &ProcessSuspensionControl = control;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+                let _: &Option<crate::PreparedResidentSignalDelivery> = tag_reply;
+            }
+            Self::ProcessSuspensionReply { target, control, fence } => {
+                let _: &Pid = target;
+                let _: &ProcessSuspensionControl = control;
+                let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
+            }
             Self::ProcessLivenessReply { fence } => {
                 let _: &dreamvm_resources::ProcessLivenessReplyFence = fence;
             }
@@ -703,6 +742,8 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::ProcessSuspensionRequest { .. }
+            | Self::ProcessSuspensionReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }
@@ -766,6 +807,8 @@ impl Signal {
             | Self::InternalSystemTask { .. }
             | Self::ProcessBooleanQuery { .. }
             | Self::ProcessLivenessReply { .. }
+            | Self::ProcessSuspensionRequest { .. }
+            | Self::ProcessSuspensionReply { .. }
             | Self::IntrospectRequest { .. }
             | Self::IntrospectReply { .. }
             | Self::InetControlOwnerGrant { .. }

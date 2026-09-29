@@ -29,7 +29,7 @@ use dreamvm_bif_traits::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::Class;
-use dreamvm_error::{Exception, YieldingBifContinuation, YieldingBifStep};
+use dreamvm_error::{YieldingBifContinuation, YieldingBifStep};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifSeed, YieldingBifStart, YieldingListCell, YieldingResumeContext,
@@ -41,7 +41,7 @@ use dreamvm_process::{ProcessBifContext, process_bif::SelectedAtomInternRejectio
 use dreamvm_term::{
     LexicalTermClass, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
 };
-use dreamvm_term::{ReprOwned, ReprView, Term, format_float_scientific};
+use dreamvm_term::format_float_scientific;
 use erly_file_host_core::posix::io_error_to_posix;
 
 /// OTP's `ERTS_MAX_TUPLE_SIZE` -- the largest arity any tuple may have.
@@ -67,53 +67,6 @@ pub fn test_take_selected_map_size_invocations() -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Atom helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn atom_undefined() -> Term {
-    static UNDEF: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = UNDEF
-        .get_or_init(|| {
-            erly_symbols::Atom::from_utf8(b"undefined").expect("undefined is valid atom")
-        })
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
-fn atom_true() -> Term {
-    static TRUE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = TRUE
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"true").expect("true is valid atom"))
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
-fn atom_false() -> Term {
-    static FALSE: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = FALSE
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"false").expect("false is valid atom"))
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
-fn atom_ok() -> Term {
-    static OK: OnceLock<erly_symbols::Atom> = OnceLock::new();
-    let a = OK
-        .get_or_init(|| erly_symbols::Atom::from_utf8(b"ok").expect("ok is valid atom"))
-        .clone();
-    Term::atom(a)
-}
-
-#[inline]
-fn bool_term(b: bool) -> Term {
-    if b { atom_true() } else { atom_false() }
-}
-
-// ---------------------------------------------------------------------------
 // erlang:hd/1
 // ---------------------------------------------------------------------------
 
@@ -127,7 +80,7 @@ fn bool_term(b: bool) -> Term {
 ///
 /// The cons projection lends the exact head under the argument owner, and the
 /// destination-owned return terminal roots that child without adapting an
-/// owning [`Term`]. The tail word is validated with the cons cell, but its
+/// owning value. The tail word is validated with the cons cell, but its
 /// term class and value are unconstrained, matching OTP's acceptance of
 /// improper lists.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -205,7 +158,7 @@ fn selected_hd_exception<'call>(
 ///
 /// The cons projection lends the exact tail under the argument owner, and the
 /// destination-owned return terminal roots that child without adapting an
-/// owning [`Term`]. The head word is validated with the cons cell, but its
+/// owning value. The head word is validated with the cons cell, but its
 /// term class and value are unconstrained. The returned tail is likewise not
 /// required to be a list, matching OTP's acceptance of improper lists.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -2292,18 +2245,32 @@ fn apply_node_type_atom(name: &str, sel: &mut NodeSelection) -> bool {
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 0, cost = 0, charge_owner = "continuation")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "nodes",
+    arity = 0,
+    cost = 0,
+    charge_owner = "continuation"
+)]
 /// List visible connected peers from the calling VM's node directory.
 pub fn bif_nodes_0_selected<'call>(
-    _call: &mut NativeCall<'call>, _args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
-        has_type: false, info: None,
+        has_type: false,
+        info: None,
     }))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 1, cost = 0, charge_owner = "continuation")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "nodes",
+    arity = 1,
+    cost = 0,
+    charge_owner = "continuation"
+)]
 /// Select visible, hidden, local, or retained known node names.
 ///
 /// Accepts `visible`, `hidden`, `connected`, `this`, `known`, or a proper
@@ -2311,15 +2278,23 @@ pub fn bif_nodes_0_selected<'call>(
 /// retained by external identities and pending connections after disconnect.
 /// Invalid type names and improper lists raise `badarg`.
 pub fn bif_nodes_1_selected<'call>(
-    _call: &mut NativeCall<'call>, _args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
-        has_type: true, info: None,
+        has_type: true,
+        info: None,
     }))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "nodes", arity = 2, cost = 0, charge_owner = "continuation")]
+#[dreamvm_bif_macro::bif(
+    module = "erlang",
+    name = "nodes",
+    arity = 2,
+    cost = 0,
+    charge_owner = "continuation"
+)]
 /// List selected nodes with requested connection IDs and node categories.
 ///
 /// The options map accepts boolean `connection_id` and `node_type` keys.
@@ -2328,15 +2303,20 @@ pub fn bif_nodes_1_selected<'call>(
 /// `this`; retained disconnected entries report `known`. Their connection ID
 /// is `undefined`. Invalid options raise `badarg`.
 pub fn bif_nodes_2_selected<'call>(
-    call: &mut NativeCall<'call>, args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    use dreamvm_term::{LexicalBoundedMapField as Field, RegionSetBoundedMapProjection as Projection};
+    use dreamvm_term::{
+        LexicalBoundedMapField as Field, RegionSetBoundedMapProjection as Projection,
+    };
     let pairs = match args.with_term_ref(1, |value| value.bounded_map_pairs(2, 0)) {
         Ok(Ok(Projection::Pairs(pairs))) => pairs,
-        Ok(Ok(Projection::NotMap | Projection::Limit { .. })) =>
-            return selected_node_1_exception(call, ExceptionSpec::Badarg),
-        Ok(Err(RegionSetTermProjectionRejection::Allocation)) =>
-            return selected_node_1_exception(call, ExceptionSpec::SystemLimit),
+        Ok(Ok(Projection::NotMap | Projection::Limit { .. })) => {
+            return selected_node_1_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_node_1_exception(call, ExceptionSpec::SystemLimit);
+        }
         _ => return selected_node_1_exception(call, ExceptionSpec::RustPanic),
     };
     let mut info = NodesInfo::default();
@@ -2345,7 +2325,8 @@ pub fn bif_nodes_2_selected<'call>(
             return selected_node_1_exception(call, ExceptionSpec::Badarg);
         };
         let enabled = match value.as_str() {
-            "true" => true, "false" => false,
+            "true" => true,
+            "false" => false,
             _ => return selected_node_1_exception(call, ExceptionSpec::Badarg),
         };
         match key.as_str() {
@@ -2355,20 +2336,29 @@ pub fn bif_nodes_2_selected<'call>(
         }
     }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(NodesSeed {
-        has_type: true, info: Some(info),
+        has_type: true,
+        info: Some(info),
     }))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy, Default)]
-struct NodesInfo { connection_id: bool, node_type: bool }
+struct NodesInfo {
+    connection_id: bool,
+    node_type: bool,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct NodesSeed { has_type: bool, info: Option<NodesInfo> }
+struct NodesSeed {
+    has_type: bool,
+    info: Option<NodesInfo>,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for NodesSeed {
-    fn root_seed_count(&self) -> usize { if self.has_type { 2 } else { 1 } }
+    fn root_seed_count(&self) -> usize {
+        if self.has_type { 2 } else { 1 }
+    }
     fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
         match (self.has_type, index) {
             (true, 0) => Some(YieldingRootSeed::Argument(0)),
@@ -2376,33 +2366,50 @@ impl YieldingBifSeed for NodesSeed {
             _ => None,
         }
     }
-    fn bind(self: Box<Self>, roots: &[YieldingRootId], snapshots: &[dreamvm_error::YieldingMapSnapshotId])
-        -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
         if roots.len() != self.root_seed_count() || !snapshots.is_empty() {
             return Err(YieldingResumeFailure::InvalidRoot);
         }
         Ok(Box::new(NodesContinuation {
             type_cursor: self.has_type.then_some(roots[0]),
             type_initialized: !self.has_type,
-            selection: NodeSelection { visible: !self.has_type, ..NodeSelection::default() },
+            selection: NodeSelection {
+                visible: !self.has_type,
+                ..NodeSelection::default()
+            },
             result: *roots.last().ok_or(YieldingResumeFailure::InvalidRoot)?,
-            info: self.info, snapshot: None, local_node: None, category: 0, cursor: 0,
+            info: self.info,
+            snapshot: None,
+            local_node: None,
+            category: 0,
+            cursor: 0,
         }))
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct NodesContinuation {
-    type_cursor: Option<YieldingRootId>, type_initialized: bool,
-    selection: NodeSelection, result: YieldingRootId, info: Option<NodesInfo>,
+    type_cursor: Option<YieldingRootId>,
+    type_initialized: bool,
+    selection: NodeSelection,
+    result: YieldingRootId,
+    info: Option<NodesInfo>,
     snapshot: Option<Vec<dreamvm_term::VmNodeEntrySnapshot>>,
     local_node: Option<erly_symbols::Atom>,
-    category: u8, cursor: usize,
+    category: u8,
+    cursor: usize,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifContinuation for NodesContinuation {
-    fn resume(&mut self, context: &mut YieldingResumeContext<'_>) -> Result<YieldingBifStep, YieldingResumeFailure> {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0_usize;
         if let Some(cursor) = self.type_cursor {
             if !self.type_initialized {
@@ -2422,20 +2429,31 @@ impl YieldingBifContinuation for NodesContinuation {
                         YieldingListCell::Cons { head } => {
                             let atom = context.atom_identity(head)?;
                             context.release_root(head)?;
-                            if atom.as_ref().is_none_or(|atom| !apply_node_type_atom(atom.as_str(), &mut self.selection)) {
+                            if atom.as_ref().is_none_or(|atom| {
+                                !apply_node_type_atom(atom.as_str(), &mut self.selection)
+                            }) {
                                 context.raise_badarg()?;
-                                return Ok(YieldingBifStep::Complete { reductions: work.div_ceil(32) as u32 });
+                                return Ok(YieldingBifStep::Complete {
+                                    reductions: work.div_ceil(32) as u32,
+                                });
                             }
                         }
-                        YieldingListCell::Nil => { self.type_cursor = None; break; }
+                        YieldingListCell::Nil => {
+                            self.type_cursor = None;
+                            break;
+                        }
                         YieldingListCell::Improper => {
                             context.raise_badarg()?;
-                            return Ok(YieldingBifStep::Complete { reductions: work.div_ceil(32) as u32 });
+                            return Ok(YieldingBifStep::Complete {
+                                reductions: work.div_ceil(32) as u32,
+                            });
                         }
                     }
                 }
                 if self.type_cursor.is_some() {
-                    return Ok(YieldingBifStep::Yielded { reductions: work.div_ceil(32) as u32 });
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: work.div_ceil(32) as u32,
+                    });
                 }
             }
         }
@@ -2448,13 +2466,17 @@ impl YieldingBifContinuation for NodesContinuation {
                 }
                 Err(_) => {
                     context.raise_system_limit()?;
-                    return Ok(YieldingBifStep::Complete { reductions: u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX) });
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX),
+                    });
                 }
             }
         }
         let snapshot = self.snapshot.as_ref().expect("nodes snapshot initialized");
         let mut entries = Vec::new();
-        entries.try_reserve_exact(16).map_err(|_| YieldingResumeFailure::Allocation)?;
+        entries
+            .try_reserve_exact(16)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
         let mut category = self.category;
         let mut cursor = self.cursor;
         let mut scanned = 0;
@@ -2462,36 +2484,78 @@ impl YieldingBifContinuation for NodesContinuation {
             if category == 0 {
                 category = 1;
                 if self.selection.this || self.selection.known {
-                    entries.push((self.local_node.as_ref().expect("nodes local identity captured").clone(), "this", None));
+                    entries.push((
+                        self.local_node
+                            .as_ref()
+                            .expect("nodes local identity captured")
+                            .clone(),
+                        "this",
+                        None,
+                    ));
                 }
                 continue;
             }
-            if cursor == snapshot.len() { category += 1; cursor = 0; continue; }
+            if cursor == snapshot.len() {
+                category += 1;
+                cursor = 0;
+                continue;
+            }
             let entry = &snapshot[cursor];
-            cursor += 1; scanned += 1;
+            cursor += 1;
+            scanned += 1;
             let selected = match (category, entry.connected) {
-                (1, Some(metadata)) if (self.selection.visible || self.selection.known) && metadata.visibility == dreamvm_term::VmNodeVisibility::Visible => Some(("visible", Some(metadata.connection_id))),
-                (2, Some(metadata)) if (self.selection.hidden || self.selection.known) && metadata.visibility == dreamvm_term::VmNodeVisibility::Hidden => Some(("hidden", Some(metadata.connection_id))),
-                (3, None) if self.selection.known && Some(&entry.node) != self.local_node.as_ref() => Some(("known", None)),
+                (1, Some(metadata))
+                    if (self.selection.visible || self.selection.known)
+                        && metadata.visibility == dreamvm_term::VmNodeVisibility::Visible =>
+                {
+                    Some(("visible", Some(metadata.connection_id)))
+                }
+                (2, Some(metadata))
+                    if (self.selection.hidden || self.selection.known)
+                        && metadata.visibility == dreamvm_term::VmNodeVisibility::Hidden =>
+                {
+                    Some(("hidden", Some(metadata.connection_id)))
+                }
+                (3, None)
+                    if self.selection.known && Some(&entry.node) != self.local_node.as_ref() =>
+                {
+                    Some(("known", None))
+                }
                 _ => None,
             };
-            if let Some((kind, cid)) = selected { entries.push((entry.node.clone(), kind, cid)); }
+            if let Some((kind, cid)) = selected {
+                entries.push((entry.node.clone(), kind, cid));
+            }
         }
         work = work.saturating_add(scanned).saturating_add(entries.len());
         if !entries.is_empty() {
             let info = self.info;
             context.replace_root(self.result, &[self.result], move |builder, roots| {
-                let mut result = builder.existing(roots.get(0).ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?)?;
+                let mut result = builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
                 for (node, kind, cid) in entries {
                     let mut head = builder.atom(node)?;
                     if let Some(info) = info {
                         let mut pairs = Vec::new();
-                        pairs.try_reserve_exact(2).map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                        pairs
+                            .try_reserve_exact(2)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
                         if info.connection_id {
-                            let value = match cid { Some(cid) => builder.unsigned_integer(u64::from(cid))?, None => builder.atom(erly_symbols::Atom::known("undefined"))? };
+                            let value = match cid {
+                                Some(cid) => builder.unsigned_integer(u64::from(cid))?,
+                                None => builder.atom(erly_symbols::Atom::known("undefined"))?,
+                            };
                             pairs.push((erly_symbols::Atom::known("connection_id"), value));
                         }
-                        if info.node_type { pairs.push((erly_symbols::Atom::known("node_type"), builder.atom(erly_symbols::Atom::known(kind))?)); }
+                        if info.node_type {
+                            pairs.push((
+                                erly_symbols::Atom::known("node_type"),
+                                builder.atom(erly_symbols::Atom::known(kind))?,
+                            ));
+                        }
                         let map = builder.ordered_atom_map(&pairs)?;
                         head = builder.tuple(&[head, map])?;
                     }
@@ -2500,12 +2564,15 @@ impl YieldingBifContinuation for NodesContinuation {
                 builder.select_result(result)
             })?;
         }
-        self.category = category; self.cursor = cursor;
+        self.category = category;
+        self.cursor = cursor;
         let reductions = u32::try_from(work.div_ceil(32)).unwrap_or(u32::MAX);
         if category == 4 {
             context.return_root(self.result)?;
             Ok(YieldingBifStep::Complete { reductions })
-        } else { Ok(YieldingBifStep::Yielded { reductions }) }
+        } else {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
     }
 }
 
@@ -2520,75 +2587,17 @@ impl YieldingBifContinuation for NodesContinuation {
 // erlang:system_flag/2 -- VM-global system flags.
 // ---------------------------------------------------------------------------
 
-/// `erlang:system_flag/2` -- set a VM-wide system flag.
+/// Set a VM flag and return its exact previous value.
 ///
-/// Full OTP BIF (`bif.c` `system_flag_2`). Flags implemented:
+/// Heap and traceback defaults affect subsequent processes. Scheduler count
+/// and binding options retain the current documented reporting policy.
+/// `max_heap_size` accepts an integer or an option map with a required `size`.
+/// Invalid flag values raise `badarg`; `error_logger` reports the `badopt`
+/// cause. The scheduler prepares the previous value before changing VM state.
 ///
-/// - `fullsweep_after` -- VM-wide default major-GC trigger (after N minor
-///   GCs). Stored in `SpawnDefaults`; applied to processes spawned after
-///   the change. Returns the previous integer value.
-///   OTP: clamps to `u16::MAX` internally (`Uint16 nval`).
-///
-/// - `min_heap_size` -- VM-wide default minimum heap size in term slots.
-///   Stored in `SpawnDefaults`; affects subsequently spawned processes.
-///   Returns the previous integer value.
-///
-/// - `min_bin_vheap_size` -- VM-wide default binary virtual heap minimum.
-///   Rounded through OTP's heap-size table, stored in `SpawnDefaults`, and
-///   applied to subsequently spawned processes. Returns the previous rounded
-///   integer value.
-///
-/// - `backtrace_depth` -- maximum stacktrace frames in exception stacktraces.
-///   Stored in `SpawnDefaults`. Capped at 128 (OTP's `MAX_BACKTRACE_SIZE`).
-///   Returns the previous integer value.
-///
-/// - `multi_scheduling` -- block / unblock multi-scheduler operation.
-///   Suspension is not implemented. `block` and `block_normal` return
-///   `blocked`; `unblock` and `unblock_normal` return `enabled`. This preserves
-///   the accepted compatibility return shape but does not stop sibling
-///   schedulers.
-///
-/// - `dirty_cpu_schedulers_online` -- set the VM's dirty-CPU compatibility
-///   online count. Accepts positive integers no greater than either the fixed
-///   dirty-CPU count or the current normal online count, returns the prior
-///   value, and updates `system_info(dirty_cpu_schedulers_online)`. DREAM has
-///   no separate dirty-CPU execution pool; this is compatibility state only.
-///
-/// - `schedulers_online` -- runtime-adjustable online scheduler count.
-///   Values from one through the VM's configured scheduler count are accepted;
-///   values outside that range raise `badarg`. Returns the prior online count.
-///   OTP: `bif.c::system_flag_2` `am_schedulers_online` ->
-///   `erts_set_schedulers_online`.
-///
-/// - `cpu_topology` -- set the CPU topology used by the scheduler bind logic.
-///   Deprecated in OTP 17, removed in OTP 18, but still present in some
-///   Erlang code that probes the VM. DREAM has no scheduler binding; any
-///   term is accepted and the prior value is returned.
-///   OTP: `bif.c::system_flag_2` `cpu_topology` -> `erts_set_cpu_topology`.
-///   The value is stored per VM for honest read-back; DREAM does not currently
-///   use it to bind scheduler threads.
-///
-/// - `microstate_accounting` -- enable/disable/reset per-thread microstate
-///   accounting (`msacc`). Accepted values: `true`, `false`, `reset`. Returns
-///   the prior enabled boolean and toggles the real per-VM counters (see
-///   `crate::msacc`): enabling/`reset` clear the accumulators, the scheduler
-///   slot loop accumulates while enabled, and `statistics(microstate_
-///   accounting)` gathers the per-scheduler list.
-///   OTP: `bif.c::system_flag_2` `am_microstate_accounting` (conditional on
-///   `ERTS_ENABLE_MSACC`).
-///
-/// - `system_logger` -- stores the VM's system-level log destination and
-///   returns the prior value.
-///
-/// The retired `error_logger` key is not an OTP system flag. Calls with that
-/// key raise `badarg` with the `badopt` cause; the `error_logger` option inside
-/// `max_heap_size` remains a separate supported key.
-///
-/// All other flags raise `badarg`, matching OTP's runtime behaviour for
-/// unknown flags.
-///
-/// OTP source: `erts/emulator/beam/bif.c::system_flag_2`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// OTP source: `erts/emulator/beam/bif.c::system_flag_2` and
+/// `erl_gc.c::erts_max_heap_size`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "system_flag",
@@ -2596,618 +2605,169 @@ impl YieldingBifContinuation for NodesContinuation {
     cost = 2,
     wants_process = true
 )]
-pub fn bif_system_flag_2(
+pub fn bif_system_flag_2_selected<'call>(
     _caller: &dreamvm_term::Pid,
-    flag: Term,
-    value: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    match flag.view() {
-        ReprView::Atom(a) => {
-            let name = a.atom().as_str();
-            match name {
-                // ----------------------------------------------------------
-                // Spawn-defaults flags: stored in SpawnDefaults, affecting
-                // all processes spawned after the change.
-                // ----------------------------------------------------------
-                "fullsweep_after" => {
-                    // Value must be a non-negative integer.
-                    // OTP clamps to u16::MAX: `Uint16 nval = (n > (Sint)((Uint16)-1))
-                    //   ? ((Uint16)-1) : ((Uint16)n)`.
-                    let n = term_to_non_neg_integer(&value)?;
-                    let clamped = n.min(u16::MAX as i64) as u32;
-                    let prev = table.set_default_fullsweep_after(clamped);
-                    Ok(Term::from(prev as i64))
-                }
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let plan = match selected_system_flag_plan(args) {
+        Ok(plan) => plan,
+        Err(exception) => {
+            return call
+                .raise(exception)
+                .expect("system flag validation keeps its exception terminal");
+        }
+    };
+    let outcome = call
+        .return_atom(args, erly_symbols::Atom::known("ok"))
+        .unwrap_or_else(|_| {
+            call.raise(ExceptionSpec::SystemLimit)
+                .expect("system flag preparation keeps its exception terminal")
+        });
+    if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) {
+        process
+            .select_system_flag(plan)
+            .expect("one system flag effect per call");
+    }
+    outcome
+}
 
-                "min_heap_size" => {
-                    let n = term_to_non_neg_integer(&value)?;
-                    let prev = table.set_default_min_heap_size(n as usize);
-                    Ok(Term::from(prev as i64))
-                }
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_system_flag_projection<T>(
+    value: Result<T, RegionSetTermProjectionRejection>,
+) -> Result<T, ExceptionSpec> {
+    value.map_err(|rejection| match rejection {
+        RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    })
+}
 
-                "min_bin_vheap_size" => {
-                    let n = term_to_non_neg_integer(&value)?;
-                    let prev = table.set_default_min_bin_vheap_size(n as usize);
-                    Ok(Term::from(prev as i64))
-                }
-
-                "backtrace_depth" => {
-                    // OTP: `MAX_BACKTRACE_SIZE` is 128 (`error.h`).
-                    const MAX_BACKTRACE_SIZE: usize = 128;
-                    let n = term_to_non_neg_integer(&value)?;
-                    let capped = (n as usize).min(MAX_BACKTRACE_SIZE);
-                    let prev = table.set_default_backtrace_depth(capped);
-                    Ok(Term::from(prev as i64))
-                }
-
-                // ----------------------------------------------------------
-                // max_heap_size -- VM-wide default max heap size for new spawns.
-                //
-                // OTP: `bif.c::system_flag_2` `am_max_heap_size` ->
-                // `erts_max_heap_size` (erl_gc.c:3793) parses an integer or the
-                // `#{size, kill, error_logger, include_shared_binaries}` map,
-                // then validates `size < H_MIN_SIZE && size != 0 -> badarg`.
-                // Stores the new default in `H_MAX_SIZE` / `H_MAX_FLAGS`
-                // (DREAM: SpawnDefaults, applied to subsequently spawned
-                // processes) and returns the PRIOR value as the 4-key map via
-                // `erts_max_heap_size_map` (erl_gc.c:3776).
-                //
-                // Verified live vs OTP 29.0.5: default prior
-                // `#{error_logger => true, include_shared_binaries => false,
-                //    kill => true, size => 0}`; `size` below the current
-                // min_heap_size floor (and nonzero) -> badarg; a map with no
-                // `size` key -> badarg.
-                // ----------------------------------------------------------
-                "max_heap_size" => {
-                    let (new_size, new_kill, new_log, new_incl) = parse_max_heap_size(&value)?;
-                    // H_MIN_SIZE floor: the current VM-wide min_heap_size default.
-                    let h_min = table.default_min_heap_size();
-                    if new_size != 0 && new_size < h_min {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    let (prev_size, prev_kill, prev_log, prev_incl) =
-                        table.set_default_max_heap(new_size, new_kill, new_log, new_incl);
-                    Ok(build_max_heap_size_prior_map(
-                        prev_size, prev_kill, prev_log, prev_incl,
-                    ))
-                }
-
-                // ----------------------------------------------------------
-                // Multi-scheduling suspension remains unsupported.
-                // ----------------------------------------------------------
-                "multi_scheduling" => {
-                    // Accepted values: block | unblock | block_normal | unblock_normal.
-                    // Compatibility return shape only: block* returns `blocked`
-                    // / `blocked_normal`; unblock* returns `enabled`. DREAM does
-                    // not suspend sibling schedulers here.
-                    // Invalid value -> badarg.
-                    match value.view() {
-                        ReprView::Atom(a) => match a.atom().as_str() {
-                            "block" => Ok(atom_named("blocked")),
-                            "block_normal" => Ok(atom_named("blocked_normal")),
-                            "unblock" | "unblock_normal" => Ok(atom_named("enabled")),
-                            _ => Err(Exception::badarg_no_interner()),
-                        },
-                        _ => Err(Exception::badarg_no_interner()),
-                    }
-                }
-
-                "dirty_cpu_schedulers_online" => {
-                    // OTP's dirty-only `erts_set_schedulers_online` accepts
-                    // 1..=min(dirty_cpu_schedulers, schedulers_online), swaps
-                    // the online cell, and returns its prior value. DREAM has
-                    // no separate dirty worker pool, so this per-VM cell is
-                    // observable compatibility state and does not park or
-                    // activate worker threads.
-                    let n = term_to_non_neg_integer(&value)?;
-                    let prior = crate::vm_registries::with_current_or_fallback(|vm| {
-                        use std::sync::atomic::Ordering;
-                        let dirty_total = vm.dirty_cpu_schedulers.load(Ordering::Relaxed).max(1);
-                        let normal_online = vm.online_schedulers.load(Ordering::Relaxed).max(1);
-                        let max_online = dirty_total.min(normal_online) as i64;
-                        if n < 1 || n > max_online {
-                            return None;
-                        }
-                        Some(
-                            vm.dirty_cpu_schedulers_online
-                                .swap(n as usize, Ordering::AcqRel)
-                                as i64,
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_system_flag_plan(
+    args: BifArgs<'_>,
+) -> Result<dreamvm_process::process_bif::SelectedSystemFlag, ExceptionSpec> {
+    use dreamvm_process::process_bif::SelectedSystemFlag as Flag;
+    let name = args
+        .with_term_ref(0, |value| value.as_atom())
+        .map_err(|_| ExceptionSpec::RustPanic)?;
+    let name = selected_system_flag_projection(name)?.ok_or(ExceptionSpec::Badarg)?;
+    args.with_term_ref(1, |value| {
+        let atom =
+            || selected_system_flag_projection(value.as_atom())?.ok_or(ExceptionSpec::Badarg);
+        let nonnegative = || match selected_system_flag_projection(value.integer_sign_magnitude())?
+        {
+            TermIntegerSignMagnitude::Nonnegative(n) if n <= i64::MAX as u64 => Ok(n as usize),
+            _ => Err(ExceptionSpec::Badarg),
+        };
+        let small = || match value.as_small() {
+            Some(n) if n >= 0 => Ok(n as usize),
+            _ => Err(ExceptionSpec::Badarg),
+        };
+        let boolean = || match atom()?.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            _ => Err(ExceptionSpec::Badarg),
+        };
+        Ok(match name.as_str() {
+            "fullsweep_after" => Flag::FullsweepAfter(small()?.min(u16::MAX as usize) as u32),
+            "min_heap_size" => Flag::MinHeapSize(small()?),
+            "min_bin_vheap_size" => Flag::MinBinVheapSize(small()?),
+            "backtrace_depth" => Flag::BacktraceDepth(small()?.min(128)),
+            "max_heap_size" => {
+                let class = selected_system_flag_projection(value.class())?;
+                let (size, kill, error_logger, include_shared_binaries) =
+                    if let LexicalTermClass::Map { .. } = class {
+                        let get = |key| {
+                            selected_system_flag_projection(
+                                value.atom_map_scalar(&erly_symbols::Atom::known(key), usize::MAX),
+                            )
+                        };
+                        let size = match get("size")? {
+                            Some((None, Some(n))) if n >= 0 => n as usize,
+                            _ => return Err(ExceptionSpec::Badarg),
+                        };
+                        let flag = |key, default| match get(key)? {
+                            None => Ok(default),
+                            Some((Some(atom), None)) if atom.as_str() == "true" => Ok(true),
+                            Some((Some(atom), None)) if atom.as_str() == "false" => Ok(false),
+                            _ => Err(ExceptionSpec::Badarg),
+                        };
+                        (
+                            size,
+                            flag("kill", true)?,
+                            flag("error_logger", true)?,
+                            flag("include_shared_binaries", false)?,
                         )
-                    });
-                    match prior {
-                        Some(p) => Ok(Term::from(p)),
-                        None => Err(Exception::badarg_no_interner()),
-                    }
-                }
-
-                // ----------------------------------------------------------
-                // outstanding_system_requests_limit -- max in-flight system
-                // requests (used by `erts_internal:request_system_task` back-
-                // pressure). Runtime-adjustable knob.
-                //
-                // OTP: `bif.c::system_flag_2`
-                // `am_outstanding_system_requests_limit` ->
-                // `erts_set_outstanding_system_requests_limit`
-                // (beam_bif_load.c:114): rejects `val < 1 || val >
-                // ERTS_MAX_PROCESSES` (returns 0 -> badarg), else stores it and
-                // returns the PRIOR limit as a small integer.
-                // ERTS_MAX_PROCESSES = (1 << 27) - 1 = 134_217_727 (erl_ptab.h);
-                // the default limit is 64.
-                //
-                // Verified live vs OTP 29.0.5: default prior = 64; 0 / -1 /
-                // 134_217_728 -> badarg; 134_217_727 accepted.
-                //
-                // Self-contained store: no read side exists yet
-                // (system_info(outstanding_system_requests_limit) is a separate
-                // unimplemented key -- SEAM for a future read lane).
-                // ----------------------------------------------------------
-                "outstanding_system_requests_limit" => {
-                    const ERTS_MAX_PROCESSES: i64 = (1 << 27) - 1;
-                    let n = term_to_non_neg_integer(&value)?;
-                    if !(1..=ERTS_MAX_PROCESSES).contains(&n) {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    let prev = crate::vm_registries::with_current_or_fallback(|vm| {
-                        vm.system_flags
-                            .swap_outstanding_system_requests_limit(n as usize)
-                    });
-                    Ok(Term::from(prev as i64))
-                }
-
-                // ----------------------------------------------------------
-                // schedulers_online -- runtime-adjustable online scheduler count.
-                //
-                // OTP: `bif.c::system_flag_2` `am_schedulers_online` calls
-                // `erts_set_schedulers_online`, which validates the request,
-                // suspends/resumes the delta of scheduler threads, and returns the
-                // PREVIOUS online count as a small integer.
-                //
-                // Validation (verified live vs the mise-pinned OTP 29.0.5 at
-                // `+S 4`): `erts_set_schedulers_online` (erl_process.c:8241-8246)
-                // returns ERTS_SCHDLR_SSPND_EINVAL (-> badarg) for `N < 1` and
-                // for `N > erts_no_schedulers`. A non-integer / negative value is
-                // likewise badarg. `system_flag(schedulers_online, K)` returns
-                // the prior online count; `system_info(schedulers_online)` then
-                // reflects `K`; `system_info(schedulers)` (the total) is
-                // UNCHANGED. Probe at `+S 4`: set 2 -> prior 4, online now 2;
-                // set 1 -> prior 2, online now 1; 0 / -1 / 5 / foo -> badarg.
-                //
-                // DREAM validates against the fixed total, stores the new online
-                // count, and returns the prior value. Under pinned residency it
-                // cannot suspend a complete owner, so every physical scheduler
-                // continues its ordinary drive loop. The count is reporting and
-                // configuration state until owner-granted transfer exists.
-                // `system_info(schedulers_online)` reads the live atomic, including
-                // later in this same reduction slot.
-                //
-                // OTP also adjusts `dirty_cpu_schedulers_online`
-                // proportionally (`dirty_no = dirty_online*onln_pct/100`, with
-                // a floor of one). DREAM applies that transition to its
-                // compatibility readback cell without changing worker
-                // execution topology.
-                //
-                // OTP reference: erts/emulator/beam/bif.c::system_flag_2
-                // (am_schedulers_online, ERTS_SCHDLR_SSPND_DONE path);
-                // erl_process.c::erts_set_schedulers_online (8241-8246 EINVAL,
-                // 8296-8301 prior-count return).
-                // ----------------------------------------------------------
-                "schedulers_online" => {
-                    // badarg on non-integer / negative before touching state.
-                    let n = term_to_non_neg_integer(&value)?;
-                    // Validate against the fixed total and swap the online cell
-                    // in a single borrow so validation and the store never race
-                    // a concurrent reader across the two atomics. Returns the
-                    // prior online count, or `None` when out of range (badarg).
-                    let prior = crate::vm_registries::with_current_or_fallback(|vm| {
-                        use std::sync::atomic::Ordering;
-                        let total = vm.total_schedulers.load(Ordering::Relaxed).max(1) as i64;
-                        if n < 1 || n > total {
-                            return None;
-                        }
-                        let prior = vm.online_schedulers.swap(n as usize, Ordering::AcqRel);
-                        if prior != n as usize {
-                            let dirty_total =
-                                vm.dirty_cpu_schedulers.load(Ordering::Relaxed).max(1);
-                            let dirty_online = vm
-                                .dirty_cpu_schedulers_online
-                                .load(Ordering::Relaxed)
-                                .max(1);
-                            let total_pct = dirty_total * 100 / total as usize;
-                            let online_pct = n as usize * total_pct / prior.max(1);
-                            let adjusted = (dirty_online * online_pct / 100)
-                                .max(1)
-                                .min(dirty_total)
-                                .min(n as usize);
-                            vm.dirty_cpu_schedulers_online
-                                .store(adjusted, Ordering::Release);
-                        }
-                        Some(prior as i64)
-                    });
-                    match prior {
-                        Some(p) => Ok(Term::from(p)),
-                        None => Err(Exception::badarg_no_interner()),
-                    }
-                }
-
-                // ----------------------------------------------------------
-                // cpu_topology -- CPU topology for scheduler binding.
-                //
-                // OTP: deprecated since OTP 17, scheduled for removal in
-                // OTP 18 (the warning in bif.c is still present). Calls
-                // `erts_set_cpu_topology`; valid values are lists or
-                // `undefined`. DREAM has no scheduler binding; accept any
-                // term and return the prior value.
-                //
-                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
-                // "cpu_topology" branch (~line 5254).
-                // ----------------------------------------------------------
-                "cpu_topology" => {
-                    // STUB: stored for honest read-back; DREAM has no CPU binding.
-                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
-                        vm.system_flags.swap_cpu_topology(&value)
-                    }))
-                }
-
-                // ----------------------------------------------------------
-                // scheduler_bind_type -- store the CPU-bind order, return the
-                // PRIOR order; the read side is
-                // `erlang:system_info(scheduler_bind_type)`.
-                //
-                // OTP: `bif.c::system_flag_2` "scheduler_bind_type" ->
-                // `erts_bind_schedulers` (erl_cpu_topology.c:714). On a machine
-                // with CPU-binding support + a detected topology (this box and
-                // DREAM's Linux differential target), OTP accepts every valid
-                // bind-type atom, stores it, and returns the previous bind order.
-                //
-                // The bind order is a stored configuration value with no
-                // observable CPU-placement effect at N=1: OTP's own
-                // `system_info(scheduler_bindings)` reads `{unbound}` at N=1
-                // regardless of the bind type (verified live vs OTP 29.0.5). So
-                // DREAM has no OS-affinity binding. The stored configuration
-                // reproduces the N=1 observable (store / return-prior /
-                // read-back), while N>1 placement remains unsupported.
-                //
-                // `default_bind` is NOT topology-derived: OTP `#define`s
-                // `ERTS_CPU_BIND_DEFAULT_BIND` as a compile-time alias of
-                // `ERTS_CPU_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD`
-                // (erl_cpu_topology.c:82). The canonical cell in `dreamvm-process`
-                // normalises `default_bind` to `thread_no_node_processor_spread`
-                // on store, matching OTP's read-back and next-call prior exactly.
-                //
-                // A non-atom value or an unrecognised bind-type atom is `badarg`
-                // (OTP's final `else` in `erts_bind_schedulers`).
-                // ----------------------------------------------------------
-                "scheduler_bind_type" => match value.view() {
-                    ReprView::Atom(a) => {
-                        match dreamvm_process::set_scheduler_bind_type(a.atom().as_str()) {
-                            Some(prior) => Ok(atom_named(prior)),
-                            None => Err(Exception::badarg_no_interner()),
-                        }
-                    }
-                    _ => Err(Exception::badarg_no_interner()),
-                },
-
-                // ----------------------------------------------------------
-                // microstate_accounting -- per-scheduler msacc counters.
-                //
-                // OTP: conditional on `ERTS_ENABLE_MSACC`; values are
-                // `true`, `false`, or `reset`. Returns the previous enabled
-                // state as a boolean. Enabling and `reset` both clear the
-                // accumulated counters (`erl_msacc.c::erts_msacc_set_status` /
-                // `reset_msacc`).
-                //
-                // DREAM accounts per-scheduler thread-state time at the slot
-                // boundary (see `crate::msacc`); the flag + counters live on
-                // the per-VM `VmRegistries`. The scheduler slot loop reads the
-                // flag (one `Relaxed` load) and only accumulates when enabled,
-                // so the disabled default is zero-cost (OTP's contract).
-                //
-                // OTP reference: erts/emulator/beam/bif.c::system_flag_2
-                // (`am_microstate_accounting` branch, inside
-                // `#ifdef ERTS_ENABLE_MSACC`).
-                // ----------------------------------------------------------
-                "microstate_accounting" => {
-                    // Valid values: true | false | reset. `reset` -> None
-                    // (leave the enable flag, clear the counters).
-                    let new_state = match value.view() {
-                        ReprView::Atom(a) => match a.atom().as_str() {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            "reset" => None,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        },
-                        _ => return Err(Exception::badarg_no_interner()),
+                    } else {
+                        (small()?, true, true, false)
                     };
-                    let prev = crate::msacc::set_enabled(new_state);
-                    Ok(bool_term(prev))
-                }
-
-                // ----------------------------------------------------------
-                // scheduler_wall_time -- per-scheduler busy-time vs wall-time.
-                //
-                // OTP: `system_flag(scheduler_wall_time, Boolean)` enables /
-                // disables per-scheduler wall-time accounting and returns the
-                // previous boolean. In OTP this routes through pure Erlang
-                // (`erlang.erl` -> `erts_internal:system_flag_scheduler_wall_time/1`
-                // -> `kernel_refc:scheduler_wall_time/1`) which refcounts the
-                // enablement per enabling-process; the underlying per-scheduler
-                // records live in `erl_process.c`.
-                //
-                // DREAM accounts per-scheduler busy microseconds at the slot
-                // boundary (see `crate::scheduler_wall_time`); the flag +
-                // accumulators live on the per-VM `VmRegistries`. The scheduler
-                // slot loop reads the flag (one `Relaxed` load) and only
-                // accumulates when enabled, so the disabled default is zero-cost.
-                // DREAM uses a simple VM-global enable (last writer wins) rather
-                // than OTP's per-process refcount: single-tenant, no adversarial
-                // second enabler to refcount against (the same simplification as
-                // `microstate_accounting`).
-                //
-                // Read back via `erlang:statistics(scheduler_wall_time)`.
-                //
-                // OTP reference: erts/preloaded/src/erlang.erl::system_flag/2
-                // (`scheduler_wall_time` clause); erts_internal.erl::
-                // system_flag_scheduler_wall_time/1; erl_process.c (records).
-                // ----------------------------------------------------------
-                "scheduler_wall_time" => {
-                    // Value must be a boolean atom; anything else is badarg.
-                    let enable = match value.view() {
-                        ReprView::Atom(a) => match a.atom().as_str() {
-                            "true" => true,
-                            "false" => false,
-                            _ => return Err(Exception::badarg_no_interner()),
-                        },
-                        _ => return Err(Exception::badarg_no_interner()),
-                    };
-                    let prev = crate::scheduler_wall_time::set_enabled(enable);
-                    Ok(bool_term(prev))
-                }
-
-                // ----------------------------------------------------------
-                // sequential_tracer -- the node-global seq_trace system tracer.
-                //
-                // `seq_trace:set_system_tracer/1` calls
-                // `erlang:system_flag(sequential_tracer, Tracer)`. `Tracer` is a
-                // pid (the tracer process) or `false` to clear it. Returns the
-                // prior tracer pid, or `false` when none was set.
-                //
-                // OTP source: `bif.c::system_flag_2` `am_sequential_tracer` ->
-                // `erts_set_system_seq_tracer` (`erl_trace.c:449`).
-                // ----------------------------------------------------------
-                "sequential_tracer" => {
-                    // Accept a pid (set) or `false` (clear). Tracer modules and
-                    // ports are v0.6-OUT here (single-tenant; the pid tracer is
-                    // what `seq_trace:set_system_tracer/1` installs in practice).
-                    let new_tracer = match value.view() {
-                        ReprView::Pid(p)
-                            if p.local_parts(table.identity_domain()).is_some()
-                                && table.is_alive_observed(p) =>
-                        {
-                            Some(p.clone())
-                        }
-                        ReprView::Atom(a) if a.atom().as_str() == "false" => None,
-                        _ => return Err(Exception::badarg_no_interner()),
-                    };
-                    let prev = crate::seq_trace::set_system_seq_tracer(new_tracer);
-                    Ok(match prev {
-                        Some(pid) => Term::pid(pid),
-                        None => atom_false(),
-                    })
-                }
-
-                // ----------------------------------------------------------
-                // reset_seq_trace -- clear every process's seq_trace token.
-                //
-                // `seq_trace:reset_trace/0` calls
-                // `erlang:system_flag(reset_seq_trace, true)`. OTP walks the
-                // whole process table, sets each `seq_trace_token = NIL`, zeros
-                // the serial clock/lastcnt, and drops the tokens queued on
-                // in-flight messages, then returns `true`. The flag value is
-                // ignored (OTP does not type-check arg 2 on this arm).
-                //
-                // OTP source: `bif.c::system_flag_2` `am_reset_seq_trace`.
-                // ----------------------------------------------------------
-                "reset_seq_trace" => {
-                    table.clear_all_seq_trace_tokens();
-                    Ok(atom_true())
-                }
-
-                // ----------------------------------------------------------
-                // trace_control_word -- the VM-global 32-bit word behind the
-                // match-spec `set_tcw` / `get_tcw` PAM opcodes.
-                //
-                // OTP: `bif.c::system_flag_2` `am_trace_control_word` ->
-                // `db_set_trace_control_word` (erl_db_util.c:1091): parses the
-                // value as a Uint that must fit in 32 bits (`val != (Uint32)val`
-                // -> badarg), stores it with an atomic xchg, and returns the
-                // PRIOR 32-bit word as an integer. The store is the VM-global
-                // cell in `dreamvm-process`; the read side
-                // (`erlang:system_info(trace_control_word)` + the match-spec
-                // `get_tcw` opcode) reads the SAME cell via
-                // `dreamvm_process::trace_control_word()`. That read side is
-                // owned by the interp match-spec lane (SEAM).
-                //
-                // Verified live vs OTP 29.0.5: fresh prior = 0; after set(5),
-                // system_info(trace_control_word) = 5; 2^32 and negatives ->
-                // badarg; 2^32-1 accepted.
-                // ----------------------------------------------------------
-                "trace_control_word" => {
-                    let n = term_to_non_neg_integer(&value)?;
-                    if n > u32::MAX as i64 {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    let prev = dreamvm_process::set_trace_control_word(n as u32);
-                    Ok(Term::from(prev as i64))
-                }
-
-                // ----------------------------------------------------------
-                // time_offset -- `system_flag(time_offset, finalize)` finalizes
-                // the Erlang monotonic time offset (single-time-warp mode).
-                //
-                // OTP: `bif.c::system_flag_2` `am_time_offset` +
-                // `ERTS_IS_ATOM_STR("finalize", ...)` -> `erts_finalize_time_offset`
-                // (erl_time_sup.c:1358). The result is mode-dependent:
-                //   no_time_warp     -> final
-                //   single_time_warp -> preliminary (first finalize) | final
-                //   multi_time_warp  -> volatile (offset is always live; nothing
-                //                        to finalize)
-                // DREAM runs in `multi_time_warp` mode (see
-                // system_info(time_warp_mode)), so finalize reports `volatile`
-                // with no finalization substrate required. Verified live vs OTP
-                // 29.0.5 (multi_time_warp) = volatile.
-                //
-                // Only the `finalize` value is defined; any other value falls
-                // through to badarg (OTP's `else if` requires the atom
-                // `finalize`, otherwise the unknown-flag badarg fires).
-                // ----------------------------------------------------------
-                "time_offset" => match value.view() {
-                    ReprView::Atom(a) if a.atom().as_str() == "finalize" => {
-                        Ok(atom_named("volatile"))
-                    }
-                    _ => Err(Exception::badarg_no_interner()),
-                },
-
-                // ----------------------------------------------------------
-                // system_logger -- where the EMULATOR sends the log events it
-                // generates itself (uncaught-error crash reports, GC warnings).
-                //
-                // `kernel`'s `logger_proxy` owns this flag: it claims the role
-                // in `init/1`, releases it to `undefined` while in drop mode or
-                // after an overload kill, and hands it back to `whereis(logger)`
-                // on an ordinary terminate. `erlang:system_info(system_logger)`
-                // reads it back, which is how `logger_proxy_SUITE` proves the
-                // proxy restarted.
-                //
-                // Exactly three value shapes are accepted -- the atom `logger`,
-                // the atom `undefined`, or a LOCAL pid. Anything else is
-                // `badarg`, including a remote pid: the emulator's system
-                // message dispatcher can only enqueue into a local mailbox.
-                //
-                // OTP: `bif.c::system_flag_2` `system_logger` ->
-                // `erl_trace.c::erts_set_system_logger`, which returns
-                // `THE_NON_VALUE` (-> `badarg`) for anything outside that set.
-                // ----------------------------------------------------------
-                "system_logger" => {
-                    match value.view() {
-                        ReprView::Atom(a)
-                            if matches!(a.atom().as_str(), "logger" | "undefined") => {}
-                        ReprView::Pid(p) if p.local_parts(table.identity_domain()).is_some() => {}
-                        _ => return Err(Exception::badarg_no_interner()),
-                    }
-                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
-                        vm.system_flags.swap_system_logger(&value)
-                    }))
-                }
-
-                // OTP 29 has no `error_logger` system flag. Reject the old
-                // DREAM read-back extension with OTP's bad-option cause.
-                "error_logger" => Err(os_badopt()),
-
-                _ => Err(Exception::badarg_no_interner()),
-            }
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// Parse the `erlang:system_flag(max_heap_size, V)` value: either a
-/// non-negative small integer or a `#{size, kill, error_logger,
-/// include_shared_binaries}` map. Returns
-/// `(size, kill, error_logger, include_shared_binaries)`.
-///
-/// Mirrors OTP `erl_gc.c::erts_max_heap_size` (erl_gc.c:3793): the integer form
-/// resets the flags to the VM defaults (`H_MAX_FLAGS`: kill + error_logger on,
-/// include-shared-binaries off); the map form requires a non-negative
-/// small-integer `size` key and validates each optional flag as exactly
-/// `true` / `false`. Any deviation is `badarg`. Unknown map keys are ignored
-/// (OTP probes only the four known keys via `erts_maps_get`).
-fn parse_max_heap_size(value: &Term) -> Result<(usize, bool, bool, bool), Exception> {
-    match value.view() {
-        ReprView::Int(n) if n >= 0 => Ok((n as usize, true, true, false)),
-        ReprView::Map(_) | ReprView::HamtMap(_) => {
-            // `size` is mandatory and must be a non-negative small integer.
-            let size = match max_heap_map_get(value, "size") {
-                Some(s) => match s.view() {
-                    ReprView::Int(n) if n >= 0 => n as usize,
-                    _ => return Err(Exception::badarg_no_interner()),
-                },
-                None => return Err(Exception::badarg_no_interner()),
-            };
-            let kill = max_heap_flag(value, "kill", true)?;
-            let log = max_heap_flag(value, "error_logger", true)?;
-            let incl = max_heap_flag(value, "include_shared_binaries", false)?;
-            Ok((size, kill, log, incl))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// Look up a key (by atom name) in a `max_heap_size` map term, across both the
-/// flat-map and HAMT representations. Returns `None` when the key is absent.
-fn max_heap_map_get(map: &Term, key: &str) -> Option<Term> {
-    match map.view() {
-        ReprView::Map(sm) => {
-            for (k, v) in sm.iter() {
-                if is_atom_named_val(k, key) {
-                    return Some(v.clone());
+                Flag::MaxHeapSize {
+                    size,
+                    kill,
+                    error_logger,
+                    include_shared_binaries,
                 }
             }
-            None
-        }
-        ReprView::HamtMap(h) => {
-            for (k, v) in h.iter() {
-                if is_atom_named_val(k, key) {
-                    return Some(v.clone());
+            "multi_scheduling" => Flag::MultiScheduling(match atom()?.as_str() {
+                "block" => erly_symbols::Atom::known("blocked"),
+                "block_normal" => erly_symbols::Atom::known("blocked_normal"),
+                "unblock" | "unblock_normal" => erly_symbols::Atom::known("enabled"),
+                _ => return Err(ExceptionSpec::Badarg),
+            }),
+            "dirty_cpu_schedulers_online" => Flag::DirtyCpuSchedulersOnline(nonnegative()?),
+            "outstanding_system_requests_limit" => {
+                let n = nonnegative()?;
+                if !(1..=((1 << 27) - 1)).contains(&n) {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                Flag::OutstandingSystemRequestsLimit(n)
+            }
+            "schedulers_online" => Flag::SchedulersOnline(nonnegative()?),
+            "cpu_topology" => Flag::CpuTopology { value_argument: 1 },
+            "scheduler_bind_type" => {
+                let name = atom()?;
+                if !matches!(
+                    name.as_str(),
+                    "unbound"
+                        | "spread"
+                        | "processor_spread"
+                        | "thread_spread"
+                        | "thread_no_node_processor_spread"
+                        | "default_bind"
+                        | "no_node_processor_spread"
+                        | "no_node_thread_spread"
+                        | "no_spread"
+                ) {
+                    return Err(ExceptionSpec::Badarg);
+                }
+                Flag::SchedulerBindType(name)
+            }
+            "microstate_accounting" => Flag::MicrostateAccounting(match atom()?.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                "reset" => None,
+                _ => return Err(ExceptionSpec::Badarg),
+            }),
+            "scheduler_wall_time" => Flag::SchedulerWallTime(boolean()?),
+            "sequential_tracer" => {
+                let pid = selected_system_flag_projection(value.with_pid(Clone::clone))?;
+                match pid {
+                    Some(pid) => Flag::SequentialTracer(Some(pid)),
+                    None if atom()?.as_str() == "false" => Flag::SequentialTracer(None),
+                    _ => return Err(ExceptionSpec::Badarg),
                 }
             }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Read a boolean flag key from a `max_heap_size` map: absent -> `default`,
-/// `true`/`false` -> the boolean, anything else -> `badarg` (OTP
-/// `erts_max_heap_size` rejects a non-boolean flag value).
-fn max_heap_flag(map: &Term, key: &str, default: bool) -> Result<bool, Exception> {
-    match max_heap_map_get(map, key) {
-        None => Ok(default),
-        Some(v) if is_atom_named_val(&v, "true") => Ok(true),
-        Some(v) if is_atom_named_val(&v, "false") => Ok(false),
-        Some(_) => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// Build the prior-value map returned by `system_flag(max_heap_size, _)`:
-/// the 4-key `#{size, kill, error_logger, include_shared_binaries}` shape OTP
-/// produces via `erts_max_heap_size_map` (erl_gc.c:3776). Map term equality is
-/// representation-independent, so key order is irrelevant.
-fn build_max_heap_size_prior_map(size: usize, kill: bool, log: bool, incl: bool) -> Term {
-    Term::map_from_pairs(vec![
-        (atom_named("size"), Term::from(size as i64)),
-        (atom_named("kill"), bool_term(kill)),
-        (atom_named("error_logger"), bool_term(log)),
-        (atom_named("include_shared_binaries"), bool_term(incl)),
-    ])
-}
-
-/// Extract a non-negative integer from a `Term`.
-///
-/// Returns the value as `i64` on success, or `badarg` if the term is not a
-/// non-negative integer.
-fn term_to_non_neg_integer(t: &Term) -> Result<i64, Exception> {
-    match t.view() {
-        ReprView::Int(n) if n >= 0 => Ok(n),
-        ReprView::BigInt(b) => {
-            use num_traits::ToPrimitive;
-            match b.to_i64() {
-                Some(n) if n >= 0 => Ok(n),
-                _ => Err(Exception::badarg_no_interner()),
-            }
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
+            "reset_seq_trace" => Flag::ResetSeqTrace,
+            "trace_control_word" => Flag::TraceControlWord(
+                u32::try_from(nonnegative()?).map_err(|_| ExceptionSpec::Badarg)?,
+            ),
+            "time_offset" if atom()?.as_str() == "finalize" => Flag::TimeOffset,
+            "error_logger" => return Err(ExceptionSpec::BadOption),
+            _ => return Err(ExceptionSpec::Badarg),
+        })
+    })
+    .map_err(|_| ExceptionSpec::RustPanic)?
 }
 
 /// `erlang:yield/0` - end the caller's current scheduler slot.
@@ -4969,12 +4529,6 @@ impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
             result => result,
         }
     }
-}
-
-/// `true` if `term` is the atom with the given name. Local helper for the
-/// SSL option value checks use this helper without the process atom cache.
-fn is_atom_named_val(term: &Term, name: &str) -> bool {
-    matches!(term.view(), ReprView::Atom(idx) if idx.atom().as_str() == name)
 }
 
 // ---------------------------------------------------------------------------
@@ -9333,7 +8887,6 @@ mod display_write_tests {
         assert_eq!(writer.write_attempts, 7);
         assert_eq!(writer.flush_attempts, 3);
     }
-
 }
 
 // ---------------------------------------------------------------------------
@@ -10894,9 +10447,7 @@ fn selected_binary_to_atom<'call>(
     };
     let mut bytes = [0u8; SELECTED_ATOM_MAX_UTF8_BYTES];
     match args.with_term_ref(0, |value| {
-        value.with_binary_window(0, length, |window| {
-            bytes[..length].copy_from_slice(window)
-        })
+        value.with_binary_window(0, length, |window| bytes[..length].copy_from_slice(window))
     }) {
         Ok(Ok(Some(()))) => {}
         Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::RustPanic),
@@ -11385,10 +10936,6 @@ fn digit_value(cp: i64, base: u32) -> Option<u32> {
         _ => return None,
     };
     (d < base).then_some(d)
-}
-
-fn atom_named(s: &str) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
 
 // ---------------------------------------------------------------------------
@@ -11941,1094 +11488,4 @@ pub fn bif_code_set_coverage_mode_selected<'call>(
     } else {
         selected_coverage_raise(call, ExceptionSpec::Badarg)
     }
-}
-#[cfg(test)]
-mod phase4_iter_tests {
-    use super::*;
-
-    fn atom(s: &str) -> Term {
-        Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).unwrap())
-    }
-
-    /// Call `erlang:system_flag/2` from a unit test. The BIF became
-    /// `wants_process = true` for the `reset_seq_trace` arm (which walks the
-    /// process table); the other flags ignore the table. Spin up a throwaway
-    /// caller pid + table so the existing pure-flag tests keep their
-    /// two-argument call shape.
-    fn sysflag(flag: Term, value: Term) -> Result<Term, Exception> {
-        sysflag_on(
-            std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
-            flag,
-            value,
-        )
-    }
-
-    fn sysflag_on(
-        spawn_defaults: std::sync::Arc<dreamvm_process::SpawnDefaultsStore>,
-        flag: Term,
-        value: Term,
-    ) -> Result<Term, Exception> {
-        use std::sync::Arc;
-        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table =
-            dreamvm_process::ProcessTable::new_with_spawn_defaults(atom_table, spawn_defaults);
-        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-        let caller = table
-            .resident_pid(&pid)
-            .expect("spawned pid belongs to this process table");
-        bif_system_flag_2_inner(
-            &caller,
-            flag,
-            value,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-    }
-
-    fn sysflag_on_vm(
-        vm: std::sync::Arc<crate::vm_registries::VmRegistries>,
-        flag: Term,
-        value: Term,
-    ) -> Result<Term, Exception> {
-        struct ClearVm;
-        impl Drop for ClearVm {
-            fn drop(&mut self) {
-                crate::vm_registries::clear_current_vm();
-            }
-        }
-
-        let atom_table = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new_with_spawn_defaults(
-            atom_table,
-            std::sync::Arc::clone(&vm.spawn_defaults),
-        );
-        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-        let caller = table
-            .resident_pid(&pid)
-            .expect("spawned pid belongs to this process table");
-        crate::vm_registries::set_current_vm(vm);
-        let _clear = ClearVm;
-        bif_system_flag_2_inner(
-            &caller,
-            flag,
-            value,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-    }
-    fn bin(s: &str) -> Term {
-        Term::binary(s.as_bytes().to_vec())
-    }
-    fn list_of_ints(items: &[i64]) -> Term {
-        items
-            .iter()
-            .rev()
-            .fold(Term::nil(), |acc, &n| Term::cons(Term::int(n), acc))
-    }
-
-    // ---- list_to_binary / binary_to_list ----
-
-    #[test]
-    fn list_to_binary_flat_bytes() {
-        let r = bif_list_to_binary_inner(list_of_ints(&[b'a' as i64, b'b' as i64, b'c' as i64]))
-            .unwrap();
-        assert_eq!(r, bin("abc"));
-    }
-
-    #[test]
-    fn list_to_binary_rejects_bare_binary_top_level() {
-        // OTP: list_to_binary requires a list at the top frame.
-        // is_list(<<"abc">>) is false.
-        let r = bif_list_to_binary_inner(bin("abc"));
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn list_to_binary_accepts_nested_iolist() {
-        // [<<"he">>, [<<"ll">>, "o"]]
-        let s = list_of_ints(&[b'o' as i64]);
-        let mid = Term::cons(bin("ll"), Term::cons(s, Term::nil()));
-        let outer = Term::cons(bin("he"), Term::cons(mid, Term::nil()));
-        let r = bif_list_to_binary_inner(outer).unwrap();
-        assert_eq!(r, bin("hello"));
-    }
-
-    #[test]
-    fn list_to_binary_stack_safe_on_long_flat_list() {
-        let bytes: Vec<i64> = (0..10_000).map(|_| 65i64).collect();
-        let list = list_of_ints(&bytes);
-        let r = bif_list_to_binary_inner(list).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Binary(b) => {
-                assert_eq!(b.len(), 10_000);
-                assert!(b.iter().all(|&c| c == b'A'));
-            }
-            other => panic!("expected Binary, got {other:?}"),
-        }
-    }
-
-
-    // ref_to_list / pid_to_list / port_to_list moved to process.rs and
-    // are now process-BIFs reading the local node atom from
-    // ProcessTable. Their tests live alongside in process.rs.
-
-    // ---- erlang:system_flag/2 ----
-    //
-    // These tests exercise the BIF layer in isolation (no scheduler running).
-    // They verify that each flag:
-    //   (a) returns the prior value on set, and
-    //   (b) accepts valid values and rejects invalid ones with badarg.
-    //
-    // GC-default flags write through an explicit per-VM store. Tests retain a
-    // handle across calls so return-prior semantics are exercised without
-    // sharing state with sibling tests.
-    //
-    // OTP source: erts/emulator/beam/bif.c::system_flag_2.
-
-    // -- fullsweep_after --
-
-    #[test]
-    fn system_flag_fullsweep_after_returns_prior_and_clamps() {
-        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let original = store.get().fullsweep_after;
-
-        // Set a known value; prior must equal the original.
-        let a1 = atom("fullsweep_after");
-        let prior = sysflag_on(std::sync::Arc::clone(&store), a1.clone(), Term::int(42)).unwrap();
-        assert_eq!(
-            prior,
-            Term::int(original as i64),
-            "prior != original before first set"
-        );
-
-        // A second set must return the value we just wrote.
-        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a1.clone(), Term::int(100)).unwrap();
-        assert_eq!(prior2, Term::int(42), "prior != 42 on second set");
-
-        // Values beyond u16::MAX are clamped to u16::MAX (65535).
-        let prior3 = sysflag_on(
-            std::sync::Arc::clone(&store),
-            a1.clone(),
-            Term::int(999_999),
-        )
-        .unwrap();
-        assert_eq!(prior3, Term::int(100), "prior != 100 on third set");
-        let after_clamp = store.get().fullsweep_after;
-        assert_eq!(
-            after_clamp,
-            u16::MAX as u32,
-            "large value was not clamped to u16::MAX"
-        );
-    }
-
-    #[test]
-    fn system_flag_fullsweep_after_rejects_negative() {
-        let r = sysflag(atom("fullsweep_after"), Term::int(-1));
-        assert!(r.is_err(), "negative fullsweep_after must be badarg");
-    }
-
-    // -- min_heap_size --
-
-    #[test]
-    fn system_flag_min_heap_size_returns_prior() {
-        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let original = store.get().min_heap_size;
-        let a = atom("min_heap_size");
-
-        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(512)).unwrap();
-        assert_eq!(
-            prior,
-            Term::int(original as i64),
-            "prior must equal original"
-        );
-
-        let prior2 = sysflag_on(store, a.clone(), Term::int(1024)).unwrap();
-        assert_eq!(prior2, Term::int(512), "prior must be 512 after first set");
-    }
-
-    #[test]
-    fn system_flag_min_heap_size_rejects_negative() {
-        let r = sysflag(atom("min_heap_size"), Term::int(-1));
-        assert!(r.is_err(), "negative min_heap_size must be badarg");
-    }
-
-    #[test]
-    fn system_flag_and_subsequent_spawn_are_isolated_per_vm() {
-        let a = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let b = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let default_min = dreamvm_process::SpawnDefaults::default().min_heap_size;
-
-        let prior = sysflag_on(
-            std::sync::Arc::clone(&a),
-            atom("min_heap_size"),
-            Term::int(777),
-        )
-        .unwrap();
-        assert_eq!(prior, Term::int(default_min as i64));
-        assert_eq!(a.get().min_heap_size, 777);
-        assert_eq!(b.get().min_heap_size, default_min);
-
-        let atoms_a = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
-        let atoms_b = std::sync::Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table_a = dreamvm_process::ProcessTable::new_with_spawn_defaults(atoms_a, a);
-        let mut table_b = dreamvm_process::ProcessTable::new_with_spawn_defaults(atoms_b, b);
-        let pid_a = table_a.spawn(dreamvm_process::SpawnOpts::default());
-        let pid_b = table_b.spawn(dreamvm_process::SpawnOpts::default());
-
-        assert_eq!(table_a.get(&pid_a).unwrap().flags.min_heap_size, 777);
-        assert_eq!(
-            table_b.get(&pid_b).unwrap().flags.min_heap_size,
-            default_min
-        );
-    }
-
-    // -- min_bin_vheap_size --
-
-    #[test]
-    fn system_flag_min_bin_vheap_size_returns_prior() {
-        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let original = store.get().min_bin_vheap_size;
-        let a = atom("min_bin_vheap_size");
-
-        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(256)).unwrap();
-        assert_eq!(
-            prior,
-            Term::int(original as i64),
-            "prior must equal original"
-        );
-        assert_eq!(store.get().min_bin_vheap_size, 376);
-
-        let prior2 =
-            sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(50_000)).unwrap();
-        assert_eq!(
-            prior2,
-            Term::int(376),
-            "the prior is the heap-table ceiling after the first set",
-        );
-        assert_eq!(store.get().min_bin_vheap_size, 75_113);
-    }
-
-    #[test]
-    fn system_flag_min_bin_vheap_size_rejects_negative() {
-        let r = sysflag(atom("min_bin_vheap_size"), Term::int(-1));
-        assert!(r.is_err(), "negative min_bin_vheap_size must be badarg");
-    }
-
-    // -- backtrace_depth --
-
-    #[test]
-    fn system_flag_backtrace_depth_returns_prior_and_caps_at_128() {
-        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        let original = store.get().backtrace_depth;
-        let a = atom("backtrace_depth");
-
-        let prior = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(16)).unwrap();
-        assert_eq!(
-            prior,
-            Term::int(original as i64),
-            "prior must equal original (8)"
-        );
-
-        // Values above 128 (MAX_BACKTRACE_SIZE) must be capped.
-        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(200)).unwrap();
-        assert_eq!(prior2, Term::int(16), "prior must be 16");
-        let after_cap = store.get().backtrace_depth;
-        assert_eq!(after_cap, 128, "depth above 128 must be capped at 128");
-    }
-
-    #[test]
-    fn system_flag_backtrace_depth_rejects_negative() {
-        let r = sysflag(atom("backtrace_depth"), Term::int(-1));
-        assert!(r.is_err(), "negative backtrace_depth must be badarg");
-    }
-
-    // -- max_heap_size --
-    //
-    // Differential contract captured live from OTP 29.0.5
-    // (`erlang:system_flag(max_heap_size, V)`):
-    //   default prior = #{error_logger => true, include_shared_binaries =>
-    //                     false, kill => true, size => 0}
-    //   integer form stores size + resets flags to kill=true,error_logger=true;
-    //   map form stores size + each present flag; `size` below the current
-    //   min_heap_size floor (nonzero) -> badarg; a map with no size -> badarg.
-
-    /// Build the OTP 4-key prior map for comparison.
-    fn mhs_map(size: i64, kill: bool, log: bool, incl: bool) -> Term {
-        let b = |v: bool| if v { atom("true") } else { atom("false") };
-        Term::map_from_pairs(vec![
-            (atom("size"), Term::int(size)),
-            (atom("kill"), b(kill)),
-            (atom("error_logger"), b(log)),
-            (atom("include_shared_binaries"), b(incl)),
-        ])
-    }
-
-    #[test]
-    fn system_flag_max_heap_size_stores_and_returns_prior_map() {
-        let store = std::sync::Arc::new(dreamvm_process::SpawnDefaultsStore::new());
-        // Integer + map forms exercised sequentially in one test: they write the
-        // same store fields, so keeping them in one test makes the state
-        // transition easy to read.
-        // Normalise to the OTP VM default so the first prior is deterministic
-        // regardless of ordering effects from other tests on the shared global.
-        store.with_mut(|d| {
-            d.max_heap_size = 0;
-            d.max_heap_size_kill = true;
-            d.max_heap_size_error_logger = true;
-            d.max_heap_size_include_shared_binaries = false;
-        });
-        let a = atom("max_heap_size");
-
-        // Integer form: prior is the VM default map (size 0, kill+log on, incl
-        // off), byte-matching OTP 29.0.5's default prior value.
-        let prior =
-            sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(10_000)).unwrap();
-        assert_eq!(
-            prior,
-            mhs_map(0, true, true, false),
-            "default prior map must match OTP 29"
-        );
-
-        // The stored size is reflected on the next set (integer form resets
-        // kill/error_logger to true).
-        let prior2 = sysflag_on(std::sync::Arc::clone(&store), a.clone(), Term::int(0)).unwrap();
-        assert_eq!(
-            prior2,
-            mhs_map(10_000, true, true, false),
-            "prior must reflect the stored size 10000"
-        );
-
-        // Map form with kill=false, error_logger=true stores size + flags.
-        let map_val = Term::map_from_pairs(vec![
-            (atom("size"), Term::int(20_000)),
-            (atom("kill"), atom("false")),
-            (atom("error_logger"), atom("true")),
-        ]);
-        let _ = sysflag_on(std::sync::Arc::clone(&store), a.clone(), map_val).unwrap();
-        let prior3 = sysflag_on(store, a.clone(), Term::int(0)).unwrap();
-        assert_eq!(
-            prior3,
-            mhs_map(20_000, false, true, false),
-            "map form must store size + kill/error_logger flags"
-        );
-    }
-
-    #[test]
-    fn system_flag_max_heap_size_rejects_below_min_heap_floor() {
-        // size = 5 is nonzero and below the default min_heap_size (233) -> badarg,
-        // matching OTP's `size < H_MIN_SIZE && size != 0` check.
-        let r = sysflag(atom("max_heap_size"), Term::int(5));
-        assert!(
-            r.is_err(),
-            "max_heap_size below min_heap floor must be badarg"
-        );
-    }
-
-    #[test]
-    fn system_flag_max_heap_size_rejects_negative_and_missing_size() {
-        assert!(
-            sysflag(atom("max_heap_size"), Term::int(-1)).is_err(),
-            "negative max_heap_size must be badarg"
-        );
-        // Map without the mandatory `size` key -> badarg.
-        let no_size = Term::map_from_pairs(vec![(atom("kill"), atom("true"))]);
-        assert!(
-            sysflag(atom("max_heap_size"), no_size).is_err(),
-            "max_heap_size map without size must be badarg"
-        );
-        // A flag value that is neither true nor false -> badarg.
-        let bad_flag = Term::map_from_pairs(vec![
-            (atom("size"), Term::int(1000)),
-            (atom("kill"), atom("maybe")),
-        ]);
-        assert!(
-            sysflag(atom("max_heap_size"), bad_flag).is_err(),
-            "non-boolean flag value must be badarg"
-        );
-    }
-
-    // -- outstanding_system_requests_limit --
-    //
-    // Live OTP 29.0.5: default prior = 64; range 1..=134_217_727
-    // (ERTS_MAX_PROCESSES); 0 / -1 / 134_217_728 -> badarg.
-
-    #[test]
-    fn system_flag_outstanding_system_requests_limit() {
-        let a = atom("outstanding_system_requests_limit");
-
-        // Bounds: 0 / -1 / ERTS_MAX_PROCESSES+1 -> badarg; the max is accepted.
-        assert!(
-            sysflag(a.clone(), Term::int(0)).is_err(),
-            "0 must be badarg"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(-1)).is_err(),
-            "-1 must be badarg"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(134_217_728)).is_err(),
-            "ERTS_MAX_PROCESSES+1 must be badarg"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(134_217_727)).is_ok(),
-            "ERTS_MAX_PROCESSES must be accepted"
-        );
-
-        // Store/prior: set 100, then a second set returns the stored 100.
-        let prior = sysflag(a.clone(), Term::int(100)).unwrap();
-        match prior.view() {
-            ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
-            _ => panic!("prior must be an integer, got {:?}", prior),
-        }
-        let prior2 = sysflag(a.clone(), Term::int(64)).unwrap();
-        assert_eq!(prior2, Term::int(100), "prior must reflect stored 100");
-
-        // Restore the default.
-        let _ = sysflag(a, Term::int(64));
-    }
-
-    #[test]
-    fn stored_system_flags_are_isolated_per_vm() {
-        let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-        let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
-
-        assert!(
-            sysflag_on_vm(
-                std::sync::Arc::clone(&vm_a),
-                atom("error_logger"),
-                atom("false"),
-            )
-            .is_err(),
-            "pinned OTP rejects the removed error_logger system flag"
-        );
-
-        let prior_limit_a = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_a),
-            atom("outstanding_system_requests_limit"),
-            Term::int(100),
-        )
-        .unwrap();
-        let prior_limit_b = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_b),
-            atom("outstanding_system_requests_limit"),
-            Term::int(200),
-        )
-        .unwrap();
-        assert_eq!(prior_limit_a, Term::int(64));
-        assert_eq!(prior_limit_b, Term::int(64));
-
-        // A fresh VM boots with the kernel `logger` process as its system
-        // logger, and `undefined` is the value `logger_proxy` writes when it
-        // gives the role up -- so the swap reports `logger` first, then
-        // whatever the previous swap stored.
-        let prior_system_logger = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_a),
-            atom("system_logger"),
-            atom("undefined"),
-        )
-        .unwrap();
-        assert_eq!(prior_system_logger, atom("logger"));
-        // Only `logger`, `undefined`, and a local pid are accepted; the
-        // A `{file, _}` destination is invalid for the system logger.
-        assert!(
-            sysflag_on_vm(
-                std::sync::Arc::clone(&vm_a),
-                atom("system_logger"),
-                Term::tuple(vec![atom("file"), bin("system.log")]),
-            )
-            .is_err(),
-            "system_logger rejects everything outside logger | undefined | local pid"
-        );
-
-        let prior_topology_a = sysflag_on_vm(
-            vm_a,
-            atom("cpu_topology"),
-            Term::cons(atom("node_a"), Term::nil()),
-        )
-        .unwrap();
-        let prior_topology_b = sysflag_on_vm(
-            vm_b,
-            atom("cpu_topology"),
-            Term::cons(atom("node_b"), Term::nil()),
-        )
-        .unwrap();
-        assert_eq!(prior_topology_a, atom("undefined"));
-        assert_eq!(prior_topology_b, atom("undefined"));
-    }
-
-    // -- trace_control_word --
-    //
-    // Live OTP 29.0.5: fresh prior = 0; stores + reflected via
-    // system_info(trace_control_word); 2^32 and negatives -> badarg;
-    // 2^32-1 accepted.
-
-    #[test]
-    fn system_flag_trace_control_word_stores_returns_prior_and_bounds() {
-        // Store/prior + bounds in one test: both share the process-global TCW
-        // cell, so serialising here avoids races.
-        let a = atom("trace_control_word");
-
-        // Set 5; the store is reachable via dreamvm_process::trace_control_word()
-        // (the read side the interp match-spec lane consumes).
-        let _prior = sysflag(a.clone(), Term::int(5)).unwrap();
-        assert_eq!(
-            dreamvm_process::trace_control_word(),
-            5,
-            "read side must see the stored TCW"
-        );
-        // Next set returns the stored 5 as prior and stores the new value.
-        let prior2 = sysflag(a.clone(), Term::int(0)).unwrap();
-        assert_eq!(prior2, Term::int(5), "prior must reflect stored 5");
-        assert_eq!(dreamvm_process::trace_control_word(), 0);
-
-        // Bounds: 2^32-1 accepted; 2^32 and negatives -> badarg.
-        assert!(
-            sysflag(a.clone(), Term::int(4_294_967_295)).is_ok(),
-            "2^32-1 must be accepted"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(4_294_967_296)).is_err(),
-            "2^32 must be badarg"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(-1)).is_err(),
-            "-1 must be badarg"
-        );
-        // Restore to 0.
-        let _ = sysflag(a, Term::int(0));
-    }
-
-    // -- time_offset finalize --
-    //
-    // DREAM runs in multi_time_warp mode -> finalize reports `volatile`
-    // (live OTP 29.0.5 in multi_time_warp = volatile).
-
-    #[test]
-    fn system_flag_time_offset_finalize_returns_volatile() {
-        let r = sysflag(atom("time_offset"), atom("finalize")).unwrap();
-        assert_eq!(
-            r,
-            atom("volatile"),
-            "multi_time_warp finalize must be volatile"
-        );
-    }
-
-    #[test]
-    fn system_flag_time_offset_non_finalize_is_badarg() {
-        assert!(
-            sysflag(atom("time_offset"), atom("garbage")).is_err(),
-            "time_offset with a non-finalize value must be badarg"
-        );
-    }
-
-    // -- scheduler_bind_type --
-    //
-    // Live OTP 29.0.5 at +S1 (the fallback test configuration, with no
-    // OS-affinity binding): every valid bind-type atom is accepted, stored, and
-    // the PRIOR order is returned; `system_info(scheduler_bind_type)` reflects
-    // the stored value; `default_bind` reads back as
-    // `thread_no_node_processor_spread` (OTP's compile-time alias); a non-atom
-    // value or an unrecognised atom is badarg. `scheduler_bindings` reads
-    // `{unbound}` regardless at N=1, so no real affinity placement is observable.
-
-    // `scheduler_bind_type` is a process-global cell shared with the interp
-    // read side (not yet per-VM); serialise this test under `cargo test`.
-    static SCHED_BIND_TYPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn system_flag_scheduler_bind_type_stores_returns_prior_and_normalises_default_bind() {
-        // Shares the process-global bind-type cell with the interp read side;
-        // hold the dedicated lock so parallel shared-global tests do not
-        // interleave, and restore `unbound` on the way out.
-        let _guard = SCHED_BIND_TYPE_LOCK.lock().unwrap();
-        let a = atom("scheduler_bind_type");
-
-        // Ensure a known baseline: prior is whatever a preceding test left; set
-        // to unbound and start from there.
-        let _ = sysflag(a.clone(), atom("unbound")).unwrap();
-        assert_eq!(
-            dreamvm_process::scheduler_bind_type_atom_name(),
-            "unbound",
-            "read side must see the baseline unbound"
-        );
-
-        // Set `spread`; prior is the baseline `unbound`, read reflects `spread`.
-        let prior = sysflag(a.clone(), atom("spread")).unwrap();
-        assert_eq!(prior, atom("unbound"), "prior must be the baseline unbound");
-        assert_eq!(
-            dreamvm_process::scheduler_bind_type_atom_name(),
-            "spread",
-            "read side must see the stored spread"
-        );
-
-        // Set `no_spread`; prior must reflect the stored `spread`.
-        let prior2 = sysflag(a.clone(), atom("no_spread")).unwrap();
-        assert_eq!(prior2, atom("spread"), "prior must reflect stored spread");
-
-        // `default_bind` is accepted and normalised to
-        // `thread_no_node_processor_spread` (OTP's compile-time alias): the
-        // read-back and the NEXT call's prior both surface the concrete order,
-        // never `default_bind`.
-        let prior3 = sysflag(a.clone(), atom("default_bind")).unwrap();
-        assert_eq!(
-            prior3,
-            atom("no_spread"),
-            "prior must reflect stored no_spread"
-        );
-        assert_eq!(
-            dreamvm_process::scheduler_bind_type_atom_name(),
-            "thread_no_node_processor_spread",
-            "default_bind must read back as thread_no_node_processor_spread"
-        );
-        let prior4 = sysflag(a.clone(), atom("unbound")).unwrap();
-        assert_eq!(
-            prior4,
-            atom("thread_no_node_processor_spread"),
-            "prior after default_bind must be the normalised concrete order"
-        );
-
-        // Every documented concrete type round-trips through store + read.
-        for v in [
-            "unbound",
-            "no_spread",
-            "thread_spread",
-            "processor_spread",
-            "spread",
-            "no_node_thread_spread",
-            "no_node_processor_spread",
-            "thread_no_node_processor_spread",
-        ] {
-            let _ = sysflag(a.clone(), atom(v)).unwrap();
-            assert_eq!(
-                dreamvm_process::scheduler_bind_type_atom_name(),
-                v,
-                "read side must reflect the stored {v}"
-            );
-        }
-
-        // An unrecognised atom and a non-atom value are both badarg, and the
-        // stored value is left unchanged.
-        let before = dreamvm_process::scheduler_bind_type_atom_name();
-        assert!(
-            sysflag(a.clone(), atom("bogus")).is_err(),
-            "unrecognised bind-type atom must be badarg"
-        );
-        assert!(
-            sysflag(a.clone(), Term::int(5)).is_err(),
-            "non-atom value must be badarg"
-        );
-        assert_eq!(
-            dreamvm_process::scheduler_bind_type_atom_name(),
-            before,
-            "a badarg call must not mutate the stored bind type"
-        );
-
-        // Restore the default for any later test in this binary.
-        let _ = sysflag(a, atom("unbound"));
-    }
-
-    // -- schedulers_online --
-
-    #[test]
-    fn system_flag_schedulers_online_returns_prior_of_one() {
-        // The fallback registry has total=1 and online=1. Setting 1 returns the
-        // previous stored value.
-        let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
-        match prior.view() {
-            ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
-            _ => panic!("prior must be an integer, got {:?}", prior),
-        }
-    }
-
-    #[test]
-    fn system_flag_schedulers_online_rejects_zero() {
-        let r = sysflag(atom("schedulers_online"), Term::int(0));
-        assert!(r.is_err(), "schedulers_online=0 must be badarg");
-    }
-
-    #[test]
-    fn system_flag_schedulers_online_rejects_negative() {
-        let r = sysflag(atom("schedulers_online"), Term::int(-1));
-        assert!(r.is_err(), "schedulers_online=-1 must be badarg");
-    }
-
-    #[test]
-    fn system_flag_schedulers_online_rejects_atom() {
-        let r = sysflag(atom("schedulers_online"), atom("bad"));
-        assert!(r.is_err(), "schedulers_online=atom must be badarg");
-    }
-
-    #[test]
-    fn system_flag_schedulers_online_rejects_above_scheduler_count() {
-        // OTP's erts_set_schedulers_online (erl_process.c:8245) returns
-        // ERTS_SCHDLR_SSPND_EINVAL -> badarg when N > erts_no_schedulers.
-        // The fallback registry has a fixed total of one, so any N > 1 must
-        // raise badarg rather than being silently accepted.
-        let r = sysflag(atom("schedulers_online"), Term::int(2));
-        assert!(
-            r.is_err(),
-            "schedulers_online must not exceed the fallback total"
-        );
-        let r = sysflag(atom("schedulers_online"), Term::int(64));
-        assert!(
-            r.is_err(),
-            "schedulers_online=64 must exceed the fallback total"
-        );
-    }
-
-    #[test]
-    fn system_flag_schedulers_online_multi_scheduler_store_and_prior() {
-        // The N>1 online-count adjustment (#180/#144). Install a slot-scoped
-        // VmRegistries with total=4, online=4 (OTP boots online==total) so the
-        // BIF validates against the real total and swaps the online cell.
-        // `CURRENT_VM` is thread-local and libtest runs each test on its own
-        // thread, so this never contaminates tests that fall through to the
-        // total=1 fallback registries.
-        use std::sync::Arc;
-        use std::sync::atomic::Ordering;
-
-        let int_of = |t: Term| match t.view() {
-            ReprView::Int(n) => n,
-            other => panic!("expected integer, got {other:?}"),
-        };
-
-        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
-        vm.total_schedulers.store(4, Ordering::Relaxed);
-        vm.online_schedulers.store(4, Ordering::Relaxed);
-        vm.dirty_cpu_schedulers.store(4, Ordering::Relaxed);
-        vm.dirty_cpu_schedulers_online.store(4, Ordering::Relaxed);
-        crate::vm_registries::set_current_vm(Arc::clone(&vm));
-
-        // Live OTP 29.0.5 @ +S 4: set 2 -> prior 4; set 1 -> prior 2.
-        let prior = sysflag(atom("schedulers_online"), Term::int(2)).unwrap();
-        assert_eq!(int_of(prior), 4, "set 2 must return prior 4");
-        assert_eq!(
-            vm.online_schedulers.load(Ordering::Relaxed),
-            2,
-            "online cell must now read 2"
-        );
-        assert_eq!(
-            vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
-            2,
-            "dirty compatibility count follows the normal reduction"
-        );
-
-        let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
-        assert_eq!(int_of(prior), 2, "set 1 must return prior 2");
-        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 1);
-
-        // Raise back up to the full total: valid (1..=total), prior was 1.
-        let prior = sysflag(atom("schedulers_online"), Term::int(4)).unwrap();
-        assert_eq!(int_of(prior), 1, "set 4 must return prior 1");
-        assert_eq!(vm.online_schedulers.load(Ordering::Relaxed), 4);
-        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 4);
-
-        // Out of range against the real total -> badarg (no mutation).
-        assert!(
-            sysflag(atom("schedulers_online"), Term::int(5)).is_err(),
-            "N > total(4) must be badarg"
-        );
-        assert!(
-            sysflag(atom("schedulers_online"), Term::int(0)).is_err(),
-            "0 must be badarg"
-        );
-        assert!(
-            sysflag(atom("schedulers_online"), Term::int(-1)).is_err(),
-            "-1 must be badarg"
-        );
-        assert!(
-            sysflag(atom("schedulers_online"), atom("bad")).is_err(),
-            "non-integer must be badarg"
-        );
-        // A rejected request left the online cell untouched.
-        assert_eq!(
-            vm.online_schedulers.load(Ordering::Relaxed),
-            4,
-            "badarg must not mutate the online cell"
-        );
-
-        crate::vm_registries::clear_current_vm();
-    }
-
-    #[test]
-    fn system_flag_dirty_cpu_schedulers_online_validates_swaps_and_isolates() {
-        use std::sync::Arc;
-        use std::sync::atomic::Ordering;
-
-        let int_of = |t: Term| match t.view() {
-            ReprView::Int(n) => n,
-            other => panic!("expected integer, got {other:?}"),
-        };
-        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
-        vm.total_schedulers.store(4, Ordering::Relaxed);
-        vm.online_schedulers.store(3, Ordering::Relaxed);
-        vm.dirty_cpu_schedulers.store(4, Ordering::Relaxed);
-        vm.dirty_cpu_schedulers_online.store(3, Ordering::Relaxed);
-
-        let prior = sysflag_on_vm(
-            Arc::clone(&vm),
-            atom("dirty_cpu_schedulers_online"),
-            Term::int(2),
-        )
-        .unwrap();
-        assert_eq!(int_of(prior), 3);
-        assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 2);
-
-        // The direct dirty setter is bounded by both the fixed dirty total and
-        // the current normal online count. Rejections do not mutate state.
-        for invalid in [Term::int(0), Term::int(-1), Term::int(4), atom("bad")] {
-            assert!(
-                sysflag_on_vm(
-                    Arc::clone(&vm),
-                    atom("dirty_cpu_schedulers_online"),
-                    invalid,
-                )
-                .is_err()
-            );
-            assert_eq!(vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed), 2);
-        }
-
-        let other = Arc::new(crate::vm_registries::VmRegistries::new());
-        assert_eq!(
-            other.dirty_cpu_schedulers_online.load(Ordering::Relaxed),
-            1,
-            "an independent VM keeps its own initial compatibility count"
-        );
-    }
-
-    // -- cpu_topology --
-
-    #[test]
-    fn system_flag_cpu_topology_accepts_any_term_and_returns_prior() {
-        // First call: prior is `undefined` (the initial default).
-        let prior = sysflag(atom("cpu_topology"), atom("undefined")).unwrap();
-        // We can't know the exact prior if tests run in any order, but it must
-        // be an atom (either `undefined` or whatever a prior test left).
-        assert!(
-            matches!(prior.view(), ReprView::Atom(_)),
-            "cpu_topology prior must be an atom, got {:?}",
-            prior,
-        );
-
-        // Setting a list value must work too (OTP accepts cpu-topology lists).
-        let prior2 = sysflag(atom("cpu_topology"), Term::nil()).unwrap();
-        // Prior must be whatever we just set.
-        drop(prior2); // just verify it doesn't panic / error
-
-        // Restore to `undefined`.
-        let _ = sysflag(atom("cpu_topology"), atom("undefined"));
-    }
-
-    // -- microstate_accounting --
-
-    #[test]
-    fn system_flag_microstate_accounting_returns_bool_prior() {
-        // Disable (or no-op if already false) and read prior.
-        let prior = sysflag(atom("microstate_accounting"), atom("false")).unwrap();
-        assert!(
-            matches!(prior.view(), ReprView::Atom(_)),
-            "microstate_accounting prior must be a boolean atom, got {:?}",
-            prior,
-        );
-
-        // Enable: prior must be false (we just set it to false above).
-        let prior2 = sysflag(atom("microstate_accounting"), atom("true")).unwrap();
-        assert_eq!(prior2, atom("false"), "prior must be false after disable");
-
-        // `reset` keeps current state (true) and returns prior (true).
-        let prior3 = sysflag(atom("microstate_accounting"), atom("reset")).unwrap();
-        assert_eq!(
-            prior3,
-            atom("true"),
-            "reset must return prior enabled state"
-        );
-
-        // Restore to false.
-        let _ = sysflag(atom("microstate_accounting"), atom("false"));
-    }
-
-    #[test]
-    fn system_flag_microstate_accounting_rejects_invalid_value() {
-        let r = sysflag(atom("microstate_accounting"), atom("maybe"));
-        assert!(
-            r.is_err(),
-            "invalid microstate_accounting value must be badarg"
-        );
-    }
-
-    #[test]
-    fn system_flag_microstate_accounting_rejects_integer() {
-        let r = sysflag(atom("microstate_accounting"), Term::int(1));
-        assert!(
-            r.is_err(),
-            "integer microstate_accounting value must be badarg"
-        );
-    }
-
-    // -- scheduler_wall_time --
-
-    // Both scheduler_wall_time stdlib tests toggle the shared VM-fallback
-    // enable flag, so they serialise on the ONE crate-shared guard (NOT a local
-    // one -- a per-module guard races the scheduler_wall_time/erts_internal flag
-    // tests that touch the same global).
-    use crate::scheduler_wall_time::SWT_TEST_GUARD as SWT_GUARD;
-
-    #[test]
-    fn system_flag_scheduler_wall_time_returns_prior_bool() {
-        let _g = SWT_GUARD.lock().unwrap();
-        // Disable first; prior is some boolean atom.
-        let prior = sysflag(atom("scheduler_wall_time"), atom("false")).unwrap();
-        assert!(
-            matches!(prior.view(), ReprView::Atom(_)),
-            "scheduler_wall_time prior must be a boolean atom, got {prior:?}"
-        );
-
-        // Enable: prior must be false (just set to false above).
-        let prior2 = sysflag(atom("scheduler_wall_time"), atom("true")).unwrap();
-        assert_eq!(prior2, atom("false"), "prior must be false after disable");
-
-        // Disable again: prior must be true (we just enabled).
-        let prior3 = sysflag(atom("scheduler_wall_time"), atom("false")).unwrap();
-        assert_eq!(prior3, atom("true"), "prior must be true after enable");
-    }
-
-    #[test]
-    fn system_flag_scheduler_wall_time_rejects_non_boolean() {
-        let _g = SWT_GUARD.lock().unwrap();
-        assert!(
-            sysflag(atom("scheduler_wall_time"), atom("maybe")).is_err(),
-            "non-boolean atom value must be badarg"
-        );
-        assert!(
-            sysflag(atom("scheduler_wall_time"), Term::int(1)).is_err(),
-            "integer value must be badarg"
-        );
-        // Leave the flag disabled for sibling tests.
-        let _ = sysflag(atom("scheduler_wall_time"), atom("false"));
-    }
-
-    // -- unknown flag --
-
-    #[test]
-    fn system_flag_unknown_flag_is_badarg() {
-        let r = sysflag(atom("no_such_flag_xyz"), Term::int(0));
-        assert!(r.is_err(), "unknown system_flag must be badarg");
-    }
-
-    #[test]
-    fn system_flag_integer_flag_is_badarg() {
-        // Flag must be an atom; an integer flag raises badarg.
-        let r = sysflag(Term::int(42), Term::int(0));
-        assert!(r.is_err(), "integer flag must be badarg");
-    }
-
-    #[test]
-    fn sequential_tracer_requires_a_live_pid_from_the_current_vm() {
-        use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
-        use std::sync::Arc;
-
-        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
-        crate::vm_registries::set_current_vm(vm);
-        let mut table = ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
-        let caller_key = table.spawn(SpawnOpts::default());
-        let caller = table.resident_pid(&caller_key).expect("caller is resident");
-        let tracer_key = table.spawn(SpawnOpts::default());
-        let tracer = table.resident_pid(&tracer_key).expect("tracer is resident");
-
-        assert!(
-            bif_system_flag_2_inner(
-                &caller,
-                atom("sequential_tracer"),
-                Term::pid(tracer.clone()),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_ok()
-        );
-        assert!(
-            bif_system_flag_2_inner(
-                &caller,
-                atom("sequential_tracer"),
-                Term::pid(dreamvm_term::Pid::external(tracer.to_erly())),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err(),
-            "an exact-visible external pid must not acquire tracer authority"
-        );
-
-        let mut foreign_table =
-            ProcessTable::new(Arc::new(dreamvm_atom_table::AtomTable::default()));
-        let foreign_key = foreign_table.spawn(SpawnOpts::default());
-        let foreign = foreign_table
-            .resident_pid(&foreign_key)
-            .expect("foreign tracer is resident in its own table");
-        assert!(
-            bif_system_flag_2_inner(
-                &caller,
-                atom("sequential_tracer"),
-                Term::pid(foreign),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err(),
-            "an internal pid from another VM domain must be rejected"
-        );
-
-        table.exit_process(&tracer, ExitReason::Normal);
-        assert!(
-            bif_system_flag_2_inner(
-                &caller,
-                atom("sequential_tracer"),
-                Term::pid(tracer),
-                &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            )
-            .is_err(),
-            "a dead local pid must not remain eligible as the sequential tracer"
-        );
-
-        let _ = bif_system_flag_2_inner(
-            &caller,
-            atom("sequential_tracer"),
-            atom("false"),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        );
-        crate::vm_registries::clear_current_vm();
-    }
-
-    /// `erlang:system_flag(reset_seq_trace, true)` (what
-    /// `seq_trace:reset_trace/0` calls) clears every process's seq_trace token
-    /// and returns `true`. OTP `bif.c::system_flag_2` `am_reset_seq_trace`.
-    #[test]
-    fn system_flag_reset_seq_trace_clears_tokens_and_returns_true() {
-        use std::sync::Arc;
-        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
-        let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-
-        // Install a token on the process directly.
-        table.get_mut(&pid).unwrap().flags.seq_trace_token =
-            Some(dreamvm_process::SeqTraceToken::default());
-
-        // reset_seq_trace -> true, token cleared. The flag VALUE is ignored by
-        // OTP on this arm, so any value works.
-        let caller = table
-            .resident_pid(&pid)
-            .expect("spawned pid belongs to this process table");
-        let ret = bif_system_flag_2_inner(
-            &caller,
-            atom("reset_seq_trace"),
-            atom("true"),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        assert_eq!(ret, atom("true"), "reset_seq_trace returns true");
-        assert!(
-            table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
-            "every process's seq_trace token must be cleared"
-        );
-    }
-
-    // erlang:'++'/2 helper preserves concat semantics.
-
-    // ---- erlang:universaltime_to_localtime/1 year lower bound ----
-    //
-    // OTP `erl_time_sup.c` `univ_to_local`: IN_RANGE(BASEYEAR=1902, year,
-    // INT_MAX-1). Years below 1902 raise badarg -- the same bound
-    // `localtime_to_universaltime` already enforces.
 }

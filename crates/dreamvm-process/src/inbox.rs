@@ -818,6 +818,17 @@ impl ResidentInboxMsgToken {
         }
     }
 
+    fn reset_seq_trace(&mut self) -> usize {
+        let before = self.gc_root_count();
+        match self {
+            Self::MonitorDown(message) => {
+                message.token_mut().reset_seq_trace();
+            }
+            Self::Undefined | Self::Nil | Self::Token(_) => *self = Self::Nil,
+        }
+        before - self.gc_root_count()
+    }
+
     fn live_label(&self) -> Option<ExecutionWord> {
         match self {
             Self::Undefined | Self::Nil => None,
@@ -1028,10 +1039,20 @@ pub struct ResidentSignalPublicationRecipe {
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 #[must_use = "a system-task reply recipe must prepare, stage, or retire"]
+#[derive(Debug)]
+enum ResidentSystemTaskReplyResult {
+    SystemTask(bool),
+    SuspensionTag(erly_symbols::Atom),
+}
+
+/// Canonical retained role for system-task or asynchronous suspension replies.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "a caller reply recipe must prepare, stage, or retire"]
 pub struct ResidentSystemTaskReplyRecipe {
     request_id: OwnedTerm,
     tag: erly_symbols::Atom,
-    result: bool,
+    result: ResidentSystemTaskReplyResult,
 }
 
 /// Destination-built selected call-trace event.
@@ -2583,7 +2604,7 @@ impl ResidentSystemTaskReplyRecipe {
         Ok(Self {
             request_id,
             tag,
-            result,
+            result: ResidentSystemTaskReplyResult::SystemTask(result),
         })
     }
 
@@ -2598,11 +2619,15 @@ impl ResidentSystemTaskReplyRecipe {
             Vec<OwnedTerm>,
             PreparedTermBuildPlan,
             erly_symbols::Atom,
-            bool,
+            ResidentSystemTaskReplyResult,
         ),
         ResidentSystemTaskReplyPlanPreparationFailure,
     > {
-        let result_atom = erly_symbols::Atom::known(if self.result { "true" } else { "false" });
+        let (result_atom, suspension_tag) = match &self.result {
+            ResidentSystemTaskReplyResult::SystemTask(result) =>
+                (erly_symbols::Atom::known(if *result { "true" } else { "false" }), false),
+            ResidentSystemTaskReplyResult::SuspensionTag(status) => (status.clone(), true),
+        };
         let tag = self.tag.clone();
         let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
             let tag = builder.atom(tag)?;
@@ -2612,7 +2637,11 @@ impl ResidentSystemTaskReplyRecipe {
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
             let result = builder.atom(result_atom)?;
-            let reply = builder.tuple(&[tag, request_id, result])?;
+            let reply = if suspension_tag {
+                builder.tuple(&[request_id, result])?
+            } else {
+                builder.tuple(&[tag, request_id, result])?
+            };
             builder.select_result(reply)
         }) {
             Ok(plan) => plan,
@@ -2634,7 +2663,7 @@ impl ResidentSystemTaskReplyRecipe {
     fn from_prepared_parts(
         request_id: Vec<OwnedTerm>,
         tag: erly_symbols::Atom,
-        result: bool,
+        result: ResidentSystemTaskReplyResult,
     ) -> Self {
         let mut request_ids = request_id.into_iter();
         let request_id = request_ids
@@ -4351,7 +4380,7 @@ pub struct PrevalidatedResidentSystemTaskReplyPublication {
     request_id: Option<Vec<OwnedTerm>>,
     plan: Option<PreparedTermBuildPlan>,
     tag: erly_symbols::Atom,
-    result: bool,
+    result: ResidentSystemTaskReplyResult,
     output: ExecutionWord,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -6946,6 +6975,19 @@ enum StagedSignalKind {
         reply: crate::PreparedResidentSignalDelivery,
     },
     #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessSuspensionRequest {
+        requester: dreamvm_term::Pid,
+        control: crate::signal_queue::ProcessSuspensionControl,
+        reply: crate::PreparedResidentSignalDelivery,
+        tag_reply: Option<crate::PreparedResidentSignalDelivery>,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProcessSuspensionReply {
+        target: dreamvm_term::Pid,
+        control: crate::signal_queue::ProcessSuspensionControl,
+        fence: dreamvm_resources::ProcessSuspensionReplyFence,
+    },
+    #[cfg(feature = "term-heap-kernel-migration")]
     ProcessLivenessReply {
         fence: dreamvm_resources::ProcessLivenessReplyFence,
     },
@@ -7006,6 +7048,19 @@ impl StagedSignalKind {
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ProcessBooleanQuery { reply, query: _ } => {
                 let _: &crate::PreparedResidentSignalDelivery = reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+                let _: &dreamvm_term::Pid = requester;
+                let _: &crate::signal_queue::ProcessSuspensionControl = control;
+                let _: &crate::PreparedResidentSignalDelivery = reply;
+                let _: &Option<crate::PreparedResidentSignalDelivery> = tag_reply;
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::ProcessSuspensionReply { target, control, fence } => {
+                let _: &dreamvm_term::Pid = target;
+                let _: &crate::signal_queue::ProcessSuspensionControl = control;
+                let _: &dreamvm_resources::ProcessSuspensionReplyFence = fence;
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::ProcessLivenessReply { fence } => {
@@ -7077,6 +7132,14 @@ impl StagedSignal {
             StagedSignalKind::ProcessBooleanQuery { query, reply } => {
                 ResidentStagedSignal::Identity(Signal::ProcessBooleanQuery { query, reply })
             }
+            StagedSignalKind::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+                ResidentStagedSignal::Identity(Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply })
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            StagedSignalKind::ProcessSuspensionReply { target, control, fence } => {
+                ResidentStagedSignal::Identity(Signal::ProcessSuspensionReply { target, control, fence })
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             StagedSignalKind::ProcessLivenessReply { fence } => {
                 ResidentStagedSignal::Identity(Signal::ProcessLivenessReply { fence })
             }
@@ -7156,6 +7219,14 @@ impl StagedSignal {
             Signal::ProcessBooleanQuery { query, reply } => {
                 StagedSignalKind::ProcessBooleanQuery { query, reply }
             }
+            Signal::ProcessSuspensionRequest { requester, control, reply, tag_reply } => {
+                StagedSignalKind::ProcessSuspensionRequest { requester, control, reply, tag_reply }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Signal::ProcessSuspensionReply { target, control, fence } => {
+                StagedSignalKind::ProcessSuspensionReply { target, control, fence }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
             Signal::ProcessLivenessReply { fence } => {
                 StagedSignalKind::ProcessLivenessReply { fence }
             }
@@ -8119,6 +8190,33 @@ impl PreparedResidentSystemTaskReplyBatch {
         })
     }
 
+    /// Retain exactly the unrestricted final asynchronous tag for a tuple reply.
+    pub(crate) fn try_suspension_tag(
+        tag: OwnedTerm,
+        status: erly_symbols::Atom,
+    ) -> Result<Self, ResidentSystemTaskReplyRecipeFailure> {
+        let recipe = ResidentSystemTaskReplyRecipe {
+            request_id: tag,
+            tag: erly_symbols::Atom::known("system"),
+            result: ResidentSystemTaskReplyResult::SuspensionTag(status),
+        };
+        let batch = match PreparedOwnedBatch::try_with_capacity(1) {
+            Ok(batch) => batch,
+            Err(_) => return Err(ResidentSystemTaskReplyRecipeFailure {
+                request_id: recipe.into_request_id(),
+            }),
+        };
+        Ok(Self { entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)), batch })
+    }
+
+    pub(crate) fn select_suspension_status(&mut self, status: erly_symbols::Atom) {
+        let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
+            unreachable!("a prepared tag reply retains its canonical source role")
+        };
+        assert!(matches!(recipe.result, ResidentSystemTaskReplyResult::SuspensionTag(_)));
+        recipe.result = ResidentSystemTaskReplyResult::SuspensionTag(status);
+    }
+
     pub(crate) fn try_into_batch(mut self) -> Result<PreparedOwnedBatch<StagedEntry>, Self> {
         let Some(entry) = self.entry.take() else {
             return Err(self);
@@ -8261,6 +8359,16 @@ impl PreparedResidentSignalBatch {
         })
     }
 
+    pub(crate) fn select_process_suspension_result(&mut self, result: dreamvm_resources::ProcessSuspensionResult) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("a suspension reply retains one identity signal")
+        };
+        let StagedSignalKind::ProcessSuspensionReply { fence, .. } = &mut signal.0 else {
+            unreachable!("a suspension reply retains its exact fence")
+        };
+        fence.select(result);
+    }
+
     /// Mark the unique stable liveness reply as a live-target answer.
     pub(crate) fn mark_process_liveness_alive(&mut self) {
         let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
@@ -8270,6 +8378,23 @@ impl PreparedResidentSignalBatch {
             unreachable!("a prepared liveness reply retains its exact fence")
         };
         fence.mark_alive();
+    }
+
+    /// Select a source-free trace snapshot in the exact prepared reply fence.
+    pub(crate) fn select_trace_info_result(
+        &mut self,
+        snapshot: Result<
+            dreamvm_resources::ResidentTraceInfoSnapshot,
+            dreamvm_resources::ResidentTraceInfoFailure,
+        >,
+    ) {
+        let Some(StagedEntry::Signal(signal)) = self.entry.as_mut() else {
+            unreachable!("an introspection reply retains one identity signal")
+        };
+        let StagedSignalKind::IntrospectReply { fence } = &mut signal.0 else {
+            unreachable!("an introspection reply retains its exact fence")
+        };
+        fence.select_trace_info(snapshot);
     }
 
     /// Replace the default-`undefined` introspection reply with the unique
@@ -11506,6 +11631,23 @@ impl Inbox {
 
     // -- message side -------------------------------------------------------
 
+    /// Reset queued sequential-trace tokens while retaining message and
+    /// monitor-down ownership. Removed live labels leave the root inventory.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn clear_message_tokens(&mut self) {
+        let mut removed_roots = 0;
+        for entry in self
+            .entries
+            .iter_mut()
+            .chain(self.priority_messages.iter_mut())
+        {
+            if let InboxEntry::Message { token, .. } = entry {
+                removed_roots += token.reset_seq_trace();
+            }
+        }
+        self.remove_message_counts(0, removed_roots);
+    }
+
     /// Number of queued messages (excludes signals).
     pub fn message_len(&self) -> usize {
         self.message_counts.message_len()
@@ -13554,6 +13696,9 @@ mod migration_tests {
             .expect("the fixture identifier is portable")
             .as_str()
             .to_owned();
+        let ResidentSystemTaskReplyResult::SystemTask(result) = result else {
+            panic!("the fixture inspects only Boolean system-task replies")
+        };
         (tag.as_str().to_owned(), request_id, result)
     }
 
@@ -14216,6 +14361,38 @@ mod migration_tests {
             payloads,
             [10, 30].map(|value| proof.small(value).expect("fixture small"))
         );
+    }
+
+    #[test]
+    fn selected_seq_trace_reset_preserves_monitor_down_and_exact_message_roots() {
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let priority_ref = monitor_ref(&domain, 71);
+        let ordinary_ref = monitor_ref(&domain, 72);
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        publish_monitor_down(&mut inbox, priority_ref.clone(), 1, true, true);
+        publish_monitor_down(&mut inbox, ordinary_ref.clone(), 2, false, true);
+        inbox.save_ptr = inbox.entries.len();
+        inbox.priority_save_ptr = inbox.priority_messages.len();
+        assert_eq!(inbox.resident_root_counts(), (3, 2));
+
+        inbox.clear_message_tokens();
+        assert_eq!(inbox.resident_root_counts(), (3, 0));
+        assert_eq!(inbox.save_ptr, 2);
+        assert_eq!(inbox.priority_save_ptr, 1);
+        let mut roots = 0;
+        inbox
+            .visit_roots_mut(|kind, _| {
+                assert_eq!(kind, InboxRootKind::Message);
+                roots += 1;
+            })
+            .retain();
+        assert_eq!(roots, 3);
+        assert!(inbox.remove_delivered_monitor_down(&priority_ref));
+        assert!(inbox.remove_delivered_monitor_down(&ordinary_ref));
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
+        inbox.clear_message_tokens();
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
     }
 
     #[test]

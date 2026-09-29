@@ -1494,6 +1494,8 @@ impl std::future::Future for SelectedTimerAccessWait {
 /// deferred to the coordinated 1.0 review.
 #[derive(Clone, Debug)]
 pub enum IntrospectItems {
+    /// Ordered per-session trace state, or matching session enumeration.
+    TraceInfo { session: Option<u64> },
     /// `process_info(Pid)` with OTP's fixed default key set.
     DefaultList,
     /// `process_info(Pid, current_stacktrace)`.
@@ -1595,7 +1597,8 @@ impl IntrospectItems {
             | Self::Backtrace
             | Self::CurrentFunction
             | Self::CurrentLocation
-            | Self::GcInfo => None,
+            | Self::GcInfo
+            | Self::TraceInfo { .. } => None,
         }
     }
 
@@ -1603,7 +1606,7 @@ impl IntrospectItems {
     #[doc(hidden)]
     pub fn assert_detached_root_contract(&self) {
         match self {
-            Self::DefaultList => {}
+            Self::DefaultList | Self::TraceInfo { .. } => {}
             Self::CurrentStacktrace
             | Self::Dictionary
             | Self::StackSize
@@ -1664,16 +1667,58 @@ impl KeyListItem {
     }
 }
 
+/// Canonical tracer identity retained by an immutable trace-info answer.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum ResidentTraceInfoTracer {
+    /// Process mailbox tracer.
+    Process(Pid),
+    /// Port output tracer.
+    Port(dreamvm_term::Port),
+    /// Module callback and its exact retained state.
+    Module {
+        module: erly_symbols::Atom,
+        state: OwnedTerm,
+    },
+}
+
+/// Refusal while deriving an immutable trace-info snapshot.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum ResidentTraceInfoFailure {
+    /// The requested custom session no longer exists.
+    Badarg,
+    /// Snapshot storage could not be reserved.
+    SystemLimit,
+    /// Exact VM state was unavailable.
+    Unavailable,
+}
+
+/// Trace state observed by the target owner after the ordered request prefix.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct ResidentTraceInfoSnapshot {
+    /// The selected session's process flags.
+    pub flags: u32,
+    /// Exact selected tracer association, when present.
+    pub tracer: Option<ResidentTraceInfoTracer>,
+    /// Weak session name and identity pairs, in session enumeration order.
+    pub sessions: Vec<(erly_symbols::Atom, u64)>,
+}
+
 /// One selected process-introspection result after caller-owned ingress.
 ///
-/// `Undefined` is the OTP dead-target fallback. `DetachedTerm` owns the exact
-/// target snapshot until the trapped requester installs it in its own heap.
+/// `Undefined` is the OTP dead-target fallback. `Term` owns a detached process
+/// snapshot. `TraceInfo` retains canonical identities, scalars, and existing
+/// semantic source owners until the requester builds its result.
 #[doc(hidden)]
 pub enum ResidentIntrospectResult {
     /// The target disappeared before serving the ordered request.
     Undefined,
     /// The target served one snapshot and detached it from its process heap.
     Term(DetachedTerm),
+    /// Immutable trace state containing no process word or registry handle.
+    TraceInfo(Result<ResidentTraceInfoSnapshot, ResidentTraceInfoFailure>),
 }
 
 impl ResidentIntrospectResult {
@@ -1681,7 +1726,7 @@ impl ResidentIntrospectResult {
     #[must_use]
     pub fn into_detached(self) -> Option<DetachedTerm> {
         match self {
-            Self::Undefined => None,
+            Self::Undefined | Self::TraceInfo(_) => None,
             Self::Term(value) => Some(value),
         }
     }
@@ -1802,6 +1847,14 @@ impl ResidentIntrospectReplyFence {
     /// Select the served target result before stable reply publication.
     pub fn select_result(&mut self, result: DetachedTerm) {
         self.result = ResidentIntrospectResult::Term(result);
+    }
+
+    /// Select an immutable trace-info snapshot before caller-ingress publication.
+    pub fn select_trace_info(
+        &mut self,
+        snapshot: Result<ResidentTraceInfoSnapshot, ResidentTraceInfoFailure>,
+    ) {
+        self.result = ResidentIntrospectResult::TraceInfo(snapshot);
     }
 
     /// Complete the caller wait after this fence reaches caller-owned ingress.
@@ -2066,6 +2119,214 @@ impl std::fmt::Debug for ProcessLivenessWait {
 
 impl std::future::Future for ProcessLivenessWait {
     type Output = bool;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = state.result {
+            return std::task::Poll::Ready(result);
+        }
+        if state
+            .waker
+            .as_ref()
+            .is_none_or(|registered| !registered.will_wake(context.waker()))
+        {
+            state.waker = Some(context.waker().clone());
+        }
+        std::task::Poll::Pending
+    }
+}
+
+/// Closed caller result from one selected suspension control request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessSuspensionResult {
+    /// A suspend or resume changes this caller's hold.
+    True,
+    /// `unless_suspending` finds an existing caller hold.
+    False,
+    /// The target is gone, or the caller has no hold to resume.
+    Badarg,
+    /// Relationship count or allocation admission refuses another hold.
+    SystemLimit,
+    /// A retained request or reply retires before owner settlement.
+    Cancelled,
+}
+
+#[derive(Default)]
+struct ProcessSuspensionState {
+    result: Option<ProcessSuspensionResult>,
+    waker: Option<std::task::Waker>,
+}
+
+fn settle_process_suspension(
+    state: &std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+    result: ProcessSuspensionResult,
+) -> Option<std::task::Waker> {
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.result.is_some() {
+        return None;
+    }
+    state.result = Some(result);
+    state.waker.take()
+}
+
+/// Unique producer for one ordered process-suspension answer.
+///
+/// The request carrier cannot complete the caller directly. It must first be
+/// converted into a [`ProcessSuspensionReplyFence`], which is admitted through
+/// the requester's exact arrival route before completion. Dropping either unique
+/// half fails closed so retirement cannot strand a caller.
+pub struct ProcessSuspensionAck {
+    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+    armed: bool,
+}
+
+impl ProcessSuspensionAck {
+    /// Create one unique completion producer and its caller-side wait.
+    #[must_use]
+    pub fn channel() -> (Self, ProcessSuspensionWait) {
+        let state = std::sync::Arc::new(std::sync::Mutex::new(ProcessSuspensionState::default()));
+        (
+            Self {
+                state: std::sync::Arc::clone(&state),
+                armed: true,
+            },
+            ProcessSuspensionWait { state },
+        )
+    }
+
+    /// Convert the accepted request into its arrival reply fence.
+    #[must_use]
+    pub fn into_reply_fence(mut self) -> ProcessSuspensionReplyFence {
+        self.armed = false;
+        ProcessSuspensionReplyFence {
+            state: std::sync::Arc::clone(&self.state),
+            result: ProcessSuspensionResult::Cancelled,
+            armed: true,
+        }
+    }
+}
+
+/// Unique caller-ingress terminal for one ordered suspension reply.
+///
+/// The fence is born with the cancellation result. A target that survives the
+/// request prefix selects its result before publishing this fence through the
+/// requester's arrival route. Only the requester-side signal fold calls
+/// [`Self::complete`].
+pub struct ProcessSuspensionReplyFence {
+    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+    result: ProcessSuspensionResult,
+    armed: bool,
+}
+
+impl ProcessSuspensionReplyFence {
+    /// Select the owner result before stable reply publication.
+    pub fn select(&mut self, result: ProcessSuspensionResult) {
+        self.result = result;
+    }
+
+    /// Inspect the selected result while folding caller-owned count settlement.
+    #[must_use]
+    pub fn result(&self) -> ProcessSuspensionResult { self.result }
+
+    /// Complete the caller wait after the reply reaches caller-owned ingress.
+    pub fn complete(mut self) {
+        self.armed = false;
+        let wake = settle_process_suspension(&self.state, self.result);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl Drop for ProcessSuspensionReplyFence {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = settle_process_suspension(&self.state, ProcessSuspensionResult::Cancelled);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcessSuspensionReplyFence {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessSuspensionReplyFence")
+            .field("result", &self.result)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for ProcessSuspensionAck {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let wake = settle_process_suspension(&self.state, ProcessSuspensionResult::Cancelled);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcessSuspensionAck {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessSuspensionAck")
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caller-side future for one ordered process-suspension answer.
+#[derive(Clone)]
+pub struct ProcessSuspensionWait {
+    state: std::sync::Arc<std::sync::Mutex<ProcessSuspensionState>>,
+}
+
+impl ProcessSuspensionWait {
+    /// Whether the unique producer has selected its control result.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .result
+            .is_some()
+    }
+
+    /// Read the selected control result without consuming the shared wait handle.
+    #[must_use]
+    pub fn result(&self) -> Option<ProcessSuspensionResult> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .result
+    }
+}
+
+impl std::fmt::Debug for ProcessSuspensionWait {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProcessSuspensionWait")
+            .field("result", &self.result())
+            .finish()
+    }
+}
+
+impl std::future::Future for ProcessSuspensionWait {
+    type Output = ProcessSuspensionResult;
 
     fn poll(
         self: std::pin::Pin<&mut Self>,

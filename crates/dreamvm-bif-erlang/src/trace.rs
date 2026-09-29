@@ -4508,289 +4508,6 @@ pub fn bif_erts_internal_trace_pattern_4_impl(
 // trace_info read-back
 // ---------------------------------------------------------------------------
 
-/// Common body for all `trace_info` forms.
-///
-/// `session_id` identifies which per-session registry to query.
-/// Legacy `/2` callers pass `SESSION_DEFAULT`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn trace_info_body(
-    table: Option<&mut dreamvm_process::ResidentOps<'_>>,
-    target: &Term,
-    item: &Term,
-    session_id: u64,
-) -> Result<Term, Exception> {
-    let item_name = match item.view() {
-        ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    match target.view() {
-        ReprView::Pid(p) => {
-            let pid = p.clone();
-
-            if session_id != SESSION_DEFAULT {
-                // Session-scoped query: read from the session's tracees map,
-                // not the PCB (which carries the union of all sessions' flags).
-                //
-                // OTP: `trace_info_pid` reads the per-session tracer ref chain
-                // on the process (`build_trace_sessions_term`) when a specific
-                // session is given.
-                let vm = trace_vm();
-                let map = vm.trace.read().unwrap();
-                return match map.get(session_id) {
-                    None => {
-                        // Destroyed session -- OTP raises badarg; DREAM returns
-                        // undefined per the task spec (single-tenant; no
-                        // badarg-with-session-info infrastructure yet).
-                        Ok(Term::tuple(vec![item.clone(), atom_undefined()]))
-                    }
-                    Some(reg) => {
-                        let (flags, tracer) = match reg.tracees.get(&pid) {
-                            Some((f, t)) => (*f, Some(t.clone())),
-                            None => (0, None),
-                        };
-                        trace_info_pid_item(&item_name, flags, tracer)
-                    }
-                };
-            }
-
-            // Legacy (SESSION_DEFAULT): read from the PCB.
-            if let Some(t) = table
-                && let Some((flags, tracer)) = t.raw_process_trace_pair(&pid)
-            {
-                return trace_info_pid_item(&item_name, flags, tracer);
-            }
-            Ok(Term::tuple(vec![item.clone(), atom_undefined()]))
-        }
-
-        ReprView::Tuple(elems) if elems.len() == 3 => {
-            // Extract the MFA key so call_count lookups are accurate.
-            let m = match elems[0].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => "$unknown$".to_string(),
-            };
-            let f = match elems[1].view() {
-                ReprView::Atom(a) => a.atom().as_str().to_string(),
-                _ => "$unknown$".to_string(),
-            };
-            let a = match elems[2].view() {
-                ReprView::Int(n) if n >= 0 => n as u32,
-                ReprView::Atom(a) if a.atom().as_str() == "_" => u32::MAX,
-                _ => 0,
-            };
-            let key = MfaKey {
-                module: m,
-                function: f,
-                arity: a,
-            };
-            let exists = mfa_function_exists(table.as_deref(), &key);
-            trace_info_mfa_item_with_key(&item_name, &key, session_id, exists)
-        }
-
-        ReprView::Atom(a) if matches!(a.atom().as_str(), "new" | "new_processes") => {
-            let vm = trace_vm();
-            let map = vm.trace.read().unwrap();
-            let (flags, tracer) = map.new_process_trace(session_id);
-            trace_info_pid_item(&item_name, flags, tracer)
-        }
-
-        ReprView::Atom(a) if matches!(a.atom().as_str(), "send" | "receive") => {
-            // OTP: only `match_spec` is a valid item for send/receive event
-            // patterns (`erl_bif_trace.c::trace_info_event`; any other key is
-            // badarg). The answer reads the session's single event slot:
-            // `false` when the slot is off, the stored match-spec list when it
-            // carries one, and the atom `true` for an on slot with no
-            // match-spec -- which is also every session's starting state, so a
-            // session that never called `trace:send/3` answers `true`, not
-            // `false`.
-            //
-            // Measured against OTP 29.0.5 on a fresh session:
-            //   trace:info(S, send, match_spec)     -> {match_spec,true}
-            //   after trace:send(S, false, [])      -> {match_spec,false}
-            //   after trace:send(S, [{['_','_'],[],[]}], [])
-            //                                       -> {match_spec,[{['_','_'],[],[]}]}
-            if item_name != "match_spec" {
-                return Err(Exception::badarg_no_interner());
-            }
-            let is_receive = a.atom().as_str() == "receive";
-            let event = {
-                let vm = trace_vm();
-                let map = vm.trace.read().unwrap();
-                map.get(session_id)
-                    .map(|reg| {
-                        if is_receive {
-                            reg.recv_tracing.clone()
-                        } else {
-                            reg.send_tracing.clone()
-                        }
-                    })
-                    .unwrap_or_default()
-            };
-            let ms_val = match (event.on, event.match_spec) {
-                (false, _) => atom_named("false"),
-                (true, Some(ms)) => ms.into_term(),
-                (true, None) => atom_named("true"),
-            };
-            Ok(Term::tuple(vec![atom_named("match_spec"), ms_val]))
-        }
-
-        ReprView::Atom(a) if a.atom().as_str() == "on_load" => {
-            let on_load = {
-                let vm = trace_vm();
-                let map = vm.trace.read().unwrap();
-                map.get(session_id)
-                    .map(|reg| reg.on_load.clone())
-                    .unwrap_or_default()
-            };
-            trace_info_on_load_item(item, &item_name, &on_load)
-        }
-
-        ReprView::Atom(_) => Ok(Term::tuple(vec![item.clone(), atom_undefined()])),
-
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// `erts_internal:trace_info(any, PidPortFuncEvent, session)` -- the
-/// `trace:session_info/1` enumeration probe (OTP 27+).
-///
-/// Returns `{session, List}` where `List` is the set of sessions matching the
-/// target, each as `{Name, Index}`:
-///   - `any`         -> every custom session, then `{legacy, default}` (the
-///     default session always exists).
-///   - a `Pid`       -> every custom session that traces that pid.
-///   - an `{M,F,A}`  -> every custom session with an active call pattern on it.
-///   - anything else (or an untraced target) -> `[]`.
-///
-/// The legacy default session is reported as `{legacy, default}` only for the
-/// `any` (enumerate-all) form, matching OTP -- a pid/MFA probe lists only the
-/// custom sessions that actually trace it.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_internal_trace_info_3`
-/// (`am_session` item) -> `build_trace_sessions_term`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-pub(crate) fn trace_info_session_list(target: &Term) -> Term {
-    let vm = trace_vm();
-    let map = vm.trace.read().unwrap();
-
-    let pairs: Vec<(String, u64)> = match target.view() {
-        ReprView::Atom(a) if a.atom().as_str() == "any" => {
-            let mut list = map.all_custom_sessions();
-            // The default session always exists; OTP appends it as the
-            // distinguished `{legacy, default}` entry on the enumerate-all path.
-            list.push(("legacy".to_string(), u64::MAX));
-            list
-        }
-        ReprView::Pid(p) => map.custom_sessions_tracing(p),
-        ReprView::Tuple(elems) if elems.len() == 3 => match parse_trace_pattern_subject(target) {
-            Ok(TracePatternSubject::Mfa {
-                module: Some(m),
-                function: Some(f),
-                arity: Some(a),
-            }) if u32::try_from(a).is_ok_and(|a| a != u32::MAX) => {
-                let key = MfaKey {
-                    module: m,
-                    function: f,
-                    arity: a as u32,
-                };
-                map.custom_sessions_with_pattern(&key)
-            }
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
-    };
-
-    // Build the proper list, preserving ascending-session order (fold over the
-    // reversed vec so the first pair ends up at the head).
-    let list = pairs
-        .into_iter()
-        .rev()
-        .map(|(name, index)| {
-            // The default session's sentinel index (`u64::MAX`) maps to the
-            // `{legacy, default}` shape; every custom session is `{Name, Index}`.
-            if index == u64::MAX {
-                Term::tuple(vec![atom_named("legacy"), atom_named("default")])
-            } else {
-                Term::tuple(vec![atom_named(&name), Term::int(index as i64)])
-            }
-        })
-        .fold(Term::nil(), |tail, e| Term::cons(e, tail));
-
-    Term::tuple(vec![atom_named("session"), list])
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_pid_item(
-    item: &str,
-    flags: u32,
-    tracer: Option<DreamPid>,
-) -> Result<Term, Exception> {
-    let value = match item {
-        "flags" => {
-            let names = trace_flags::flags_to_atoms(flags);
-            let mut list = term_nil();
-            for name in names.iter().rev() {
-                list = Term::cons(atom_named(name), list);
-            }
-            list
-        }
-        "tracer" => match tracer {
-            Some(pid) => Term::pid(pid),
-            None => term_nil(),
-        },
-        _ => atom_undefined(),
-    };
-    Ok(Term::tuple(vec![atom_named(item), value]))
-}
-
-/// Whether `key` names a function that EXISTS on this VM, DREAM's answer to
-/// OTP's `erts_find_local_func(mfa)` probe in
-/// `erts/emulator/beam/erl_bif_trace.c::function_is_traced`.
-///
-/// A function exists when some loaded module defines it (exported OR local --
-/// `trace_info({M,F,A}, _)` answers `false`, not `undefined`, for a private
-/// function of a loaded module) or when a native BIF provides it. The second
-/// half matters because DREAM serves whole modules natively without ever
-/// loading their `.beam`: `io:format/2` is a `#[bif]`, so it is a function that
-/// exists even though no loaded module defines it, and OTP -- which does load
-/// `io.beam` -- answers `false` for it.
-///
-/// Without a process-table seam (the internal `erts_internal:trace_info/3`
-/// body callers and unit tests) there is nothing to ask, so the answer is
-/// "exists": reporting `undefined` for every target would be worse than the
-/// pre-existing `false`. The public `erlang:trace_info/2` path always threads
-/// the lookup.
-///
-/// A non-concrete key (a `'_'` component, which reaches here only through the
-/// internal callers) is never resolvable to one function, so it too is treated
-/// as existing and falls through to the pattern read-back below.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn mfa_function_exists(table: Option<&dreamvm_process::ResidentOps<'_>>, key: &MfaKey) -> bool {
-    if key.module == "$unknown$" || key.function == "$unknown$" || key.arity == u32::MAX {
-        return true;
-    }
-    let Ok(module) = Atom::from_utf8(key.module.as_bytes()) else {
-        return false;
-    };
-    let Ok(function) = Atom::from_utf8(key.function.as_bytes()) else {
-        return false;
-    };
-    if crate::process::is_builtin_atoms(&module, &function, key.arity) {
-        return true;
-    }
-    let Some(exports) = table.and_then(|t| t.export_lookup()) else {
-        return true;
-    };
-    exports.count_matching_functions(Some(&module), Some(&function), Some(key.arity), true) > 0
-}
-
-/// Every `trace_info/2` item defined for an `{M,F,A}` target.
-///
-/// OTP validates the item BEFORE it looks the function up
-/// (`erts_internal_trace_info_3` rejects an unknown key with `badarg`, then
-/// `trace_info_func` decides between `undefined` and a value), so an unknown
-/// item raises `badarg` for a nonexistent function exactly as it does for a
-/// loaded one.
 const MFA_TRACE_INFO_ITEMS: [&str; 8] = [
     "traced",
     "match_spec",
@@ -4802,227 +4519,180 @@ const MFA_TRACE_INFO_ITEMS: [&str; 8] = [
     "all",
 ];
 
-/// Answer one `trace_info({M,F,A}, Item)` query.
-///
-/// `function_exists` is the caller's answer to OTP's
-/// `erts_find_local_func(mfa)` probe (`erl_bif_trace.c::function_is_traced`):
-/// when no loaded module defines the function and no native BIF provides it,
-/// every item answers `undefined`, which is what separates "there is no such
-/// function" from "this function carries no breakpoint" (`false`) and from
-/// "it is armed and has not been called" (`0`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_mfa_item_with_key(
-    item: &str,
-    key: &MfaKey,
-    session_id: u64,
-    function_exists: bool,
-) -> Result<Term, Exception> {
-    if !MFA_TRACE_INFO_ITEMS.contains(&item) {
-        return Err(Exception::badarg_no_interner());
-    }
-    if !function_exists {
-        return Ok(Term::tuple(vec![atom_named(item), atom_undefined()]));
-    }
-    let value = match item {
-        "call_count" => {
-            // Return the current call-count accumulator for the given MFA.
-            //
-            // OTP semantics (`trace_info({M,F,A}, call_count)`):
-            //   - Returns `{call_count, N}` when call_count tracking is enabled
-            //     and N calls have been observed.
-            //   - Returns `{call_count, false}` when call_count is not enabled
-            //     for this MFA.
-            //
-            // OTP source: `erl_bif_trace.c::trace_info_func` case
-            // `am_call_count` -- reads `erts_smp_atomic_read_nob(&ci->call_count)`.
-            // A concrete MFA is "counted" if its exact key OR any covering
-            // wildcard key (`M:_/_`, `M:F/_` would never reach here as a read
-            // target, but `{'_','_','_'}` and `M:'_'/'_'` patterns must) is
-            // installed. cprof installs the `{'_','_','_'}` wildcard and then
-            // reads back per-MFA with `trace_info({M,F,A}, call_count)`, so the
-            // read must consult the most-specific covering state, not just the
-            // exact key. The accumulator always lives on the concrete key (see
-            // `maybe_increment_call_count`). A paused breakpoint remains
-            // readable, while a disabled exact entry shadows a broader active
-            // wildcard.
-            let vm = trace_vm();
-            let map = vm.trace.read().unwrap();
-            match map.get(session_id) {
-                Some(reg) if profile_pattern_is_installed(&reg.call_count_patterns, key) => {
-                    let count = reg.call_counts.get(key).copied().unwrap_or(0);
-                    Term::int(count as i64)
-                }
-                _ => atom_named("false"),
-            }
-        }
-        "call_time" => {
-            // Return the per-pid call-time accumulators for the given MFA.
-            //
-            // OTP semantics (`trace_info({M,F,A}, call_time)`, verified against
-            // escript on OTP 29.0.5):
-            //   - `{call_time, [{Pid, Count, Sec, USec}, ...]}` when timing is
-            //     enabled for this MFA and at least one call was recorded.
-            //   - `{call_time, []}` when timing is enabled but no calls have
-            //     been recorded yet (e.g. just after `restart`, or a matched
-            //     function never entered during the profiling window).
-            //   - `{call_time, false}` when timing is NOT enabled for this MFA.
-            //
-            // `eprof.erl::collect_bpdf` (`tools/src/eprof.erl:667-681`) branches
-            // on exactly the `[]` / `Data` / `false` trichotomy.
-            //
-            // A concrete MFA is timed when its most-specific covering state is
-            // active or paused. eprof installs the `{'_','_','_'}` wildcard and
-            // pauses it before collecting, so paused state remains readable.
-            // A narrow disabled state shadows that wildcard. The accumulator
-            // always lives on the concrete key (see `call_time_enter`).
-            //
-            // OTP source: `erl_bif_trace.c::trace_info_func` case `am_call_time`
-            // -> `erts_build_timem_info` (`beam_bp.c`) builds the per-pid list.
-            let vm = trace_vm();
-            let map = vm.trace.read().unwrap();
-            match map.get(session_id) {
-                Some(reg) if profile_pattern_is_installed(&reg.call_time_patterns, key) => {
-                    match reg.call_times.get(key) {
-                        Some(per_pid) if !per_pid.is_empty() => {
-                            let elems: Vec<Term> = per_pid
-                                .iter()
-                                .map(|(pid, acc)| {
-                                    let sec = acc.time_us / 1_000_000;
-                                    let usec = acc.time_us % 1_000_000;
-                                    Term::tuple(vec![
-                                        Term::pid(pid.clone()),
-                                        Term::int(acc.count as i64),
-                                        Term::int(sec as i64),
-                                        Term::int(usec as i64),
-                                    ])
-                                })
-                                .collect();
-                            // Build the proper list from the per-pid tuples.
-                            elems
-                                .into_iter()
-                                .rev()
-                                .fold(Term::nil(), |tail, e| Term::cons(e, tail))
-                        }
-                        // Enabled (or paused) but no recorded calls -> [].
-                        _ => Term::nil(),
-                    }
-                }
-                _ => atom_named("false"),
-            }
-        }
-        "call_memory" => {
-            // Return the per-pid call-memory accumulators for the given MFA.
-            //
-            // OTP semantics (`trace_info({M,F,A}, call_memory)`):
-            //   - `{call_memory, [{Pid, Count, Words}, ...]}` when memory
-            //     tracking is enabled for this MFA and at least one call was
-            //     recorded.
-            //   - `{call_memory, []}` when enabled but no calls recorded yet.
-            //   - `{call_memory, false}` when memory tracking is NOT enabled.
-            //
-            // `tprof`'s `combine_trace({call_memory, Mem})` folds the list; a
-            // `false` is mapped to `fail` and DROPS the function (the silent-
-            // divergence symptom this read-back closes), and a `Words = 0` entry
-            // is dropped by tprof's `Words > 0` filter. Both the `Count` column
-            // (OTP-exact) and the `Words` column (heap words allocated inside
-            // the MFA, charged by the per-pid memory cursor) are reported. The
-            // coverage check spans the active + paused key sets (tprof pauses
-            // before collecting), mirroring call_time.
-            //
-            // OTP source: `erl_bif_trace.c::trace_info_func` case
-            // `am_call_memory` -> `erts_build_mem_info` (`beam_bp.c`).
-            let vm = trace_vm();
-            let map = vm.trace.read().unwrap();
-            match map.get(session_id) {
-                Some(reg) if profile_pattern_is_installed(&reg.call_memory_patterns, key) => {
-                    match reg.call_memories.get(key) {
-                        Some(per_pid) if !per_pid.is_empty() => {
-                            let elems: Vec<Term> = per_pid
-                                .iter()
-                                .map(|(pid, acc)| {
-                                    Term::tuple(vec![
-                                        Term::pid(pid.clone()),
-                                        Term::int(acc.count as i64),
-                                        Term::int(acc.words as i64),
-                                    ])
-                                })
-                                .collect();
-                            elems
-                                .into_iter()
-                                .rev()
-                                .fold(Term::nil(), |tail, e| Term::cons(e, tail))
-                        }
-                        // Enabled (or paused) but no recorded calls -> [].
-                        _ => Term::nil(),
-                    }
-                }
-                _ => atom_named("false"),
-            }
-        }
-        "traced" => trace_info_mfa_traced(key, session_id),
-        "match_spec" => trace_info_mfa_match_spec(key, session_id),
-        // DREAM retains meta breakpoints separately from ordinary call
-        // patterns, but does not execute or expose that retained state yet.
-        // OTP returns the meta tracer and its source here; keep the current
-        // read-back gap explicit without polluting `traced` / `match_spec`.
-        "meta" | "meta_match_spec" => atom_named("false"),
-        // `all` aggregates the per-item read-backs in OTP's exact order, or the
-        // bare atom `false` when the function is wholly untraced.
-        "all" => return trace_info_mfa_all(key, session_id),
-        // Unreachable: the item was validated against MFA_TRACE_INFO_ITEMS above.
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    Ok(Term::tuple(vec![atom_named(item), value]))
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct SelectedFunctionTraceInfo {
+    traced: &'static str,
+    source: Option<Option<dreamvm_term::OwnedTerm>>,
+    meta: Option<dreamvm_resources::ResidentTraceInfoTracer>,
+    meta_source: Option<Option<dreamvm_term::OwnedTerm>>,
+    count: Option<u64>,
+    times: Option<Vec<(DreamPid, u64, u64)>>,
+    memories: Option<Vec<(DreamPid, u64, u64)>>,
+    on_load: bool,
+    on_load_flags: [bool; 3],
+    off: bool,
 }
 
-/// Resolve the call-trace pattern covering `key` in `session_id`, if any.
-///
-/// Returns `(MatchSpecValue, is_local)` for the covering pattern, or `None`
-/// when no active (non-`Disable`) pattern covers the MFA. Uses the same
-/// wildcard precedence as the call-site dispatch ([`registry_mfa_pattern`]).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn resolve_mfa_pattern(key: &MfaKey, session_id: u64) -> Option<(MatchSpecValue, bool)> {
-    let vm = trace_vm();
-    let map = vm.trace.read().unwrap();
-    let reg = map.get(session_id)?;
-    let (covering_key, is_local) = covering_pattern_key(reg, key)?;
-    let surface = if is_local {
-        &reg.local_patterns
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum SelectedTraceInfoAnswer {
+    Undefined,
+    UndefinedItem(Atom),
+    Process {
+        item: Atom,
+        snapshot: dreamvm_resources::ResidentTraceInfoSnapshot,
+    },
+    Sessions(Vec<(Atom, u64)>),
+    Event {
+        on: bool,
+        source: Option<dreamvm_term::OwnedTerm>,
+    },
+    Function {
+        item: Atom,
+        snapshot: SelectedFunctionTraceInfo,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_destination(
+    destination: dreamvm_trace::registry::SelectedTraceDestination,
+) -> dreamvm_resources::ResidentTraceInfoTracer {
+    use dreamvm_resources::ResidentTraceInfoTracer;
+    use dreamvm_trace::registry::SelectedTraceDestination;
+    match destination {
+        SelectedTraceDestination::Process(pid) => ResidentTraceInfoTracer::Process(pid),
+        SelectedTraceDestination::Port(port) => ResidentTraceInfoTracer::Port(port),
+        SelectedTraceDestination::Module { module, state } => {
+            ResidentTraceInfoTracer::Module { module, state }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_sessions(
+    map: &SessionMap,
+    include: impl Fn(u64, &TraceRegistry) -> bool,
+) -> Result<Vec<(Atom, u64)>, ExceptionSpec> {
+    let mut sessions = Vec::new();
+    sessions
+        .try_reserve_exact(map.0.len() + 1)
+        .map_err(|_| ExceptionSpec::SystemLimit)?;
+    for (&id, registry) in &map.0 {
+        if !include(id, registry) {
+            continue;
+        }
+        let name = if id == SESSION_DEFAULT {
+            Atom::known("legacy")
+        } else {
+            Atom::from_utf8(registry.name.as_deref().unwrap_or("session").as_bytes())
+                .map_err(|_| ExceptionSpec::RustPanic)?
+        };
+        sessions.push((name, id));
+    }
+    sessions.sort_unstable_by_key(|(_, id)| {
+        if *id == SESSION_DEFAULT {
+            u64::MAX
+        } else {
+            *id
+        }
+    });
+    for (_, id) in &mut sessions {
+        if *id != SESSION_DEFAULT {
+            *id = map
+                .selected_session_handle(*id)
+                .ok_or(ExceptionSpec::Badarg)?
+                .identity()
+                .weak_id();
+        }
+    }
+    Ok(sessions)
+}
+
+/// Clone only canonical trace state at the target owner's ordered serve point.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_process_trace_info_snapshot(
+    vm: &crate::vm_registries::VmRegistries,
+    pid: &DreamPid,
+    session: Option<u64>,
+) -> Result<dreamvm_resources::ResidentTraceInfoSnapshot, dreamvm_resources::ResidentTraceInfoFailure>
+{
+    let map = vm
+        .trace
+        .read()
+        .map_err(|_| dreamvm_resources::ResidentTraceInfoFailure::Unavailable)?;
+    selected_process_trace_info_snapshot_map(&map, pid, session).map_err(|error| match error {
+        ExceptionSpec::Badarg => dreamvm_resources::ResidentTraceInfoFailure::Badarg,
+        ExceptionSpec::SystemLimit => dreamvm_resources::ResidentTraceInfoFailure::SystemLimit,
+        _ => dreamvm_resources::ResidentTraceInfoFailure::Unavailable,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_process_trace_info_snapshot_map(
+    map: &SessionMap,
+    pid: &DreamPid,
+    session: Option<u64>,
+) -> Result<dreamvm_resources::ResidentTraceInfoSnapshot, ExceptionSpec> {
+    let mut snapshot = dreamvm_resources::ResidentTraceInfoSnapshot {
+        flags: 0,
+        tracer: None,
+        sessions: Vec::new(),
+    };
+    if let Some(id) = session {
+        let empty = TraceRegistry::default();
+        let registry = map
+            .get(id)
+            .or_else(|| (id == SESSION_DEFAULT).then_some(&empty))
+            .ok_or(ExceptionSpec::Badarg)?;
+        if let Some((flags, association, _)) = registry.selected_tracees.get(pid) {
+            snapshot.flags = *flags;
+            snapshot.tracer = association
+                .destination()
+                .map(selected_trace_info_destination);
+        }
     } else {
-        &reg.patterns
-    };
-    Some((surface.get(&covering_key)?.clone(), is_local))
+        snapshot.sessions = selected_trace_info_sessions(map, |_, registry| {
+            registry.selected_tracees.contains_key(pid)
+        })?;
+    }
+    Ok(snapshot)
 }
 
-/// Find the stored pattern key that covers `key`, mirroring the precedence in
-/// [`registry_mfa_pattern`] (exact, then `M:F/_`, then `M:_/_`, then
-/// `_:_/_`). Local patterns take precedence over global patterns. A
-/// `Disable` tombstone shadows broader entries on its own surface, then lookup
-/// falls through to the other surface. Returns `(key, is_local)` only for an
-/// active pattern.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<(MfaKey, bool)> {
-    if let Some((covering_key, value)) = surface_covering_pattern(&reg.local_patterns, key)
-        && !matches!(value, MatchSpecValue::Disable)
-    {
-        return Some((covering_key, true));
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_source(value: &MatchSpecValue) -> Option<Option<dreamvm_term::OwnedTerm>> {
+    match value {
+        MatchSpecValue::Enable => Some(None),
+        MatchSpecValue::Disable => None,
+        MatchSpecValue::MatchSpec(program) => Some(Some(program.source_for_trace_info())),
     }
-    if let Some((covering_key, value)) = surface_covering_pattern(&reg.patterns, key)
-        && !matches!(value, MatchSpecValue::Disable)
-    {
-        return Some((covering_key, false));
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_pattern<'a>(
+    registry: &'a TraceRegistry,
+    key: &MfaKey,
+) -> Option<(&'a MatchSpecValue, bool)> {
+    for (surface, local) in [
+        (&registry.local_patterns, true),
+        (&registry.patterns, false),
+    ] {
+        if let Some((_, value)) = selected_trace_info_surface(surface, key) {
+            if !matches!(value, MatchSpecValue::Disable) {
+                return Some((value, local));
+            }
+        }
     }
     None
 }
 
-/// Resolve one independently stored ordinary pattern surface.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn surface_covering_pattern<'a>(
-    patterns: &'a std::collections::HashMap<MfaKey, MatchSpecValue>,
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_surface<'a>(
+    surface: &'a std::collections::HashMap<MfaKey, MatchSpecValue>,
     key: &MfaKey,
 ) -> Option<(MfaKey, &'a MatchSpecValue)> {
-    let candidates = [
+    for candidate in [
         key.clone(),
         MfaKey {
             module: key.module.clone(),
@@ -5031,227 +4701,862 @@ fn surface_covering_pattern<'a>(
         },
         MfaKey {
             module: key.module.clone(),
-            function: "$all$".to_string(),
+            function: "$all$".into(),
             arity: u32::MAX,
         },
         MfaKey {
-            module: "$all$".to_string(),
-            function: "$all$".to_string(),
+            module: "$all$".into(),
+            function: "$all$".into(),
             arity: u32::MAX,
         },
-    ];
-    candidates
-        .into_iter()
-        .find_map(|candidate| patterns.get(&candidate).map(|value| (candidate, value)))
-}
-
-/// `trace_info(MFA, traced)` value: `local` / `global` / `false`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_mfa_traced(key: &MfaKey, session_id: u64) -> Term {
-    match resolve_mfa_pattern(key, session_id) {
-        Some((_, true)) => atom_named("local"),
-        Some((_, false)) => atom_named("global"),
-        None => atom_named("false"),
-    }
-}
-
-/// `trace_info(MFA, match_spec)` value: the stored match-spec list, `[]` when
-/// the function is traced with no spec (plain `true`), or `false` when
-/// untraced. Matches OTP's `am_match_spec` read-back.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
-    match resolve_mfa_pattern(key, session_id) {
-        // `trace_pattern(MFA, true, _)` -> Enable -> read back `[]` (OTP returns
-        // the empty match-spec list, not the atom `true`).
-        Some((MatchSpecValue::Enable, _)) => term_nil(),
-        Some((MatchSpecValue::MatchSpec(ms), _)) => ms.into_term(),
-        // Disable is filtered out by resolve_mfa_pattern (returns None).
-        Some((MatchSpecValue::Disable, _)) | None => atom_named("false"),
-    }
-}
-
-/// `trace_info(MFA, all)` value: OTP returns either the bare atom `false` (the
-/// function is wholly untraced -- no call pattern, no breakpoint) or the
-/// ordered item list `[{traced,_},{match_spec,_},{meta,_},{meta_match_spec,_},
-/// {call_memory,_},{call_time,_},{call_count,_}]`.
-///
-/// OTP source: `erl_bif_trace.c::trace_info_func` `am_all` branch builds the
-/// list in this exact order via repeated CONS.
-/// `trace_info(on_load, Item)` -- read back a session's deferred pattern.
-///
-/// `on_load` is a pseudo-function, so the answers describe the stored request
-/// rather than any breakpoint. Two shapes of OTP's are load-bearing here and
-/// both are pinned by the differential:
-///
-///   - With NO on-load pattern installed, EVERY item answers `{Item, false}`,
-///     including `all` and an item name that is otherwise `badarg`.
-///     `trace_info_on_load` (`erl_bif_trace.c:2319`) returns before its
-///     `switch`, so the item is never validated on that path.
-///   - `all` reports FIVE items, not seven: `traced`, `match_spec`, `meta`,
-///     `meta_match_spec` and `call_count`. `call_time` and `call_memory` are
-///     readable individually and absent from `all`, which the same function's
-///     `am_all` arm builds by hand.
-///
-/// Measured against OTP 29.0.5 rather than inferred; the differential asserts
-/// the oracle's own answers before comparing.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_on_load_item(
-    item: &Term,
-    item_name: &str,
-    on_load: &OnLoadPattern,
-) -> Result<Term, Exception> {
-    let answer = |value: Term| Ok(Term::tuple(vec![item.clone(), value]));
-    if !on_load.is_on {
-        return answer(atom_named("false"));
-    }
-
-    // A stored source is reported as its own list; an unconditional request
-    // reports `[]`, the empty match spec OTP's `true` short form stands for.
-    let source_or_empty = |source: &Option<OffHeapTerm>| match source {
-        Some(source) => source.as_term().clone(),
-        None => Term::nil(),
-    };
-    let traced = if !on_load.breakpoint {
-        atom_named("global")
-    } else if on_load.local {
-        atom_named("local")
-    } else {
-        atom_named("false")
-    };
-    let match_spec = if !on_load.breakpoint || on_load.local {
-        source_or_empty(&on_load.match_spec)
-    } else {
-        atom_named("false")
-    };
-    // OTP asserts the tracer is set whenever the meta flag is
-    // (`trace_info_on_load`'s `am_meta` arm), so a missing one is a DREAM
-    // bookkeeping bug rather than an OTP-reachable state; report `false`
-    // rather than inventing an identity.
-    let meta = match (on_load.meta, &on_load.meta_tracer) {
-        (true, Some(MetaTracer::Process(pid))) => Term::pid(pid.clone()),
-        (true, Some(MetaTracer::Port(port))) => Term::port(port.clone()),
-        (true, Some(MetaTracer::Module { module, state })) => {
-            Term::tuple(vec![Term::atom(module.clone()), state.as_term().clone()])
+    ] {
+        if let Some(value) = surface.get(&candidate) {
+            return Some((candidate, value));
         }
-        _ => atom_named("false"),
-    };
-    let meta_match_spec = if on_load.meta {
-        source_or_empty(&on_load.meta_match_spec)
+    }
+    None
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_function_trace_info(
+    registry: &TraceRegistry,
+    key: &MfaKey,
+) -> Result<SelectedFunctionTraceInfo, ExceptionSpec> {
+    let pattern = selected_trace_info_pattern(registry, key);
+    let count = profile_pattern_is_installed(&registry.call_count_patterns, key)
+        .then(|| registry.call_counts.get(key).copied().unwrap_or(0));
+    let times = if profile_pattern_is_installed(&registry.call_time_patterns, key) {
+        let mut rows = Vec::new();
+        if let Some(values) = registry.call_times.get(key) {
+            rows.try_reserve_exact(values.len())
+                .map_err(|_| ExceptionSpec::SystemLimit)?;
+            rows.extend(
+                values
+                    .iter()
+                    .map(|(pid, value)| (pid.clone(), value.count, value.time_us)),
+            );
+        }
+        Some(rows)
     } else {
-        atom_named("false")
+        None
     };
-    let flag = |on: bool| atom_named(if on { "true" } else { "false" });
+    let memories = if profile_pattern_is_installed(&registry.call_memory_patterns, key) {
+        let mut rows = Vec::new();
+        if let Some(values) = registry.call_memories.get(key) {
+            rows.try_reserve_exact(values.len())
+                .map_err(|_| ExceptionSpec::SystemLimit)?;
+            rows.extend(
+                values
+                    .iter()
+                    .map(|(pid, value)| (pid.clone(), value.count, value.words)),
+            );
+        }
+        Some(rows)
+    } else {
+        None
+    };
+    Ok(SelectedFunctionTraceInfo {
+        traced: match pattern {
+            Some((_, true)) => "local",
+            Some((_, false)) => "global",
+            None => "false",
+        },
+        source: pattern.and_then(|(value, _)| selected_trace_info_source(value)),
+        // Per-function meta execution and read-back retain the recorded product limit.
+        meta: None,
+        meta_source: None,
+        count,
+        times,
+        memories,
+        on_load: false,
+        on_load_flags: [false; 3],
+        off: pattern.is_none()
+            && count.is_none()
+            && !profile_pattern_is_installed(&registry.call_time_patterns, key)
+            && !profile_pattern_is_installed(&registry.call_memory_patterns, key),
+    })
+}
 
-    match item_name {
-        "traced" => answer(traced),
-        "match_spec" => answer(match_spec),
-        "meta" => answer(meta),
-        "meta_match_spec" => answer(meta_match_spec),
-        "call_count" => answer(flag(on_load.call_count)),
-        "call_time" => answer(flag(on_load.call_time)),
-        "call_memory" => answer(flag(on_load.call_memory)),
-        "all" => answer(
-            [
-                Term::tuple(vec![atom_named("traced"), traced]),
-                Term::tuple(vec![atom_named("match_spec"), match_spec]),
-                Term::tuple(vec![atom_named("meta"), meta]),
-                Term::tuple(vec![atom_named("meta_match_spec"), meta_match_spec]),
-                Term::tuple(vec![atom_named("call_count"), flag(on_load.call_count)]),
-            ]
-            .into_iter()
-            .rev()
-            .fold(Term::nil(), |tail, head| Term::cons(head, tail)),
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_on_load_trace_info(on_load: &OnLoadPattern) -> SelectedFunctionTraceInfo {
+    use dreamvm_resources::ResidentTraceInfoTracer;
+    let meta = match (on_load.meta, on_load.meta_tracer.as_ref()) {
+        (true, Some(MetaTracer::Process(pid))) => {
+            Some(ResidentTraceInfoTracer::Process(pid.clone()))
+        }
+        (true, Some(MetaTracer::Port(port))) => Some(ResidentTraceInfoTracer::Port(port.clone())),
+        (true, Some(MetaTracer::Module { module, state })) => {
+            Some(ResidentTraceInfoTracer::Module {
+                module: module.clone(),
+                state: state.clone(),
+            })
+        }
+        _ => None,
+    };
+    SelectedFunctionTraceInfo {
+        traced: if !on_load.breakpoint {
+            "global"
+        } else if on_load.local {
+            "local"
+        } else {
+            "false"
+        },
+        source: (!on_load.breakpoint || on_load.local).then(|| {
+            on_load
+                .match_spec
+                .as_ref()
+                .map(|program| program.source_for_trace_info())
+        }),
+        meta,
+        meta_source: on_load.meta.then(|| {
+            on_load
+                .meta_match_spec
+                .as_ref()
+                .map(|program| program.source_for_trace_info())
+        }),
+        count: None,
+        times: None,
+        memories: None,
+        on_load: true,
+        on_load_flags: [on_load.call_count, on_load.call_time, on_load.call_memory],
+        off: !on_load.is_on,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_sources(
+    answer: &SelectedTraceInfoAnswer,
+) -> Result<Vec<dreamvm_term::OwnedTerm>, YieldingResumeFailure> {
+    let mut sources = Vec::new();
+    sources
+        .try_reserve_exact(3)
+        .map_err(|_| YieldingResumeFailure::Allocation)?;
+    match answer {
+        SelectedTraceInfoAnswer::Process { snapshot, .. } => {
+            if let Some(dreamvm_resources::ResidentTraceInfoTracer::Module { state, .. }) =
+                &snapshot.tracer
+            {
+                sources.push(state.clone());
+            }
+        }
+        SelectedTraceInfoAnswer::Event {
+            source: Some(source),
+            ..
+        } => sources.push(source.clone()),
+        SelectedTraceInfoAnswer::Function { snapshot, .. } => {
+            if let Some(Some(source)) = &snapshot.source {
+                sources.push(source.clone());
+            }
+            if let Some(Some(source)) = &snapshot.meta_source {
+                sources.push(source.clone());
+            }
+            if let Some(dreamvm_resources::ResidentTraceInfoTracer::Module { state, .. }) =
+                &snapshot.meta
+            {
+                sources.push(state.clone());
+            }
+        }
+        _ => {}
+    }
+    Ok(sources)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_tracer<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: &dreamvm_term::TermBuildRootCohort<'build>,
+    tracer: &Option<dreamvm_resources::ResidentTraceInfoTracer>,
+    source_index: usize,
+    absent: &'static str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    use dreamvm_resources::ResidentTraceInfoTracer;
+    match tracer {
+        Some(ResidentTraceInfoTracer::Process(pid)) => builder.pid(pid.clone()),
+        Some(ResidentTraceInfoTracer::Port(port)) => builder.port(port.clone()),
+        Some(ResidentTraceInfoTracer::Module { module, .. }) => {
+            let module = builder.atom(module.clone())?;
+            let state = builder.existing(
+                roots
+                    .get(source_index)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            )?;
+            builder.tuple(&[module, state])
+        }
+        None if absent == "nil" => builder.nil(),
+        None => builder.atom(Atom::known(absent)),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_sessions_build<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    sessions: &[(Atom, u64)],
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut list = builder.nil()?;
+    for (name, id) in sessions.iter().rev() {
+        let name = builder.atom(name.clone())?;
+        let index = if *id == SESSION_DEFAULT {
+            builder.atom(Atom::known("default"))?
+        } else {
+            builder.unsigned_integer(*id)?
+        };
+        let pair = builder.tuple(&[name, index])?;
+        list = builder.cons(pair, list)?;
+    }
+    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_function_value<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: &dreamvm_term::TermBuildRootCohort<'build>,
+    snapshot: &SelectedFunctionTraceInfo,
+    item: &str,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let false_value =
+        |builder: &mut dreamvm_term::TermBuilder<'build>| builder.atom(Atom::known("false"));
+    if snapshot.on_load && snapshot.off {
+        return false_value(builder);
+    }
+    let ordinary_sources = usize::from(matches!(&snapshot.source, Some(Some(_))));
+    let meta_sources = usize::from(matches!(&snapshot.meta_source, Some(Some(_))));
+    let source = |builder: &mut dreamvm_term::TermBuilder<'build>,
+                  value: &Option<Option<dreamvm_term::OwnedTerm>>,
+                  index| {
+        match value {
+            None => builder.atom(Atom::known("false")),
+            Some(None) => builder.nil(),
+            Some(Some(_)) => builder.existing(
+                roots
+                    .get(index)
+                    .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+            ),
+        }
+    };
+    match item {
+        "traced" => builder.atom(Atom::known(snapshot.traced)),
+        "match_spec" => source(builder, &snapshot.source, 0),
+        "meta_match_spec" => source(builder, &snapshot.meta_source, ordinary_sources),
+        "meta" => selected_trace_info_tracer(
+            builder,
+            roots,
+            &snapshot.meta,
+            ordinary_sources + meta_sources,
+            "false",
         ),
-        _ => Err(Exception::badarg_no_interner()),
+        "call_count" if snapshot.on_load => {
+            builder.atom(Atom::known(if snapshot.on_load_flags[0] {
+                "true"
+            } else {
+                "false"
+            }))
+        }
+        "call_time" | "call_memory" if snapshot.on_load => builder.atom(Atom::known(
+            if snapshot.on_load_flags[if item == "call_time" { 1 } else { 2 }] {
+                "true"
+            } else {
+                "false"
+            },
+        )),
+        "call_count" => match snapshot.count {
+            Some(count) => builder.unsigned_integer(count),
+            None => false_value(builder),
+        },
+        "call_time" | "call_memory" => {
+            let rows = if item == "call_time" {
+                &snapshot.times
+            } else {
+                &snapshot.memories
+            };
+            let Some(rows) = rows else {
+                return false_value(builder);
+            };
+            let mut list = builder.nil()?;
+            for (pid, count, amount) in rows.iter().rev() {
+                let pid = builder.pid(pid.clone())?;
+                let count = builder.unsigned_integer(*count)?;
+                let amount = if item == "call_time" {
+                    let sec = builder.unsigned_integer(*amount / 1_000_000)?;
+                    let usec = builder.unsigned_integer(*amount % 1_000_000)?;
+                    builder.tuple(&[pid, count, sec, usec])?
+                } else {
+                    let amount = builder.unsigned_integer(*amount)?;
+                    builder.tuple(&[pid, count, amount])?
+                };
+                list = builder.cons(amount, list)?;
+            }
+            Ok(list)
+        }
+        "all" => {
+            if snapshot.off {
+                return false_value(builder);
+            }
+            let items: &[&str] = if snapshot.on_load {
+                &[
+                    "traced",
+                    "match_spec",
+                    "meta",
+                    "meta_match_spec",
+                    "call_count",
+                ]
+            } else {
+                &[
+                    "traced",
+                    "match_spec",
+                    "meta",
+                    "meta_match_spec",
+                    "call_memory",
+                    "call_time",
+                    "call_count",
+                ]
+            };
+            let mut list = builder.nil()?;
+            for item in items.iter().rev() {
+                let value = selected_trace_info_function_value(builder, roots, snapshot, item)?;
+                let key = builder.atom(Atom::known(item))?;
+                let pair = builder.tuple(&[key, value])?;
+                list = builder.cons(pair, list)?;
+            }
+            Ok(list)
+        }
+        _ => Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
     }
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> {
-    // Compute each sub-item via the existing per-item resolvers.
-    let traced = trace_info_mfa_traced(key, session_id);
-    let match_spec = trace_info_mfa_match_spec(key, session_id);
-    let call_count = trace_info_mfa_item_with_key("call_count", key, session_id, true)?;
-    let call_time = trace_info_mfa_item_with_key("call_time", key, session_id, true)?;
-    let call_memory = trace_info_mfa_item_with_key("call_memory", key, session_id, true)?;
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_build<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    roots: dreamvm_term::TermBuildRootCohort<'build>,
+    answer: &SelectedTraceInfoAnswer,
+) -> Result<(), dreamvm_term::RegionSetTermBuildRejection> {
+    let (item, value) = match answer {
+        SelectedTraceInfoAnswer::Undefined => {
+            let value = builder.atom(Atom::known("undefined"))?;
+            return builder.select_result(value);
+        }
+        SelectedTraceInfoAnswer::UndefinedItem(item) => {
+            (item.clone(), builder.atom(Atom::known("undefined"))?)
+        }
+        SelectedTraceInfoAnswer::Sessions(sessions) => (
+            Atom::known("session"),
+            selected_trace_info_sessions_build(builder, sessions)?,
+        ),
+        SelectedTraceInfoAnswer::Process { item, snapshot } => {
+            let value = match item.as_str() {
+                "flags" => {
+                    let mut list = builder.nil()?;
+                    for name in trace_flags::flag_atoms(snapshot.flags).rev() {
+                        let name = builder.atom(Atom::known(name))?;
+                        list = builder.cons(name, list)?;
+                    }
+                    list
+                }
+                "tracer" => {
+                    selected_trace_info_tracer(builder, &roots, &snapshot.tracer, 0, "nil")?
+                }
+                "session" => selected_trace_info_sessions_build(builder, &snapshot.sessions)?,
+                _ => return Err(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm),
+            };
+            (item.clone(), value)
+        }
+        SelectedTraceInfoAnswer::Event { on, source } => {
+            let value = if !on {
+                builder.atom(Atom::known("false"))?
+            } else if source.is_some() {
+                builder.existing(
+                    roots
+                        .get(0)
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?
+            } else {
+                builder.atom(Atom::known("true"))?
+            };
+            (Atom::known("match_spec"), value)
+        }
+        SelectedTraceInfoAnswer::Function { item, snapshot } => (
+            item.clone(),
+            selected_trace_info_function_value(builder, &roots, snapshot, item.as_str())?,
+        ),
+    };
+    let item = builder.atom(item)?;
+    let pair = builder.tuple(&[item, value])?;
+    builder.select_result(pair)
+}
 
-    // `false` for every column means the function is wholly untraced: OTP
-    // collapses that to the bare atom `false`.
-    let untraced = is_false_atom(&traced)
-        && is_pair_false(&call_count)
-        && is_pair_false(&call_time)
-        && is_pair_false(&call_memory);
-    if untraced {
-        return Ok(Term::tuple(vec![atom_named("all"), atom_named("false")]));
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTraceInfoSeed {
+    answer: Option<SelectedTraceInfoAnswer>,
+    wait: Option<dreamvm_resources::ResidentIntrospectReplyWait>,
+    item: Atom,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedTraceInfoSeed {
+    fn root_seed_count(&self) -> usize {
+        0
     }
-
-    let pair = |k: &str, v: Term| Term::tuple(vec![atom_named(k), v]);
-    let items = vec![
-        pair("traced", traced),
-        pair("match_spec", match_spec),
-        pair("meta", atom_named("false")),
-        pair("meta_match_spec", atom_named("false")),
-        // call_count/call_time/call_memory resolvers already return the
-        // `{item, Value}` pair tuple, so reuse them directly.
-        call_memory,
-        call_time,
-        call_count,
-    ];
-    let list = items
-        .into_iter()
-        .rev()
-        .fold(term_nil(), |tail, e| Term::cons(e, tail));
-    Ok(Term::tuple(vec![atom_named("all"), list]))
+    fn root_seed(&self, _index: usize) -> Option<YieldingRootSeed> {
+        None
+    }
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        if !roots.is_empty() || !snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(self)
+    }
 }
 
-/// True when `t` is the atom `false`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn is_false_atom(t: &Term) -> bool {
-    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedTraceInfoSeed {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.answer.is_none() {
+            use std::future::Future;
+            let wait = self
+                .wait
+                .as_mut()
+                .ok_or(YieldingResumeFailure::BackendInvariant)?;
+            let mut task = std::task::Context::from_waker(std::task::Waker::noop());
+            let result = match std::pin::Pin::new(wait).poll(&mut task) {
+                std::task::Poll::Pending => return Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                std::task::Poll::Ready(result) => result,
+            };
+            self.wait = None;
+            self.answer = Some(match result {
+                dreamvm_resources::ResidentIntrospectResult::Undefined => {
+                    SelectedTraceInfoAnswer::Undefined
+                }
+                dreamvm_resources::ResidentIntrospectResult::TraceInfo(Ok(snapshot)) => {
+                    SelectedTraceInfoAnswer::Process {
+                        item: self.item.clone(),
+                        snapshot,
+                    }
+                }
+                dreamvm_resources::ResidentIntrospectResult::TraceInfo(Err(error)) => {
+                    match error {
+                        dreamvm_resources::ResidentTraceInfoFailure::Badarg => {
+                            context.raise_badarg()?
+                        }
+                        dreamvm_resources::ResidentTraceInfoFailure::SystemLimit => {
+                            context.raise_system_limit()?
+                        }
+                        dreamvm_resources::ResidentTraceInfoFailure::Unavailable => {
+                            return Err(YieldingResumeFailure::BackendInvariant);
+                        }
+                    }
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                dreamvm_resources::ResidentIntrospectResult::Term(_) => {
+                    return Err(YieldingResumeFailure::BackendInvariant);
+                }
+            });
+        }
+        let answer = self
+            .answer
+            .as_ref()
+            .ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let sources = match selected_trace_info_sources(answer) {
+            Ok(sources) => sources,
+            Err(YieldingResumeFailure::Allocation) => {
+                return Ok(YieldingBifStep::Yielded { reductions: 1 });
+            }
+            Err(error) => return Err(error),
+        };
+        let installed = if sources.is_empty() {
+            context.return_term(&[], |builder, roots| {
+                selected_trace_info_build(builder, roots, answer)
+            })
+        } else {
+            context.return_owned_terms_build(sources, |builder, roots| {
+                selected_trace_info_build(builder, roots, answer)
+            })
+        };
+        match installed {
+            Ok(()) => {}
+            Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::Build) => {
+                return Ok(YieldingBifStep::Yielded { reductions: 1 });
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(YieldingBifStep::Complete { reductions: 1 })
+    }
 }
 
-/// True when `t` is a `{item, false}` 2-tuple (the untraced read-back shape for
-/// `call_count` / `call_time` / `call_memory`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn is_pair_false(t: &Term) -> bool {
-    if let ReprView::Tuple(elems) = t.view()
-        && elems.len() == 2
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTraceInfoTarget {
+    Pid(DreamPid),
+    Port(dreamvm_term::Port),
+    Atom(Atom),
+    Mfa {
+        key: MfaKey,
+        module: Atom,
+        function: Atom,
+        arity: Option<u32>,
+    },
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_target(
+    value: TermRef<'_>,
+) -> Result<SelectedTraceInfoTarget, ExceptionSpec> {
+    if let Some(pid) = value
+        .with_pid(Clone::clone)
+        .map_err(selected_monitor_projection)?
     {
-        return is_false_atom(&elems[1]);
+        return Ok(SelectedTraceInfoTarget::Pid(pid));
     }
-    false
+    if let Some(port) = value.as_port().map_err(selected_monitor_projection)? {
+        return Ok(SelectedTraceInfoTarget::Port(port));
+    }
+    if let Some(atom) = value.as_atom().map_err(selected_monitor_projection)? {
+        return Ok(SelectedTraceInfoTarget::Atom(atom));
+    }
+    if value.tuple_arity().map_err(selected_monitor_projection)? != Some(3) {
+        return Err(ExceptionSpec::Badarg);
+    }
+    let module = value
+        .with_tuple_element(0, |child| child.as_atom())
+        .map_err(selected_monitor_projection)?
+        .ok_or(ExceptionSpec::Badarg)?
+        .map_err(selected_monitor_projection)?
+        .ok_or(ExceptionSpec::Badarg)?;
+    let function = value
+        .with_tuple_element(1, |child| child.as_atom())
+        .map_err(selected_monitor_projection)?
+        .ok_or(ExceptionSpec::Badarg)?
+        .map_err(selected_monitor_projection)?
+        .ok_or(ExceptionSpec::Badarg)?;
+    let arity = value
+        .with_tuple_element(2, |child| child.as_small())
+        .map_err(selected_monitor_projection)?
+        .flatten()
+        .ok_or(ExceptionSpec::Badarg)?;
+    let arity = u32::try_from(arity).ok();
+    Ok(SelectedTraceInfoTarget::Mfa {
+        key: MfaKey {
+            module: module.as_str().into(),
+            function: function.as_str().into(),
+            arity: arity.unwrap_or(u32::MAX),
+        },
+        module,
+        function,
+        arity,
+    })
 }
 
-/// `erts_internal:trace_info(Target, Item) -> {Item, Value}`.
-///
-/// Two-argument form (legacy, session-less).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "trace_info",
-    arity = 2,
-    cost = 2,
-    wants_process = true
-)]
-pub fn bif_erts_internal_trace_info_2(
-    _caller: &DreamPid,
-    target: Term,
-    item: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_trace_info_query<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+    scoped: bool,
+) -> NativeOutcome<'call> {
+    let offset = usize::from(scoped);
+    let item = match args.with_term_ref(offset + 1, |value| value.as_atom()) {
+        Ok(Ok(Some(item))) => item,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        _ => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let session = if scoped {
+        let session = args
+            .with_term_ref(0, |value| {
+                if value
+                    .as_atom()
+                    .map_err(selected_monitor_projection)?
+                    .is_some_and(|atom| atom.as_str() == "any")
+                {
+                    return if item.as_str() == "session" {
+                        Ok(None)
+                    } else {
+                        Err(ExceptionSpec::Badarg)
+                    };
+                }
+                let specifier = if value
+                    .as_atom()
+                    .map_err(selected_monitor_projection)?
+                    .is_some_and(|atom| atom.as_str() == "legacy")
+                {
+                    SelectedMonitorSessionSpecifier::Legacy
+                } else {
+                    let argument = value
+                        .with_joined(selected_session_argument)
+                        .map_err(selected_monitor_projection)?
+                        .ok_or(ExceptionSpec::Badarg)?;
+                    SelectedMonitorSessionSpecifier::Custom(argument)
+                };
+                process
+                    .with_trace_info_snapshot(|sessions| {
+                        selected_live_monitor_session(sessions, specifier)
+                            .map(|(id, _)| Some(id))
+                            .ok_or(ExceptionSpec::Badarg)
+                    })
+                    .ok_or(ExceptionSpec::SystemLimit)?
+            })
+            .map_err(|_| ExceptionSpec::RustPanic)
+            .and_then(|result| result);
+        match session {
+            Ok(session) => session,
+            Err(error) => return selected_monitor_raise(call, error),
+        }
+    } else {
+        Some(SESSION_DEFAULT)
+    };
+    let target = match args
+        .with_term_ref(offset, selected_trace_info_target)
+        .map_err(|_| ExceptionSpec::RustPanic)
+        .and_then(|target| target)
+    {
+        Ok(target) => target,
+        Err(error) => return selected_monitor_raise(call, error),
+    };
+    if let SelectedTraceInfoTarget::Pid(pid) = &target {
+        if !matches!(
+            (session, item.as_str()),
+            (Some(_), "flags" | "tracer") | (None, "session")
+        ) {
+            return selected_monitor_raise(call, ExceptionSpec::Badarg);
+        }
+        if !process.is_local_pid(pid) {
+            if !process.is_local_node(&pid.node_atom()) {
+                return selected_monitor_raise(call, ExceptionSpec::Badarg);
+            }
+            return NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTraceInfoSeed {
+                answer: Some(SelectedTraceInfoAnswer::Undefined),
+                wait: None,
+                item,
+            }));
+        }
+        let wait = match process.select_introspection(
+            pid.clone(),
+            dreamvm_process::SelectedIntrospectRequest::TraceInfo { session },
+        ) {
+            Ok(wait) => wait,
+            Err(()) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+        };
+        return NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTraceInfoSeed {
+            answer: None,
+            wait: Some(wait),
+            item,
+        }));
+    }
+    let exists = match &target {
+        SelectedTraceInfoTarget::Mfa {
+            module,
+            function,
+            arity: Some(arity),
+            ..
+        } => {
+            if crate::process::is_builtin_atoms(module, function, *arity) {
+                true
+            } else {
+                match process.trace_info_function_exists(module, function, *arity) {
+                    Some(exists) => exists,
+                    None => return selected_monitor_raise(call, ExceptionSpec::SystemLimit),
+                }
+            }
+        }
+        SelectedTraceInfoTarget::Mfa { arity: None, .. } => false,
+        _ => true,
+    };
+    let port_alive = if let SelectedTraceInfoTarget::Port(port) = &target {
+        if port.local_parts(process.text_identity_domain()).is_none() {
+            return selected_monitor_raise(call, ExceptionSpec::Badarg);
+        }
+        match process.trace_info_port_alive(port) {
+            Some(alive) => alive,
+            None => return selected_monitor_raise(call, ExceptionSpec::SystemLimit),
+        }
+    } else {
+        true
+    };
+    let answer = process
+        .with_trace_info_snapshot(|map| -> Result<SelectedTraceInfoAnswer, ExceptionSpec> {
+            let empty = TraceRegistry::default();
+            let registry = if let Some(id) = session {
+                Some(
+                    map.get(id)
+                        .or_else(|| (id == SESSION_DEFAULT).then_some(&empty))
+                        .ok_or(ExceptionSpec::Badarg)?,
+                )
+            } else {
+                None
+            };
+            match target {
+                SelectedTraceInfoTarget::Port(_) => {
+                    if !matches!(
+                        (session, item.as_str()),
+                        (Some(_), "flags" | "tracer") | (None, "session")
+                    ) {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    if !port_alive {
+                        return Ok(SelectedTraceInfoAnswer::Undefined);
+                    }
+                    Ok(SelectedTraceInfoAnswer::Process {
+                        item: item.clone(),
+                        snapshot: dreamvm_resources::ResidentTraceInfoSnapshot {
+                            flags: 0,
+                            tracer: None,
+                            sessions: Vec::new(),
+                        },
+                    })
+                }
+                SelectedTraceInfoTarget::Mfa { key, .. } => {
+                    if let Some(registry) = registry {
+                        if !MFA_TRACE_INFO_ITEMS.contains(&item.as_str()) {
+                            return Err(ExceptionSpec::Badarg);
+                        }
+                        if !exists {
+                            return Ok(SelectedTraceInfoAnswer::UndefinedItem(item.clone()));
+                        }
+                        Ok(SelectedTraceInfoAnswer::Function {
+                            item: item.clone(),
+                            snapshot: selected_function_trace_info(registry, &key)?,
+                        })
+                    } else {
+                        if item.as_str() != "session" {
+                            return Err(ExceptionSpec::Badarg);
+                        }
+                        Ok(SelectedTraceInfoAnswer::Sessions(
+                            selected_trace_info_sessions(map, |_, registry| {
+                                selected_trace_info_pattern(registry, &key).is_some()
+                                    || profile_pattern_is_installed(
+                                        &registry.call_count_patterns,
+                                        &key,
+                                    )
+                                    || profile_pattern_is_installed(
+                                        &registry.call_time_patterns,
+                                        &key,
+                                    )
+                                    || profile_pattern_is_installed(
+                                        &registry.call_memory_patterns,
+                                        &key,
+                                    )
+                            })?,
+                        ))
+                    }
+                }
+                SelectedTraceInfoTarget::Atom(atom) if session.is_none() => {
+                    if item.as_str() != "session" {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    let mut sessions = selected_trace_info_sessions(map, |_, registry| match atom
+                        .as_str()
+                    {
+                        "any" => true,
+                        "new" | "new_processes" => registry.selected_new_process_trace.is_some(),
+                        "send" => registry.send_tracing.on,
+                        "receive" => registry.recv_tracing.on,
+                        "on_load" => registry.on_load.is_on,
+                        _ => false,
+                    })?;
+                    if !matches!(
+                        atom.as_str(),
+                        "any"
+                            | "new"
+                            | "new_processes"
+                            | "new_ports"
+                            | "send"
+                            | "receive"
+                            | "on_load"
+                    ) {
+                        return Err(ExceptionSpec::Badarg);
+                    }
+                    if matches!(atom.as_str(), "any" | "send" | "receive")
+                        && !sessions.iter().any(|(_, id)| *id == SESSION_DEFAULT)
+                    {
+                        sessions.push((Atom::known("legacy"), SESSION_DEFAULT));
+                    }
+                    Ok(SelectedTraceInfoAnswer::Sessions(sessions))
+                }
+                SelectedTraceInfoTarget::Atom(atom) => {
+                    let registry = registry.ok_or(ExceptionSpec::RustPanic)?;
+                    match atom.as_str() {
+                        "new" | "new_processes" | "new_ports" => {
+                            if !matches!(item.as_str(), "flags" | "tracer") {
+                                return Err(ExceptionSpec::Badarg);
+                            }
+                            let (flags, tracer) = if atom.as_str() == "new_ports" {
+                                (0, None)
+                            } else {
+                                registry
+                                    .selected_new_process_trace
+                                    .as_ref()
+                                    .map(|(flags, association)| {
+                                        (
+                                            *flags,
+                                            association
+                                                .destination()
+                                                .map(selected_trace_info_destination),
+                                        )
+                                    })
+                                    .unwrap_or((0, None))
+                            };
+                            Ok(SelectedTraceInfoAnswer::Process {
+                                item: item.clone(),
+                                snapshot: dreamvm_resources::ResidentTraceInfoSnapshot {
+                                    flags,
+                                    tracer,
+                                    sessions: Vec::new(),
+                                },
+                            })
+                        }
+                        "send" | "receive" => {
+                            if item.as_str() != "match_spec" {
+                                return Err(ExceptionSpec::Badarg);
+                            }
+                            let event = if atom.as_str() == "send" {
+                                &registry.send_tracing
+                            } else {
+                                &registry.recv_tracing
+                            };
+                            Ok(SelectedTraceInfoAnswer::Event {
+                                on: event.on,
+                                source: event
+                                    .match_spec
+                                    .as_ref()
+                                    .map(|source| source.source_for_trace_info()),
+                            })
+                        }
+                        "on_load" => {
+                            if registry.on_load.is_on
+                                && !MFA_TRACE_INFO_ITEMS.contains(&item.as_str())
+                            {
+                                return Err(ExceptionSpec::Badarg);
+                            }
+                            Ok(SelectedTraceInfoAnswer::Function {
+                                item: item.clone(),
+                                snapshot: selected_on_load_trace_info(&registry.on_load),
+                            })
+                        }
+                        _ => Err(ExceptionSpec::Badarg),
+                    }
+                }
+                SelectedTraceInfoTarget::Pid(_) => Err(ExceptionSpec::RustPanic),
+            }
+        })
+        .ok_or(ExceptionSpec::SystemLimit)
+        .and_then(|answer| answer);
+    match answer {
+        Ok(answer) => {
+            NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedTraceInfoSeed {
+                answer: Some(answer),
+                wait: None,
+                item,
+            }))
+        }
+        Err(error) => selected_monitor_raise(call, error),
+    }
 }
 
-/// `erlang:trace_info(Target, Item) -> {Item, Value}`.
-///
-/// Direct BIF surface under the `erlang:` module.
-///
-/// OTP source: `erlang.erl::trace_info/2` (NIF stub forwarding to
-/// `erl_bif_trace.c::trace_info_2`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+/// Read one exact legacy trace state through the selected destination builder.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "trace_info",
@@ -5259,13 +5564,49 @@ pub fn bif_erts_internal_trace_info_2(
     cost = 2,
     wants_process = true
 )]
-pub fn bif_erlang_trace_info(
-    _caller: &DreamPid,
-    target: Term,
-    item: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    trace_info_body(Some(table), &target, &item, SESSION_DEFAULT)
+pub fn bif_erlang_trace_info_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_trace_info_query(call, args, process, false)
+}
+
+/// Read one exact legacy trace state through the selected destination builder.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_info",
+    arity = 2,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_info_2_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_trace_info_query(call, args, process, false)
+}
+
+/// Read one live session's state, or enumerate exact matching sessions.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "erts_internal",
+    name = "trace_info",
+    arity = 3,
+    cost = 2,
+    wants_process = true
+)]
+pub fn bif_erts_internal_trace_info_3_selected<'call>(
+    _caller: &dreamvm_term::Pid,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> NativeOutcome<'call> {
+    selected_trace_info_query(call, args, process, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -5623,7 +5964,10 @@ pub fn retire_selected_system_profile_target_on(
         .system_profile
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if guard.as_ref().is_some_and(|config| &config.target == target) {
+    if guard
+        .as_ref()
+        .is_some_and(|config| &config.target == target)
+    {
         *guard = None;
         vm.system_profile_active.store(false, Ordering::Relaxed);
     }
@@ -9654,298 +9998,6 @@ mod tests {
         ));
     }
 
-    /// Every real match-spec path validates before it can replace an MFA,
-    /// event, or on-load pattern. OTP propagates the compiler's `freason`, so
-    /// the native-stack refusal is `system_limit` while malformed source stays
-    /// `badarg`.
-    #[test]
-    fn trace_match_spec_validation_is_typed_and_precedes_publication() {
-        fn reject_call_system_limit(
-            _: &Term,
-            target: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            assert_eq!(target, TraceMatchSpecTarget::Call);
-            Err(TraceMatchSpecValidationError::SystemLimit)
-        }
-        fn reject_send_system_limit(
-            _: &Term,
-            target: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            assert_eq!(target, TraceMatchSpecTarget::Send);
-            Err(TraceMatchSpecValidationError::SystemLimit)
-        }
-        fn reject_receive_system_limit(
-            _: &Term,
-            target: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            assert_eq!(target, TraceMatchSpecTarget::Receive);
-            Err(TraceMatchSpecValidationError::SystemLimit)
-        }
-        fn reject_invalid(
-            _: &Term,
-            target: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            assert_eq!(target, TraceMatchSpecTarget::Call);
-            Err(TraceMatchSpecValidationError::Invalid)
-        }
-        fn reason(error: &Exception) -> &str {
-            match error.value.view() {
-                ReprView::Atom(atom) => atom.atom().as_str(),
-                other => panic!("trace-pattern exception reason must be an atom, got {other:?}"),
-            }
-        }
-
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("lists", "sort", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &nil(), SESSION_DEFAULT)
-            .expect("establish prior MFA pattern");
-        let source = list1(Term::tuple(vec![atom("_"), nil(), nil()]));
-
-        let error = apply_trace_pattern_body_with_exports(
-            &mfa,
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_call_system_limit),
-        )
-        .expect_err("the compiler cap must reject before MFA publication");
-        assert_eq!(reason(&error), "system_limit");
-        let vm = trace_vm();
-        let map = vm.trace.read().unwrap();
-        let key = MfaKey {
-            module: "lists".to_string(),
-            function: "sort".to_string(),
-            arity: 1,
-        };
-        assert!(matches!(
-            map.get(SESSION_DEFAULT)
-                .and_then(|registry| registry.patterns.get(&key)),
-            Some(MatchSpecValue::Enable)
-        ));
-        drop(map);
-
-        let error = apply_trace_pattern_body_with_exports(
-            &mfa_tuple("$event$", "send", 0),
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_call_system_limit),
-        )
-        .expect_err("an MFA tuple resembling an event sentinel must use Call");
-        assert_eq!(reason(&error), "system_limit");
-
-        let malformed_subject = Term::tuple(vec![Term::int(1), atom("f"), Term::int(0)]);
-        let error = apply_trace_pattern_body_with_exports(
-            &malformed_subject,
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_call_system_limit),
-        )
-        .expect_err("OTP compiles source before rejecting a malformed MFA");
-        assert_eq!(reason(&error), "system_limit");
-
-        let error = apply_trace_pattern_body_with_exports(
-            &atom("send"),
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_send_system_limit),
-        )
-        .expect_err("the compiler cap must reject before event publication");
-        assert_eq!(reason(&error), "system_limit");
-        assert_event_match_spec_atom("send", "true");
-
-        let error = apply_trace_pattern_body_with_exports(
-            &atom("receive"),
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_receive_system_limit),
-        )
-        .expect_err("the compiler cap must reject before receive publication");
-        assert_eq!(reason(&error), "system_limit");
-        assert_event_match_spec_atom("receive", "true");
-
-        let error = apply_trace_pattern_body_with_exports(
-            &atom("on_load"),
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_call_system_limit),
-        )
-        .expect_err("on-load source must validate before the current no-op arm");
-        assert_eq!(reason(&error), "system_limit");
-
-        let error = apply_trace_pattern_body_with_exports(
-            &mfa,
-            &source,
-            &nil(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_invalid),
-        )
-        .expect_err("malformed source must remain badarg");
-        assert_eq!(reason(&error), "badarg");
-    }
-
-    /// Compilation precedes the profile-only cross-flag check, which in turn
-    /// precedes subject parsing. Every rejection leaves both trace surfaces
-    /// and all three profiler classes unchanged.
-    #[test]
-    fn profile_source_rejection_has_otp_precedence_cause_and_atomicity() {
-        fn accept(_: &Term, _: TraceMatchSpecTarget) -> Result<(), TraceMatchSpecValidationError> {
-            Ok(())
-        }
-        fn reject_invalid(
-            _: &Term,
-            _: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            Err(TraceMatchSpecValidationError::Invalid)
-        }
-        fn reject_system_limit(
-            _: &Term,
-            _: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            Err(TraceMatchSpecValidationError::SystemLimit)
-        }
-        fn must_not_compile(
-            _: &Term,
-            _: TraceMatchSpecTarget,
-        ) -> Result<(), TraceMatchSpecValidationError> {
-            panic!("invalid flags must win before source compilation")
-        }
-
-        fn snapshot(mfa: &Term) -> Vec<Term> {
-            [
-                "traced",
-                "match_spec",
-                "call_count",
-                "call_time",
-                "call_memory",
-            ]
-            .into_iter()
-            .map(|item| trace_info_body(None, mfa, &atom(item), SESSION_DEFAULT).unwrap())
-            .collect()
-        }
-
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("profile_atomic", "f", 1);
-        let key = MfaKey {
-            module: "profile_atomic".to_string(),
-            function: "f".to_string(),
-            arity: 1,
-        };
-        let source = list1(Term::tuple(vec![list1(atom("$1")), nil(), nil()]));
-
-        apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
-            .expect("seed the local call pattern");
-        for class in ["call_count", "call_time", "call_memory"] {
-            apply_trace_pattern_body(&mfa, &atom("true"), &list1(atom(class)), SESSION_DEFAULT)
-                .expect("seed the profile breakpoint");
-        }
-        {
-            let trace_vm = trace_vm();
-            let mut map = trace_vm.trace.write().unwrap();
-            let registry = map.get_or_default_mut(SESSION_DEFAULT);
-            registry.call_counts.insert(key.clone(), 7);
-            registry.call_times.insert(
-                key.clone(),
-                std::collections::HashMap::from([(
-                    vm.pid(41),
-                    dreamvm_trace::registry::CallTimeAcc {
-                        count: 5,
-                        time_us: 11,
-                    },
-                )]),
-            );
-            registry.call_memories.insert(
-                key,
-                std::collections::HashMap::from([(
-                    vm.pid(42),
-                    dreamvm_trace::registry::CallMemoryAcc {
-                        count: 3,
-                        words: 13,
-                    },
-                )]),
-            );
-        }
-        let before = snapshot(&mfa);
-        let malformed_subject = Term::tuple(vec![Term::int(1), atom("f"), Term::int(1)]);
-
-        let error = apply_trace_pattern_body_with_exports(
-            &malformed_subject,
-            &source,
-            &list1(atom("unknown_flag")),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(must_not_compile),
-        )
-        .expect_err("invalid flags must reject before compilation");
-        assert_eq!(exception_reason(&error), "badarg");
-        assert_eq!(snapshot(&mfa), before);
-
-        let error = apply_trace_pattern_body_with_exports(
-            &malformed_subject,
-            &source,
-            &call_count_list(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_invalid),
-        )
-        .expect_err("invalid source must win before cross-flag and subject checks");
-        assert_eq!(exception_reason(&error), "badarg");
-        assert!(
-            error.top_frame_error_info.is_none(),
-            "compiler invalid must not be relabelled as call_count"
-        );
-        assert_eq!(snapshot(&mfa), before);
-
-        let error = apply_trace_pattern_body_with_exports(
-            &malformed_subject,
-            &source,
-            &call_count_list(),
-            SESSION_DEFAULT,
-            None,
-            None,
-            Some(reject_system_limit),
-        )
-        .expect_err("system limit must win before cross-flag and subject checks");
-        assert_eq!(exception_reason(&error), "system_limit");
-        assert_eq!(snapshot(&mfa), before);
-
-        for class in ["call_count", "call_time", "call_memory"] {
-            let error = apply_trace_pattern_body_with_exports(
-                &malformed_subject,
-                &source,
-                &list1(atom(class)),
-                SESSION_DEFAULT,
-                None,
-                None,
-                Some(accept),
-            )
-            .expect_err("compiled source with profile-only flags must reject");
-            assert_eq!(exception_reason(&error), "badarg");
-            assert_exception_cause(&error, "call_count");
-            assert_eq!(snapshot(&mfa), before);
-        }
-    }
-
     /// Profile-only short forms publish just the profiler breakpoint. `local`
     /// publishes an ordinary pattern, while `meta` publishes only the distinct
     /// meta record. `false` clears every selected surface.
@@ -10948,553 +11000,12 @@ mod tests {
         }
     }
 
-    /// `trace_pattern(M:F/A, true, [call_count])` followed by
-    /// `trace_info({M, F, A}, call_count)` returns `{call_count, 0}`.
-    ///
-    /// Before any calls have been counted the counter is 0 (just enabled).
-    #[test]
-    fn call_count_starts_at_zero_after_enable() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_zero", "fun_zero", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        let info_target = Term::tuple(vec![atom("cc_mod_zero"), atom("fun_zero"), Term::int(1)]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        // The counter was just enabled; no calls yet -> 0.
-        assert!(
-            matches!(val.view(), ReprView::Int(0)),
-            "fresh call_count must be 0, got {val:?}"
-        );
-    }
-
-    /// After disabling with `trace_pattern(MFA, false, [call_count])`,
-    /// `trace_info({M,F,A}, call_count)` returns `{call_count, false}`.
-    #[test]
-    fn call_count_returns_false_when_not_enabled() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_off", "fun_off", 1);
-        // Disable (may not have been enabled, but disable should be safe).
-        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
-            .unwrap();
-
-        let info_target = Term::tuple(vec![atom("cc_mod_off"), atom("fun_off"), Term::int(1)]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "call_count must be false when not enabled, got {val:?}"
-        );
-    }
-
-    /// `maybe_increment_call_count` increments the per-MFA counter for every
-    /// call, regardless of whether the calling process has `TRACE_CALLS` set.
-    ///
-    /// This is the primary accumulation path: OTP uses a code-pointer breakpoint
-    /// (`erts_atomic_inc_nob(&bp->count->acount)` in `beam_bp.c:1079`) that fires
-    /// for every call when the `call_count` breakpoint is installed, independent
-    /// of per-process trace flags.
-    ///
-    /// OTP source: `erts/emulator/beam/beam_bp.c`, `erts_generic_breakpoint`.
-    #[test]
-    fn call_count_increments_via_maybe_increment_call_count() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_incr2", "fun_incr2", 2);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        // Call maybe_increment_call_count three times -- no process or TRACE_CALLS needed.
-        for _ in 0..3 {
-            maybe_increment_call_count("cc_mod_incr2", "fun_incr2", 2);
-        }
-
-        let info_target = Term::tuple(vec![atom("cc_mod_incr2"), atom("fun_incr2"), Term::int(2)]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Int(3)),
-            "call_count must be 3 after three maybe_increment_call_counts, got {val:?}"
-        );
-    }
-
-    /// `call_profile_enter` keeps call_count independent of per-process
-    /// `TRACE_CALLS` while collapsing the no-active fast path for dispatch.
-    #[test]
-    fn call_profile_enter_counts_without_trace_flags() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_profile_enter", "fun_profile_enter", 2);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        let (_table, tracee, _tracer) = make_table_with_two_pids(&_vm);
-        for _ in 0..2 {
-            call_profile_enter(
-                &tracee,
-                0,
-                0,
-                "cc_mod_profile_enter",
-                "fun_profile_enter",
-                2,
-            );
-        }
-
-        let info_target = Term::tuple(vec![
-            atom("cc_mod_profile_enter"),
-            atom("fun_profile_enter"),
-            Term::int(2),
-        ]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Int(2)),
-            "call_count must be 2 after two call_profile_enter calls, got {val:?}"
-        );
-    }
-
-    /// `emit_call_event` alone (without `maybe_increment_call_count`) does NOT
-    /// increment the call_count counter; counting is handled at the dispatch
-    /// site, not inside the event emitter.
-    ///
-    /// This verifies the separation of concerns: event delivery vs. counting.
-    #[test]
-    fn call_count_not_incremented_by_emit_call_event() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_emit_sep", "fun_emit_sep", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        let (mut table, tracee, tracer) = make_table_with_two_pids(&_vm);
-        // Call emit_call_event without calling maybe_increment_call_count first.
-        let args = list1(Term::int(99));
-        emit_call_event(
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-            &tracee,
-            &tracer,
-            "cc_mod_emit_sep",
-            "fun_emit_sep",
-            args,
-        );
-
-        let info_target = Term::tuple(vec![
-            atom("cc_mod_emit_sep"),
-            atom("fun_emit_sep"),
-            Term::int(1),
-        ]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Int(0)),
-            "emit_call_event alone must NOT increment call_count; got {val:?}"
-        );
-    }
-
-    /// The fast-path: when no session has call_count enabled,
-    /// `maybe_increment_call_count` returns immediately (sessions_with_call_count == 0)
-    /// and the disabled MFA counter stays absent (no entry, not zero).
-    #[test]
-    fn call_count_fast_path_skips_disabled_mfa() {
-        let _vm = VmGuard::new();
-        // Fresh VM: sessions_with_call_count == 0, so maybe_increment_call_count
-        // returns immediately without touching the registry.
-        maybe_increment_call_count("cc_mod_fast_path", "fun_fast_path", 0);
-        // No assertion needed -- the point is it does not panic and writes nothing.
-        let info_target = Term::tuple(vec![
-            atom("cc_mod_fast_path"),
-            atom("fun_fast_path"),
-            Term::int(0),
-        ]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        // Not enabled -> false.
-        assert!(
-            matches!(val.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "never-enabled MFA must return false, got {val:?}"
-        );
-    }
-
-    /// Counts accumulate across multiple processes (no TRACE_CALLS on any process).
-    ///
-    /// OTP's call_count is global per-code-pointer, not per-process.  Calls from
-    /// many different processes all increment the same counter.  DREAM mirrors this
-    /// with `maybe_increment_call_count` which is process-agnostic.
-    #[test]
-    fn call_count_accumulates_across_processes() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_mod_multi_proc", "fun_multi_proc", 3);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        // Simulate calls from 5 different "processes" -- since maybe_increment_call_count
-        // is process-agnostic, we just call it 5 times directly.
-        for _ in 0..5 {
-            maybe_increment_call_count("cc_mod_multi_proc", "fun_multi_proc", 3);
-        }
-
-        let info_target = Term::tuple(vec![
-            atom("cc_mod_multi_proc"),
-            atom("fun_multi_proc"),
-            Term::int(3),
-        ]);
-        let result =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Int(5)),
-            "call_count must be 5 after 5 increments from different processes; got {val:?}"
-        );
-    }
-
-    /// A wildcard call_count pattern (`{'_','_','_'}` -- what `cprof:start/0`
-    /// installs) must make a concrete MFA's count observable per-MFA through
-    /// `trace_info({M,F,A}, call_count)`.
-    ///
-    /// Regression: previously the wildcard accumulated into a single `$all$`
-    /// bucket and `trace_info` on the concrete MFA returned `false`, so
-    /// `cprof:analyse/1` saw zero counts for every function.
-    ///
-    /// OTP: the wildcard breakpoint installs a per-code-info `call_count` word on
-    /// every matching function; `trace_info` reads that specific counter back
-    /// (`erl_bif_trace.c::function_is_traced`, `am_call_count`).
-    #[test]
-    fn call_count_wildcard_is_observable_per_mfa() {
-        let _vm = VmGuard::new();
-        // trace_pattern({'_','_','_'}, true, [call_count]) -- the cprof wildcard.
-        let wildcard = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
-        apply_trace_pattern_body(
-            &wildcard,
-            &atom("true"),
-            &call_count_list(),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-
-        // Two distinct concrete MFAs called a different number of times.
-        for _ in 0..7 {
-            maybe_increment_call_count("cc_wild_mod", "go", 1);
-        }
-        for _ in 0..3 {
-            maybe_increment_call_count("cc_wild_mod", "helper", 1);
-        }
-
-        let go_info = trace_info_body(
-            None,
-            &mfa_tuple("cc_wild_mod", "go", 1),
-            &atom("call_count"),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        assert!(
-            matches!(tuple_value(&go_info).view(), ReprView::Int(7)),
-            "wildcard pattern must make go/1 readable as 7; got {:?}",
-            tuple_value(&go_info)
-        );
-
-        let helper_info = trace_info_body(
-            None,
-            &mfa_tuple("cc_wild_mod", "helper", 1),
-            &atom("call_count"),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        assert!(
-            matches!(tuple_value(&helper_info).view(), ReprView::Int(3)),
-            "wildcard pattern must make helper/1 readable as 3; got {:?}",
-            tuple_value(&helper_info)
-        );
-    }
-
-    /// `trace_pattern(MFA, pause, [call_count])` (what `cprof:pause/0` installs)
-    /// stops counting but PRESERVES the accumulator as readable. `false` clears
-    /// it. This is the distinction `cprof:analyse/1` depends on: it pauses, then
-    /// reads the per-MFA counts.
-    ///
-    /// OTP: `pause` clears `ERTS_BPF_COUNT_ACTIVE` only; `false`
-    /// (`erts_clear_count_break`) clears `ERTS_BPF_COUNT` too
-    /// (`erts/emulator/beam/beam_bp.c:2224`).
-    #[test]
-    fn call_count_pause_preserves_counter_false_clears_it() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cc_pause_mod", "fun_pause", 0);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
-
-        for _ in 0..4 {
-            maybe_increment_call_count("cc_pause_mod", "fun_pause", 0);
-        }
-
-        // pause: counting stops, but the count of 4 stays readable.
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
-            .unwrap();
-        // Further increments are inert while the covering state is paused.
-        for _ in 0..10 {
-            maybe_increment_call_count("cc_pause_mod", "fun_pause", 0);
-        }
-
-        let paused = trace_info_body(None, &mfa, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&paused).view(), ReprView::Int(4)),
-            "paused counter must still read 4 (counting stopped, value preserved); got {:?}",
-            tuple_value(&paused)
-        );
-
-        // false: now the breakpoint and counter are cleared -> false.
-        apply_trace_pattern_body(&mfa, &atom("false"), &call_count_list(), SESSION_DEFAULT)
-            .unwrap();
-        let cleared = trace_info_body(None, &mfa, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "false must clear the counter -> false; got {:?}",
-            tuple_value(&cleared)
-        );
-    }
-
     // ---------------------------------------------------------------------------
     // call_time tests (:eprof substrate)
     // ---------------------------------------------------------------------------
 
     fn call_time_list() -> Term {
         list1(atom("call_time"))
-    }
-
-    /// `trace_info(Mfa, call_time)` on an enabled-but-uncalled MFA is the empty
-    /// list (`[]`), distinct from `false` (not enabled).
-    ///
-    /// OTP: a matched function with no recorded samples reads back as
-    /// `{call_time, []}` (verified against escript on OTP 29.0.5); only a
-    /// not-traced function reads `{call_time, false}`. `eprof.erl:668` /
-    /// `:678` branch on exactly this `[]` vs `false` distinction.
-    #[test]
-    fn call_time_enabled_uncalled_is_empty_list() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("ct_mod_empty", "f", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-
-        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&info).view(), ReprView::Nil),
-            "enabled-but-uncalled call_time must be [], got {:?}",
-            tuple_value(&info)
-        );
-    }
-
-    /// `trace_info(Mfa, call_time)` on a not-traced MFA is `false`.
-    #[test]
-    fn call_time_not_enabled_is_false() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("ct_mod_off", "f", 1);
-        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&info).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "not-enabled call_time must be false, got {:?}",
-            tuple_value(&info)
-        );
-    }
-
-    /// The accumulator records the per-pid CALL COUNT exactly (the
-    /// OTP-deterministic column eprof reports). Three enter/exit cycles in one
-    /// pid -> `[{Pid, 3, _Sec, _USec}]`.
-    ///
-    /// OTP: `beam_bp.c::erts_build_timem_info` emits `{Pid, Count, Sec, USec}`;
-    /// `Count` is `+1` per call-enter (`erts_trace_call_acc`).
-    #[test]
-    fn call_time_records_count_per_pid() {
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("ct_mod_count", "go", 0);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-
-        let pid = vm.pid(10);
-        for _ in 0..3 {
-            call_time_enter(
-                &pid,
-                dreamvm_trace::flags::TRACE_CALLS,
-                "ct_mod_count",
-                "go",
-                0,
-            );
-            call_time_return(&pid);
-        }
-
-        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        let list = tuple_value(&info);
-        // [{Pid, 3, Sec, USec}]
-        let entries = list_to_vec(&list);
-        assert_eq!(entries.len(), 1, "exactly one pid bucket, got {entries:?}");
-        if let ReprView::Tuple(t) = entries[0].view() {
-            assert_eq!(t.len(), 4, "bucket must be a 4-tuple {{Pid,N,S,US}}");
-            assert!(
-                matches!(t[1].view(), ReprView::Int(3)),
-                "count must be 3, got {:?}",
-                t[1]
-            );
-            // Sec and USec are present integers (value is wall-volatile).
-            assert!(matches!(t[2].view(), ReprView::Int(_)), "Sec must be int");
-            assert!(matches!(t[3].view(), ReprView::Int(_)), "USec must be int");
-        } else {
-            panic!("bucket must be a tuple, got {:?}", entries[0]);
-        }
-    }
-
-    /// Counts accumulate per-pid: two distinct pids calling the same MFA yield
-    /// two buckets, each with its own count.
-    #[test]
-    fn call_time_buckets_per_pid() {
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("ct_mod_multi", "go", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-
-        let p1 = vm.pid(1);
-        let p2 = vm.pid(2);
-        for _ in 0..2 {
-            call_time_enter(
-                &p1,
-                dreamvm_trace::flags::TRACE_CALLS,
-                "ct_mod_multi",
-                "go",
-                1,
-            );
-            call_time_return(&p1);
-        }
-        for _ in 0..5 {
-            call_time_enter(
-                &p2,
-                dreamvm_trace::flags::TRACE_CALLS,
-                "ct_mod_multi",
-                "go",
-                1,
-            );
-            call_time_return(&p2);
-        }
-
-        let info = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        let entries = list_to_vec(&tuple_value(&info));
-        assert_eq!(entries.len(), 2, "two pid buckets, got {entries:?}");
-        let mut counts: Vec<i64> = entries
-            .iter()
-            .filter_map(|e| match e.view() {
-                ReprView::Tuple(t) if t.len() == 4 => match t[1].view() {
-                    ReprView::Int(n) => Some(n),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        counts.sort_unstable();
-        assert_eq!(counts, vec![2, 5], "per-pid counts must be 2 and 5");
-    }
-
-    /// A wildcard call_time pattern (`{'_','_','_'}` -- what eprof installs via
-    /// `set_pattern_trace`) is observable per-concrete-MFA, mirroring the
-    /// call_count wildcard contract.
-    #[test]
-    fn call_time_wildcard_observable_per_mfa() {
-        let vm = VmGuard::new();
-        apply_trace_pattern_body(
-            &mfa_tuple("_", "_", -1), // {'_','_','_'} wildcard
-            &atom("true"),
-            &call_time_list(),
-            SESSION_DEFAULT,
-        )
-        .ok();
-        // The wildcard MFA-spec uses atoms '_'; build it explicitly.
-        let wild = Term::tuple(vec![atom("_"), atom("_"), atom("_")]);
-        apply_trace_pattern_body(&wild, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-
-        let pid = vm.pid(7);
-        call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_wild", "go", 1);
-        call_time_return(&pid);
-        call_time_enter(
-            &pid,
-            dreamvm_trace::flags::TRACE_CALLS,
-            "ct_wild",
-            "helper",
-            2,
-        );
-        call_time_return(&pid);
-        call_time_enter(
-            &pid,
-            dreamvm_trace::flags::TRACE_CALLS,
-            "ct_wild",
-            "helper",
-            2,
-        );
-        call_time_return(&pid);
-
-        let go = trace_info_body(
-            None,
-            &mfa_tuple("ct_wild", "go", 1),
-            &atom("call_time"),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        let go_entries = list_to_vec(&tuple_value(&go));
-        assert_eq!(go_entries.len(), 1);
-        assert!(
-            matches!(go_entries[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(1)))
-        );
-
-        let helper = trace_info_body(
-            None,
-            &mfa_tuple("ct_wild", "helper", 2),
-            &atom("call_time"),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        let helper_entries = list_to_vec(&tuple_value(&helper));
-        assert_eq!(helper_entries.len(), 1);
-        assert!(
-            matches!(helper_entries[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(2)))
-        );
-    }
-
-    /// `pause` preserves the accumulator as readable (eprof reads back AFTER
-    /// pausing); `false` clears it; `restart` zeroes it. Mirrors the call_count
-    /// pause/false/restart contract.
-    #[test]
-    fn call_time_pause_preserves_false_clears_restart_zeroes() {
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("ct_pause", "go", 0);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-
-        let pid = vm.pid(3);
-        for _ in 0..4 {
-            call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_pause", "go", 0);
-            call_time_return(&pid);
-        }
-
-        // pause: counting stops, count of 4 stays readable.
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_time_list(), SESSION_DEFAULT).unwrap();
-        // Inert while paused (TRACE_CALLS set, but pattern is paused so no increment).
-        call_time_enter(&pid, dreamvm_trace::flags::TRACE_CALLS, "ct_pause", "go", 0);
-        call_time_return(&pid);
-
-        let paused = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        let pe = list_to_vec(&tuple_value(&paused));
-        assert_eq!(pe.len(), 1, "paused accumulator must still be readable");
-        assert!(
-            matches!(pe[0].view(), ReprView::Tuple(t) if matches!(t[1].view(), ReprView::Int(4))),
-            "paused count must read 4, got {:?}",
-            pe[0]
-        );
-
-        // restart: re-enable + zero the accumulator -> [].
-        apply_trace_pattern_body(&mfa, &atom("restart"), &call_time_list(), SESSION_DEFAULT)
-            .unwrap();
-        let restarted = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&restarted).view(), ReprView::Nil),
-            "restart must zero the accumulator -> [], got {:?}",
-            tuple_value(&restarted)
-        );
-
-        // false: clear the breakpoint and accumulator -> false.
-        apply_trace_pattern_body(&mfa, &atom("false"), &call_time_list(), SESSION_DEFAULT).unwrap();
-        let cleared = trace_info_body(None, &mfa, &atom("call_time"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "false must clear -> false, got {:?}",
-            tuple_value(&cleared)
-        );
     }
 
     /// `any_call_time_active()` tracks the `sessions_with_call_time` counter:
@@ -11518,306 +11029,12 @@ mod tests {
         list1(atom("call_memory"))
     }
 
-    /// `trace_info(Mfa, call_memory)` on an enabled-but-uncalled MFA is the
-    /// empty list (`[]`), distinct from `false` (not enabled) -- mirroring the
-    /// call_time / call_count enabled-vs-disabled contract. This is what closes
-    /// the original divergence: while the `[call_memory]` pattern is armed,
-    /// `trace_info` must NOT report `false` (the "not enabled" signal `tprof`'s
-    /// `combine_trace` maps to `fail`).
-    #[test]
-    fn call_memory_enabled_uncalled_is_empty_list() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cm_mod_empty", "f", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-
-        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&info).view(), ReprView::Nil),
-            "enabled-but-uncalled call_memory must be [], got {:?}",
-            tuple_value(&info)
-        );
-    }
-
-    /// `trace_info(Mfa, call_memory)` on a not-traced MFA is `false`.
-    #[test]
-    fn call_memory_not_enabled_is_false() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cm_mod_off", "f", 1);
-        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&info).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "not-enabled call_memory must be false, got {:?}",
-            tuple_value(&info)
-        );
-    }
-
-    /// The accumulator records the per-pid CALL COUNT exactly AND the heap WORDS
-    /// allocated, charged by the per-pid memory cursor. A self-recursive MFA
-    /// entered three times at cumulative word counts 0, 2, 4 (each call alloced
-    /// 2 words before the next enter) accrues count=3 and the delta-summed words.
-    ///
-    /// Cursor model (mirrors `call_time`): enter@0 advances the cursor to
-    /// (go, 0); enter@2 flushes the previous (go) frame's delta 2-0=2 then
-    /// re-advances to (go, 2); enter@4 flushes 4-2=2 -> words=4. The third call's
-    /// open interval is bounded by `call_memory_return` (here we close it with a
-    /// final return@6, flushing 6-4=2 -> words=6, count=3).
-    #[test]
-    fn call_memory_records_count_and_words_per_pid() {
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("cm_mod_count", "go", 0);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-
-        let pid = vm.pid(10);
-        // Cumulative allocated-word counts at each instrumented call-enter: each
-        // call allocated 2 words before the next enter (a cons cell).
-        for words in [0u64, 2, 4] {
-            maybe_increment_call_memory(
-                &pid,
-                dreamvm_trace::flags::TRACE_CALLS,
-                words,
-                "cm_mod_count",
-                "go",
-                0,
-            );
-        }
-        // Close the last open interval (the third enter's words are charged on
-        // return), final cumulative count 6. No caller to re-arm onto here.
-        call_memory_return(&pid, 6, None);
-
-        let info = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
-        let entries = list_to_vec(&tuple_value(&info));
-        assert_eq!(entries.len(), 1, "exactly one pid bucket, got {entries:?}");
-        if let ReprView::Tuple(t) = entries[0].view() {
-            assert_eq!(t.len(), 3, "bucket must be a 3-tuple {{Pid, Count, Words}}");
-            assert!(
-                matches!(t[1].view(), ReprView::Int(3)),
-                "count must be 3, got {:?}",
-                t[1]
-            );
-            assert!(
-                matches!(t[2].view(), ReprView::Int(6)),
-                "Words must be 6 (three 2-word allocations charged by the cursor), got {:?}",
-                t[2]
-            );
-        } else {
-            panic!("bucket must be a tuple, got {:?}", entries[0]);
-        }
-    }
-
-    /// `pause` (what `tprof` installs before collecting) stops counting but
-    /// PRESERVES the per-pid counts as readable; `false` clears them. Mirrors
-    /// the call_count / call_time pause contract.
-    #[test]
-    fn call_memory_pause_preserves_false_clears() {
-        let vm = VmGuard::new();
-        let mfa = mfa_tuple("cm_pause_mod", "fun_pause", 0);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-
-        let pid = vm.pid(7);
-        for words in 0..4u64 {
-            maybe_increment_call_memory(
-                &pid,
-                dreamvm_trace::flags::TRACE_CALLS,
-                words,
-                "cm_pause_mod",
-                "fun_pause",
-                0,
-            );
-        }
-
-        // pause: counting stops, but the count of 4 stays readable.
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-        for words in 4..14u64 {
-            maybe_increment_call_memory(
-                &pid,
-                dreamvm_trace::flags::TRACE_CALLS,
-                words,
-                "cm_pause_mod",
-                "fun_pause",
-                0,
-            );
-        }
-
-        let paused = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
-        let entries = list_to_vec(&tuple_value(&paused));
-        assert_eq!(entries.len(), 1, "paused bucket must still be readable");
-        if let ReprView::Tuple(t) = entries[0].view() {
-            assert!(
-                matches!(t[1].view(), ReprView::Int(4)),
-                "paused counter must still read 4 (counting stopped, value preserved); got {:?}",
-                t[1]
-            );
-        } else {
-            panic!("bucket must be a tuple");
-        }
-
-        // false: now the breakpoint and counts are cleared -> false.
-        apply_trace_pattern_body(&mfa, &atom("false"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-        let cleared = trace_info_body(None, &mfa, &atom("call_memory"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&cleared).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "false must clear the counts -> false; got {:?}",
-            tuple_value(&cleared)
-        );
-    }
-
     // ---------------------------------------------------------------------------
     // Shared-breakpoint tests: OTP's one `GenericBp` per function and session
     // ---------------------------------------------------------------------------
 
-    fn profile_info(mfa: &Term, class: &str) -> Term {
-        tuple_value(&trace_info_body(None, mfa, &atom(class), SESSION_DEFAULT).unwrap())
-    }
-
     fn is_false(term: &Term) -> bool {
         matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
-    }
-
-    /// `pause` and `restart` never install a breakpoint on a function that has
-    /// none, but they DO materialize an absent profile class as ACTIVE when the
-    /// function already carries any other local, meta, or profile breakpoint in
-    /// the same session.
-    ///
-    /// OTP: `beam_bp.c::set_function_break` returns early on
-    /// `ERTS_BREAK_PAUSE` / `ERTS_BREAK_RESTART` only when
-    /// `get_staging_bp_session` finds no `GenericBp`; when one exists for
-    /// another class it falls through to "Initialize the new breakpoint data"
-    /// and ORs in `ERTS_BPF_COUNT|ERTS_BPF_COUNT_ACTIVE` (the flags
-    /// `erts_set_count_break` always passes), so the materialized class counts.
-    /// Verified on OTP 29.0.5: `true [call_count]`, `pause [call_time]`, three
-    /// calls -> `{call_count,3}`, `{call_time,[]}` (one entry with the caller
-    /// call-traced).
-    #[test]
-    fn pause_materializes_absent_class_active_when_another_class_is_installed() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("shared_bp_mod", "fun_a", 1);
-
-        // Fresh function: pause and restart install nothing.
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
-            .unwrap();
-        apply_trace_pattern_body(&mfa, &atom("restart"), &call_time_list(), SESSION_DEFAULT)
-            .unwrap();
-        assert!(is_false(&profile_info(&mfa, "call_count")));
-        assert!(is_false(&profile_info(&mfa, "call_time")));
-
-        // call_time present: pause on the absent call_count materializes an
-        // ACTIVE counter, and it counts.
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_time_list(), SESSION_DEFAULT).unwrap();
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_count_list(), SESSION_DEFAULT)
-            .unwrap();
-        for _ in 0..3 {
-            maybe_increment_call_count("shared_bp_mod", "fun_a", 1);
-        }
-        assert!(
-            matches!(profile_info(&mfa, "call_count").view(), ReprView::Int(3)),
-            "materialized call_count must be active: got {:?}",
-            profile_info(&mfa, "call_count")
-        );
-        // The class that was present is untouched.
-        assert!(matches!(
-            profile_info(&mfa, "call_time").view(),
-            ReprView::Nil
-        ));
-
-        // Clearing every class frees the shared breakpoint; pause is inert again.
-        apply_trace_pattern_body(
-            &mfa,
-            &atom("false"),
-            &list2(atom("call_count"), atom("call_time")),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        apply_trace_pattern_body(&mfa, &atom("pause"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-        assert!(is_false(&profile_info(&mfa, "call_memory")));
-
-        // A local breakpoint counts as the shared breakpoint too, and within one
-        // call OTP installs `local` (count_op 0) before it visits the profile
-        // classes, so `pause [local, call_count]` on a fresh function yields an
-        // active counter.
-        let mfa_b = mfa_tuple("shared_bp_mod", "fun_b", 1);
-        apply_trace_pattern_body(
-            &mfa_b,
-            &atom("pause"),
-            &list2(atom("local"), atom("call_count")),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        for _ in 0..2 {
-            maybe_increment_call_count("shared_bp_mod", "fun_b", 1);
-        }
-        assert!(
-            matches!(profile_info(&mfa_b, "call_count").view(), ReprView::Int(2)),
-            "local + pause call_count in one call must count: got {:?}",
-            profile_info(&mfa_b, "call_count")
-        );
-    }
-
-    /// The shared breakpoint is per function, so a wildcard pause materializes
-    /// a class only underneath the functions that already carry one.
-    ///
-    /// OTP 29.0.5: `local` on `t/1`, `pause [call_count]` on `{M,'_','_'}` ->
-    /// `t/1` `{call_count,N}`, sibling `u/1` `{call_count,false}`; and
-    /// `call_count` on `{M,'_','_'}`, `false [call_count]` on `t/1`,
-    /// `pause [call_time]` on `{M,'_','_'}` -> `u/1` `{call_time,[]}`, `t/1`
-    /// `{call_time,false}`.
-    #[test]
-    fn wildcard_pause_materializes_only_under_existing_breakpoints() {
-        let _vm = VmGuard::new();
-        let wildcard = Term::tuple(vec![atom("shared_bp_wild"), atom("_"), atom("_")]);
-        let t = mfa_tuple("shared_bp_wild", "t", 1);
-        let u = mfa_tuple("shared_bp_wild", "u", 1);
-
-        apply_trace_pattern_body(&t, &atom("true"), &list1(atom("local")), SESSION_DEFAULT)
-            .unwrap();
-        apply_trace_pattern_body(
-            &wildcard,
-            &atom("pause"),
-            &call_count_list(),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        maybe_increment_call_count("shared_bp_wild", "t", 1);
-        maybe_increment_call_count("shared_bp_wild", "u", 1);
-        assert!(matches!(
-            profile_info(&t, "call_count").view(),
-            ReprView::Int(1)
-        ));
-        assert!(is_false(&profile_info(&u, "call_count")));
-
-        apply_trace_pattern_body(
-            &wildcard,
-            &atom("false"),
-            &list2(atom("local"), atom("call_count")),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        apply_trace_pattern_body(
-            &wildcard,
-            &atom("true"),
-            &call_count_list(),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        apply_trace_pattern_body(&t, &atom("false"), &call_count_list(), SESSION_DEFAULT).unwrap();
-        apply_trace_pattern_body(
-            &wildcard,
-            &atom("pause"),
-            &call_time_list(),
-            SESSION_DEFAULT,
-        )
-        .unwrap();
-        assert!(matches!(
-            profile_info(&u, "call_time").view(),
-            ReprView::Nil
-        ));
-        assert!(is_false(&profile_info(&t, "call_time")));
-        assert!(is_false(&profile_info(&t, "call_count")));
     }
 
     /// `any_call_memory_active` tracks the enable/disable transition, gating the
@@ -11836,24 +11053,6 @@ mod tests {
         apply_trace_pattern_body(&mfa, &atom("false"), &call_memory_list(), SESSION_DEFAULT)
             .unwrap();
         assert!(!any_call_memory_active(), "cleared -> inactive");
-    }
-
-    /// A `[call_memory]` breakpoint-only pattern does NOT install a call-MESSAGE
-    /// trace pattern -- `trace_info(MFA, traced)` stays `false` (mirroring
-    /// call_count / call_time). Otherwise a process with the `call` flag would
-    /// spuriously emit `{trace, _, call, MFA}` for every call.
-    #[test]
-    fn call_memory_breakpoint_only_does_not_set_traced() {
-        let _vm = VmGuard::new();
-        let mfa = mfa_tuple("cm_bp_only", "f", 1);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_memory_list(), SESSION_DEFAULT)
-            .unwrap();
-        let traced = trace_info_body(None, &mfa, &atom("traced"), SESSION_DEFAULT).unwrap();
-        assert!(
-            matches!(tuple_value(&traced).view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "call_memory-only pattern must not set a call-message trace (traced=false); got {:?}",
-            tuple_value(&traced)
-        );
     }
 
     // ---------------------------------------------------------------------------
@@ -12562,177 +11761,6 @@ mod tests {
     // trace_info/3 per-session lookup tests (task #119)
     // ---------------------------------------------------------------------------
 
-    /// `trace_info(SessionRef, Pid, flags)` on a traced process returns
-    /// `{flags, FlagList}` reflecting the session-specific flags, not the
-    /// PCB union.
-    ///
-    /// OTP: `erts_internal:trace_info/3` -> `trace_info_pid` reads the
-    /// per-session tracer ref chain, not the raw PCB flags.
-    #[test]
-    fn trace_info_3_pid_flags_returns_session_specific_flags() {
-        let _vm = VmGuard::new();
-        use dreamvm_process::SpawnOpts;
-
-        let mut table = _vm.process_table();
-        let tracee = table.spawn(SpawnOpts::default());
-        let tracer = table.spawn(SpawnOpts::default());
-
-        // Allocate a custom session and register the tracee with TRACE_CALLS.
-        let session = trace_session_allocate(None, None);
-        let sid = session_id_from_term(&session).expect("valid handle");
-        register_tracee_in_session(&mut table, &tracee, sid, &tracer);
-
-        let target = pid_term(
-            &dreamvm_process::ResidentOps::bind(&mut table, None),
-            &tracee,
-        );
-        let result = trace_info_body(
-            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
-            &target,
-            &atom("flags"),
-            sid,
-        )
-        .unwrap();
-
-        // Must be {flags, [...]} where the list contains at least `call`.
-        if let ReprView::Tuple(elems) = result.view() {
-            assert_eq!(elems.len(), 2, "result must be a 2-tuple");
-            assert!(
-                matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "flags"),
-                "first element must be `flags`"
-            );
-            // The list must be non-empty (TRACE_CALLS is set).
-            assert!(
-                matches!(elems[1].view(), ReprView::Cons(_, _)),
-                "flags list must be non-empty for a traced process, got {:?}",
-                elems[1]
-            );
-        } else {
-            panic!("expected tuple, got {:?}", result);
-        }
-
-        // A *different* session must see empty flags for the same pid (it has
-        // no tracees entry for it).
-        let session_b = trace_session_allocate(None, None);
-        let sid_b = session_id_from_term(&session_b).expect("valid handle B");
-        let result_b = trace_info_body(
-            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
-            &target,
-            &atom("flags"),
-            sid_b,
-        )
-        .unwrap();
-        if let ReprView::Tuple(elems) = result_b.view() {
-            assert!(
-                matches!(elems[1].view(), ReprView::Nil),
-                "unregistered session must report empty flags, got {:?}",
-                elems[1]
-            );
-        } else {
-            panic!("expected tuple for session B, got {:?}", result_b);
-        }
-
-        // Clean up.
-        trace_session_free(&session);
-        trace_session_free(&session_b);
-    }
-
-    /// `trace_info(SessionRef, {M, F, A}, call_count)` on a pattern with a
-    /// counter returns `{call_count, N}`.
-    ///
-    /// OTP: `erl_bif_trace.c::trace_info_func` case `am_call_count` reads the
-    /// per-session `call_count` accumulator.
-    #[test]
-    fn trace_info_3_mfa_call_count_returns_session_count() {
-        let _vm = VmGuard::new();
-        // Allocate a fresh session and register a call_count pattern on it.
-        let session = trace_session_allocate(None, None);
-        let sid = session_id_from_term(&session).expect("valid handle");
-
-        let mfa = mfa_tuple("ti3_mod", "ti3_fn", 2);
-        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), sid).unwrap();
-
-        // Manually bump the counter in the session registry to simulate calls.
-        {
-            let vm = trace_vm();
-            let mut map = vm.trace.write().unwrap();
-            let reg = map.get_or_default_mut(sid);
-            let key = MfaKey {
-                module: "ti3_mod".to_string(),
-                function: "ti3_fn".to_string(),
-                arity: 2,
-            };
-            *reg.call_counts.entry(key).or_insert(0) += 7;
-        }
-
-        let info_target = Term::tuple(vec![atom("ti3_mod"), atom("ti3_fn"), Term::int(2)]);
-        let result = trace_info_body(None, &info_target, &atom("call_count"), sid).unwrap();
-        let val = tuple_value(&result);
-        assert!(
-            matches!(val.view(), ReprView::Int(7)),
-            "session call_count must be 7, got {val:?}"
-        );
-
-        // The default session must not see this session's counter (it was never
-        // registered on SESSION_DEFAULT).
-        let result_def =
-            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
-        let val_def = tuple_value(&result_def);
-        assert!(
-            matches!(val_def.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "default session must not see custom session's counter, got {val_def:?}"
-        );
-
-        trace_session_free(&session);
-    }
-
-    /// `trace_info(SessionRef, _, _)` for a destroyed session returns
-    /// `{item, undefined}` (single-tenant; DREAM returns undefined rather
-    /// than badarg for simplicity -- the task spec requires this).
-    ///
-    /// OTP raises `badarg` with `{error_info, #{cause => session}}` for a
-    /// destroyed session; DREAM's graceful degradation is documented in
-    /// `trace_info_body`.
-    #[test]
-    fn trace_info_3_destroyed_session_returns_undefined() {
-        let _vm = VmGuard::new();
-        use dreamvm_process::SpawnOpts;
-
-        let mut table = _vm.process_table();
-        let tracee = table.spawn(SpawnOpts::default());
-
-        let session = trace_session_allocate(None, None);
-        let sid = session_id_from_term(&session).expect("valid handle");
-
-        // Destroy the session.
-        assert!(trace_session_free(&session), "destroy must succeed");
-
-        // After destruction the registry entry is gone; trace_info_body must
-        // return {flags, undefined} rather than panicking or returning stale data.
-        let target = pid_term(
-            &dreamvm_process::ResidentOps::bind(&mut table, None),
-            &tracee,
-        );
-        let result = trace_info_body(
-            Some(&mut dreamvm_process::ResidentOps::bind(&mut table, None)),
-            &target,
-            &atom("flags"),
-            sid,
-        )
-        .unwrap();
-
-        if let ReprView::Tuple(elems) = result.view() {
-            assert_eq!(elems.len(), 2, "result must be a 2-tuple");
-            assert!(
-                matches!(elems[1].view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
-                "destroyed session must yield undefined, got {:?}",
-                elems[1]
-            );
-        } else {
-            panic!("expected tuple, got {:?}", result);
-        }
-    }
-
     // -----------------------------------------------------------------------
     // system_monitor / system_profile canonicalisation (vs OTP 29.0.5)
     // -----------------------------------------------------------------------
@@ -12926,114 +11954,12 @@ mod tests {
     //   trace:send(S, false, [local | global | call_count]) -> badarg
     // ---------------------------------------------------------------------------
 
-    /// The `match_spec` value out of `trace_info(send | 'receive',
-    /// match_spec)`, panicking on any other shape.
-    fn event_match_spec(event: &str) -> Term {
-        let result = trace_info_body(None, &atom(event), &atom("match_spec"), SESSION_DEFAULT)
-            .unwrap_or_else(|_| panic!("trace_info({event}, match_spec) must not error"));
-        match result.view() {
-            ReprView::Tuple(elems) if elems.len() == 2 => {
-                assert!(
-                    matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match_spec"),
-                    "key must be match_spec, got {:?}",
-                    elems[0]
-                );
-                elems[1].clone()
-            }
-            _ => panic!("expected a 2-tuple, got {result:?}"),
-        }
-    }
-
-    /// Assert the `match_spec` read-back is the given atom.
-    fn assert_event_match_spec_atom(event: &str, expected: &str) {
-        let value = event_match_spec(event);
-        assert!(
-            matches!(value.view(), ReprView::Atom(a) if a.atom().as_str() == expected),
-            "trace_info({event}, match_spec) must be {expected}, got {value:?}"
-        );
-    }
-
     /// Set an event pattern through the real BIF body, answering the count.
     fn set_event_pattern(event: &str, match_spec: Term) -> Result<i64, Exception> {
         let count = apply_trace_pattern_body(&atom(event), &match_spec, &nil(), SESSION_DEFAULT)?;
         match count.view() {
             ReprView::Int(n) => Ok(n),
             _ => panic!("trace_pattern({event}, _, []) must answer an integer, got {count:?}"),
-        }
-    }
-
-    /// A session starts with both message-event slots on and unconditional, so
-    /// the read-back is `{match_spec, true}` before any pattern is set.
-    #[test]
-    fn trace_info_event_match_spec_starts_true() {
-        let _g = VmGuard::new();
-        assert_event_match_spec_atom("send", "true");
-        assert_event_match_spec_atom("receive", "true");
-    }
-
-    /// `trace_pattern(send, false, [])` answers 1 and turns the slot off.
-    ///
-    /// This is the exact call `trace_sessions:init_group/2` asserts on
-    /// (`1 = trace:send(S, false, [])`) before every OTP trace-suite group.
-    #[test]
-    fn trace_pattern_send_false_answers_one_and_disables() {
-        let _g = VmGuard::new();
-        let count = set_event_pattern("send", atom("false")).expect("send pattern must not error");
-        assert_eq!(count, 1, "trace_pattern(send, false, []) must answer 1");
-        assert_event_match_spec_atom("send", "false");
-        // Disabling `send` must not touch the `'receive'` slot.
-        assert_event_match_spec_atom("receive", "true");
-    }
-
-    /// `trace_pattern('receive', false, [])` answers 1 and turns the slot off.
-    #[test]
-    fn trace_pattern_receive_false_answers_one_and_disables() {
-        let _g = VmGuard::new();
-        let count =
-            set_event_pattern("receive", atom("false")).expect("receive pattern must not error");
-        assert_eq!(
-            count, 1,
-            "trace_pattern('receive', false, []) must answer 1"
-        );
-        assert_event_match_spec_atom("receive", "false");
-        assert_event_match_spec_atom("send", "true");
-    }
-
-    /// Re-enabling with `true` answers 1 and restores the unconditional slot.
-    #[test]
-    fn trace_pattern_event_true_answers_one_and_reenables() {
-        let _g = VmGuard::new();
-        for event in ["send", "receive"] {
-            set_event_pattern(event, atom("false")).expect("disable must not error");
-            assert_event_match_spec_atom(event, "false");
-            let count = set_event_pattern(event, atom("true")).expect("enable must not error");
-            assert_eq!(count, 1, "trace_pattern({event}, true, []) must answer 1");
-            assert_event_match_spec_atom(event, "true");
-        }
-    }
-
-    /// A match-spec list answers 1 and reads back verbatim, not as `true`.
-    #[test]
-    fn trace_pattern_event_match_spec_reads_back_verbatim() {
-        let _g = VmGuard::new();
-        // `[{['_','_'],[],[]}]` -- the send match-spec shape (`[To, Msg]`).
-        let clause = Term::tuple(vec![list2(atom("_"), atom("_")), nil(), nil()]);
-        let count =
-            set_event_pattern("send", list1(clause)).expect("match-spec pattern must not error");
-        assert_eq!(count, 1, "a match-spec send pattern must answer 1");
-        let value = event_match_spec("send");
-        match value.view() {
-            ReprView::Cons(head, tail) => {
-                assert!(
-                    matches!(tail.view(), ReprView::Nil),
-                    "read-back must be a one-clause list, got {value:?}"
-                );
-                assert!(
-                    matches!(head.view(), ReprView::Tuple(e) if e.len() == 3),
-                    "the clause must survive as a 3-tuple, got {head:?}"
-                );
-            }
-            _ => panic!("read-back must be the match-spec list, got {value:?}"),
         }
     }
 

@@ -55,13 +55,11 @@ use std::sync::Arc;
 #[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::atomic::AtomicI64;
 
-use dreamvm_bif_traits::EnvOps;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection, NativeOutcome, TermRefListItem,
     TermRefListVisit,
 };
-use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
@@ -71,7 +69,6 @@ use dreamvm_error::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{ErasedResource, LexicalTermClass, ResourceRef};
-use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -93,36 +90,6 @@ fn selected_scalar_install_failure<'call>(
     };
     call.raise(exception)
         .expect("a rejected scalar BIF leaves the exception terminal available")
-}
-
-// ---------------------------------------------------------------------------
-// Atom helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn atom_named(s: &str) -> Term {
-    Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
-}
-
-/// The cached `ok` atom for legacy scalar callbacks.
-#[inline]
-fn ok() -> Term {
-    Term::cached_ok()
-}
-
-#[inline]
-fn atom_true() -> Term {
-    atom_named("true")
-}
-
-#[inline]
-fn atom_false() -> Term {
-    atom_named("false")
-}
-
-#[inline]
-fn atom_undefined() -> Term {
-    atom_named("undefined")
 }
 
 // ---------------------------------------------------------------------------
@@ -1294,45 +1261,6 @@ pub fn bif_erts_internal_get_creation_selected<'call>(
 // See `crate::trace::bif_erts_internal_trace_4_selected` and
 // `crate::trace::bif_erts_internal_trace_pattern_4_impl`.
 
-/// `erts_internal:trace_info(Session, PidPortFuncEvent, Item) -> {Item, Value}`.
-///
-/// Per-session (OTP 27+) read-back.  Routes to the per-session registry
-/// identified by the `TraceSessionHandle` resource carried in `session`.
-/// The `session` item is the `trace:session_info/1` enumeration probe --
-/// "which sessions trace this target?" -- and is handled by
-/// `crate::trace::trace_info_session_list` (returns `{session, [{Name,Index} |
-/// ...]}`).
-/// OTP source: `kernel/src/trace.erl:1253`,
-///   `erts/emulator/beam/erl_bif_trace.c:erts_internal_trace_info_3`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "trace_info",
-    arity = 3,
-    cost = 2,
-    wants_process = true
-)]
-pub fn bif_erts_internal_trace_info_3(
-    _caller: &dreamvm_term::Pid,
-    session: Term,
-    target: Term,
-    item: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Special case: `erts_internal:trace_info(any, PidPortFuncEvent, session)`
-    // is the `trace:session_info/1` enumeration probe -- "which sessions trace
-    // this target?". Returns `{session, [{Name, Index} | ...]}`.
-    if matches!(session.view(), ReprView::Atom(a) if a.atom().as_str() == "any")
-        && matches!(item.view(), ReprView::Atom(a) if a.atom().as_str() == "session")
-    {
-        return Ok(crate::trace::trace_info_session_list(&target));
-    }
-
-    let session_id = crate::trace::live_session_id_from_term(&session)?;
-
-    crate::trace::trace_info_body(Some(table), &target, &item, session_id)
-}
-
 // ---------------------------------------------------------------------------
 // erl_debugger breakpoint machinery (OTP 28+)
 // ---------------------------------------------------------------------------
@@ -2310,95 +2238,4 @@ pub fn bif_erts_internal_port_call_selected<'call>(
         Ok(outcome) => outcome,
         Err(rejection) => selected_scalar_install_failure(call, rejection),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
-
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-mod tests {
-    use super::*;
-    use dreamvm_term::{ReprView, Term};
-
-    fn int(n: i64) -> Term {
-        Term::int(n)
-    }
-
-    fn nil() -> Term {
-        Term::nil()
-    }
-
-    // ---- map_to_tuple_keys ----
-
-    #[test]
-    fn map_to_tuple_keys_gives_sorted_tuple() {
-        // Build map with keys a and b (unsorted input, map_from_pairs sorts).
-        let map_term =
-            Term::map_from_pairs(vec![(atom_named("b"), int(2)), (atom_named("a"), int(1))]);
-        let r = bif_erts_internal_map_to_tuple_keys_inner(map_term).unwrap();
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 2);
-            assert_eq!(elems[0], atom_named("a"));
-            assert_eq!(elems[1], atom_named("b"));
-        } else {
-            panic!("expected tuple");
-        }
-    }
-
-    // ---- is_system_process ----
-    // `is_system_process/1` needs a ProcessTable, so its tests live in
-    // `crate::process` beside `spawn_system_process/3`.
-
-    // trace/4 is implemented in crate::trace (wants_process = true);
-    // it cannot be tested via _inner() without a ProcessTable. End-to-end coverage
-    // lives in crate::trace::tests.
-
-    // ---- trace_info/3 ----
-
-    /// Smoke-test the `session` item special case via the macro-generated
-    /// `_inner` helper.  This also prevents the dead_code lint on `_inner`
-    /// (the macro always emits the function; `wants_process = true` BIFs need
-    /// a call site to keep clippy happy).
-    #[test]
-    fn trace_info_3_session_item_returns_empty_list() {
-        use std::sync::Arc;
-        let atom_table = Arc::new(dreamvm_atom_table::AtomTable::default());
-        let mut table = dreamvm_process::ProcessTable::new(atom_table);
-        let caller = {
-            let pid = table.spawn(dreamvm_process::SpawnOpts::default());
-            table
-                .resident_pid(&pid)
-                .expect("spawned caller belongs to this process table")
-        };
-        let r = bif_erts_internal_trace_info_3_inner(
-            &caller,
-            atom_named("any"),
-            nil(),
-            atom_named("session"),
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .unwrap();
-        if let ReprView::Tuple(elems) = r.view() {
-            assert_eq!(elems.len(), 2);
-            assert_eq!(elems[0], atom_named("session"));
-            assert_eq!(elems[1], Term::nil());
-        } else {
-            panic!("expected tuple, got {r:?}");
-        }
-    }
-
-    // processes_next/1 tests live in `crate::process` because the
-    // implementation requires a ProcessTable.
-
-    // mc_iterator / mc_refill live in dreamvm-bif-maps -- see the note
-    // above the test module.
-
-    // NOTE: the former `erts_internal:breakpoint/4` and
-    // `notify_breakpoint_hit/3` BIF stubs were removed. `breakpoint/4` now runs
-    // its real preloaded `erts_internal.beam` body (no BIF shadow), and
-    // `notify_breakpoint_hit/3` is an interpreter intercept (it needs the
-    // process table to deliver the debugger event). See `crate::debugger` +
-    // `crate::erl_debugger`, and the intercept in
-    // `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`.
 }

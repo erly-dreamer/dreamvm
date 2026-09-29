@@ -238,69 +238,35 @@ pub fn flag_from_atom(name: &str) -> Option<u32> {
 /// garbage_collection, arity, return_to, silent, scheduler_id, ports,
 /// running_ports, running_procs.
 pub fn flags_to_atoms(flags: u32) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    if flags & TRACE_TS_NOW != 0 {
-        out.push("timestamp");
-    }
-    if flags & TRACE_TS_STRICT_MONOTONIC != 0 {
-        out.push("strict_monotonic_timestamp");
-    }
-    if flags & TRACE_TS_MONOTONIC != 0 {
-        out.push("monotonic_timestamp");
-    }
-    if flags & TRACE_SEND != 0 {
-        out.push("send");
-    }
-    if flags & TRACE_RECEIVE != 0 {
-        out.push("receive");
-    }
-    if flags & TRACE_SOS != 0 {
-        out.push("set_on_spawn");
-    }
-    if flags & TRACE_CALLS != 0 {
-        out.push("call");
-    }
-    if flags & TRACE_PROCS != 0 {
-        out.push("procs");
-    }
-    if flags & TRACE_SOS1 != 0 {
-        out.push("set_on_first_spawn");
-    }
-    if flags & TRACE_SOL != 0 {
-        out.push("set_on_link");
-    }
-    if flags & TRACE_SOL1 != 0 {
-        out.push("set_on_first_link");
-    }
-    if flags & TRACE_SCHED != 0 {
-        out.push("running");
-    }
-    if flags & TRACE_SCHED_EXIT != 0 {
-        out.push("exiting");
-    }
-    if flags & TRACE_GC != 0 {
-        out.push("garbage_collection");
-    }
-    if flags & TRACE_ARITY_ONLY != 0 {
-        out.push("arity");
-    }
-    if flags & TRACE_RETURN_TO != 0 {
-        out.push("return_to");
-    }
-    if flags & TRACE_SILENT != 0 {
-        out.push("silent");
-    }
-    if flags & TRACE_SCHED_NO != 0 {
-        out.push("scheduler_id");
-    }
-    if flags & TRACE_PORTS != 0 {
-        out.push("ports");
-    }
-    if flags & TRACE_SCHED_PORTS != 0 {
-        out.push("running_ports");
-    }
-    if flags & TRACE_SCHED_PROCS != 0 {
-        out.push("running_procs");
-    }
-    out
+    flag_atoms(flags).collect()
+}
+
+/// Iterate the canonical OTP flag names in their trace-info order.
+#[must_use]
+pub fn flag_atoms(flags: u32) -> impl DoubleEndedIterator<Item = &'static str> {
+    [
+        (TRACE_TS_NOW, "timestamp"),
+        (TRACE_TS_STRICT_MONOTONIC, "strict_monotonic_timestamp"),
+        (TRACE_TS_MONOTONIC, "monotonic_timestamp"),
+        (TRACE_SEND, "send"),
+        (TRACE_RECEIVE, "receive"),
+        (TRACE_SOS, "set_on_spawn"),
+        (TRACE_CALLS, "call"),
+        (TRACE_PROCS, "procs"),
+        (TRACE_SOS1, "set_on_first_spawn"),
+        (TRACE_SOL, "set_on_link"),
+        (TRACE_SOL1, "set_on_first_link"),
+        (TRACE_SCHED, "running"),
+        (TRACE_SCHED_EXIT, "exiting"),
+        (TRACE_GC, "garbage_collection"),
+        (TRACE_ARITY_ONLY, "arity"),
+        (TRACE_RETURN_TO, "return_to"),
+        (TRACE_SILENT, "silent"),
+        (TRACE_SCHED_NO, "scheduler_id"),
+        (TRACE_PORTS, "ports"),
+        (TRACE_SCHED_PORTS, "running_ports"),
+        (TRACE_SCHED_PROCS, "running_procs"),
+    ]
+    .into_iter()
+    .filter_map(move |(bit, name)| (flags & bit != 0).then_some(name))
 }

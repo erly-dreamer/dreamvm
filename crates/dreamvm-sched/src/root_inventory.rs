@@ -3974,6 +3974,42 @@ impl<'roots> RunningRootInventory<'roots> {
         detached
     }
 
+    /// Detach only the last tagged asynchronous suspension option under all roots.
+    pub(crate) fn detach_direct_process_bif_suspend_tag(
+        self,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        call: &dreamvm_interp::ResidentProcessBifCall,
+        option_index: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, dreamvm_interp::ResidentStatelessBifFailure> {
+        let Self { scope, plan } = self;
+        let RootScope {
+            process,
+            execution,
+            table,
+        } = scope;
+        let ProcessRootScope { process } = process;
+        let ExecutionRoots::Running {
+            interp,
+            x_extent,
+            y_extent,
+            zero,
+        } = execution
+        else {
+            unreachable!("a direct process-BIF detach requires a running inventory")
+        };
+        assert_eq!(
+            plan,
+            RootCountPlan::running(process, interp, x_extent, y_extent),
+            "a direct process-BIF detach retains its complete running root plan"
+        );
+        let detached = interp.detach_direct_process_bif_suspend_tag(
+            call, heap_scope, term_lease, option_index,
+        );
+        drop((process, zero, table));
+        detached
+    }
+
     /// Detach one exact yielding-root cohort while every running root remains
     /// in the withdrawn resident inventory.
     ///

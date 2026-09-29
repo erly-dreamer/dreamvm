@@ -39798,6 +39798,36 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Detach only the final unrestricted asynchronous suspension tag.
+    ///
+    /// The lexical producer has validated the proper options list and selected
+    /// its last tagged asynchronous option. Projection keeps that list rooted
+    /// in the direct call's complete X prefix until immutable detachment ends.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn detach_direct_process_bif_suspend_tag(
+        &self,
+        call: &ResidentProcessBifCall,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        option_index: usize,
+    ) -> Result<dreamvm_term::OwnedTerm, ResidentStatelessBifFailure> {
+        let mut cursor = self.direct_process_bif_argument_word(call, 1)?;
+        let mut option = scope.nil();
+        for _ in 0..=option_index {
+            if scope
+                .project_list_cell_into(&mut cursor, &mut option)
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                != dreamvm_term::RegionSetResidentListCell::Cons
+            {
+                return Err(ResidentStatelessBifFailure::StaleRequest);
+            }
+        }
+        scope
+            .detach_owned_tuple_element(lease, option, 1)
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
+    }
+
     /// Detach one whole argument from the direct call's existing X prefix.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -42959,6 +42989,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         let omit_absent_registered_name = matches!(items, IntrospectItems::DefaultList);
         let list_form = match items {
+            IntrospectItems::TraceInfo { .. } => {
+                return Err(ResidentStatelessBifFailure::TerminalInstall);
+            }
             IntrospectItems::DefaultList => {
                 for name in [
                     "registered_name",
@@ -72582,11 +72615,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
                 .ok()
             });
+            let trace_info_port_liveness = |port: &dreamvm_term::Port| {
+                vm_registries.and_then(|vm| vm.system_profile_port_is_alive(port))
+            };
             let mut process =
                 dreamvm_process::ProcessBifContext::from_resident_ops(&mut ctx.resident_ops)
                     .with_local_fun_name_lookup(&local_fun_name_lookup)
                     .with_coverage_module_loaded(&coverage_module_loaded)
-                    .with_text_ref_scheduler_count(text_ref_scheduler_count);
+                    .with_text_ref_scheduler_count(text_ref_scheduler_count)
+                    .with_trace_info_state(vm_registries.map(|vm| &vm.trace))
+                    .with_trace_info_port_liveness(&trace_info_port_liveness);
             if let Some(source) = loader_file_source {
                 process = process.with_loader_file_source(source);
             }

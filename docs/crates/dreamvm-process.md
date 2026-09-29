@@ -244,6 +244,17 @@ in `ProcessFlags`; `min_bin_vheap_size` changes the co-seated `ProcessHeap`;
 `save_calls` replaces the lazily allocated recent-call ring. No effect owns a
 term or a second lifecycle record.
 
+The selected `system_flag/2` boundary carries a validated `SelectedSystemFlag`
+request without copying VM state into the process. Boxed CPU topology retains
+only its call argument position until the scheduler detaches it under the
+complete running roots. The existing spawn-default store preallocates its
+replacement snapshot under the writer lock before admitting the prior result.
+The canonical trace-control word and binding-policy owners serialize prior
+admission with every setter, including match-spec `set_tcw`, without adding
+per-VM duplicate value cells. Sequential-trace reset removes queued live labels
+from the packed inbox root count while preserving message and monitor-down
+ownership.
+
 Consumers read the committed authority at their natural boundary. Priority is
 used on the process's next run-queue publication. Exit-signal folding reads
 `trap_exit`. External-call dispatch records into the active `save_calls` ring,

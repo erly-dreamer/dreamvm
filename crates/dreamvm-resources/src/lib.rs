@@ -167,11 +167,13 @@ pub use cross_sched::{
 pub use cross_sched::{
     CrossSchedPortMonitorDown, CrossSchedPortMonitorObject, InetAsyncResult,
     OwnedMessageBuildRecipe, OwnedMessageEnvelope, OwnedMessagePayload, OwnedSeqTraceToken,
-    ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ResidentIntrospectReplyAck,
-    ResidentIntrospectReplyFence, ResidentIntrospectReplyWait, ResidentIntrospectResult,
-    SelectedTimerAccessAck, SelectedTimerAccessCompletion, SelectedTimerAccessWait,
-    SelectedEtfExitEnvelope, SelectedEtfExitReason, SelectedEtfSeqTraceToken, SocketRegistryAction,
-    SocketSelectEvent, SelectedMessageFrom,
+    ProcessLivenessAck, ProcessLivenessReplyFence, ProcessLivenessWait, ProcessSuspensionAck,
+    ProcessSuspensionReplyFence, ProcessSuspensionResult, ProcessSuspensionWait,
+    ResidentIntrospectReplyAck, ResidentIntrospectReplyFence, ResidentIntrospectReplyWait,
+    ResidentIntrospectResult, SelectedEtfExitEnvelope, SelectedEtfExitReason,
+    SelectedEtfSeqTraceToken, SelectedMessageFrom, SelectedTimerAccessAck,
+    SelectedTimerAccessCompletion, SelectedTimerAccessWait, SocketRegistryAction,
+    SocketSelectEvent,
 };
 #[doc(hidden)]
 pub use cross_sched::{OwnedBatchDrain, OwnedBatchQueue, PreparedOwnedBatch, PreparedSendCommit};
@@ -240,3 +242,8 @@ pub use resource_ref::ResourceRef;
 
 #[cfg(test)]
 mod tests;
+
+#[doc(hidden)]
+pub use cross_sched::{
+    ResidentTraceInfoFailure, ResidentTraceInfoSnapshot, ResidentTraceInfoTracer,
+};

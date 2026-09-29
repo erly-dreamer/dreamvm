@@ -266,7 +266,7 @@ pub use pid_route::{PidRouteRelation, RoutedPidSignal, RoutedPidSignalError};
 pub use process::PendingInternalSystemCodeCheck;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
-pub use process::PreparedPortMonitorOrigin;
+pub use process::{PreparedPortMonitorOrigin, PreparedSelectedSuspendHold, PreparedSelectedSuspendOrigin, SelectedSuspendRejection};
 
 pub use process::{
     AliasMonitorMode, CodePin, DebugFuture, ExitStatusReason, FiberCallTarget, FiberDeliver,
@@ -275,6 +275,7 @@ pub use process::{
     PendingSystemCodeCheck, PendingSystemGc, PortMonitorOut, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, ResidentMessageAdmission, SpawnDefaults,
     SpawnDefaultsStore, SpawnIntent, SpawnOpts, TrapFuture, clear_scheduler_bindings,
+    commit_scheduler_bind_type_after, commit_trace_control_word_after,
     record_scheduler_binding, scheduler_bind_type_atom_name, scheduler_bind_type_is_set,
     scheduler_bindings, set_scheduler_bind_type, set_time_warp_mode, set_trace_control_word,
     time_warp_mode_atom_name, trace_control_word,
@@ -304,6 +305,7 @@ pub use process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
+    SelectedProcessSuspensionOperation,
     ProcessBifContext, ProcessBifIndex, ProcessBifLiveness, SelectedDistSpawnAdmission,
     SelectedDistSpawnOwnedRoles, SelectedDistSpawnPublication, SelectedDistSpawnReady,
     SelectedDistSpawnTicket, SelectedDistSpawnTicketOutcome, SelectedDistSpawnTicketProducer,

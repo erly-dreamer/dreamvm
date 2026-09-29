@@ -375,8 +375,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_new_connection_selected_shim as *const (),
         erts_internal::bif_erts_internal_create_dist_channel_selected_shim as *const (),
         erts_internal::bif_erts_internal_map_hashmap_children_selected_shim as *const (),
-        erts_internal::bif_erts_internal_system_flag_scheduler_wall_time_selected_shim
-            as *const (),
+        erts_internal::bif_erts_internal_system_flag_scheduler_wall_time_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_dflags_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),
         erts_internal::bif_erts_internal_port_control_selected_shim as *const (),
@@ -388,6 +387,9 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_map_to_tuple_keys_selected_shim as *const (),
         erts_internal::bif_erts_internal_beamfile_chunk_selected_shim as *const (),
         erts_internal::bif_erts_internal_beamfile_module_md5_selected_shim as *const (),
+        trace::bif_erlang_trace_info_selected_shim as *const (),
+        trace::bif_erts_internal_trace_info_2_selected_shim as *const (),
+        trace::bif_erts_internal_trace_info_3_selected_shim as *const (),
         trace::bif_erts_internal_trace_session_create_selected_shim as *const (),
         trace::bif_erts_internal_trace_session_destroy_selected_shim as *const (),
         trace::bif_erts_internal_trace_4_selected_shim as *const (),
@@ -615,8 +617,7 @@ pub use lifecycle::{
     NetKernelStartReq, NetKernelStopError, NetKernelStopQueue, NetKernelStopReq, NetTicktimeReply,
     NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState, NodeFlagChange,
     connected_peers_snapshot, drain_net_kernel_start_requests, drain_net_kernel_stop_requests,
-    get_default_cookie, request_net_kernel_start,
-    request_net_kernel_stop,
+    get_default_cookie, request_net_kernel_start, request_net_kernel_stop,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]

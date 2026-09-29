@@ -3041,6 +3041,16 @@ pub trait YieldingResumeDestination {
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
+    /// Import the complete retained source roles in one final return graph.
+    fn install_return_owned_terms_build(
+        &mut self,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+    ) -> Result<(), YieldingResumeFailure> {
+        let _ = (values, plan);
+        Err(YieldingResumeFailure::BackendInvariant)
+    }
+
     /// Atomically publish one retained root as the BIF's return value.
     fn install_return_root(&mut self, root: YieldingRootId) -> Result<(), YieldingResumeFailure>;
 
@@ -3900,6 +3910,35 @@ impl<'resume> YieldingResumeContext<'resume> {
         match self
             .destination
             .install_return_owned_term_build(value, plan)
+        {
+            Ok(()) => {
+                self.terminal = YieldingResumeTerminal::Returned;
+                Ok(())
+            }
+            Err(error) => {
+                self.terminal = YieldingResumeTerminal::Active;
+                Err(error)
+            }
+        }
+    }
+
+    /// Build one result around immutable source roles retained by this call.
+    /// A refusal leaves the context active and publishes no source role.
+    pub fn return_owned_terms_build(
+        &mut self,
+        values: Vec<dreamvm_term::OwnedTerm>,
+        build: impl for<'build> FnOnce(
+            &mut dreamvm_term::TermBuilder<'build>,
+            dreamvm_term::TermBuildRootCohort<'build>,
+        ) -> Result<(), dreamvm_term::RegionSetTermBuildRejection>,
+    ) -> Result<(), YieldingResumeFailure> {
+        self.require_active()?;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(values.len(), build)
+            .map_err(|_| YieldingResumeFailure::Build)?;
+        self.terminal = YieldingResumeTerminal::Failed;
+        match self
+            .destination
+            .install_return_owned_terms_build(values, plan)
         {
             Ok(()) => {
                 self.terminal = YieldingResumeTerminal::Returned;

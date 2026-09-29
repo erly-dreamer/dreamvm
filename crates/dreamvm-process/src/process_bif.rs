@@ -48,6 +48,14 @@ pub enum ProcessBifLiveness {
     Dispatch,
 }
 
+/// Selected suspension operation, independent of target observation DTOs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[doc(hidden)]
+pub enum SelectedProcessSuspensionOperation {
+    Suspend { unless_suspending: bool },
+    Resume,
+}
+
 /// Closed post-call recipe for one selected `process_info/2` request.
 ///
 /// Rootless snapshot keys are named directly. Request values that must cross
@@ -56,6 +64,9 @@ pub enum ProcessBifLiveness {
 /// after the native terminal has passed validation.
 #[doc(hidden)]
 pub enum SelectedIntrospectRequest {
+    TraceInfo {
+        session: Option<u64>,
+    },
     DefaultList,
     CurrentStacktrace,
     Dictionary,
@@ -340,10 +351,20 @@ pub enum SelectedProcessBifEffect {
     /// Apply one fully validated current-process flag transition after its
     /// exact prior-value terminal has committed.
     ProcessFlag(SelectedProcessFlag),
+    /// Apply one VM system flag after its exact prior value is installed.
+    SystemFlag(SelectedSystemFlag),
     /// Publish or deactivate one process alias after its exact return installs.
     Alias(SelectedProcessAliasOperation),
     /// Adjudicate a canonical registration before the caller continues.
     NameRegistry(crate::name_registry::SelectedNameRegistryOperation),
+    /// Publish one purpose-specific ordered suspension request after terminal validation.
+    ProcessSuspension {
+        target: Pid,
+        requester: Pid,
+        operation: SelectedProcessSuspensionOperation,
+        tag_option_index: Option<usize>,
+        ack: dreamvm_resources::ProcessSuspensionAck,
+    },
     /// Start one VM-wide selected call/send trace delivery barrier after the
     /// fresh reference has become visible to the caller.
     TraceDelivered(SelectedTraceDeliveredRequest),
@@ -594,6 +615,58 @@ pub enum SelectedProcessAliasOperation {
     },
 }
 
+/// Validated scalar or lexical-role request for one VM-wide system flag.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub enum SelectedSystemFlag {
+    /// Set the subsequent-process major collection interval.
+    FullsweepAfter(u32),
+    /// Set the subsequent-process minimum heap size.
+    MinHeapSize(usize),
+    /// Set the subsequent-process binary virtual heap floor.
+    MinBinVheapSize(usize),
+    /// Set the stacktrace depth cap.
+    BacktraceDepth(usize),
+    /// Set the subsequent-process maximum heap size and policy.
+    MaxHeapSize {
+        /// Zero disables the size limit.
+        size: usize,
+        /// Kill a process that exceeds the limit.
+        kill: bool,
+        /// Report limit violations to the system logger.
+        error_logger: bool,
+        /// Include shared binary bytes in the limit.
+        include_shared_binaries: bool,
+    },
+    /// Return the documented multi-scheduling disposition.
+    MultiScheduling(erly_symbols::Atom),
+    /// Set the logical dirty CPU online count.
+    DirtyCpuSchedulersOnline(usize),
+    /// Set the outstanding request limit.
+    OutstandingSystemRequestsLimit(usize),
+    /// Set the logical normal scheduler online count.
+    SchedulersOnline(usize),
+    /// Replace the retained logical topology with one lexical argument.
+    CpuTopology {
+        /// Role of the unrestricted value to detach under running roots.
+        value_argument: usize,
+    },
+    /// Set the scheduler binding reporting policy.
+    SchedulerBindType(erly_symbols::Atom),
+    /// Enable, disable, or reset microstate counters.
+    MicrostateAccounting(Option<bool>),
+    /// Enable or disable scheduler wall time accounting.
+    SchedulerWallTime(bool),
+    /// Set or disable the local sequential tracer.
+    SequentialTracer(Option<Pid>),
+    /// Reset resident and queued sequential trace tokens.
+    ResetSeqTrace,
+    /// Set the canonical trace control word.
+    TraceControlWord(u32),
+    /// Finalize the documented time-offset policy.
+    TimeOffset,
+}
+
 /// Validated target retained by one selected `trace_delivered/1` request.
 ///
 /// A local PID remains valid after exit. The barrier therefore retains the
@@ -675,6 +748,12 @@ trait SelectedProcessBifResidents {
         requester: &Pid,
         reference: &dreamvm_term::Ref,
     ) -> bool;
+    fn trace_info_function_exists(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Option<bool>;
     fn current_module_exports(
         &self,
         module: &erly_symbols::Atom,
@@ -790,6 +869,17 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         true
     }
 
+    fn trace_info_function_exists(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Option<bool> {
+        ResidentOps::export_lookup(self).map(|exports| {
+            exports.count_matching_functions(Some(module), Some(function), Some(arity), true) > 0
+        })
+    }
+
     fn current_module_exports(
         &self,
         module: &erly_symbols::Atom,
@@ -876,6 +966,8 @@ pub struct ProcessBifContext<'resident> {
         &'resident dyn Fn(&dreamvm_term::RegionSetFunMetadata) -> Option<erly_symbols::Atom>,
     >,
     coverage_module_loaded: Option<&'resident dyn Fn(&erly_symbols::Atom) -> Option<bool>>,
+    trace_info_port_liveness: Option<&'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>>,
+    trace_info_state: Option<&'resident std::sync::RwLock<dreamvm_trace::registry::SessionMap>>,
     text_ref_scheduler_count: Option<u16>,
     effect: Option<SelectedProcessBifEffect>,
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -912,6 +1004,8 @@ impl<'resident> ProcessBifContext<'resident> {
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
             text_ref_scheduler_count: None,
+            trace_info_state: None,
+            trace_info_port_liveness: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,
@@ -1170,6 +1264,25 @@ impl<'resident> ProcessBifContext<'resident> {
         Ok(wait)
     }
 
+    /// Stage suspension control with a unique caller-ingress completion.
+    #[doc(hidden)]
+    pub fn select_process_suspension(
+        &mut self,
+        target: Pid,
+        operation: SelectedProcessSuspensionOperation,
+        tag_option_index: Option<usize>,
+    ) -> Result<dreamvm_resources::ProcessSuspensionWait, ()> {
+        let requester = self.residents.current_pid().cloned().ok_or(())?;
+        if self.effect.is_some() || requester == target || !self.is_local_pid(&target) {
+            return Err(());
+        }
+        let (ack, wait) = dreamvm_resources::ProcessSuspensionAck::channel();
+        self.effect = Some(SelectedProcessBifEffect::ProcessSuspension {
+            target, requester, operation, tag_option_index, ack,
+        });
+        Ok(wait)
+    }
+
     /// Stage one ordered selected process-introspection request.
     ///
     /// `items` may retain immutable request values, but never a resident word.
@@ -1259,6 +1372,68 @@ impl<'resident> ProcessBifContext<'resident> {
         }
         self.effect = Some(SelectedProcessBifEffect::ProcessFlag(flag));
         Ok(())
+    }
+
+    /// Stage one validated VM-wide system flag transition.
+    #[doc(hidden)]
+    pub fn select_system_flag(&mut self, flag: SelectedSystemFlag) -> Result<(), ()> {
+        if self.effect.is_some() {
+            return Err(());
+        }
+        self.effect = Some(SelectedProcessBifEffect::SystemFlag(flag));
+        Ok(())
+    }
+
+    /// Bind only the exact calling VM's existing trace query authority.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_trace_info_state(
+        mut self,
+        state: Option<&'resident std::sync::RwLock<dreamvm_trace::registry::SessionMap>>,
+    ) -> Self {
+        self.trace_info_state = state;
+        self
+    }
+
+    /// Borrow one immutable registry snapshot for this lexical query.
+    #[doc(hidden)]
+    pub fn with_trace_info_snapshot<R>(
+        &self,
+        read: impl FnOnce(&dreamvm_trace::registry::SessionMap) -> R,
+    ) -> Option<R> {
+        let state = self.trace_info_state?;
+        let state = state.read().ok()?;
+        Some(read(&state))
+    }
+
+    /// Observe function existence including private functions of current code.
+    #[doc(hidden)]
+    pub fn trace_info_function_exists(
+        &self,
+        module: &erly_symbols::Atom,
+        function: &erly_symbols::Atom,
+        arity: u32,
+    ) -> Option<bool> {
+        self.residents
+            .trace_info_function_exists(module, function, arity)
+    }
+
+    /// Bind only the exact VM's port-liveness observation for trace queries.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_trace_info_port_liveness(
+        mut self,
+        observe: &'resident dyn Fn(&dreamvm_term::Port) -> Option<bool>,
+    ) -> Self {
+        self.trace_info_port_liveness = Some(observe);
+        self
+    }
+
+    /// Observe the exact current VM's port table without retaining its owner.
+    #[doc(hidden)]
+    pub fn trace_info_port_alive(&self, port: &dreamvm_term::Port) -> Option<bool> {
+        self.trace_info_port_liveness
+            .and_then(|observe| observe(port))
     }
 
     /// Bind the exact calling VM's configured ordinary scheduler bound.
@@ -1598,6 +1773,7 @@ impl<'resident> ProcessBifContext<'resident> {
                     SelectedProcessBifEffect::Yield
                     | SelectedProcessBifEffect::SelfGc { .. }
                     | SelectedProcessBifEffect::ProcessFlag(_)
+                    | SelectedProcessBifEffect::SystemFlag(_)
                     | SelectedProcessBifEffect::TraceDelivered(_)
                     | SelectedProcessBifEffect::NameRegistry(_)
                     | SelectedProcessBifEffect::Alias(_)
@@ -1614,6 +1790,7 @@ impl<'resident> ProcessBifContext<'resident> {
                 Some(
                     SelectedProcessBifEffect::PgHost { .. }
                     | SelectedProcessBifEffect::ProcessLiveness { .. }
+                    | SelectedProcessBifEffect::ProcessSuspension { .. }
                     | SelectedProcessBifEffect::Introspection { .. }
                     | SelectedProcessBifEffect::RemoteTimerAccess { .. },
                 ),
@@ -1814,6 +1991,15 @@ mod selected_atom_intern_tests {
             false
         }
 
+        fn trace_info_function_exists(
+            &self,
+            _module: &erly_symbols::Atom,
+            _function: &erly_symbols::Atom,
+            _arity: u32,
+        ) -> Option<bool> {
+            None
+        }
+
         fn current_module_exports(
             &self,
             _module: &erly_symbols::Atom,
@@ -1832,6 +2018,8 @@ mod selected_atom_intern_tests {
             local_fun_name_lookup: None,
             coverage_module_loaded: None,
             text_ref_scheduler_count: None,
+            trace_info_state: None,
+            trace_info_port_liveness: None,
             effect: None,
             #[cfg(feature = "term-heap-kernel-migration")]
             loader_file_source: None,

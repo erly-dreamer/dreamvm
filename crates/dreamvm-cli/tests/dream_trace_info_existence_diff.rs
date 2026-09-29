@@ -69,6 +69,19 @@ drop_stack({Reason, Stack}) when is_list(Stack) -> Reason;
 drop_stack(Reason) -> Reason.
 
 main() ->
+    ask("u_self_flags", self(), flags),
+    ask("v_self_tracer", self(), tracer),
+    Parent = self(),
+    Child = spawn(fun() -> Parent ! ready, receive stop -> ok end end),
+    receive ready -> ok end,
+    ask("w_live_flags", Child, flags),
+    Monitor = erlang:monitor(process, Child),
+    Child ! stop,
+    receive {'DOWN', Monitor, process, Child, normal} -> ok end,
+    ask("x_dead_flags", Child, flags),
+    ask("y_dead_tracer", Child, tracer),
+    ask("z_bad_pid_item", self(), call_count),
+
     %% --- nothing armed anywhere ------------------------------------------
     ask("a_noexist_mod_count", {nosuchmod, f, 0}, call_count),
     ask("b_noexist_fun_count", {dream_trace_info_probe, nosuchfun, 0}, call_count),
@@ -196,6 +209,12 @@ fn trace_info_separates_a_missing_function_from_an_untraced_one() {
         "r_wild_exists|{value,{call_count,0}}",
         "s_wild_bif|{value,{call_count,0}}",
         "t_wild_noexist_all|{value,{all,undefined}}",
+        "u_self_flags|{value,{flags,[]}}",
+        "v_self_tracer|{value,{tracer,[]}}",
+        "w_live_flags|{value,{flags,[]}}",
+        "x_dead_flags|{value,undefined}",
+        "y_dead_tracer|{value,undefined}",
+        "z_bad_pid_item|{error,badarg}",
         "done|ok",
     ] {
         assert!(

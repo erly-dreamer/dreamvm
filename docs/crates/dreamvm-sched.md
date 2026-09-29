@@ -1387,6 +1387,14 @@ scheduler pair, isolates them between VMs, and shares mutations across sibling
 schedulers. These cells provide OTP `system_info` / `system_flag` behavior;
 they do not represent or control a separate dirty worker pool.
 
+Selected system flag settlement serializes setters through the owning VM's
+`SystemFlagState`. It validates scheduler bounds and local tracer liveness,
+builds the exact prior scalar, option map, PID, or owned topology value under
+the caller's complete roots, and installs the terminal before changing the
+canonical flag. Topology replacement retires its displaced retained owner
+after releasing the topology lock. The logical multi-scheduling and CPU
+binding options retain their existing reporting policy.
+
 Sibling ProcessStates share one process-admission counter and limit.
 Spawning on any worker consumes the VM's `+P` budget. Later resident movement
 must retain that exact admission rather than release or duplicate a slot.

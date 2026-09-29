@@ -246,6 +246,10 @@ pub struct SelectedTraceMatchProgram {
 }
 
 impl dreamvm_trace::registry::SelectedTraceMatchProgram for SelectedTraceMatchProgram {
+    fn source_for_trace_info(&self) -> OwnedTerm {
+        SelectedTraceMatchProgram::source_for_trace_info(self)
+    }
+
     fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
         self
     }

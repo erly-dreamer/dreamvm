@@ -34,6 +34,8 @@ use crate::message::SystemMonitorSnapshot;
 pub trait SelectedTraceMatchProgram: Any + Send + Sync {
     /// Preserve the exact `Arc` while erasing only its concrete Rust type.
     fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+    /// Retain the exact admitted source for destination-owned trace-info read-back.
+    fn source_for_trace_info(&self) -> OwnedTerm;
 }
 
 /// Purpose-specific retained owner for one selected trace match program.
@@ -45,6 +47,12 @@ impl SelectedTraceMatchProgramRef {
     /// Publish one exact compiled program without exposing its source backing.
     pub fn new(program: Arc<dyn SelectedTraceMatchProgram>) -> Self {
         Self(program)
+    }
+
+    /// Retain the canonical source without exposing compiler storage.
+    #[must_use]
+    pub fn source_for_trace_info(&self) -> OwnedTerm {
+        self.0.source_for_trace_info()
     }
 
     /// Recover the exact compiler-owned program type for evaluation.

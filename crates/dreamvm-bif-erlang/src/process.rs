@@ -2416,7 +2416,10 @@ fn selected_monitor_target(
     target: TermRef<'_>,
     local_node: &Atom,
 ) -> Result<SelectedMonitorTarget, ExceptionSpec> {
-    match target.class().map_err(crate::arith::selected_projection_exception)? {
+    match target
+        .class()
+        .map_err(crate::arith::selected_projection_exception)?
+    {
         LexicalTermClass::Pid => target
             .with_pid(Clone::clone)
             .map_err(crate::arith::selected_projection_exception)?
@@ -4163,6 +4166,9 @@ fn selected_process_info_trap<'call>(
                         builder.select_result(value)
                     },
                 ))
+            }
+            dreamvm_resources::ResidentIntrospectResult::TraceInfo(_) => {
+                panic!("a process-info request receives only its own result purpose")
             }
             dreamvm_resources::ResidentIntrospectResult::Term(value) => {
                 dreamvm_error::TrapCompletion::Resume(dreamvm_error::resume::return_detached(value))
@@ -10837,15 +10843,6 @@ mod tests {
     // erlang:monitor/2
     // -----------------------------------------------------------------------
 
-
-
-
-
-
-
-
-
-
     /// A source-erased pid with this node's atom but a different creation is a
     /// stale local incarnation. OTP's `dep == erts_this_dist_entry` monitor arm
     /// resolves it immediately as `noproc`, including the monitor/3 custom tag,
@@ -10923,9 +10920,6 @@ mod tests {
         assert!(is_atom_named(&elems[0], "DOWN"));
         elems[3].clone()
     }
-
-
-
 
     // -----------------------------------------------------------------------
     // erts_internal:is_process_alive/2
@@ -11040,7 +11034,6 @@ mod tests {
         assert_eq!(err.class, dreamvm_error::Class::Error);
         assert!(is_atom_named(&err.value, "noproc"));
     }
-
 
     #[test]
     fn unlink_to_exiting_pid_is_silent_noop() {

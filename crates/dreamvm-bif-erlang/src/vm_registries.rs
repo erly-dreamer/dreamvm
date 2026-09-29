@@ -164,10 +164,13 @@ pub enum SystemLoggerDestination {
 /// Mutable `erlang:system_flag/2` values that belong to one VM.
 ///
 /// The system logger retains only a rootless scalar or PID identity. The
-/// inverse-only CPU-topology compatibility flag detaches its boxed value.
+/// CPU-topology value retains one canonical owned term until replacement.
 pub struct SystemFlagState {
     system_logger: std::sync::Mutex<SystemLoggerDestination>,
     identity_domain: dreamvm_term::VmIdentityDomain,
+    selected_setter: std::sync::Mutex<()>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    cpu_topology: std::sync::Mutex<dreamvm_term::OwnedTerm>,
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
     outstanding_system_requests_limit: AtomicUsize,
@@ -189,6 +192,11 @@ impl SystemFlagState {
             // `erts_atomic_init_nob(&system_logger, am_logger)`.
             system_logger: std::sync::Mutex::new(SystemLoggerDestination::Registered),
             identity_domain,
+            selected_setter: std::sync::Mutex::new(()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            cpu_topology: std::sync::Mutex::new(dreamvm_term::OwnedTerm::portable_atom(
+                erly_symbols::Atom::known("undefined"),
+            )),
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
                 b"undefined",
@@ -302,6 +310,41 @@ impl SystemFlagState {
             detached,
         )
         .into_term()
+    }
+
+    /// Hold the VM's flag setter order through prior-result admission and publication.
+    pub fn lock_selected_setter(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.selected_setter
+            .lock()
+            .expect("system flag setter lock poisoned")
+    }
+
+    /// Install the exact previous topology before replacing its retained owner.
+    /// A failed result leaves the topology unchanged. The displaced value is
+    /// returned for retirement after the topology lock has been released.
+    /// Refusal returns the incoming owner to the caller for the same retirement.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn commit_cpu_topology_after<R, E>(
+        &self,
+        next: dreamvm_term::OwnedTerm,
+        render: impl FnOnce(&dreamvm_term::OwnedTerm) -> Result<R, E>,
+    ) -> Result<(R, dreamvm_term::OwnedTerm), (E, dreamvm_term::OwnedTerm)> {
+        let mut current = self
+            .cpu_topology
+            .lock()
+            .expect("CPU topology lock poisoned");
+        let result = match render(&current) {
+            Ok(result) => result,
+            Err(error) => return Err((error, next)),
+        };
+        Ok((result, std::mem::replace(&mut *current, next)))
+    }
+
+    /// Read the current outstanding-system-request limit.
+    #[must_use]
+    pub fn outstanding_system_requests_limit(&self) -> usize {
+        self.outstanding_system_requests_limit
+            .load(Ordering::Acquire)
     }
 
     /// Replace the outstanding-system-request limit and return its prior value.
@@ -1302,7 +1345,9 @@ impl VmRegistries {
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
             ),
-            prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(&identity_domain),
+            prepared_code: crate::prepared_code::PreparedCodeRegistry::with_identity(
+                &identity_domain,
+            ),
             regex_programs: crate::regex_registry::RegexRegistry::with_identity(&identity_domain),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
@@ -1331,9 +1376,11 @@ impl VmRegistries {
             net_kernel_stop_queue: Arc::new(crate::lifecycle::NetKernelStopQueue::new()),
             net_ticktime_state: Arc::new(crate::lifecycle::NetTicktimeState::new(60_000)),
             dynamic_distribution_stop_allowed: std::sync::atomic::AtomicBool::new(false),
-            connect_state: Arc::new(dreamvm_resources::connect_queue::ConnectState::with_identity(
-                identity_domain.clone(),
-            )),
+            connect_state: Arc::new(
+                dreamvm_resources::connect_queue::ConnectState::with_identity(
+                    identity_domain.clone(),
+                ),
+            ),
             environment,
             settings: Arc::new(dreamvm_resources::vm_settings::VmSettings::new()),
             os_monitor: Arc::new(dreamvm_resources::os_monitor::OsMonitorState::default()),
@@ -1646,5 +1693,43 @@ mod tests {
         assert!(current_vm().is_none());
         assert!(dreamvm_resources::vm_settings::current().is_none());
         assert!(dreamvm_resources::vm_settings::current_services().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_system_flag_tests {
+    use super::SystemFlagState;
+    use dreamvm_term::{OwnedTerm, VmIdentityDomain};
+
+    #[test]
+    fn topology_result_refusal_preserves_the_retained_prior_owner() {
+        let flags = SystemFlagState::new(VmIdentityDomain::new());
+        let refused = flags.commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
+            assert_eq!(
+                prior.as_atom().expect("default topology atom").as_str(),
+                "undefined"
+            );
+            Err::<(), _>("terminal refusal")
+        });
+        assert!(matches!(refused, Err(("terminal refusal", _))));
+        let (prior_name, displaced) = flags
+            .commit_cpu_topology_after(OwnedTerm::portable_nil(), |prior| {
+                Ok::<_, core::convert::Infallible>(
+                    prior
+                        .as_atom()
+                        .expect("retained topology atom")
+                        .as_str()
+                        .to_owned(),
+                )
+            })
+            .expect("accepted prior topology");
+        assert_eq!(prior_name, "undefined");
+        assert_eq!(
+            displaced
+                .as_atom()
+                .expect("displaced topology atom")
+                .as_str(),
+            "undefined"
+        );
     }
 }
