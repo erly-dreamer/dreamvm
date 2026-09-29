@@ -4576,6 +4576,13 @@ impl Scheduler {
         }
         let pass_start = std::time::Instant::now();
         let ledger = &mut self.drive_ledger;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (_progressed, fatal_exits) =
+            self.kernel
+                .drive_rust_hosts_with(Some(&mut self.io.port_table), |kind, messages, elapsed| {
+                    ledger.record_driver(kind, messages, elapsed);
+                });
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let (_progressed, fatal_exits) =
             self.kernel
                 .drive_rust_hosts_with(|kind, messages, elapsed| {

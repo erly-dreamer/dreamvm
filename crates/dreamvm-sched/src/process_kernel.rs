@@ -18834,6 +18834,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             PendingResidentSendPayload::Dropped => {}
         }
 
+        if let Err(error) = Self::prepare_selected_send_port_trace_batch(port_table, &mut ordinary) {
+            if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+                return RunningResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                    completion,
+                    provider_generation,
+                    ordinary,
+                    seq_trace,
+                    payload,
+                });
+            }
+            let failure = self.abort_selected_send_completion(
+                task,
+                &mut completion,
+                Failure::Publication,
+            );
+            return RunningResidentSendSettlement::Fatal(failure);
+        }
+
         self.finish_prepared_selected_send(
             task,
             heap_scope,
@@ -18916,6 +18934,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
     }
 
+    /// Reserve all ordinary IP trace frames without publishing a prefix.
+    /// The first port event retains the owned batch through any later payload
+    /// or containment retry; every other port event retains its exact source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn prepare_selected_send_port_trace_batch(
+        port_table: &mut dreamvm_port::PortTable,
+        ordinary: &mut [crate::task::PendingResidentOrdinarySendTrace],
+    ) -> Result<(), dreamvm_port::PortIdentityError> {
+        use crate::task::PendingResidentOrdinarySendTrace as Trace;
+
+        if ordinary.iter().any(|entry| matches!(entry, Trace::PortBatch { .. })) {
+            return Ok(());
+        }
+        let count = ordinary.iter().filter(|entry| matches!(entry, Trace::Port(_))).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut payloads = Vec::new();
+        payloads
+            .try_reserve_exact(count)
+            .map_err(|_| dreamvm_port::PortIdentityError::Storage)?;
+        for entry in ordinary.iter_mut() {
+            if let Trace::Port(event) = entry {
+                payloads.push((
+                    event.port.clone(),
+                    event.ready.take().expect("all ordinary port traces finish encoding before batch admission"),
+                ));
+            }
+        }
+        let batch = match port_table.prepare_selected_encoded_ip_trace_batch(payloads) {
+            Ok(batch) => batch,
+            Err((error, payloads)) => {
+                let mut restored = payloads.into_iter();
+                for entry in ordinary.iter_mut() {
+                    if let Trace::Port(event) = entry {
+                        let (port, payload) = restored.next().expect("one restored payload per port event");
+                        debug_assert_eq!(port, event.port);
+                        event.ready = Some(payload);
+                    }
+                }
+                debug_assert!(restored.next().is_none());
+                return Err(error);
+            }
+        };
+        let mut first = Some(batch);
+        for entry in ordinary.iter_mut() {
+            if matches!(entry, Trace::Port(_)) {
+                let Trace::Port(event) = std::mem::replace(entry, Trace::Dropped) else {
+                    unreachable!("one selected port trace remains in its slot")
+                };
+                *entry = match first.take() {
+                    Some(batch) => Trace::PortBatch { batch, event },
+                    None => Trace::PortBatched(event),
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// Settle one Rust-host-owned send without projecting a running Task.
     ///
     /// Source construction has already occurred under the exact RustHost
@@ -18925,6 +19002,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn settle_rust_host_selected_send_in(
         context: &mut ResidentCallbackContext<'_, '_>,
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
         vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
         sender: &DreamPid,
         pending: crate::task::PendingResidentSend,
@@ -19230,41 +19308,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .retire_with_incident();
             return fatal(Failure::ProgramGeneration, incident.is_some(), incident);
         }
-        let mut ordinary = ordinary.into_iter();
-        while let Some(event) = ordinary.next() {
-            let delivery = match event {
-                PendingResidentOrdinarySendTrace::Ready(delivery) => delivery,
-                PendingResidentOrdinarySendTrace::Dropped => continue,
-                PendingResidentOrdinarySendTrace::Recipe { .. } => {
-                    unreachable!("every RustHost ordinary trace prepares before commit")
-                }
+        if ordinary.iter().any(|event| matches!(event,
+            PendingResidentOrdinarySendTrace::Port(_)
+            | PendingResidentOrdinarySendTrace::PortBatch { .. }
+            | PendingResidentOrdinarySendTrace::PortBatched(_))) {
+            let Some(table) = port_table.as_deref_mut() else {
+                let incident = retire_selected_send_values((ordinary, seq_trace, payload));
+                return fatal(Failure::Publication, incident.is_some(), incident);
             };
-            if let Err(incident) =
-                dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
-            {
-                if let Some(later) = retire_selected_send_values((ordinary, seq_trace, payload)) {
-                    crate::host_attachment::retire_panic_contained(later);
+            if let Err(error) = Self::prepare_selected_send_port_trace_batch(table, &mut ordinary) {
+                if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+                    return RustHostResidentSendSettlement::Retry(PendingResidentSend::Prepared {
+                        completion,
+                        provider_generation,
+                        ordinary,
+                        seq_trace,
+                        payload,
+                    });
                 }
-                return fatal(Failure::Publication, true, Some(incident));
+                let incident = retire_selected_send_values((ordinary, seq_trace, payload));
+                return fatal(Failure::Publication, incident.is_some(), incident);
             }
         }
-        if let Some(event) = seq_trace {
-            let delivery = match event {
-                PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
-                PendingResidentSeqTraceSend::Dropped => None,
-                PendingResidentSeqTraceSend::Recipe { .. } => {
-                    unreachable!("the RustHost sequential trace prepares before commit")
-                }
-            };
-            if let Some(delivery) = delivery
-                && let Err(incident) =
-                    dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)
-            {
-                if let Some(later) = retire_selected_send_values(payload) {
-                    crate::host_attachment::retire_panic_contained(later);
-                }
-                return fatal(Failure::Publication, true, Some(incident));
+        if let Err(incident) = Self::commit_prepared_selected_send_traces_in(
+            context,
+            port_table,
+            ordinary,
+            seq_trace,
+        ) {
+            if let Some(later) = retire_selected_send_values(payload) {
+                crate::host_attachment::retire_panic_contained(later);
             }
+            return fatal(Failure::Publication, true, Some(incident));
         }
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
@@ -19304,22 +19379,51 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn commit_prepared_selected_send_traces(
-        &mut self,
+    fn commit_prepared_selected_send_traces_in(
+        context: &mut ResidentCallbackContext<'_, '_>,
+        mut port_table: Option<&mut dreamvm_port::PortTable>,
         ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
         seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
     ) -> std::thread::Result<()> {
         use crate::task::{PendingResidentOrdinarySendTrace, PendingResidentSeqTraceSend};
 
+        let mut port_batch: Option<dreamvm_port::PreparedSelectedIpTraceBatch> = None;
         for event in ordinary {
-            let delivery = match event {
-                PendingResidentOrdinarySendTrace::Ready(delivery) => delivery,
+            match event {
+                PendingResidentOrdinarySendTrace::Ready(delivery) => {
+                    dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)?;
+                }
                 PendingResidentOrdinarySendTrace::Dropped => continue,
-                PendingResidentOrdinarySendTrace::Recipe { .. } => {
+                PendingResidentOrdinarySendTrace::PortBatch { batch, event } => {
+                    assert!(port_batch.is_none(), "one send owns one complete IP trace batch");
+                    port_batch = Some(batch);
+                    let delivered = port_batch.as_mut().expect("batch retained")
+                        .commit_next(port_table.as_deref_mut().expect("a port batch has its table"))
+                        .expect("one prepared frame per port route");
+                    if delivered {
+                        event.finish_after_port_commit()?;
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
+                    }
+                }
+                PendingResidentOrdinarySendTrace::PortBatched(event) => {
+                    let delivered = port_batch.as_mut().expect("first port route owns the batch")
+                        .commit_next(port_table.as_deref_mut().expect("a port batch has its table"))
+                        .expect("one prepared frame per port route");
+                    if delivered {
+                        event.finish_after_port_commit()?;
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))?;
+                    }
+                }
+                PendingResidentOrdinarySendTrace::Recipe { .. }
+                | PendingResidentOrdinarySendTrace::Port(_) => {
                     unreachable!("all selected send traces prepare before publication")
                 }
-            };
-            dreamvm_process::commit_prepared_resident_signal_delivery(&mut self.context, delivery)?;
+            }
+        }
+        if let Some(mut batch) = port_batch {
+            assert!(batch.commit_next(port_table.as_deref_mut().expect("a port batch has its table")).is_none(), "one commit per port event");
         }
         if let Some(event) = seq_trace {
             let delivery = match event {
@@ -19330,13 +19434,25 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             };
             if let Some(delivery) = delivery {
-                dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                )?;
+                dreamvm_process::commit_prepared_resident_signal_delivery(context, delivery)?;
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn commit_prepared_selected_send_traces(
+        &mut self,
+        port_table: &mut dreamvm_port::PortTable,
+        ordinary: Vec<crate::task::PendingResidentOrdinarySendTrace>,
+        seq_trace: Option<crate::task::PendingResidentSeqTraceSend>,
+    ) -> std::thread::Result<()> {
+        Self::commit_prepared_selected_send_traces_in(
+            &mut self.context,
+            Some(port_table),
+            ordinary,
+            seq_trace,
+        )
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -19496,7 +19612,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
+            if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace) {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((command_data, return_message));
                 let failure = task
@@ -19571,7 +19687,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     });
                 }
             };
-            if let Err(incident) = self.commit_prepared_selected_send_traces(ordinary, seq_trace) {
+            if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace) {
                 crate::host_attachment::retire_panic_contained(incident);
                 drop((delivery, badsig, command_data, return_message));
                 let failure = task
@@ -19666,7 +19782,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 match port_table.prepare_ram_file_command(&port, &data) {
                     Ok(Some(prepared)) => {
                         if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop((prepared, return_message));
@@ -19729,7 +19845,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         };
                         if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             drop(return_message);
@@ -19769,7 +19885,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                         task.interp.complete_selected_send_trap(request);
                         if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             retain_first_panic(
                                 Err(incident),
@@ -19835,7 +19951,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         };
                         if let Err(incident) =
-                            self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                            self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                             let failure = task
@@ -19877,7 +19993,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                 if let Err(incident) =
-                    self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                    self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                     drop((prepared, command_data, return_message));
@@ -19945,7 +20061,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         }
                     };
                 if let Err(incident) =
-                    self.commit_prepared_selected_send_traces(ordinary, seq_trace)
+                    self.commit_prepared_selected_send_traces(port_table, ordinary, seq_trace)
                 {
                     crate::host_attachment::retire_panic_contained(incident);
                     drop((prepared, command_data, return_message));
@@ -20156,49 +20272,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         }
 
-        for event in ordinary {
-            let delivery = match event {
-                PendingResidentOrdinarySendTrace::Ready(delivery) => delivery,
-                PendingResidentOrdinarySendTrace::Dropped => continue,
-                PendingResidentOrdinarySendTrace::Recipe { .. } => {
-                    unreachable!("all ordinary send traces prepare before publication")
-                }
-            };
-            if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                &mut self.context,
-                delivery,
-            ) {
-                crate::host_attachment::retire_panic_contained(incident);
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::Publication,
-                );
-                return RunningResidentSendSettlement::Fatal(failure);
-            }
-        }
-        if let Some(event) = seq_trace {
-            let delivery = match event {
-                PendingResidentSeqTraceSend::Ready(delivery) => Some(delivery),
-                PendingResidentSeqTraceSend::Dropped => None,
-                PendingResidentSeqTraceSend::Recipe { .. } => {
-                    unreachable!("the sequential send trace prepares before publication")
-                }
-            };
-            if let Some(delivery) = delivery
-                && let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                    &mut self.context,
-                    delivery,
-                )
-            {
-                crate::host_attachment::retire_panic_contained(incident);
-                let failure = self.abort_selected_send_completion(
-                    task,
-                    &mut completion,
-                    Failure::Publication,
-                );
-                return RunningResidentSendSettlement::Fatal(failure);
-            }
+        if let Err(incident) = self.commit_prepared_selected_send_traces(
+            port_table,
+            ordinary,
+            seq_trace,
+        ) {
+            crate::host_attachment::retire_panic_contained(incident);
+            let failure = self.abort_selected_send_completion(
+                task,
+                &mut completion,
+                Failure::Publication,
+            );
+            return RunningResidentSendSettlement::Fatal(failure);
         }
         match payload {
             PendingResidentSendPayload::Ready(delivery) => {
@@ -27596,6 +27681,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let reason = match spec {
                             dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                             dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                            dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                             dreamvm_bif_traits::ExceptionSpec::Badarith => ("badarith", 4, false),
                             dreamvm_bif_traits::ExceptionSpec::FunctionClause => {
                                 ("function_clause", 6, false)
@@ -27726,8 +27812,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     let error_module =
                                         builder.atom(erly_symbols::Atom::known(error_info_module))?;
                                     let error_info = if reason.2 {
-                                        let cause =
-                                            builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                        let cause = builder.atom(erly_symbols::Atom::known(
+                                            if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
+                                                "session"
+                                            } else {
+                                                "badopt"
+                                            },
+                                        ))?;
                                         builder.ordered_atom_map(&[
                                             (erly_symbols::Atom::known("cause"), cause),
                                             (erly_symbols::Atom::known("module"), error_module),
@@ -29034,6 +29125,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             let reason = match spec {
                                 dreamvm_bif_traits::ExceptionSpec::Badarg => ("badarg", 3, false),
                                 dreamvm_bif_traits::ExceptionSpec::BadOption => ("badarg", 3, true),
+                                dreamvm_bif_traits::ExceptionSpec::Session => ("badarg", 3, true),
                                 dreamvm_bif_traits::ExceptionSpec::Badarith => {
                                     ("badarith", 4, false)
                                 }
@@ -29160,8 +29252,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         let error_module = builder
                                             .atom(erly_symbols::Atom::known(error_info_module))?;
                                         let error_info = if reason.2 {
-                                            let cause =
-                                                builder.atom(erly_symbols::Atom::known("badopt"))?;
+                                            let cause = builder.atom(erly_symbols::Atom::known(
+                                                if matches!(spec, dreamvm_bif_traits::ExceptionSpec::Session) {
+                                                    "session"
+                                                } else {
+                                                    "badopt"
+                                                },
+                                            ))?;
                                             builder.ordered_atom_map(&[
                                                 (erly_symbols::Atom::known("cause"), cause),
                                                 (erly_symbols::Atom::known("module"), error_module),
@@ -49133,6 +49230,7 @@ impl ProcessKernel {
     #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
     pub(crate) fn drive_rust_host_selected_send(
         &mut self,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         expected_pid: &DreamPid,
         expected_directory: dreamvm_process::DirectoryGeneration,
         expected_key: HostAttachmentKey,
@@ -49291,6 +49389,7 @@ impl ProcessKernel {
                     };
                     ActiveBeamKernelResidentScope::<'_>::settle_rust_host_selected_send_in(
                         &mut context,
+                        port_table,
                         self.vm_registries.as_deref(),
                         &pid,
                         pending,
@@ -57488,6 +57587,7 @@ impl ProcessKernel {
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
+        port_table: Option<&mut dreamvm_port::PortTable>,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         use crate::host_attachment::{
@@ -57517,7 +57617,7 @@ impl ProcessKernel {
 
         #[cfg(feature = "beam")]
         if let Some((pid, directory, key)) = self.selected_rust_host_send_identity() {
-            match self.drive_rust_host_selected_send(&pid, directory, key) {
+            match self.drive_rust_host_selected_send(port_table, &pid, directory, key) {
                 RustHostSelectedSendDrive::Installed | RustHostSelectedSendDrive::Retry => {
                     progressed = true;
                 }
@@ -57837,6 +57937,9 @@ impl ProcessKernel {
     }
 
     fn drive_hosts(&mut self) -> bool {
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let (progressed, fatal_exits) = self.drive_rust_hosts_with(None, |_, _, _| {});
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         let (progressed, fatal_exits) = self.drive_rust_hosts_with(|_, _, _| {});
         for (pid, reason) in fatal_exits {
             self.terminate_process(&pid, reason);
@@ -61243,7 +61346,7 @@ mod tests {
         ));
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
 
-        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(|_, _, _| {});
+        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(None, |_, _, _| {});
         assert!(progressed);
         assert!(legacy_exits.is_empty());
         assert_eq!(callbacks.load(Ordering::SeqCst), 0);
@@ -61324,7 +61427,7 @@ mod tests {
         // No VM registry authority makes destination preflight terminal. The
         // send source retires, owner exit wins, and the retained callback
         // argument is destroyed with the attachment without being dispatched.
-        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(|_, _, _| {});
+        let (progressed, legacy_exits) = kernel.drive_rust_hosts_with(None, |_, _, _| {});
         assert!(progressed);
         assert!(legacy_exits.is_empty());
         assert!(!kernel.selected_host_op_cutoff_active());
