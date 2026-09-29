@@ -304,6 +304,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         prim_tty::bif_prim_tty_tty_create_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_init_selected_shim as *const (),
         prim_tty::bif_prim_tty_write_nif_selected_shim as *const (),
+        prim_tty::bif_prim_tty_tty_select_selected_shim as *const (),
+        prim_tty::bif_prim_tty_read_nif_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_is_open_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_window_size_selected_shim as *const (),
         prim_tty::bif_prim_tty_tty_encoding_selected_shim as *const (),

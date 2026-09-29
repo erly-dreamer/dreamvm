@@ -20,13 +20,12 @@
 //!   ready_input}` to the reader process via `native_message_inbox`, the
 //!   `enif_select(ERL_NIF_SELECT_READ)` equivalent.
 //! - `write_nif/2` - iovec write to the TTY fd
-//! - `read_nif/3` - one synchronous non-blocking read,
-//!   mirroring the C NIF: `{ok, Binary}` on data, `{ok, <<>>}` on
-//!   EAGAIN/EINTR (both re-arm the select watcher before returning),
-//!   `{error, closed}` on EOF/EIO (no re-arm). The read never blocks
-//!   (fd is `O_NONBLOCK` from `tty_init/2`), so no scheduler trap is
-//!   needed and the reader process stays responsive to `disable` /
-//!   `stop` messages.
+//! - `read_nif/3` - one dirty I/O read of at most 1024 bytes. Data and
+//!   EAGAIN/EINTR return `{ok, Binary}` and re-arm the select watcher;
+//!   EOF returns `{error, closed}`, while hard Unix errors return
+//!   `{error, {read, Errno}}` without re-arming. The selected path saves
+//!   the read result before destination installation, so a retry cannot
+//!   consume input twice.
 //! - `sizeof_wchar/0` - returns 4 (Unix glibc/musl)
 //! - `isprint/1` - POSIX printability test (libc-equivalent via
 //!   Rust's `char::is_alphanumeric` family)
@@ -107,8 +106,6 @@ use dreamvm_error::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::OffHeapTerm;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, SortedMap, Term};
 use rustix::termios::{self, OptionalActions, Termios};
 
@@ -145,10 +142,6 @@ fn atom_utf8() -> Term {
 fn atom_enotsup() -> Term {
     cached_atom!(ENOTSUP, b"enotsup")
 }
-fn atom_closed() -> Term {
-    cached_atom!(CLOSED, b"closed")
-}
-
 fn badarg() -> Exception {
     Exception::badarg_no_interner()
 }
@@ -1315,95 +1308,191 @@ impl dreamvm_error::ResumeRecipe for TtySetLocaleResumeRecipe {
 /// every read; without the notification the Erlang `reader_loop`
 /// (`lib/kernel/src/prim_tty.erl`) never wakes to call `read_nif`.
 ///
-/// DREAM's equivalent: record the ref, then arm a one-shot tokio
-/// watcher that awaits readability on the input fd and delivers the
-/// same message via `native_message_inbox` (drained into process mailboxes
-/// by the scheduler at slot entry).
+/// The selected watcher sends that same message through the native-message
+/// inbox after the `ok` terminal commits.
+
+/// Keep the exact argv[1] term as a source-free role for a later readiness
+/// message. The NIF accepts any term as its select token, even though OTP's
+/// ordinary reader passes a reference.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_select", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tty_select(tty: Term, reader_ref: Term) -> Result<Term, Exception> {
-    // Validate the TTY handle before arming anything (badarg parity with
-    // the C NIF's enif_get_resource check).
-    with_state(&tty, |_state| Ok(()))?;
-    arm_select_watcher(&tty, &reader_ref);
-    Ok(atom_ok())
+pub fn bif_prim_tty_tty_select_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtySelectSeed {
+        scope: selected_tty_select_scope(),
+    }))
 }
 
-/// Arm one readiness watcher for the TTY input fd: when the fd becomes
-/// readable, deliver `{select, TTY, Ref, ready_input}` to the calling
-/// process (the prim_tty reader). One call mirrors one
-/// `enif_select(ERL_NIF_SELECT_READ)` registration -- one-shot, re-armed
-/// by the next `read_nif/3`.
-///
-/// Arms nothing when called outside a scheduler slot (no pid
-/// attribution) or outside a tokio runtime; both only happen in direct
-/// unit-test invocations of the BIFs.
-///
-/// If the reader process dies with a watcher armed, the watcher fires at
-/// the next readability edge and pushes to a dead pid; the scheduler
-/// drain skips dead-pid deliveries, so at most one stale task lingers
-/// (the C NIF clears its select via a process monitor; DREAM accepts the
-/// one-shot leak instead of growing a monitor surface here).
-fn arm_select_watcher(tty: &Term, reader_ref: &Term) {
-    let Some(to) = dreamvm_resources::async_bif::owning_pid_attribution() else {
-        return;
-    };
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let Ok(fd_in) = with_state(tty, |s| Ok(s.fd_in.clone())) else {
-        return;
-    };
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let tty = OffHeapTerm::detach(tty);
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    let reader_ref = OffHeapTerm::detach(reader_ref);
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let Some(tty) = tty.as_resource().cloned() else {
-        return;
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let ReprView::Ref(reader_ref) = reader_ref.view() else {
-        return;
-    };
-    #[cfg(feature = "term-heap-kernel-migration")]
-    let reader_ref = reader_ref.clone();
-    // Capture *this VM's* completion inbox on the scheduler thread, before the
-    // spawn. The watcher task runs on a tokio worker thread without the
-    // scheduler's slot-installed `CURRENT_INBOX`; resolving the inbox there
-    // would land in the wrong fallback. Move the per-VM `Arc` into the task and
-    // push to it (same discipline as the async_accept path in
-    // `dreamvm-bif-inet::tcp`).
-    let inbox = dreamvm_resources::native_message_inbox::current_or_fallback();
-    handle.spawn(async move {
-        if await_readable(fd_in.borrowed()).await {
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            {
-                let msg = Term::tuple(vec![
-                    cached_atom!(SELECT, b"select"),
-                    tty.as_term().clone(),
-                    reader_ref.as_term().clone(),
-                    cached_atom!(READY_INPUT, b"ready_input"),
-                ]);
-                inbox.push(to, OffHeapTerm::detach(&msg));
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct TtySelectScope {
+    owner: dreamvm_term::Pid,
+    inbox: Arc<dreamvm_resources::native_message_inbox::NativeMessageInbox>,
+    runtime: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_tty_select_scope() -> Option<TtySelectScope> {
+    Some(TtySelectScope {
+        owner: dreamvm_resources::async_bif::owning_pid_attribution()?,
+        inbox: dreamvm_resources::native_message_inbox::current_or_fallback(),
+        runtime: tokio::runtime::Handle::try_current().ok()?,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct TtySelectArm {
+    state: Arc<ShellState>,
+    tty: ResourceRef,
+    reader_token: dreamvm_term::OwnedTerm,
+    scope: TtySelectScope,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TtySelectArm {
+    fn arm(self) {
+        let Self {
+            state,
+            tty,
+            reader_token,
+            scope,
+        } = self;
+        let TtySelectScope {
+            owner,
+            inbox,
+            runtime,
+        } = scope;
+        runtime.spawn(async move {
+            if await_readable(state.fd_in()).await {
+                inbox.push(
+                    owner,
+                    OwnedMessageEnvelope::from_recipe(
+                        OwnedMessageBuildRecipe::PrimTtySelect { tty, reader_token },
+                        StagedToken::Preserve,
+                        false,
+                        dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
+                            "system",
+                        )),
+                    ),
+                );
             }
-            #[cfg(feature = "term-heap-kernel-migration")]
-            inbox.push(
-                to,
-                OwnedMessageEnvelope::from_recipe(
-                    OwnedMessageBuildRecipe::PrimTtySelect { tty, reader_ref },
-                    StagedToken::Preserve,
-                    false,
-                    // erl_check_io.c enqueues enif_select readiness from am_system.
-                    dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known(
-                        "system",
-                    )),
-                ),
-            );
+        });
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtySelectSeed {
+    scope: Option<TtySelectScope>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for TtySelectSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 2).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [resource, token] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
-        // Reactor registration failure / shutdown: deliver nothing. The
-        // reader stays parked and is reaped at teardown. Pushing here
-        // instead would busy-loop the reader through {ok, <<>>} bounces.
-    });
+        Ok(Box::new(TtySelectContinuation {
+            resource: *resource,
+            token: *token,
+            scope: self.scope,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtySelectContinuation {
+    resource: YieldingRootId,
+    token: YieldingRootId,
+    scope: Option<TtySelectScope>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for TtySelectContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let resource = match context.resource_ref(self.resource) {
+            Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
+                resource
+            }
+            Ok(_) => {
+                return match context.raise_badarg() {
+                    Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
+                    Err(error) => TtyWriteContinuation::retry(error, 0),
+                };
+            }
+            Err(error) => return TtyWriteContinuation::retry(error, 0),
+        };
+        let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
+            return match context.raise_badarg() {
+                Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
+                Err(error) => TtyWriteContinuation::retry(error, 0),
+            };
+        };
+        let mut owned = match context.take_owned_roots(&[self.token]) {
+            Ok(owned) => owned,
+            Err(error) => return TtyWriteContinuation::retry(error, 0),
+        };
+        let token = owned.pop().ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let arm = self.scope.take().map(|scope| TtySelectArm {
+            state,
+            tty: resource,
+            reader_token: token,
+            scope,
+        });
+        let future = Box::pin(async move {
+            dreamvm_error::TrapCompletion::Resume(Box::new(TtySelectResumeRecipe { arm }))
+        });
+        Ok(YieldingBifStep::Trap {
+            future,
+            reductions: 1,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtySelectResumeRecipe {
+    arm: Option<TtySelectArm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TtySelectResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let arm = self.arm.clone();
+        let result = context.return_term_or_retry(self, |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+            builder.select_result(ok)
+        })?;
+        if result.returned() {
+            if let Some(arm) = arm {
+                arm.arm();
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// Await one readability edge on `fd`. Returns `true` when the fd is
@@ -1826,74 +1915,233 @@ fn flatten_iovec(term: &Term) -> Result<Vec<u8>, Exception> {
 ///   select re-armed; the reader loops back into its receive
 /// - EOF (read 0)  -> `{error, closed}`, NO re-arm (the C code returns
 ///   before the `enif_select` line)
-/// - hard error    -> `{error, Reason}`, NO re-arm
+/// - hard error    -> `{error, {read, Errno}}`, NO re-arm
 ///
-/// DREAM mirrors that shape exactly: a synchronous non-blocking read
-/// (the fd is set `O_NONBLOCK` in `tty_init/2`) plus
-/// [`arm_select_watcher`] as the `enif_select` equivalent. Because the
-/// read never blocks, no scheduler trap is needed -- this also keeps the
-/// reader process able to handle `disable` / `stop` messages instead of
-/// being parked inside a BIF.
+/// The selected path performs the read on an I/O worker and installs its
+/// saved bytes before re-arming the one-shot watcher.
+/// Read once on OTP's dirty I/O boundary, then install the saved bytes before
+/// rearming readiness. The selected token is an exact owned argv[1] value.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "read_nif", arity = 3, cost = 1)]
-pub fn bif_prim_tty_read_nif(tty: Term, reader_ref: Term, n: Term) -> Result<Term, Exception> {
-    // Match OTP's cap: `n = n > 1024 ? 1024 : n;` (prim_tty_nif.c).
-    let n_req = match n.view() {
-        ReprView::Int(i) if i >= 0 => (i as usize).min(1024),
-        _ => return Err(badarg()),
-    };
-
-    let fd_in = with_state(&tty, |state| Ok(state.fd_in.clone()))?;
-
-    // Serialize the flag check and read with the break handler's ownership
-    // barrier. Without this guard, a read could observe `false`, get descheduled,
-    // and later steal a key after the break menu was already visible.
-    let stdin_read_guard = STDIN_READ_GATE.lock().unwrap_or_else(|p| p.into_inner());
-    if BREAK_ACTIVE.load(Ordering::SeqCst) {
-        drop(stdin_read_guard);
-        arm_select_watcher(&tty, &reader_ref);
-        return Ok(ok_tuple(Term::binary(Vec::new())));
-    }
-
-    let (result, rearm) = read_once(fd_in.borrowed(), n_req);
-    drop(stdin_read_guard);
-    if rearm {
-        arm_select_watcher(&tty, &reader_ref);
-    }
-    Ok(result)
+pub fn bif_prim_tty_read_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TtyReadSeed {
+        scope: selected_tty_select_scope(),
+        registries: crate::vm_registries::current_or_fallback(),
+    }))
 }
 
-/// One non-blocking `read(2)` in OTP's `read_nif` result shape. The
-/// bool is the C NIF's fall-through-to-`enif_select` flag: re-arm on
-/// data and on EAGAIN/EINTR; no re-arm on EOF or hard errors.
-///
-/// Factored out so PTY tests can drive it against a slave fd without
-/// touching the real stdin. The fd must already be in non-blocking
-/// mode -- `tty_init/2` sets `O_NONBLOCK` for production; tests set it
-/// on the pty slave directly.
-fn read_once(fd: BorrowedFd<'_>, n_req: usize) -> (Term, bool) {
-    let mut buf = vec![0u8; n_req];
-    match rustix::io::read(fd, &mut buf[..]) {
-        Ok(0) => (err_tuple(atom_closed()), false),
-        Ok(n) => {
-            // Account the console-input bytes for `erlang:statistics(io)`'s
-            // `{input, In}` half. This is the single host-stdin `read(2)`
-            // chokepoint; `n` is the exact byte count that entered the VM.
-            crate::vm_registries::current_or_fallback().add_io_input(n as u64);
-            buf.truncate(n);
-            (ok_tuple(Term::binary(buf)), true)
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyReadSeed {
+    scope: Option<TtySelectScope>,
+    registries: Arc<crate::vm_registries::VmRegistries>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for TtyReadSeed {
+    fn root_seed_count(&self) -> usize {
+        3
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index < 3).then_some(YieldingRootSeed::Argument(index))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [resource, token, count] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
-        // The C NIF maps both EAGAIN and EINTR to `res = 0`, returns
-        // `{ok, <<>>}`, and still re-arms the select; the Erlang
-        // reader_loop bounces back into its receive.
-        Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-            (ok_tuple(Term::binary(Vec::new())), true)
+        Ok(Box::new(TtyReadContinuation {
+            resource: *resource,
+            token: *token,
+            count: *count,
+            scope: self.scope,
+            registries: self.registries,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyReadContinuation {
+    resource: YieldingRootId,
+    token: YieldingRootId,
+    count: YieldingRootId,
+    scope: Option<TtySelectScope>,
+    registries: Arc<crate::vm_registries::VmRegistries>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for TtyReadContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let badarg = |context: &mut YieldingResumeContext<'_>| match context.raise_badarg() {
+            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 0 }),
+            Err(error) => TtyWriteContinuation::retry(error, 0),
+        };
+        let resource = match context.resource_ref(self.resource) {
+            Ok(Some(resource)) if resource.type_name() == std::any::type_name::<ShellState>() => {
+                resource
+            }
+            Ok(_) => return badarg(context),
+            Err(error) => return TtyWriteContinuation::retry(error, 0),
+        };
+        let Ok(state) = Arc::downcast::<ShellState>(resource.clone_any_arc()) else {
+            return badarg(context);
+        };
+        let count = match context.integer_sign_magnitude(self.count) {
+            Ok(dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(count)) => count,
+            Ok(_) => return badarg(context),
+            Err(error) => return TtyWriteContinuation::retry(error, 0),
+        };
+        let n_req = count.min(1024) as usize;
+        let mut owned = match context.take_owned_roots(&[self.token]) {
+            Ok(owned) => owned,
+            Err(error) => return TtyWriteContinuation::retry(error, 0),
+        };
+        let token = owned.pop().ok_or(YieldingResumeFailure::BackendInvariant)?;
+        let arm = self.scope.take().map(|scope| TtySelectArm {
+            state: Arc::clone(&state),
+            tty: resource,
+            reader_token: token,
+            scope,
+        });
+        let registries = Arc::clone(&self.registries);
+        let future = Box::pin(async move {
+            let reply =
+                tokio::task::spawn_blocking(move || tty_read_effect(&state, n_req, &registries))
+                    .await
+                    .unwrap_or(TtyReadReply::HostFailure);
+            dreamvm_error::TrapCompletion::Resume(Box::new(TtyReadResumeRecipe { reply, arm }))
+        });
+        Ok(YieldingBifStep::Trap {
+            future,
+            reductions: 1,
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+enum TtyReadReply {
+    Data(Vec<u8>),
+    Empty,
+    Closed,
+    Errno(erly_symbols::Atom),
+    HostFailure,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn tty_read_effect(
+    state: &ShellState,
+    n_req: usize,
+    registries: &crate::vm_registries::VmRegistries,
+) -> TtyReadReply {
+    let _guard = STDIN_READ_GATE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    if BREAK_ACTIVE.load(Ordering::SeqCst) {
+        return TtyReadReply::Empty;
+    }
+    let mut bytes = [0_u8; 1024];
+    match rustix::io::read(state.fd_in(), &mut bytes[..n_req]) {
+        Ok(0) => TtyReadReply::Closed,
+        Ok(len) => {
+            registries.add_io_input(len as u64);
+            let mut result = Vec::new();
+            if result.try_reserve_exact(len).is_err() {
+                return TtyReadReply::HostFailure;
+            }
+            result.extend_from_slice(&bytes[..len]);
+            TtyReadReply::Data(result)
         }
-        // Linux pty slave returns EIO when the master is closed rather
-        // than the regular-file EOF=0 contract. Map to `{error, closed}`
-        // -- the shape the Erlang `reader_loop` forwards upstream as
-        // `eof`.
-        Err(rustix::io::Errno::IO) => (err_tuple(atom_closed()), false),
-        Err(_) => (err_tuple(atom_enotsup()), false),
+        Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => TtyReadReply::Empty,
+        Err(error) => {
+            let posix = erly_file_host_core::posix::io_error_to_posix(
+                &std::io::Error::from_raw_os_error(error.raw_os_error()),
+            );
+            TtyReadReply::Errno(
+                erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+                    .expect("POSIX errno name is an atom"),
+            )
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TtyReadResumeRecipe {
+    reply: TtyReadReply,
+    arm: Option<TtySelectArm>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TtyReadResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        let reply = self.reply.clone();
+        let rearm = matches!(&reply, TtyReadReply::Data(_) | TtyReadReply::Empty);
+        let arm = self.arm.clone();
+        let result = match reply {
+            TtyReadReply::Data(bytes) => {
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                    let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                    let result = builder.tuple(&[ok, bytes])?;
+                    builder.select_result(result)
+                })
+            }
+            TtyReadReply::Empty => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                let bytes = builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(Vec::new()))?;
+                let result = builder.tuple(&[ok, bytes])?;
+                builder.select_result(result)
+            }),
+            TtyReadReply::Closed => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                let closed = builder.atom(erly_symbols::Atom::known("closed"))?;
+                let result = builder.tuple(&[error, closed])?;
+                builder.select_result(result)
+            }),
+            TtyReadReply::Errno(errno) => {
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let read = builder.atom(erly_symbols::Atom::known("read"))?;
+                    let errno = builder.atom(errno)?;
+                    let detail = builder.tuple(&[read, errno])?;
+                    let result = builder.tuple(&[error, detail])?;
+                    builder.select_result(result)
+                })
+            }
+            TtyReadReply::HostFailure => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let reason = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(reason)
+                })
+            }
+        }?;
+        if result.returned() && rearm {
+            if let Some(arm) = arm {
+                arm.arm();
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -3121,7 +3369,7 @@ mod tests {
 
     /// Round-trip: arm the readability watcher core (`await_readable`)
     /// on the slave end of a pty pair, write bytes into the master end,
-    /// and assert the watcher fires and `read_once` then returns the
+    /// and assert the watcher fires and the selected read then returns the
     /// bytes. This is the select-then-read protocol the Erlang
     /// `reader_loop` drives: `{select, ...}` wake-up first, `read_nif`
     /// second.
@@ -3133,6 +3381,7 @@ mod tests {
     /// notification can fire before epoll has registered interest, causing
     /// `readable()` to park indefinitely even though data is sitting in
     /// the pty buffer.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn select_then_read_round_trips_through_pty() {
         use std::os::fd::AsFd;
@@ -3171,85 +3420,49 @@ mod tests {
         });
         assert!(fired, "await_readable must report readable, not failure");
 
-        let (result, rearm) = read_once(slave.as_fd(), 1024);
+        let state = ShellState::on_owned(slave);
+        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
         let master = writer.join().expect("writer thread panicked");
 
-        assert!(rearm, "a data read must request a select re-arm");
-        let ReprView::Tuple(elems) = result.view() else {
-            panic!("expected {{ok, _}} tuple, got {result:?}");
-        };
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "ok");
-        let ReprView::Binary(bytes) = elems[1].view() else {
-            panic!("expected binary, got {:?}", elems[1])
-        };
-        assert_eq!(bytes, b"hello");
+        assert!(matches!(result, TtyReadReply::Data(bytes) if bytes == b"hello"));
 
-        drop(slave);
+        drop(state);
         drop(master);
     }
 
-    /// EOF: close the master end and assert the slave's `read_once`
-    /// returns `{error, closed}` with no re-arm. OTP source:
-    /// `prim_tty_nif.c::tty_read_nif` (`res == 0` -> `{error, closed}`,
-    /// returned before the `enif_select` re-arm line).
+    /// Closing a pty master may surface EOF or EIO. The pinned Unix NIF
+    /// returns `{error,closed}` for EOF and `{error,{read,eio}}` for EIO;
+    /// neither path rearms `enif_select`.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
-    fn read_once_returns_closed_on_eof_without_rearm() {
-        use std::os::fd::AsFd;
-
+    fn selected_read_reports_closed_pty_without_data() {
         let Some((master, slave)) = open_nonblocking_pty() else {
             return;
         };
 
         drop(master);
 
-        let (result, rearm) = read_once(slave.as_fd(), 1024);
-
-        assert!(!rearm, "EOF must not re-arm the select watcher");
-        let ReprView::Tuple(elems) = result.view() else {
-            panic!("expected tuple, got {result:?}");
-        };
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "error");
-        let ReprView::Atom(b) = elems[1].view() else {
-            panic!()
-        };
-        assert_eq!(b.atom().as_str(), "closed");
-
-        drop(slave);
+        let state = ShellState::on_owned(slave);
+        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
+        assert!(matches!(
+            result,
+            TtyReadReply::Closed | TtyReadReply::Errno(_)
+        ));
     }
 
-    /// No data: `read_once` on an empty pty returns `{ok, <<>>}` (the
+    /// No data: the selected read on an empty pty returns `{ok, <<>>}` (the
     /// C `res = 0` EAGAIN fall-through) and requests a re-arm so the
     /// reader loop waits for the next select wake-up.
+    #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
-    fn read_once_with_no_data_returns_empty_and_rearms() {
-        use std::os::fd::AsFd;
-
+    fn selected_read_with_no_data_returns_empty() {
         let Some((master, slave)) = open_nonblocking_pty() else {
             return;
         };
 
-        let (result, rearm) = read_once(slave.as_fd(), 1024);
-
-        assert!(rearm, "EAGAIN must re-arm the select watcher");
-        let ReprView::Tuple(elems) = result.view() else {
-            panic!("expected tuple, got {result:?}");
-        };
-        let ReprView::Atom(a) = elems[0].view() else {
-            panic!()
-        };
-        assert_eq!(a.atom().as_str(), "ok");
-        let ReprView::Binary(bytes) = elems[1].view() else {
-            panic!("expected empty binary, got {:?}", elems[1])
-        };
-        assert!(bytes.is_empty(), "EAGAIN read must yield <<>>");
-
-        drop(slave);
+        let state = ShellState::on_owned(slave);
+        let result = tty_read_effect(&state, 1024, &crate::vm_registries::current_or_fallback());
+        assert!(matches!(result, TtyReadReply::Empty));
         drop(master);
     }
 
@@ -3317,30 +3530,14 @@ mod tests {
             .expect("second watcher timed out waiting for writer thread (2 s)");
             assert!(fired, "second watcher must fire after the master write");
 
-            let (result, _rearm) = read_once(slave.as_fd(), 1024);
-            let ReprView::Tuple(elems) = result.view() else {
-                panic!("expected tuple, got {result:?}")
-            };
-            let ReprView::Binary(bytes) = elems[1].view() else {
-                panic!("expected binary in second elem, got {:?}", elems[1])
-            };
-            assert_eq!(bytes, b"after_drop");
+            let mut bytes = [0_u8; 1024];
+            let count = rustix::io::read(slave.as_fd(), &mut bytes).expect("read after wake");
+            assert_eq!(&bytes[..count], b"after_drop");
         });
 
         writer.join().expect("writer thread panicked");
         drop(slave);
         drop(master);
-    }
-
-    /// `read_nif/3` rejects a negative N (`badarg` -- matches OTP's
-    /// `enif_get_uint64` failure path).
-    #[test]
-    fn read_nif_negative_n_returns_badarg() {
-        let tty =
-            unwrap_ok_tuple(&bif_prim_tty_tty_create_inner(atom("stdout")).expect("BIF return"))
-                .clone();
-        let r = bif_prim_tty_read_nif_inner(tty, Term::int(0), Term::int(-1));
-        assert!(r.is_err(), "expected badarg, got {r:?}");
     }
 
     /// The output accessor borrows the descriptor the handle was built on,

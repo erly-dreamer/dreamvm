@@ -1243,7 +1243,15 @@ later group raises `badarg` after earlier complete groups reach the fd.
 The selected projection is limited to 32 MiB and 65,536 binary elements;
 larger writes raise `system_limit` after any complete earlier groups. Its
 saved worker reply is installed without replaying a host write on retry.
-`tty_select` and read host actions remain separate terminal boundaries.
+Selected `tty_select/2` retains the exact reader token as an owned role and
+arms a one-shot readiness watcher after `ok` is installed. The wake message
+imports that role with the TTY resource at the reader destination; OTP passes
+the select token unchanged even when it is not a reference. Selected
+`read_nif/3` validates the resource and unsigned 64-bit count in OTP order,
+reads at most 1024 bytes on a dirty I/O worker, then installs the saved reply
+before rearming readiness. Data and EAGAIN/EINTR rearm; EOF and hard errors do
+not. A hard Unix read error returns `{error,{read,Errno}}`, matching the NIF.
+Destination refusal retries the saved result without consuming input twice.
 Selected `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a
 scalar.
 Selected `prim_tty:isprint/1` reads the host libc byte classification in the
