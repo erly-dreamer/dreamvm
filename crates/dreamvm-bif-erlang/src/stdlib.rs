@@ -174,15 +174,6 @@ fn bool_term(b: bool) -> Term {
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `hd_1`: reject when
 /// `is_not_list(BIF_ARG_1)`, otherwise return `CAR(list_val(BIF_ARG_1))`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "hd", arity = 1, cost = 1)]
-pub fn bif_hd(list: Term) -> Result<Term, Exception> {
-    match list.view() {
-        ReprView::Cons(cell_h, _cell_t) => Ok(cell_h.clone()),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected lexical `erlang:hd/1` implementation.
 ///
 /// The cons projection lends the exact head under the argument owner, and the
@@ -261,15 +252,6 @@ fn selected_hd_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/bif.c` `tl_1`: reject when
 /// `is_not_list(BIF_ARG_1)`, otherwise return `CDR(list_val(BIF_ARG_1))`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "tl", arity = 1, cost = 1)]
-pub fn bif_tl(list: Term) -> Result<Term, Exception> {
-    match list.view() {
-        ReprView::Cons(_cell_h, cell_t) => Ok(cell_t.clone()),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Selected lexical `erlang:tl/1` implementation.
 ///
 /// The cons projection lends the exact tail under the argument owner, and the
