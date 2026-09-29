@@ -9509,7 +9509,6 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 /// moddb ETS table. Other callers (sticky-dir resolution, `code:is_loaded/1`
 /// fallback) also consult the list.
 ///
-/// DREAM treats the small set of "intercepted always-present" modules as
 /// The full OTP 29.0.5 preloaded-module set -- all modules baked into the
 /// ERTS emulator image that are present before any `.beam` file is read from
 /// disk.
@@ -9526,44 +9525,6 @@ fn extract_prepared_beam(handle: &Term) -> Result<Vec<u8>, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_init.c::pre_loaded_modules`,
 /// `erts/preloaded/src/erlang.erl::pre_loaded/0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "pre_loaded", arity = 0, cost = 1)]
-pub fn bif_erlang_pre_loaded_0() -> Result<Term, Exception> {
-    // Alphabetical order matches `lists:sort/1` output (verified OTP 29.0.5).
-    const PRELOADED: &[&str] = &[
-        "atomics",
-        "counters",
-        "erl_init",
-        "erl_prim_loader",
-        "erl_tracer",
-        "erlang",
-        "erts_code_purger",
-        "erts_dirty_process_signal_handler",
-        "erts_internal",
-        "erts_literal_area_collector",
-        "erts_trace_cleaner",
-        "init",
-        "persistent_term",
-        "prim_buffer",
-        "prim_eval",
-        "prim_file",
-        "prim_inet",
-        "prim_net",
-        "prim_socket",
-        "prim_zip",
-        "socket_registry",
-        "zlib",
-    ];
-    // Cons-prepend in reverse to yield the slice order in the resulting list.
-    let mut acc = Term::nil();
-    for name in PRELOADED.iter().rev() {
-        let atom =
-            erly_symbols::Atom::from_utf8(name.as_bytes()).expect("preloaded atom name is valid");
-        acc = Term::cons(Term::atom(atom), acc);
-    }
-    Ok(acc)
-}
-
 /// The pinned OTP image returns its preload table in reverse build order.
 /// `erts_preloaded` in `erl_init.c` conses each `sys_preloaded()` entry, and
 /// the installed OTP 29.0.5 oracle fixes the resulting order below.
