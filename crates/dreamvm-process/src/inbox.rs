@@ -4425,6 +4425,18 @@ pub struct InboxMessageInsertionReservation {
     root_count: usize,
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+impl InboxMessageInsertionReservation {
+    /// Identity of the message this exact reservation will publish.
+    #[doc(hidden)]
+    pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
+        SelectedInboxMessageBookmark {
+            priority: self.priority,
+            epoch: self.credit.reservation.epoch,
+        }
+    }
+}
+
 /// Credit-validated resident message awaiting its exact scheduler heap install.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Debug)]

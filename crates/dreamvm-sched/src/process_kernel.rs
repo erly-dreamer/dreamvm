@@ -7580,6 +7580,8 @@ pub(crate) enum ResidentMailboxPublicationFailure {
     RustHostOwner(RustHostGcBlock),
     UnsupportedExecution(ResidentExecutionKind),
     OutputAllocation,
+    /// An earlier visible arrival still owns its receiver trace terminal.
+    TracePending,
     Reservation(dreamvm_process::InboxMessageInsertionReservationRejection),
     RootInventory,
     RootScratchAllocation,
@@ -7759,6 +7761,52 @@ enum ActiveSelectedStagingDrain {
         preclose_panic: Option<Box<dyn std::any::Any + Send>>,
     },
     Fatal(ResidentRootlessStagedFatalContainment),
+}
+
+/// Freeze the receiver's session order before one arrival becomes visible.
+/// The cold holder reservation is fallible while the guarded source is still
+/// recoverable. The returned routes move into ProcessRareState after commit.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn prepare_selected_receive_trace_routes(
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    process: &mut dreamvm_process::Process,
+) -> Result<Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>, ()> {
+    let routes = vm
+        .map(|vm| {
+            dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                vm,
+                &process.pid,
+                dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+            )
+        })
+        .unwrap_or_default();
+    if !routes.is_empty() {
+        process
+            .prepare_selected_receive_trace_holder()
+            .map_err(|_| ())?;
+    }
+    Ok(routes)
+}
+
+/// Pair the immutable route snapshot with the exact postcommit inbox entry.
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+fn selected_receive_trace_after_install(
+    postcommit: &dreamvm_process::inbox::SchedulerResidentInboxPostcommitPublication,
+    routes: Vec<dreamvm_trace::registry::SelectedMessageTraceRoute>,
+) -> Option<dreamvm_process::SelectedPendingReceiveTrace> {
+    if routes.is_empty() {
+        return None;
+    }
+    postcommit
+        .selected_message_bookmark()
+        .zip(postcommit.selected_message_from().cloned())
+        .map(
+            |(bookmark, from)| dreamvm_process::SelectedPendingReceiveTrace {
+                bookmark,
+                from,
+                routes,
+            },
+        )
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -13464,7 +13512,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             hosts,
             fibers,
             resource_owners: _,
-            vm_registries: _,
+            vm_registries,
             persistent_term_table: _,
             terminal: _,
         } = self;
@@ -13474,6 +13522,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let pid = resident.process().pid.clone();
         assert!(!hosts.contains(&pid));
         assert!(!fibers.contains(&pid));
+        if resident.process().has_selected_receive_trace_holder() {
+            return ActiveSelectedStagingDrain::Parked {
+                preclose_panic: None,
+            };
+        }
         let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
             if resident.has_current_pending_action() {
                 resident.complete_current_pending_action();
@@ -13491,6 +13544,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
                 return ActiveSelectedStagingDrain::Drained { preclose_panic };
             };
+            let routes =
+                match prepare_selected_receive_trace_routes(*vm_registries, resident.process_mut())
+                {
+                    Ok(routes) => routes,
+                    Err(()) => {
+                        let owner = front.restore_and_take_owner_claim();
+                        resident.process_mut().restore_arrival_owner_claim(owner);
+                        return ActiveSelectedStagingDrain::Parked { preclose_panic };
+                    }
+                };
             let preparation = resident
                 .process_mut()
                 .prepare_running_resident_inbox(heap_scope.nil(), front);
@@ -13544,11 +13607,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ) {
                 Ok(installed) => {
                     let (postcommit, obsolete_failure) = installed.into_postcommit_parts();
+                    let receive_trace = selected_receive_trace_after_install(&postcommit, routes);
                     let incident = resident
                         .process_mut()
                         .prepare_scheduler_resident_inbox_postcommit(postcommit)
                         .publish();
-                    transaction.commit();
                     if incident {
                         tracing::error!(
                             target: "dreamvm_sched::owner_exit",
@@ -13559,6 +13622,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         retire_obsolete_system_task_failure(obsolete_failure),
                         &mut preclose_panic,
                     );
+                    if let Some(receive_trace) = receive_trace {
+                        resident
+                            .process_mut()
+                            .install_selected_receive_trace_holder(receive_trace);
+                        let owner = transaction.commit_and_take_owner_claim();
+                        resident.process_mut().restore_arrival_owner_claim(owner);
+                        return ActiveSelectedStagingDrain::Parked { preclose_panic };
+                    }
+                    transaction.commit();
                 }
                 Err((failure, system_task_failure)) => {
                     match recover_running_resident_inbox_front(failure) {
@@ -37473,6 +37545,7 @@ impl ProcessKernel {
         &mut self,
         target: &DreamPid,
     ) -> ResidentStagedDrainOutcome {
+        let receive_vm = self.vm_registries.clone();
         let Some(kind) = self.resident_execution_kind(target) else {
             return ResidentStagedDrainOutcome::Missing;
         };
@@ -37525,6 +37598,10 @@ impl ProcessKernel {
                                     retirement_incident: false,
                                 };
                             };
+                            if resident.process().has_selected_receive_trace_holder() {
+                                resident.process_mut().restore_arrival_owner_claim(owner);
+                                return ResidentStagedDrainTransaction::Parked;
+                            }
                             let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                             let mut retirement_incident = false;
                             loop {
@@ -37535,6 +37612,17 @@ impl ProcessKernel {
                                     break ResidentStagedDrainTransaction::Drained {
                                         retirement_incident,
                                     };
+                                };
+                                let routes = match prepare_selected_receive_trace_routes(
+                                    receive_vm.as_deref(),
+                                    resident.process_mut(),
+                                ) {
+                                    Ok(routes) => routes,
+                                    Err(()) => {
+                                        let owner = front.restore_and_take_owner_claim();
+                                        resident.process_mut().restore_arrival_owner_claim(owner);
+                                        break ResidentStagedDrainTransaction::Parked;
+                                    }
                                 };
                                 let introspect_boundary = front
                                     .is_selected_introspect_request()
@@ -37611,6 +37699,8 @@ impl ProcessKernel {
                                     Ok(installed) => {
                                         let (postcommit, obsolete_failure) =
                                             installed.into_postcommit_parts();
+                                        let receive_trace =
+                                            selected_receive_trace_after_install(&postcommit, routes);
                                         let incident = resident
                                             .process_mut()
                                             .prepare_scheduler_resident_inbox_postcommit(postcommit)
@@ -37620,6 +37710,12 @@ impl ProcessKernel {
                                             obsolete_failure,
                                         )
                                         .is_err();
+                                        if let Some(receive_trace) = receive_trace {
+                                            resident.process_mut().install_selected_receive_trace_holder(receive_trace);
+                                            let owner = transaction.commit_and_take_owner_claim();
+                                            resident.process_mut().restore_arrival_owner_claim(owner);
+                                            break ResidentStagedDrainTransaction::Parked;
+                                        }
                                         if introspect_boundary {
                                             let owner = transaction.commit_and_take_owner_claim();
                                             resident.process_mut().restore_arrival_owner_claim(owner);
@@ -37677,6 +37773,12 @@ impl ProcessKernel {
                                             },
                                         );
                                     };
+                                    if process.has_selected_receive_trace_holder() {
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
                                     let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
                                     let Some(front) = drain.claim_front() else {
                                         if let Some(action) = action.take() {
@@ -37687,6 +37789,19 @@ impl ProcessKernel {
                                                 retirement_incident: false,
                                             },
                                         );
+                                    };
+                                    let routes = match prepare_selected_receive_trace_routes(
+                                        receive_vm.as_deref(),
+                                        process,
+                                    ) {
+                                        Ok(routes) => routes,
+                                        Err(()) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
                                     };
                                     let introspect_boundary = front
                                         .is_selected_introspect_request()
@@ -37759,6 +37874,8 @@ impl ProcessKernel {
                                     .map(InstalledRunningResidentInboxPublication::into_postcommit_parts);
                                     match installed {
                                         Ok((postcommit, obsolete_failure)) => {
+                                            let receive_trace =
+                                                selected_receive_trace_after_install(&postcommit, routes);
                                             let incident = process
                                                 .prepare_scheduler_resident_inbox_postcommit(
                                                     postcommit,
@@ -37766,12 +37883,19 @@ impl ProcessKernel {
                                                 .publish();
                                             let owner = transaction.commit_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);
+                                            let retirement_incident = incident
+                                                || retire_obsolete_system_task_failure(
+                                                    obsolete_failure,
+                                                )
+                                                .is_err();
+                                            if let Some(receive_trace) = receive_trace {
+                                                process.install_selected_receive_trace_holder(receive_trace);
+                                                return ResidentRootedStagedDrainStep::Terminal(
+                                                    ResidentStagedDrainTransaction::Parked,
+                                                );
+                                            }
                                             ResidentRootedStagedDrainStep::Published {
-                                                retirement_incident: incident
-                                                    || retire_obsolete_system_task_failure(
-                                                        obsolete_failure,
-                                                    )
-                                                    .is_err(),
+                                                retirement_incident,
                                                 introspect_boundary,
                                             }
                                         }
@@ -37878,6 +38002,12 @@ impl ProcessKernel {
                                             },
                                         );
                                     };
+                                    if process.has_selected_receive_trace_holder() {
+                                        process.restore_arrival_owner_claim(owner);
+                                        return ResidentRootedStagedDrainStep::Terminal(
+                                            ResidentStagedDrainTransaction::Parked,
+                                        );
+                                    }
                                     let mut drain =
                                         dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(
                                             owner,
@@ -37921,6 +38051,19 @@ impl ProcessKernel {
                                             );
                                         }
                                         Err(front) => front,
+                                    };
+                                    let routes = match prepare_selected_receive_trace_routes(
+                                        receive_vm.as_deref(),
+                                        process,
+                                    ) {
+                                        Ok(routes) => routes,
+                                        Err(()) => {
+                                            let owner = front.restore_and_take_owner_claim();
+                                            process.restore_arrival_owner_claim(owner);
+                                            return ResidentRootedStagedDrainStep::Terminal(
+                                                ResidentStagedDrainTransaction::Parked,
+                                            );
+                                        }
                                     };
                                     let prepared_front = process
                                         .prepare_running_resident_inbox(heap_scope.nil(), front);
@@ -37987,6 +38130,8 @@ impl ProcessKernel {
                                     );
                                     match installed {
                                         Ok((postcommit, obsolete_failure)) => {
+                                            let receive_trace =
+                                                selected_receive_trace_after_install(&postcommit, routes);
                                             let incident = process
                                                 .prepare_scheduler_resident_inbox_postcommit(
                                                     postcommit,
@@ -37995,12 +38140,19 @@ impl ProcessKernel {
                                             let owner =
                                                 transaction.commit_and_take_owner_claim();
                                             process.restore_arrival_owner_claim(owner);
+                                            let retirement_incident = incident
+                                                || retire_obsolete_system_task_failure(
+                                                    obsolete_failure,
+                                                )
+                                                .is_err();
+                                            if let Some(receive_trace) = receive_trace {
+                                                process.install_selected_receive_trace_holder(receive_trace);
+                                                return ResidentRootedStagedDrainStep::Terminal(
+                                                    ResidentStagedDrainTransaction::Parked,
+                                                );
+                                            }
                                             ResidentRootedStagedDrainStep::Published {
-                                                retirement_incident: incident
-                                                    || retire_obsolete_system_task_failure(
-                                                        obsolete_failure,
-                                                    )
-                                                    .is_err(),
+                                                retirement_incident,
                                                 introspect_boundary: false,
                                             }
                                         }
@@ -38235,7 +38387,7 @@ impl ProcessKernel {
         // The receiver's enqueue-side trace transaction must consume this
         // identity before mailbox publication. That terminal is pending; the
         // origin is explicit here so this interim drop remains visible.
-        let (payload, staged_token, priority, _from) = message.into_parts();
+        let (payload, staged_token, priority, from) = message.into_parts();
         let (payload, token) = match (payload, staged_token) {
             (OwnedMessagePayload::Etf(payload), StagedToken::InstallEtf(token)) => {
                 let (
@@ -38352,7 +38504,14 @@ impl ProcessKernel {
                 return Err(ResidentMailboxPublicationFailure::UnsupportedToken);
             }
         };
-        self.publish_selected_mailbox_payload(target, payload, token, priority, wake_target)
+        self.publish_selected_mailbox_payload(
+            target,
+            payload,
+            token,
+            priority,
+            wake_target,
+            Some(from),
+        )
     }
 
     /// Publish one heap-independent cross-scheduler exit through the exact
@@ -39964,6 +40123,7 @@ impl ProcessKernel {
             dreamvm_process::InboxMessageTokenPurpose::Preserve,
             false,
             wake_target,
+            None,
         )
     }
 
@@ -39983,6 +40143,7 @@ impl ProcessKernel {
             dreamvm_process::InboxMessageTokenPurpose::Preserve,
             false,
             wake_target,
+            None,
         )
     }
 
@@ -41013,7 +41174,9 @@ impl ProcessKernel {
         priority: bool,
         wake_target: bool,
         output_count: usize,
+        from: Option<dreamvm_resources::SelectedMessageFrom>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        let receive_vm = self.vm_registries.clone();
         let Some((directory, key)) = self.host_attachments.active_identity(target) else {
             return Err(ResidentMailboxPublicationFailure::RustHostOwner(
                 RustHostGcBlock::MissingAttachment,
@@ -41033,6 +41196,15 @@ impl ProcessKernel {
         let state_roots = state.gc_root_authorities();
         let transaction =
             match lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+                if process.has_selected_receive_trace_holder() {
+                    return Err(ResidentMailboxPublicationFailure::TracePending);
+                }
+                let routes = if from.is_some() {
+                    prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)
+                        .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?
+                } else {
+                    Vec::new()
+                };
                 let mut output = Vec::new();
                 output
                     .try_reserve_exact(output_count)
@@ -41043,6 +41215,13 @@ impl ProcessKernel {
                     .inbox
                     .reserve_message_insertion(token, priority, output.len())
                     .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                let receive_trace = from.and_then(|from| {
+                    (!routes.is_empty()).then(|| dreamvm_process::SelectedPendingReceiveTrace {
+                        bookmark: reservation.selected_message_bookmark(),
+                        from,
+                        routes,
+                    })
+                });
                 #[cfg(feature = "test-observability")]
                 if take_test_selected_rust_host_mailbox_prepublication_refusal() {
                     process
@@ -41081,6 +41260,9 @@ impl ProcessKernel {
                 process
                     .inbox
                     .publish_reserved_messages(reservation, output, None);
+                if let Some(receive_trace) = receive_trace {
+                    process.install_selected_receive_trace_holder(receive_trace);
+                }
                 let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                     ResidentExecutionKind::RustHost,
                     process,
@@ -41122,7 +41304,9 @@ impl ProcessKernel {
         token: dreamvm_process::InboxMessageTokenPurpose,
         priority: bool,
         wake_target: bool,
+        from: Option<dreamvm_resources::SelectedMessageFrom>,
     ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
+        let receive_vm = self.vm_registries.clone();
         let token_has_label = matches!(
             &token,
             dreamvm_process::InboxMessageTokenPurpose::Install(_)
@@ -41147,6 +41331,7 @@ impl ProcessKernel {
                 priority,
                 wake_target,
                 output_count,
+                from,
             );
         }
         let atom_table = Arc::clone(&self.atom_table);
@@ -41169,6 +41354,18 @@ impl ProcessKernel {
                 lease
                     .with_active_beam(|scope| {
                         let (task, mut heap_scope, store, mut resident) = scope.into_parts();
+                        if resident.process().has_selected_receive_trace_holder() {
+                            return Err(ResidentMailboxPublicationFailure::TracePending);
+                        }
+                        let routes = if from.is_some() {
+                            prepare_selected_receive_trace_routes(
+                                receive_vm.as_deref(),
+                                resident.process_mut(),
+                            )
+                            .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?
+                        } else {
+                            Vec::new()
+                        };
                         let mut output = Vec::new();
                         output
                             .try_reserve_exact(output_count)
@@ -41180,6 +41377,15 @@ impl ProcessKernel {
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
                             .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                        let receive_trace = from.and_then(|from| {
+                            (!routes.is_empty()).then(|| {
+                                dreamvm_process::SelectedPendingReceiveTrace {
+                                    bookmark: reservation.selected_message_bookmark(),
+                                    from,
+                                    routes,
+                                }
+                            })
+                        });
 
                         let target = resident.process().pid.clone();
                         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
@@ -41272,6 +41478,11 @@ impl ProcessKernel {
                             output,
                             None,
                         );
+                        if let Some(receive_trace) = receive_trace {
+                            resident
+                                .process_mut()
+                                .install_selected_receive_trace_holder(receive_trace);
+                        }
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                             kind,
                             resident.process_mut(),
@@ -41292,6 +41503,15 @@ impl ProcessKernel {
                 let native_owner = TasklessNativeOwnerAuthority { absence };
                 lease
                     .with_taskless_gc_scope(|process, mut heap_scope, store| {
+                        if process.has_selected_receive_trace_holder() {
+                            return Err(ResidentMailboxPublicationFailure::TracePending);
+                        }
+                        let routes = if from.is_some() {
+                            prepare_selected_receive_trace_routes(receive_vm.as_deref(), process)
+                                .map_err(|_| ResidentMailboxPublicationFailure::OutputAllocation)?
+                        } else {
+                            Vec::new()
+                        };
                         let mut output = Vec::new();
                         output
                             .try_reserve_exact(output_count)
@@ -41302,6 +41522,15 @@ impl ProcessKernel {
                             .inbox
                             .reserve_message_insertion(token, priority, output.len())
                             .map_err(ResidentMailboxPublicationFailure::Reservation)?;
+                        let receive_trace = from.and_then(|from| {
+                            (!routes.is_empty()).then(|| {
+                                dreamvm_process::SelectedPendingReceiveTrace {
+                                    bookmark: reservation.selected_message_bookmark(),
+                                    from,
+                                    routes,
+                                }
+                            })
+                        });
 
                         let target = process.pid.clone();
                         let plan = RootCountPlan::taskless(process);
@@ -41377,6 +41606,9 @@ impl ProcessKernel {
                         process
                             .inbox
                             .publish_reserved_messages(reservation, output, None);
+                        if let Some(receive_trace) = receive_trace {
+                            process.install_selected_receive_trace_holder(receive_trace);
+                        }
                         let (wake, disposition) = ResidentCallbackContext::classify_delivery_wake(
                             kind,
                             process,

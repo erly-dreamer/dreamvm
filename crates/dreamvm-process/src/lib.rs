@@ -299,8 +299,8 @@ pub use process::{ProcessHeapObservation, ProcessRareState};
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use process::{
-    ResidentIoReply, SelectedPendingSystemTask, SelectedProcessInfoSeqTraceSnapshot,
-    SelectedTasklessIntrospectSourcePartition,
+    ResidentIoReply, SelectedPendingReceiveTrace, SelectedPendingSystemTask,
+    SelectedProcessInfoSeqTraceSnapshot, SelectedTasklessIntrospectSourcePartition,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 pub use process_bif::{
