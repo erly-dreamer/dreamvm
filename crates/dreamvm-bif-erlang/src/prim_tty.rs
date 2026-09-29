@@ -2411,8 +2411,75 @@ impl YieldingBifContinuation for WcsWidthContinuation {
 }
 
 // ---------------------------------------------------------------------------
-// Phase 2 terminfo NIFs
+// Host terminfo NIFs
 // ---------------------------------------------------------------------------
+
+/// Select the process-wide host ncurses terminal database on a blocking
+/// worker. Pinned OTP calls setupterm(NULL, -1) and replaces the previous
+/// TERMINAL on every successful call; the audited FFI owns that lifecycle.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
+pub fn bif_prim_tty_setupterm_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::TrapFuture(Box::pin(async move {
+        let reply = tokio::task::spawn_blocking(crate::termcap_ffi::setupterm)
+            .await
+            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
+        dreamvm_error::TrapCompletion::Resume(Box::new(SetuptermResumeRecipe { reply }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SetuptermResumeRecipe {
+    reply: Result<(), crate::termcap_ffi::TermcapFailure>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for SetuptermResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        match self.reply {
+            Ok(()) => context.return_term_or_retry(self, |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                builder.select_result(ok)
+            }),
+            Err(crate::termcap_ffi::TermcapFailure::Host(errno)) => {
+                let posix = erly_file_host_core::posix::io_error_to_posix(
+                    &std::io::Error::from_raw_os_error(errno),
+                );
+                let errno = erly_symbols::Atom::from_utf8(posix.to_atom_str().as_bytes())
+                    .expect("POSIX errno is an atom");
+                context.return_term_or_retry(self, move |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let error = builder.atom(erly_symbols::Atom::known("error"))?;
+                    let function = builder.atom(erly_symbols::Atom::known("setupterm"))?;
+                    let errno = builder.atom(errno)?;
+                    let reason = builder.tuple(&[function, errno])?;
+                    let result = builder.tuple(&[error, reason])?;
+                    builder.select_result(result)
+                })
+            }
+            Err(
+                crate::termcap_ffi::TermcapFailure::Limit
+                | crate::termcap_ffi::TermcapFailure::HostTable,
+            ) => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let limit = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(limit)
+                })
+            }
+        }
+    }
+}
+
+// The remaining raw terminfo callbacks below are retired as their selected
+// capability lookup and output continuations are installed.
 //
 // The `terminfo` crate (pure Rust) reads the same compiled binary
 // terminfo entries that `ncurses` reads (e.g. `/usr/share/terminfo/x/
@@ -2455,6 +2522,7 @@ fn atom_no_term() -> Term {
 /// tuple shape need only convey "not ok" -- the C NIF returns
 /// `{error, {Errno, "setupterm"}}` for the same case.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "setupterm_nif", arity = 0, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_tty_setupterm_nif() -> Result<Term, Exception> {
     let db = TERMINFO_DB.get_or_init(|| terminfo::Database::from_env().ok());
     if db.is_some() {

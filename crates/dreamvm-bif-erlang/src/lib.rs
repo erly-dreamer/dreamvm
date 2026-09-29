@@ -319,6 +319,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         prim_tty::bif_prim_tty_isprint_selected_shim as *const (),
         prim_tty::bif_prim_tty_wcwidth_selected_shim as *const (),
         prim_tty::bif_prim_tty_wcswidth_selected_shim as *const (),
+        prim_tty::bif_prim_tty_setupterm_nif_selected_shim as *const (),
         prim_buffer::bif_prim_buffer_new_selected_shim as *const (),
         prim_buffer::bif_prim_buffer_size_selected_shim as *const (),
         prim_buffer::bif_prim_buffer_copying_read_selected_shim as *const (),
