@@ -11751,6 +11751,7 @@ pub fn bif_binary_to_existing_atom_1(_binary: Term) -> Result<Term, Exception> {
 }
 
 /// `erlang:atom_to_binary(Atom, Encoding) -> binary()`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
 pub fn bif_atom_to_binary_2(atom: Term, encoding: Term) -> Result<Term, Exception> {
     let name = match atom.view() {
@@ -11777,7 +11778,78 @@ pub fn bif_atom_to_binary_2(atom: Term, encoding: Term) -> Result<Term, Exceptio
     }
 }
 
+/// Selected `erlang:atom_to_binary/2` preserves OTP's atom-first validation
+/// and supports `utf8`, `unicode`, and `latin1`. The canonical atom's name is
+/// copied into a source-free byte buffer before destination installation.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 2, cost = 1)]
+pub fn bif_atom_to_binary_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let atom = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom,
+        Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    let encoding = match args.with_term_ref(1, |value| value.as_atom()) {
+        Ok(Ok(Some(encoding))) => encoding,
+        Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    let name = atom.as_str();
+    let mut bytes = Vec::new();
+    match encoding.as_str() {
+        "utf8" | "unicode" => {
+            if bytes.try_reserve_exact(name.len()).is_err() {
+                return selected_atom_conversion_exception(call, ExceptionSpec::SystemLimit);
+            }
+            bytes.extend_from_slice(name.as_bytes());
+        }
+        "latin1" => {
+            if name.chars().any(|character| u32::from(character) > 0xff) {
+                return selected_atom_conversion_exception(call, ExceptionSpec::Badarg);
+            }
+            if bytes.try_reserve_exact(name.len()).is_err() {
+                return selected_atom_conversion_exception(call, ExceptionSpec::SystemLimit);
+            }
+            bytes.extend(name.chars().map(|character| character as u8));
+        }
+        _ => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+    }
+    match call.return_binary(args, bytes) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_atom_conversion_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
 /// `erlang:atom_to_binary(Atom) -> binary()` -- defaults to `utf8`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_binary", arity = 1, cost = 1)]
 pub fn bif_atom_to_binary_1(atom: Term) -> Result<Term, Exception> {
     let utf8 = Term::atom(erly_symbols::Atom::from_utf8(b"utf8").expect("utf8 atom"));
@@ -12795,12 +12867,14 @@ mod phase4_iter_tests {
     // intercept (`dreamvm-interp`, `dispatch::runtime_atom`) so they observe
     // the node-global atom table; their tests live with that dispatch.
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn atom_to_binary_2_utf8_roundtrips() {
         let r = bif_atom_to_binary_2_inner(atom("hello"), atom("utf8")).unwrap();
         assert_eq!(r, bin("hello"));
     }
 
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[test]
     fn atom_to_binary_2_latin1_outside_range_raises_badarg() {
         // Codepoint 0x100 doesn't fit in latin1.

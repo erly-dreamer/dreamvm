@@ -33,6 +33,7 @@
 //!
 //! ### unicode module
 //!
+//! - `erlang:atom_to_binary/2`: UTF-8, Latin-1, and an unrepresentable atom.
 //! - `characters_to_binary/1,2,3`: valid ASCII, multi-byte codepoints, mixed
 //!   iolist, latin1 in, UTF-8 out, and the exact `{error,_,_}` /
 //!   `{incomplete,_,_}` shapes (a known divergence-prone surface).
@@ -342,6 +343,15 @@ const UNICODE_BATTERY: &str = r#"#!/usr/bin/env escript
 main(_) ->
     Pr = fun(Tag, V) -> io:format("~s=~0tp~n", [Tag, V]) end,
     Bg = fun(F) -> try F() catch error:badarg -> badarg end end,
+
+    %% --- erlang:atom_to_binary/2 and its /1 BEAM wrapper ---
+    Pi = binary_to_atom(<<207, 128>>, utf8),
+    EAcute = binary_to_atom(<<195, 169>>, utf8),
+    Pr("atb_utf8", atom_to_binary(Pi, utf8)),
+    Pr("atb_unicode", atom_to_binary(Pi, unicode)),
+    Pr("atb_latin1", atom_to_binary(EAcute, latin1)),
+    Pr("atb_latin1_badarg", Bg(fun() -> atom_to_binary(Pi, latin1) end)),
+    Pr("atb_default", atom_to_binary(Pi)),
 
     %% --- unicode:characters_to_binary/{1,2,3} ---
     %% Valid inputs.

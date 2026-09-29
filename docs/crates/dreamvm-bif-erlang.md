@@ -575,6 +575,12 @@ OTP's file layout exactly:
   Text-to-integer conversion accepts the complete BEAM integer domain but
   retains OTP's architecture-sized bignum ceiling: oversized list and binary
   representations raise `system_limit` after sign and leading-zero handling.
+  Selected `atom_to_list/1` decodes the canonical atom name into Unicode
+  codepoints in the caller's destination. Selected `atom_to_binary/2` emits
+  UTF-8 for `utf8` and `unicode`, or one byte per character for `latin1`,
+  rejecting an atom containing a codepoint above 255 in the latter case.
+  OTP's `atom_to_binary/1` BEAM wrapper continues to supply its default
+  encoding and error reraising.
   `binary:copy/2` reads its count with OTP's `term_to_Uint` bound (up to
   `2^64 - 1`; wider is `badarg`) and raises `system_limit` when the result's
   bit length would reach `ERTS_UINT_MAX`, never a wrapped length or an
