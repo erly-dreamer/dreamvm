@@ -1498,16 +1498,20 @@ private OTP result atoms before the public wrapper raises them.
 The selected private `zlib:open_nif/0` and `close_nif/1` leaves admit the
 preloaded `zlib.erl` resource lifetime through its NIF loader. The resource
 records the caller as controller; close checks that controller and commits the
-closed state only after its `ok` result is installed. `deflateInit_nif/6`
+closed state only after its `ok` result is installed. Selected
+`set_controller_nif/2` accepts a VM-local PID without requiring a live process
+and changes the owner only after `ok` installs, including for a closed stream.
+`deflateInit_nif/6`
 validates the wrapper's numeric options and prepares the live zlib stream
 before its state commit. Selected `enqueue_nif/2` consumes the wrapper's
 iovec in bounded slices and queues source-free bytes only after its `ok`
 result installs. Selected `deflate_nif/4` consumes that queue in bounded
 libz steps and retains its completed reply across destination refusal.
-Stash, inflate, and other codec leaves remain to be selected before the
-public one-shot or streaming BEAM wrappers can execute
-through this path. The raw public callbacks still serve the inverse
-composition until that producer and consumer cut is complete.
+Selected stash, inflate, and end leaves hold their resource state and exact
+terminal across refusal. Other codec leaves remain before all public
+streaming BEAM wrappers can execute through this path. The raw public
+callbacks still serve the inverse composition until the producer and consumer
+cut is complete.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

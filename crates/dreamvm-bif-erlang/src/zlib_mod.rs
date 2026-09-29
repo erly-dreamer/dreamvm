@@ -846,6 +846,68 @@ pub fn bif_zlib_close_nif_selected<'call>(
     outcome
 }
 
+/// OTP accepts only a VM-local PID as the new controller, including a PID
+/// whose process has already exited. The argument checks precede the old
+/// controller check; a closed resource can still transfer ownership. Hold the
+/// controller lock through result installation so refusal leaves it unchanged.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "set_controller_nif",
+    arity = 2,
+    cost = 2,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_set_controller_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let target = match args.with_term_ref(1, |term| term.with_pid(Clone::clone)) {
+        Ok(Ok(Some(pid))) => pid,
+        Ok(Ok(None)) => return selected_zlib_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_zlib_raise(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_access_exception(rejection));
+        }
+    };
+    let Some(vm) = crate::vm_registries::current_vm() else {
+        return selected_zlib_raise(call, ExceptionSpec::RustPanic);
+    };
+    // The trace-named predicate is precisely canonical identity-domain
+    // membership, with no liveness test. That is OTP's enif_get_local_pid.
+    if !vm.accepts_selected_trace_pid(&target) {
+        return selected_zlib_raise(call, ExceptionSpec::Badarg);
+    }
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    let Some(caller) = caller_pid() else {
+        return selected_zlib_raise(call, ExceptionSpec::RustPanic);
+    };
+    let mut owner = stream.owner.lock().unwrap_or_else(|p| p.into_inner());
+    if owner.as_ref() != Some(&caller) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_on_controlling_process"));
+    }
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_install_exception(rejection));
+        }
+    };
+    *owner = Some(target);
+    outcome
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_zlib_resource(args: BifArgs<'_>) -> Result<ResourceRef, ExceptionSpec> {
     let resource = match args.with_term_ref(0, |term| term.retain_resource()) {
