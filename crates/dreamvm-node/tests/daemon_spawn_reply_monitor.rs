@@ -1,27 +1,19 @@
-#![cfg(not(feature = "term-heap-kernel-migration"))]
-
-//! Daemon-path SPAWN_REQUEST monitor-option wiring (v0.6 distribution follow-up).
+//! Selected daemon-path SPAWN_REQUEST monitor-option wiring.
 //!
 //! # What this proves
 //!
-//! The single-peer `route_events` path already wires the SPAWN_REQUEST monitor
-//! option end to end (insert the `(spawn_ref, child, remote_watcher)` triple
-//! into the connection's `dist_monitors`, set reply flag bit 1). The LIVE
-//! DAEMON, however, drives spawn replies through the inbox-drain +
-//! `DreamNode::send_spawn_reply` path, not `route_events`. This test exercises
-//! that daemon path directly against a real loopback peer:
+//! The daemon drains an owned scheduler reply through the selected
+//! `SelectedDistSpawnReplyHead`. This test drives that head against a real
+//! loopback peer:
 //!
 //! 1. DREAM listens (EPMD-registered) and accepts one inbound erly initiator,
 //!    holding a real `PeerConnection` in the unified pool.
-//! 2. `DreamNode::send_spawn_reply(.., monitor_setup = true)` (the call the
-//!    daemon's `flush_pending_dist_spawn_req_replies` makes) sends the wire
-//!    `DOP_SPAWN_REPLY`. The initiator observes flag bit 1
+//! 2. The selected daemon drive sends `DOP_SPAWN_REPLY`. The initiator observes
+//!    flag bit 1
 //!    (`ERTS_DIST_SPAWN_FLAG_MONITOR`) set and bit 0 (link) clear.
-//! 3. The locally-spawned child then exits via `exit_local_process`; the
-//!    initiator observes a `DOP_MONITOR_P_EXIT` for the spawn ref -- proof the
-//!    daemon-path `send_spawn_reply` recorded the monitor in `dist_monitors`
-//!    (which `notify_local_exit` drains on local exit). Without the record the
-//!    child's death would be silent on the wire.
+//! 3. The scheduler-owned child exits through `terminate_process`; the
+//!    initiator observes a `DOP_MONITOR_P_EXIT` for the spawn ref. The selected
+//!    reply commit must have installed the connection monitor record.
 //!
 //! A `[link, monitor]` variant asserts both flag bits ride the same reply.
 //!
@@ -45,9 +37,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
 use dreamvm_node::DreamNode;
-use dreamvm_process::{ExitReason, ProcessTable, SpawnOpts};
-use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
+use dreamvm_process::{ExitReason, PendingDistSpawnReply, SpawnOpts};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, VmIdentityDomain};
 use erly_erldist_tokio::{
     ConnectOptions, DistConnection, DistEvent, DistMessage, MonitorTarget, connect,
 };
@@ -69,12 +63,14 @@ async fn accept_one_initiator(
     peer_node: &str,
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
+    identity_domain: VmIdentityDomain,
 ) -> (DreamNode, DistConnection) {
-    let mut node = DreamNode::with_epmd(
+    let mut node = DreamNode::with_epmd_in_domain(
         NodeName::parse(node_name).unwrap(),
         COOKIE,
         atom_table,
         epmd_addr,
+        identity_domain,
     )
     .expect("valid node name")
     .with_visibility(true);
@@ -172,43 +168,72 @@ fn spawn_ref(peer_node: &str, id: &[u32]) -> ErlRef {
     .expect("valid ref")
 }
 
-/// Daemon-path `send_spawn_reply(monitor_setup = true)` sets reply flag bit 1,
-/// records the monitor, and the child's exit fires `DOP_MONITOR_P_EXIT`.
+async fn drive_selected_reply(node: &mut DreamNode, scheduler: &mut Scheduler) {
+    for _ in 0..12 {
+        node.drive_scheduler_boot_once(scheduler)
+            .await
+            .expect("selected daemon drive must advance the spawn reply");
+    }
+}
+
+fn queue_selected_reply(
+    scheduler: &mut Scheduler,
+    peer_node: &str,
+    requester: &erly_symbols::Pid,
+    request_ref: &ErlRef,
+    child: &DreamPid,
+    link_setup: bool,
+    monitor_setup: bool,
+) {
+    scheduler.test_queue_dist_spawn_reply(PendingDistSpawnReply {
+        peer_node: NodeName::parse(peer_node).expect("valid peer node"),
+        to: DreamPid::external(requester.clone()),
+        request_id: DreamRef::external(request_ref.clone()),
+        result: Some(child.clone()),
+        error_reason: erly_symbols::Atom::from_utf8(b"undefined").expect("valid atom"),
+        link_setup,
+        monitor_setup,
+    });
+}
+
+/// The selected daemon reply sets monitor flag bit 1 and records the monitor;
+/// the child's exit then fires `DOP_MONITOR_P_EXIT`.
 #[tokio::test]
 async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
     let daemon = EpmdGuard::start();
 
-    let atom_table = Arc::new(AtomTable::default());
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let atom_table = scheduler.arc_atom_table();
 
     let node_name = "dream_dsm@127.0.0.1";
     let peer_node = "peer_dsm@127.0.0.1";
-    let (mut node, mut initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
-    let mut proc_table =
-        ProcessTable::new_in_domain(Arc::clone(&atom_table), node.identity_domain().clone());
+    let (mut node, mut initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        scheduler.vm_identity_domain().clone(),
+    )
+    .await;
 
     // The remote requester (lives on the initiator's node) + the local child the
-    // spawn produced. The child must be a real local process so `exit_local_process`
-    // can drive its death + the reverse DOP_MONITOR_P_EXIT.
+    // spawn produced. The child must be a real resident so scheduler teardown
+    // drives its death and the reverse DOP_MONITOR_P_EXIT.
     let requester = erly_symbols::Pid::new(peer_node.parse().unwrap(), 100, 0, 0);
-    let child = proc_table.spawn(SpawnOpts::default());
+    let child = scheduler.test_admit_resident(SpawnOpts::default());
     let request_ref = spawn_ref(peer_node, &[1, 0, 0]);
 
-    // Daemon-path reply: monitor only (the call the daemon flush makes for a
-    // [monitor]-option spawn request). Bit 1 set, bit 0 clear.
-    let sent = node
-        .send_spawn_reply(
-            &NodeName::parse(peer_node).unwrap(),
-            &DreamPid::external(requester.clone()),
-            DreamRef::external(request_ref.clone()),
-            Some(child.clone()),
-            "",
-            false, // link_setup
-            true,  // monitor_setup
-        )
-        .await
-        .expect("send_spawn_reply must not error");
-    assert!(sent, "peer is connected; reply must be sent");
+    // Daemon-path reply: monitor only. Bit 1 set, bit 0 clear.
+    queue_selected_reply(
+        &mut scheduler,
+        peer_node,
+        &requester,
+        &request_ref,
+        &child,
+        false,
+        true,
+    );
+    drive_selected_reply(&mut node, &mut scheduler).await;
 
     let (link_flag, monitor_flag) = await_spawn_reply_flags(&mut initiator, &request_ref).await;
     assert!(
@@ -220,53 +245,54 @@ async fn daemon_spawn_reply_monitor_flags_and_child_exit_notifies_watcher() {
         "monitor-only reply must leave the link bit clear"
     );
 
-    // The child exits: the daemon-path-recorded `dist_monitors` entry must drive
+    // The child exits: the connection's `dist_monitors` entry must drive
     // a DOP_MONITOR_P_EXIT to the remote watcher (the requester).
-    node.exit_local_process(&child, ExitReason::Normal, &mut proc_table)
-        .await
-        .expect("exit_local_process must not error");
+    scheduler.terminate_process(&child, ExitReason::Normal);
+    drive_selected_reply(&mut node, &mut scheduler).await;
 
     assert!(
         saw_monitor_p_exit(&mut initiator, &request_ref).await,
         "child exit must fire DOP_MONITOR_P_EXIT to the remote watcher \
-         (proves send_spawn_reply recorded the monitor in dist_monitors)"
+         (proves selected reply commit recorded the monitor in dist_monitors)"
     );
 
     let _ = initiator.close().await;
 }
 
-/// `[link, monitor]` together: both reply flag bits ride the same daemon-path
-/// reply (the link path was already wired; this guards the parallel).
+/// `[link, monitor]` together: both reply flag bits ride one selected
+/// daemon-path reply.
 #[tokio::test]
 async fn daemon_spawn_reply_link_and_monitor_sets_both_flags() {
     let daemon = EpmdGuard::start();
 
-    let atom_table = Arc::new(AtomTable::default());
+    let mut scheduler = Scheduler::new(AtomTable::default(), BifTable::new());
+    let atom_table = scheduler.arc_atom_table();
 
     let node_name = "dream_dslm@127.0.0.1";
     let peer_node = "peer_dslm@127.0.0.1";
-    let (mut node, mut initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
-    let mut proc_table =
-        ProcessTable::new_in_domain(Arc::clone(&atom_table), node.identity_domain().clone());
+    let (mut node, mut initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        scheduler.vm_identity_domain().clone(),
+    )
+    .await;
 
     let requester = erly_symbols::Pid::new(peer_node.parse().unwrap(), 101, 0, 0);
-    let child = proc_table.spawn(SpawnOpts::default());
+    let child = scheduler.test_admit_resident(SpawnOpts::default());
     let request_ref = spawn_ref(peer_node, &[2, 0, 0]);
 
-    let sent = node
-        .send_spawn_reply(
-            &NodeName::parse(peer_node).unwrap(),
-            &DreamPid::external(requester.clone()),
-            DreamRef::external(request_ref.clone()),
-            Some(child.clone()),
-            "",
-            true, // link_setup
-            true, // monitor_setup
-        )
-        .await
-        .expect("send_spawn_reply must not error");
-    assert!(sent, "peer is connected; reply must be sent");
+    queue_selected_reply(
+        &mut scheduler,
+        peer_node,
+        &requester,
+        &request_ref,
+        &child,
+        true,
+        true,
+    );
+    drive_selected_reply(&mut node, &mut scheduler).await;
 
     let (link_flag, monitor_flag) = await_spawn_reply_flags(&mut initiator, &request_ref).await;
     assert!(

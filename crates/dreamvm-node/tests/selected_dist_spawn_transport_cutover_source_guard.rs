@@ -37,9 +37,6 @@ fn selected_node_excludes_raw_term_spawn_transport() {
     assert!(connection.contains("pub fn prepare_selected_preencoded_spawn_request("));
     assert!(connection.contains("pub fn prepare_selected_preencoded_spawn_reply("));
     assert!(connection.contains("pub fn commit_selected_prepared_spawn_reply<"));
-
-    let legacy_fixture = include_str!("daemon_spawn_reply_monitor.rs");
-    assert!(legacy_fixture.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
 }
 
 #[test]
