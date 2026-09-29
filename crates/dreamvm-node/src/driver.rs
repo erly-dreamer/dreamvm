@@ -43,6 +43,16 @@ use erly_symbols::NodeName;
 use crate::selected_publication::{DeferredPublicationStep, publish_one_deferred};
 use crate::{DreamNode, NodeCoordError};
 
+fn quarantine_uncertain_connection(node: &mut DreamNode, peer: &NodeName, inbox: &DistInboxSender) {
+    if let Err(error) = node.fail_uncertain_connection(peer, inbox) {
+        tracing::warn!(
+            %peer,
+            %error,
+            "dist: quarantined peer retains teardown for admission retry",
+        );
+    }
+}
+
 fn poll_read_window(
     has_runnable_work: bool,
     has_pollable_traps: bool,
@@ -794,7 +804,7 @@ impl SelectedDistSendHead {
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
-                                node.fail_uncertain_connection(&peer, &inbox);
+                                quarantine_uncertain_connection(node, &peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_send",
                                     %error,
@@ -1253,7 +1263,7 @@ impl SelectedDistSpawnHead {
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
-                                node.fail_uncertain_connection(&peer, &inbox);
+                                quarantine_uncertain_connection(node, &peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_spawn_request",
                                     %error,
@@ -1455,7 +1465,7 @@ impl SelectedDistSpawnReplyHead {
                             }
                             Failure::Installed(error) => {
                                 let inbox = scheduler.dist_inbox_sender();
-                                node.fail_uncertain_connection(&peer, &inbox);
+                                quarantine_uncertain_connection(node, &peer, &inbox);
                                 tracing::trace!(
                                     target: "dreamvm_distribution::dist_spawn_reply",
                                     %error,
@@ -1997,7 +2007,7 @@ pub(crate) fn quarantine_dist_spawn_cleanup_overflows(node: &mut DreamNode, sche
             peer = %peer,
             "distributed-spawn cleanup budget exhausted; quarantining peer connection"
         );
-        node.fail_uncertain_connection(&peer, &inbox);
+        quarantine_uncertain_connection(node, &peer, &inbox);
     }
 }
 
@@ -2144,7 +2154,7 @@ impl DreamNode {
             );
             let _ = request.reply.send(reply);
         }
-        self.advance_net_ticktime_change(&net_ticktime_state, &inbox);
+        self.advance_net_ticktime_change(&net_ticktime_state, &inbox)?;
         #[cfg(feature = "term-heap-kernel-migration")]
         let admit_new_outbound = !self.selected_dist_outbound_pending();
         #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -2205,7 +2215,13 @@ impl DreamNode {
             dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
         {
             if let Ok(peer_name) = NodeName::parse(&peer_name) {
-                self.disconnect_and_fanout(&peer_name, &inbox).await;
+                if let Err(error) = self.disconnect_and_fanout(&peer_name, &inbox).await {
+                    tracing::warn!(
+                        peer = %peer_name,
+                        %error,
+                        "dist: requested disconnect retains teardown for admission retry",
+                    );
+                }
             }
         }
 
@@ -2389,7 +2405,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         if !matches!(monitor, Ok(true)) {
             if monitor.is_err() {
                 let inbox = scheduler.dist_inbox_sender();
-                node.fail_uncertain_connection(&target_node, &inbox);
+                quarantine_uncertain_connection(node, &target_node, &inbox);
             }
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             scheduler.dist_outbox().complete_channel_alias_server_down(
@@ -2415,7 +2431,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
                 .await;
             if rollback.is_err() {
                 let inbox = scheduler.dist_inbox_sender();
-                node.fail_uncertain_connection(&target_node, &inbox);
+                quarantine_uncertain_connection(node, &target_node, &inbox);
             }
             continue;
         }
@@ -2487,7 +2503,7 @@ async fn flush_pending_off_vm_remote_channel_monitors(
         #[cfg(not(feature = "term-heap-kernel-migration"))]
         if rollback.is_err() {
             let inbox = scheduler.dist_inbox_sender();
-            node.fail_uncertain_connection(&target_node, &inbox);
+            quarantine_uncertain_connection(node, &target_node, &inbox);
         }
     }
 }
@@ -2508,7 +2524,7 @@ async fn flush_pending_off_vm_remote_channel_demonitors(
             .is_err()
         {
             let inbox = scheduler.dist_inbox_sender();
-            node.fail_uncertain_connection(&entry.target_node, &inbox);
+            quarantine_uncertain_connection(node, &entry.target_node, &inbox);
         }
     }
 }
@@ -3050,7 +3066,7 @@ pub(crate) async fn flush_dist_monitors(
                         .as_ref()
                         .expect("a transport failure follows successful node-name parsing");
                     let inbox = scheduler.dist_inbox_sender();
-                    node.fail_uncertain_connection(peer_node, &inbox);
+                    quarantine_uncertain_connection(node, peer_node, &inbox);
                 }
                 tracing::debug!(
                     target: "dreamvm_node::dist_monitor",
@@ -3135,7 +3151,7 @@ pub(crate) async fn flush_dist_demonitors(
             Ok(_) => {}
             Err(e) => {
                 if let Some(peer_node) = peer_node.as_ref() {
-                    node.fail_uncertain_connection(peer_node, inbox);
+                    quarantine_uncertain_connection(node, peer_node, inbox);
                 }
                 tracing::debug!(
                     target: "dreamvm_node::dist_demonitor",
@@ -3192,7 +3208,7 @@ pub(crate) async fn flush_dist_links(
             Ok(false) => false,
             Err(error) => {
                 let inbox = scheduler.dist_inbox_sender();
-                node.fail_uncertain_connection(&entry.target_node, &inbox);
+                quarantine_uncertain_connection(node, &entry.target_node, &inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_link",
                     target_node = %entry.target_node,
@@ -3307,7 +3323,7 @@ pub(crate) async fn flush_dist_exits(
                 error @ (dreamvm_distribution::DistError::Connection(_)
                 | dreamvm_distribution::DistError::Tls(_)),
             )) => {
-                node.fail_uncertain_connection(&target_node, inbox);
+                quarantine_uncertain_connection(node, &target_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_exit",
                     target_node = %target_node,
@@ -3365,7 +3381,7 @@ pub(crate) async fn flush_dist_relationship_noprocs(
         };
         if let Err(error) = result {
             if let Some(peer_node) = peer_node.as_ref() {
-                node.fail_uncertain_connection(peer_node, inbox);
+                quarantine_uncertain_connection(node, peer_node, inbox);
             }
             tracing::debug!(
                 target: "dreamvm_node::dist_exit",
@@ -3429,7 +3445,7 @@ pub(crate) async fn flush_dist_link_exits(
         match result {
             Ok(failures) => {
                 for failure in failures {
-                    node.fail_uncertain_connection(&failure.peer, inbox);
+                    quarantine_uncertain_connection(node, &failure.peer, inbox);
                     tracing::debug!(
                         target: "dreamvm_node::dist_exit",
                         pid = ?pid,
@@ -3480,7 +3496,7 @@ pub(crate) async fn flush_dist_unlinks(
         {
             Ok(_) => {}
             Err(e) => {
-                node.fail_uncertain_connection(&entry.target_node, inbox);
+                quarantine_uncertain_connection(node, &entry.target_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_unlink",
                     target_node = %entry.target_node,
@@ -3547,7 +3563,7 @@ pub(crate) async fn flush_dist_noproc_replies(
                 );
             }
             Err(e) => {
-                node.fail_uncertain_connection(&reply.peer_node, inbox);
+                quarantine_uncertain_connection(node, &reply.peer_node, inbox);
                 tracing::debug!(
                     target: "dreamvm_node::dist_noproc_reply",
                     peer_node = %reply.peer_node,
@@ -3891,7 +3907,7 @@ async fn flush_dist_spawn_link(
                     | dreamvm_distribution::DistError::Tls(_)),
                 )) => {
                     let inbox = scheduler.dist_inbox_sender();
-                    node.fail_uncertain_connection(&entry.peer_node, &inbox);
+                    quarantine_uncertain_connection(node, &entry.peer_node, &inbox);
                     tracing::debug!(
                         target: "dreamvm_node::dist_spawn_link",
                         peer_node = %entry.peer_node,

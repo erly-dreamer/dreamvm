@@ -98,6 +98,13 @@ zero-duration quiet-peer read. It is for boot executors that call it once per
 bounded scheduler slot; the ordinary runtime chooses between its busy, timer,
 and fully idle windows.
 
+Peer teardown prepares a complete ordered inbox cohort before withdrawing the
+controller or its relationship tables. An admission refusal quarantines that
+exact peer and retains the cause for the next poll. Disconnect control reports
+the typed refusal, while requested BEAM disconnects retain their intent on the
+peer after their request queue drains. A reconnect cannot replace a peer while
+that teardown is pending.
+
 The source modules are private. Consumers should not depend on their layout.
 The application-facing subset, including the concrete ownership and startup
 error types exposed by named nodes and local clusters, is available from

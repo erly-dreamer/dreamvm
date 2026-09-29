@@ -996,6 +996,41 @@ impl DistInboxSender {
         &self.inner.identity_domain
     }
 
+    /// Publish an ordered event cohort after reserving the entire queue extent.
+    ///
+    /// On refusal, `events` remains intact and no event is visible to the
+    /// consumer. A successful call drains it in one critical section.
+    ///
+    /// # Errors
+    ///
+    /// Returns the allocation refusal before publishing any event.
+    pub fn try_push_batch(
+        &self,
+        events: &mut Vec<DistEvent>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let (depth, overflow) = {
+            let mut queue = self
+                .inner
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.try_reserve(events.len())?;
+            let before = queue.len();
+            let overflow = events
+                .len()
+                .saturating_sub(DIST_INBOX_SOFT_CAP.saturating_sub(before).saturating_sub(1));
+            queue.extend(events.drain(..));
+            let depth = queue.len();
+            self.inner.queued.store(depth, Ordering::Release);
+            (depth, overflow)
+        };
+        self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
+        self.inner
+            .soft_cap_hits
+            .fetch_add(overflow as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Enqueue one event.
     ///
     /// Never blocks beyond the time to acquire the lock. Lock contention is

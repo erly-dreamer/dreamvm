@@ -183,7 +183,7 @@ enum DistributionControlRequest {
     },
     Disconnect {
         peer: erly_symbols::NodeName,
-        reply: std::sync::mpsc::SyncSender<()>,
+        reply: std::sync::mpsc::SyncSender<Result<(), DistributionControlError>>,
     },
     ConnectedNodes {
         reply: std::sync::mpsc::SyncSender<Vec<erly_symbols::NodeName>>,
@@ -279,7 +279,7 @@ impl DistributionControl {
         result.recv_timeout(timeout).map_err(|error| match error {
             std::sync::mpsc::RecvTimeoutError::Timeout => DistributionControlError::Timeout,
             std::sync::mpsc::RecvTimeoutError::Disconnected => DistributionControlError::Stopped,
-        })
+        })?
     }
 }
 
@@ -837,10 +837,12 @@ impl DistributionRuntime {
                     let _ = reply.send(result);
                 }
                 DistributionControlRequest::Disconnect { peer, reply } => {
-                    self.node
+                    let result = self
+                        .node
                         .disconnect_and_fanout(&peer, &scheduler.dist_inbox_sender())
-                        .await;
-                    let _ = reply.send(());
+                        .await
+                        .map_err(DistributionControlError::Node);
+                    let _ = reply.send(result);
                 }
                 DistributionControlRequest::ConnectedNodes { reply } => {
                     peer_queries.push(reply);

@@ -177,6 +177,7 @@ pub struct PeerConnection {
     /// A dynamic local identity admitted before the challenge reply but not yet
     /// adopted by the owning VM domain.
     pending_local_activation: Option<NodeIdentityReservation>,
+    teardown_pending: bool,
 }
 
 /// Failure to commit one selected prepared send to its exact live peer.
@@ -221,10 +222,21 @@ pub enum SelectedPreparedSpawnReplyCommitFailure<PublicationError> {
 
 impl PeerConnection {
     fn ensure_routable(&self) -> Result<(), DistError> {
+        if self.teardown_pending {
+            return Err(DistError::NoConnection {
+                node: self.conn.peer_name(),
+            });
+        }
         if self.pending_local_activation.is_some() {
             return Err(DistError::DynamicNameAdoptionPending);
         }
         Ok(())
+    }
+
+    /// Stop this exact source from admitting further traffic during teardown.
+    #[doc(hidden)]
+    pub fn quarantine_for_teardown(&mut self) {
+        self.teardown_pending = true;
     }
 
     /// Validate the exact peer before a caller moves segmented ETF terms into
@@ -507,6 +519,7 @@ impl PeerConnection {
             out_queue,
             _peer_identity_lease: peer_identity_lease,
             pending_local_activation: None,
+            teardown_pending: false,
         }
     }
 

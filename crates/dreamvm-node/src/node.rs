@@ -231,41 +231,48 @@ impl ReconnectBackoff {
 /// (EXIT with `am_noconnection`) and origin-monitor set (local `{'DOWN', ...,
 /// noconnection}`). We synthesise the same events here for the stale OLD
 /// incarnation when the peer restarts without a clean disconnect.
+#[cfg(test)]
+thread_local! {
+    static NODEDOWN_COHORT_RESERVATION_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct PendingRestartFanout {
-    /// The peer node name (e.g. `"peer@host"`).
     node: NodeName,
-    /// `(local_pid, remote_pid)` pairs from the old connection's `dist_links`.
-    link_pairs: Vec<(DreamPid, ErlPid)>,
-    /// Exact local-origin monitors from the old physical connection.
-    local_monitors: Vec<DistLocalMonitorEntry>,
-    /// Visibility negotiated by the replaced connection.
-    old_is_hidden: bool,
-    /// Whether the replacement peer has a new creation (a new node incarnation).
-    ///
-    /// Physical replacement alone retires connection-owned links and monitors,
-    /// but only a new incarnation is observable as nodedown followed by nodeup.
+    /// Fully qualified cleanup retained before the old controller is withdrawn.
+    events: Vec<DistEvent>,
     incarnation_changed: bool,
 }
 
 fn local_monitor_events(
     entries: Vec<DistLocalMonitorEntry>,
-) -> Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)> {
-    entries
-        .into_iter()
-        .map(|entry| {
-            let recipient = match entry.recipient {
-                DistLocalMonitorRecipient::Process(pid) => DistMonitorRecipient::Process(pid),
-                DistLocalMonitorRecipient::ChannelAlias { .. } => {
-                    DistMonitorRecipient::ChannelAlias
-                }
-            };
-            let target = match entry.wire_target {
-                MonitorTarget::Pid(pid) => DistMonitorObject::Pid(DreamPid::external(pid)),
-                MonitorTarget::Name(name) => DistMonitorObject::Name(name.as_str().to_owned()),
-            };
-            (recipient, entry.ref_, target)
-        })
-        .collect()
+    domain: &VmIdentityDomain,
+) -> Result<Vec<(DistMonitorRecipient, DreamRef, DistMonitorObject)>, NodeCoordError> {
+    let mut events = Vec::new();
+    events
+        .try_reserve_exact(entries.len())
+        .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+    for entry in entries {
+        let recipient = match entry.recipient {
+            DistLocalMonitorRecipient::Process(pid) => {
+                DistMonitorRecipient::Process(pid.retained_in(domain)?)
+            }
+            DistLocalMonitorRecipient::ChannelAlias { .. } => DistMonitorRecipient::ChannelAlias,
+        };
+        let target = match entry.wire_target {
+            MonitorTarget::Pid(pid) => {
+                DistMonitorObject::Pid(DreamPid::external(pid).retained_in(domain)?)
+            }
+            MonitorTarget::Name(name) => {
+                let mut text = String::new();
+                text.try_reserve_exact(name.as_str().len())
+                    .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+                text.push_str(name.as_str());
+                DistMonitorObject::Name(text)
+            }
+        };
+        events.push((recipient, entry.ref_.retained_in(domain)?, target));
+    }
+    Ok(events)
 }
 
 /// Normalise a configured `epmd_module` name to the coordinator's internal
@@ -314,6 +321,8 @@ struct PooledPeer {
     direction: PeerDirection,
     /// The canonical directory's exact connected-controller lifetime.
     node_entry: VmNodeConnectionLease,
+    /// Source-owned teardown cause retained across admission refusal.
+    pending_teardown: Option<DistInboxNodeDownCause>,
 }
 
 impl PooledPeer {
@@ -1348,9 +1357,9 @@ impl DreamNode {
         &mut self,
         state: &dreamvm_resources::net_ticktime::NetTicktimeState,
         inbox: &DistInboxSender,
-    ) {
+    ) -> Result<(), NodeCoordError> {
         let Some(mut change) = self.net_ticktime_transition else {
-            return;
+            return Ok(());
         };
         let now = Instant::now();
         let complete = now >= change.transition_end;
@@ -1366,7 +1375,7 @@ impl DreamNode {
                 }
             }
             for name in failed {
-                self.nodedown_fanout(&name, NodeDownCause::SendNetTickFailed, inbox);
+                self.nodedown_fanout(&name, NodeDownCause::SendNetTickFailed, inbox)?;
                 self.pool.remove(&name);
             }
             change.next_aux_tick = now
@@ -1380,6 +1389,7 @@ impl DreamNode {
         } else {
             self.net_ticktime_transition = Some(change);
         }
+        Ok(())
     }
 
     /// Enable TLS for node-to-node distribution.
@@ -2617,6 +2627,13 @@ impl DreamNode {
         mut conn: PeerConnection,
         incoming: PeerDirection,
     ) -> Result<bool, NodeCoordError> {
+        if self
+            .pool
+            .get(&node)
+            .is_some_and(|peer| peer.pending_teardown.is_some())
+        {
+            return Err(NodeCoordError::NoConnection { peer: node });
+        }
         let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
             // Same direction = stale-socket reconnect: the old connection is dead,
@@ -2654,6 +2671,7 @@ impl DreamNode {
         } else {
             VmNodeVisibility::Hidden
         };
+        let restart = self.prepare_peer_restart(&node, conn.peer_creation)?;
         let node_entry = self
             .identity_domain
             .prepare_node_entry(node.as_atom().clone())?
@@ -2675,7 +2693,10 @@ impl DreamNode {
         // the remote node restarted, and OTP fires nodedown on the old incarnation
         // (`erts/emulator/beam/dist.c::erts_do_net_exits` walks the dying
         // connection's link/monitor sets delivering noconnection EXIT/DOWN).
-        self.check_peer_restart(&node, conn.peer_creation);
+        if let Some(restart) = restart {
+            self.pending_restart_fanouts.push_back(restart);
+        }
+        self.peer_creations.insert(node.clone(), conn.peer_creation);
         conn.set_net_ticktime(self.net_ticktime)
             .expect("node-rounded ticktime is valid for a newly established transport");
 
@@ -2685,6 +2706,7 @@ impl DreamNode {
                 conn,
                 direction: incoming,
                 node_entry,
+                pending_teardown: None,
             },
         );
         // First-time pool entry: queue a `{nodeup, NodeAtom}` delivery
@@ -2720,70 +2742,101 @@ impl DreamNode {
     ///
     /// `net_kernel` connection record's `creation` field; `erts_do_net_exits`
     /// for stale-pid cleanup on connection loss.
-    fn check_peer_restart(&mut self, node: &NodeName, new_creation: u32) {
-        if let Some(old_peer) = self.pool.get(node) {
-            let link_pairs = old_peer.conn.dist_links.links_on_nodedown();
-            let local_monitors = old_peer.conn.local_monitors.entries_on_nodedown();
-            let old_is_hidden = !old_peer
-                .conn
-                .negotiated_flags
-                .contains(erly_erldist_tokio::DFlag::Published);
-            let incarnation_changed = self
-                .peer_creations
-                .get(node)
-                .is_some_and(|old_creation| *old_creation != new_creation);
-            if incarnation_changed || !link_pairs.is_empty() || !local_monitors.is_empty() {
-                self.pending_restart_fanouts
-                    .push_back(PendingRestartFanout {
-                        node: node.to_owned(),
-                        link_pairs,
-                        local_monitors,
-                        old_is_hidden,
-                        incarnation_changed,
-                    });
-            }
+    fn prepare_peer_restart(
+        &self,
+        node: &NodeName,
+        new_creation: u32,
+    ) -> Result<Option<PendingRestartFanout>, NodeCoordError> {
+        if !self.pool.contains_key(node) {
+            return Ok(None);
         }
-        // Record (or update) the last-seen creation for this peer.
-        self.peer_creations.insert(node.to_owned(), new_creation);
+        let incarnation_changed = self
+            .peer_creations
+            .get(node)
+            .is_some_and(|old| *old != new_creation);
+        let mut events = self.prepare_nodedown_events(
+            node,
+            DistInboxNodeDownCause::ConnectionClosed,
+            incarnation_changed,
+        )?;
+        let has_relationships = match &events[0] {
+            DistEvent::NodeDown {
+                link_pairs,
+                local_monitors,
+                ..
+            } => !link_pairs.is_empty() || !local_monitors.is_empty(),
+            _ => unreachable!("prepared teardown begins with node-down"),
+        };
+        if !incarnation_changed && !has_relationships && events.len() == 1 {
+            return Ok(None);
+        }
+        if incarnation_changed {
+            events
+                .try_reserve(1)
+                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+            events.push(DistEvent::NodeUp {
+                node: node.clone(),
+                connection_id: None,
+                is_hidden: false,
+            });
+        }
+        Ok(Some(PendingRestartFanout {
+            node: node.clone(),
+            events,
+            incarnation_changed,
+        }))
     }
 
-    /// Publish cleanup for replaced physical connections in scheduler order.
-    fn drain_pending_restart_fanouts(&mut self, inbox: &DistInboxSender) {
-        while let Some(fanout) = self.pending_restart_fanouts.pop_front() {
-            let node = fanout.node;
-            // NodeDown carries the old connection's visibility captured at
-            // replacement time. NodeUp reads the replacement's metadata here;
-            // its default applies only if that connection also disappeared.
-            let replacement = self.pool.get(&node);
-            let replacement_is_hidden = replacement
-                .map(|peer| {
+    #[cfg(test)]
+    fn check_peer_restart(
+        &mut self,
+        node: &NodeName,
+        new_creation: u32,
+    ) -> Result<(), NodeCoordError> {
+        let prepared = self.prepare_peer_restart(node, new_creation)?;
+        self.pending_restart_fanouts
+            .try_reserve(usize::from(prepared.is_some()))
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        self.peer_creations
+            .try_reserve(1)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        if let Some(prepared) = prepared {
+            self.pending_restart_fanouts.push_back(prepared);
+        }
+        self.peer_creations.insert(node.clone(), new_creation);
+        Ok(())
+    }
+
+    /// Publish retained replacement cleanup without withdrawing it on refusal.
+    fn drain_pending_restart_fanouts(
+        &mut self,
+        inbox: &DistInboxSender,
+    ) -> Result<(), NodeCoordError> {
+        while let Some(fanout) = self.pending_restart_fanouts.front_mut() {
+            if fanout.incarnation_changed {
+                let replacement = self.pool.get(&fanout.node);
+                let Some(DistEvent::NodeUp {
+                    connection_id,
+                    is_hidden,
+                    ..
+                }) = fanout.events.last_mut()
+                else {
+                    unreachable!("incarnation cleanup ends with node-up")
+                };
+                *connection_id = replacement.map(|peer| peer.connection_id());
+                *is_hidden = replacement.is_some_and(|peer| {
                     !peer
                         .conn
                         .negotiated_flags
                         .contains(erly_erldist_tokio::DFlag::Published)
-                })
-                .unwrap_or(false);
-            let connection_id = replacement.map(|peer| peer.connection_id());
-            inbox.push(DistEvent::NodeDown {
-                node: node.clone(),
-                cause: DistInboxNodeDownCause::ConnectionClosed,
-                is_hidden: fanout.old_is_hidden,
-                notify_node_observers: fanout.incarnation_changed,
-                link_pairs: fanout
-                    .link_pairs
-                    .into_iter()
-                    .map(|(local, remote)| (local, DreamPid::external(remote)))
-                    .collect(),
-                local_monitors: local_monitor_events(fanout.local_monitors),
-            });
-            if fanout.incarnation_changed {
-                inbox.push(DistEvent::NodeUp {
-                    node,
-                    connection_id,
-                    is_hidden: replacement_is_hidden,
                 });
             }
+            inbox
+                .try_push_batch(&mut fanout.events)
+                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+            self.pending_restart_fanouts.pop_front();
         }
+        Ok(())
     }
 
     /// The simultaneous-connect tiebreak: should the `incoming` connection (of a
@@ -3151,15 +3204,16 @@ impl DreamNode {
         &mut self,
         peer_node: &NodeName,
         inbox: &DistInboxSender,
-    ) {
+    ) -> Result<(), NodeCoordError> {
         if !self.pool.contains_key(peer_node) {
-            return;
+            return Ok(());
         }
-        self.nodedown_fanout(peer_node, NodeDownCause::ConnectionClosed, inbox);
+        self.nodedown_fanout(peer_node, NodeDownCause::ConnectionClosed, inbox)?;
         if let Some(host) = &self.pg_host {
             let _ = host.peer_disconnected(peer_node);
         }
         self.pool.remove(peer_node);
+        Ok(())
     }
 
     /// Bind a reserved inbound registered-name monitor to the process selected
@@ -3778,15 +3832,25 @@ impl DreamNode {
     /// No-op if `peer_node` is not connected. `inbox` is the same scheduler
     /// distribution inbox [`poll_all`](Self::poll_all) drains.
     ///
+    /// # Errors
+    ///
+    /// Identity admission or event storage refusal leaves the peer connected
+    /// with its relationship tables intact. Retrying repeats preparation before
+    /// publishing the complete ordered teardown cohort.
+    ///
     /// # OTP citation
     ///
     /// `erlang:disconnect_node/1` -> `net_kernel:disconnect/1`;
     /// `erts_do_net_exits` (the `am_noconnection` link/monitor teardown).
-    pub async fn disconnect_and_fanout(&mut self, peer_node: &NodeName, inbox: &DistInboxSender) {
+    pub async fn disconnect_and_fanout(
+        &mut self,
+        peer_node: &NodeName,
+        inbox: &DistInboxSender,
+    ) -> Result<(), NodeCoordError> {
         if !self.pool.contains_key(peer_node) {
             // Not connected: `disconnect_node/1` returns `false` and there is
             // no connection to tear down.
-            return;
+            return Ok(());
         }
         // Fan out BEFORE removing the peer -- `emit_nodedown_event` reads the
         // connection's link/monitor tables from the pool entry.
@@ -3798,10 +3862,12 @@ impl DreamNode {
         // `disconnect`, distinct from the `connection_closed` a passive drop
         // reports. The links/monitors still observe `noconnection` -- only the
         // subscriber info-field differs.
-        self.emit_nodedown_event(peer_node, DistInboxNodeDownCause::Disconnect, inbox);
+        self.retain_peer_teardown(peer_node, DistInboxNodeDownCause::Disconnect);
+        self.publish_peer_teardown(peer_node, DistInboxNodeDownCause::Disconnect, inbox)?;
         if let Some(peer) = self.pool.remove(peer_node) {
             let _ = peer.conn.close().await;
         }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -4776,7 +4842,8 @@ impl DreamNode {
         // OTP reference: `erts/emulator/beam/dist.c::erts_do_net_exits` walks the
         // dying connection's link and origin-monitor sets, delivering
         // `noconnection` EXIT / DOWN to each affected local process.
-        self.drain_pending_restart_fanouts(inbox);
+        self.drain_pending_restart_fanouts(inbox)?;
+        self.retry_peer_teardowns(inbox)?;
 
         // --- Phase 1: gather wire events from every peer CONCURRENTLY. ---
         // Each future borrows one peer's connection mutably and only touches the
@@ -4801,6 +4868,7 @@ impl DreamNode {
                 // Transport-level connection error -> the peer is gone; OTP folds
                 // these into `connection_closed`.
                 Err(DistError::Connection(_) | DistError::Tls(_)) => {
+                    self.retain_peer_teardown(&node, DistInboxNodeDownCause::ConnectionClosed);
                     closed.push((node, NodeDownCause::ConnectionClosed));
                     continue;
                 }
@@ -4824,6 +4892,11 @@ impl DreamNode {
                 {
                     Ok(outcome) => outcome,
                     Err(
+                        error @ DistError::IdentityClassification(
+                            dreamvm_term::IdentityClassificationError::NodeEntryCapacity,
+                        ),
+                    ) => return Err(error.into()),
+                    Err(
                         error @ (DistError::IdentityClassification(_)
                         | DistError::NonLocalControlIdentity { .. }
                         | DistError::UnexpectedLocalControlIdentity { .. }
@@ -4834,6 +4907,9 @@ impl DreamNode {
                             %error,
                             "dist: peer supplied an invalid control identity; closing connection"
                         );
+                        peer.pending_teardown
+                            .get_or_insert(DistInboxNodeDownCause::BadFrame);
+                        peer.conn.quarantine_for_teardown();
                         closed.push((node, NodeDownCause::BadFrame));
                         continue;
                     }
@@ -4841,6 +4917,16 @@ impl DreamNode {
                 };
                 total += outcome.routed;
                 if let Some(cause) = outcome.closed {
+                    let retained = match cause {
+                        NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
+                        NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
+                        NodeDownCause::SendNetTickFailed => {
+                            DistInboxNodeDownCause::SendNetTickFailed
+                        }
+                        NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
+                    };
+                    peer.pending_teardown.get_or_insert(retained);
+                    peer.conn.quarantine_for_teardown();
                     closed.push((node, cause));
                 }
             }
@@ -4848,7 +4934,7 @@ impl DreamNode {
 
         // --- Phase 3: nodedown fan-out, then remove the dead peers. ---
         for (node, cause) in closed {
-            self.nodedown_fanout(&node, cause, inbox);
+            self.nodedown_fanout(&node, cause, inbox)?;
             // Tell the pg host the peer is gone so it drops that peer's
             // overlay contribution (the symmetric twin of the peer_connected
             // discover probe). Fire-and-forget; a shut-down host is ignored.
@@ -4987,28 +5073,70 @@ impl DreamNode {
     /// (local `{'DOWN', ...}`, reason `am_noconnection`). `net_kernel` nodedown:
     /// `{nodedown, Node[, Info]}` to each `monitor_nodes` subscriber,
     /// `nodedown_reason` = `connection_closed` / `net_tick_timeout`.
-    fn nodedown_fanout(&mut self, node: &NodeName, cause: NodeDownCause, inbox: &DistInboxSender) {
-        // Fold the layer-8 `NodeDownCause` to the layer-5 wire cause the
-        // scheduler applies. A lost connection never carries the forced
-        // `Disconnect` cause -- that comes only through `disconnect_and_fanout`.
-        let inbox_cause = match cause {
+    fn nodedown_fanout(
+        &mut self,
+        node: &NodeName,
+        cause: NodeDownCause,
+        inbox: &DistInboxSender,
+    ) -> Result<(), NodeCoordError> {
+        let cause = match cause {
             NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
             NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
             NodeDownCause::SendNetTickFailed => DistInboxNodeDownCause::SendNetTickFailed,
             NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
         };
-        self.emit_nodedown_event(node, inbox_cause, inbox);
+        self.retain_peer_teardown(node, cause);
+        self.publish_peer_teardown(node, cause, inbox)
+    }
 
-        // Record the dropped node for the periodic reconnect sweep.
-        // `reconnect_dropped` redials any node here that is not currently in
-        // the pool and whose backoff window has elapsed, so both seed and
-        // non-seed peers reconnect automatically after `net_tick_timeout` or a
-        // lost connection -- without re-dialing a dead one every sweep.
-        //
-        // An EXPLICIT `disconnect_node/1` teardown deliberately does NOT come
-        // through here (see [`disconnect_and_fanout`](Self::disconnect_and_fanout)):
-        // re-dialing a node the user just forced off would fight the request.
-        self.mark_dropped(node.to_owned());
+    fn retain_peer_teardown(&mut self, node: &NodeName, cause: DistInboxNodeDownCause) {
+        if let Some(peer) = self.pool.get_mut(node) {
+            peer.pending_teardown.get_or_insert(cause);
+            peer.conn.quarantine_for_teardown();
+        }
+    }
+
+    fn publish_peer_teardown(
+        &mut self,
+        node: &NodeName,
+        fallback: DistInboxNodeDownCause,
+        inbox: &DistInboxSender,
+    ) -> Result<(), NodeCoordError> {
+        let cause = self
+            .pool
+            .get(node)
+            .and_then(|peer| peer.pending_teardown)
+            .unwrap_or(fallback);
+        if cause != DistInboxNodeDownCause::Disconnect {
+            self.dropped_peers
+                .try_reserve(1)
+                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        }
+        self.emit_nodedown_event(node, cause, inbox)?;
+        if cause != DistInboxNodeDownCause::Disconnect {
+            self.mark_dropped(node.clone());
+        }
+        Ok(())
+    }
+
+    fn retry_peer_teardowns(&mut self, inbox: &DistInboxSender) -> Result<(), NodeCoordError> {
+        let mut pending = Vec::new();
+        pending
+            .try_reserve_exact(self.pool.len())
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        for (node, peer) in &self.pool {
+            if let Some(cause) = peer.pending_teardown {
+                pending.push((node.clone(), cause));
+            }
+        }
+        for (node, cause) in pending {
+            self.publish_peer_teardown(&node, cause, inbox)?;
+            if let Some(host) = &self.pg_host {
+                let _ = host.peer_disconnected(&node);
+            }
+            self.pool.remove(&node);
+        }
+        Ok(())
     }
 
     /// Push the `DistEvent::NodeDown` that drives the local `erts_do_net_exits`
@@ -5028,80 +5156,77 @@ impl DreamNode {
     /// `erts_do_net_exits`: walks the dying connection's link set
     /// (`erts_proc_sig_send_link_exit_noconnection`) and origin-monitor set
     /// (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
+    fn prepare_nodedown_events(
+        &self,
+        node: &NodeName,
+        cause: DistInboxNodeDownCause,
+        notify_node_observers: bool,
+    ) -> Result<Vec<DistEvent>, NodeCoordError> {
+        let peer = self.pool.get(node);
+        let wire_links =
+            peer.map_or_else(Vec::new, |peer| peer.conn.dist_links.links_on_nodedown());
+        let wire_monitors = peer.map_or_else(Vec::new, |peer| {
+            peer.conn.local_monitors.entries_on_nodedown()
+        });
+        let inbound = peer.map_or_else(Vec::new, |peer| {
+            peer.conn.dist_monitors.local_cleanup_on_nodedown()
+        });
+        let mut links = Vec::new();
+        links
+            .try_reserve_exact(wire_links.len())
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        for (local, remote) in wire_links {
+            links.push((
+                local.retained_in(&self.identity_domain)?,
+                DreamPid::external(remote).retained_in(&self.identity_domain)?,
+            ));
+        }
+        let monitors = local_monitor_events(wire_monitors, &self.identity_domain)?;
+        #[cfg(test)]
+        if NODEDOWN_COHORT_RESERVATION_REFUSAL.with(|fault| fault.replace(false)) {
+            return Err(NodeCoordError::PeerStorageCapacity);
+        }
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(
+                inbound
+                    .len()
+                    .checked_add(1)
+                    .ok_or(NodeCoordError::PeerStorageCapacity)?,
+            )
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        events.push(DistEvent::NodeDown {
+            node: node.clone(),
+            cause,
+            is_hidden: peer.is_some_and(|peer| {
+                !peer
+                    .conn
+                    .negotiated_flags
+                    .contains(erly_erldist_tokio::DFlag::Published)
+            }),
+            notify_node_observers,
+            link_pairs: links,
+            local_monitors: monitors,
+        });
+        for (target, reference) in inbound {
+            events.push(DistEvent::DemonitorP {
+                to: target.retained_in(&self.identity_domain)?,
+                ref_: DreamRef::external(reference).retained_in(&self.identity_domain)?,
+            });
+        }
+        Ok(events)
+    }
+
     fn emit_nodedown_event(
         &self,
         node: &NodeName,
-        inbox_cause: DistInboxNodeDownCause,
+        cause: DistInboxNodeDownCause,
         inbox: &DistInboxSender,
-    ) {
-        // Pull the per-connection link/monitor data out of the (about-to-be
-        // removed) peer so we can compose the DistEvent::NodeDown payload.
-        let (link_pairs, local_monitors) = match self.pool.get(node) {
-            Some(peer) => (
-                peer.conn.dist_links.links_on_nodedown(),
-                peer.conn.local_monitors.entries_on_nodedown(),
-            ),
-            None => (Vec::new(), Vec::new()),
-        };
-
-        // The dying peer's visibility: hidden iff it did NOT negotiate
-        // DFLAG_PUBLISHED. Read before the peer leaves the pool so the
-        // `monitor_nodes` `node_type` filter + reported Info match the peer's
-        // actual type (a `hidden`-only subscriber must see this nodedown, a
-        // `visible`-only one must not).
-        let is_hidden = self
-            .pool
-            .get(node)
-            .map(|p| {
-                !p.conn
-                    .negotiated_flags
-                    .contains(erly_erldist_tokio::DFlag::Published)
-            })
-            .unwrap_or(false);
-
-        // `inbox_cause` is the layer-5 cause the caller resolved: the passive
-        // paths ([`nodedown_fanout`]) fold their layer-8 `NodeDownCause`, while
-        // the explicit `disconnect_node/1` path ([`disconnect_and_fanout`])
-        // passes `DistInboxNodeDownCause::Disconnect` directly so the scheduler
-        // reports `nodedown_reason => disconnect` rather than `connection_closed`.
-
-        // Push one DistEvent::NodeDown; the scheduler's apply_dist_events arm
-        // synthesizes the EXIT signals (links), DOWN signals (local-origin
-        // monitors), and {nodedown, Node} messages (monitor_nodes subscribers)
-        // at slot entry. Replacing the old three-step direct delivery:
-        //   1. push_signal per link pair -> Signal::Exit
-        //   2. push_signal per local monitor -> Signal::Down
-        //   3. deliver_nodedown_to_subscribers -> mailbox {nodedown, Node}
-        //
-        // `DistEvent::NodeDown` uses `dreamvm_term::Pid` / `dreamvm_term::Ref`
-        // (layer-5 in-VM wrappers, ADR 0004); the link/monitor table returns
-        // `erly_symbols::Pid` / `ErlRef`, so this source-erased boundary
-        // classifies each value against the coordinator's exact VM identity.
-        inbox.push(DistEvent::NodeDown {
-            node: node.to_owned(),
-            cause: inbox_cause,
-            is_hidden,
-            notify_node_observers: true,
-            link_pairs: link_pairs
-                .into_iter()
-                .map(|(local, remote)| (local, DreamPid::external(remote)))
-                .collect(),
-            local_monitors: local_monitor_events(local_monitors),
-        });
-
-        // Inbound monitor halves belong to this connection too. They do not
-        // produce a DOWN on this node, but the local target must forget the
-        // now-unreachable watcher. Queue ordinary demonitor signals after the
-        // node-down event so each target observes connection teardown in the
-        // same signal order as earlier monitor establishment.
-        if let Some(peer) = self.pool.get(node) {
-            for (target, ref_) in peer.conn.dist_monitors.local_cleanup_on_nodedown() {
-                inbox.push(DistEvent::DemonitorP {
-                    to: target,
-                    ref_: DreamRef::external(ref_),
-                });
-            }
-        }
+    ) -> Result<(), NodeCoordError> {
+        let mut events = self.prepare_nodedown_events(node, cause, true)?;
+        inbox
+            .try_push_batch(&mut events)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)
     }
 
     /// Record `node` as dropped so the reconnect sweep re-dials it.
@@ -5598,6 +5723,72 @@ mod tests {
             .snapshot_node_entries(|_| {})
             .unwrap()
             .is_empty());
+        drop(accepted);
+    }
+
+    #[tokio::test]
+    async fn nodedown_refusal_preserves_source_and_retry_retains_queued_identity() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let mut node = dream_node(&atom_table());
+        node.identity_domain.set_node_table_gc_delay(Some(0));
+        let (peer, accepted) = attach_test_peer(&mut node, "cohort-peer@localhost", 38).await;
+        let local = node.identity_domain.mint_pid(44, 0).unwrap();
+        let remote = ErlPid::new(peer.as_atom().clone(), 45, 0, 38);
+        node.pool
+            .get_mut(&peer)
+            .unwrap()
+            .conn
+            .dist_links
+            .insert(local.clone(), remote.clone());
+        let (tx, rx) = DistInbox::new_in_domain(node.identity_domain.clone());
+        super::NODEDOWN_COHORT_RESERVATION_REFUSAL.with(|fault| fault.set(true));
+        assert!(matches!(
+            node.disconnect_and_fanout(&peer, &tx).await,
+            Err(crate::NodeCoordError::PeerStorageCapacity)
+        ));
+        assert!(rx.drain().is_empty());
+        assert!(node.pool.contains_key(&peer));
+        assert!(
+            node.identity_domain
+                .connected_node_entry(peer.as_atom())
+                .is_some()
+        );
+        assert_eq!(
+            node.pool[&peer].conn.dist_links.links_on_nodedown().len(),
+            1
+        );
+
+        assert_eq!(
+            node.pool[&peer].pending_teardown,
+            Some(dreamvm_resources::DistInboxNodeDownCause::Disconnect)
+        );
+        node.poll_all_with_read_window(&tx, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(!node.pool.contains_key(&peer));
+        assert!(
+            node.identity_domain
+                .connected_node_entry(peer.as_atom())
+                .is_none()
+        );
+        let entries = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "the queued remote pid retains its disconnected entry"
+        );
+        let events = rx.drain();
+        assert!(
+            events.iter().any(|event| matches!(event, DistEvent::NodeDown { link_pairs, .. } if link_pairs == &[(local.clone(), DreamPid::external(remote.clone()))]))
+        );
+        drop(events);
+        assert!(
+            node.identity_domain
+                .snapshot_node_entries(|_| {})
+                .unwrap()
+                .is_empty()
+        );
         drop(accepted);
     }
 
@@ -6751,7 +6942,7 @@ mod tests {
             );
             let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 
-            node.fail_uncertain_connection(&peer, &tx);
+            node.fail_uncertain_connection(&peer, &tx).unwrap();
 
             assert_eq!(node.connection_count(), 0);
             let events = rx.drain();
@@ -6880,7 +7071,7 @@ mod tests {
             let mut node = dream_node(&at);
             let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
             node.disconnect_and_fanout(&node_name("never_connected@host"), &tx)
-                .await;
+                .await.unwrap();
             assert_eq!(node.connection_count(), 0);
             assert!(
                 rx.is_empty(),
@@ -7141,7 +7332,7 @@ mod tests {
             use dreamvm_distribution::apply_events_to_table;
             use dreamvm_resources::DistInbox;
             let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
-            node.nodedown_fanout(peer, cause, &tx);
+            node.nodedown_fanout(peer, cause, &tx).unwrap();
             let events = rx.drain();
             apply_events_to_table(events, pt, at);
         }
@@ -7593,7 +7784,7 @@ mod tests {
                 "no prior connections; peer_creations must start empty"
             );
 
-            node.check_peer_restart(&node_name("peer@host"), 42);
+            node.check_peer_restart(&node_name("peer@host"), 42).unwrap();
 
             assert_eq!(
                 node.peer_creations.get(&node_name("peer@host")).copied(),
@@ -7622,7 +7813,7 @@ mod tests {
             node.peer_creations.insert(node_name("peer@host"), 7);
 
             // Reconnect with the same creation.
-            node.check_peer_restart(&node_name("peer@host"), 7);
+            node.check_peer_restart(&node_name("peer@host"), 7).unwrap();
 
             assert_eq!(
                 node.peer_creations.get(&node_name("peer@host")).copied(),
@@ -7654,7 +7845,7 @@ mod tests {
             node.peer_creations.insert(node_name("peer@host"), 5);
             // No pool entry for "peer@host".
 
-            node.check_peer_restart(&node_name("peer@host"), 6);
+            node.check_peer_restart(&node_name("peer@host"), 6).unwrap();
 
             assert_eq!(
                 node.peer_creations.get(&node_name("peer@host")).copied(),
@@ -7679,6 +7870,7 @@ mod tests {
         fn same_incarnation_replacement_cleans_state_without_node_events() {
             use dreamvm_distribution::DistLinkTable;
             use dreamvm_distribution::DistLocalMonitorTable;
+            use dreamvm_resources::{DistEvent, DistInboxNodeDownCause};
 
             let at = atom_table();
             let mut node = dream_node(&at);
@@ -7713,9 +7905,29 @@ mod tests {
             node.pending_restart_fanouts
                 .push_back(PendingRestartFanout {
                     node: node_name("peer@host"),
-                    link_pairs: link_table.links_on_nodedown(),
-                    local_monitors: monitor_table.entries_on_nodedown(),
-                    old_is_hidden: false,
+                    events: vec![DistEvent::NodeDown {
+                        node: node_name("peer@host"),
+                        cause: DistInboxNodeDownCause::ConnectionClosed,
+                        is_hidden: false,
+                        notify_node_observers: false,
+                        link_pairs: link_table
+                            .links_on_nodedown()
+                            .into_iter()
+                            .map(|(local, remote)| {
+                                (
+                                    local,
+                                    DreamPid::external(remote)
+                                        .retained_in(node.identity_domain())
+                                        .unwrap(),
+                                )
+                            })
+                            .collect(),
+                        local_monitors: super::super::local_monitor_events(
+                            monitor_table.entries_on_nodedown(),
+                            node.identity_domain(),
+                        )
+                        .unwrap(),
+                    }],
                     incarnation_changed: false,
                 });
 
@@ -7729,7 +7941,7 @@ mod tests {
 
                 let (tx, rx) = DistInbox::new_in_domain(node.identity_domain().clone());
 
-                node.drain_pending_restart_fanouts(&tx);
+                node.drain_pending_restart_fanouts(&tx).unwrap();
 
                 assert!(
                     node.pending_restart_fanouts.is_empty(),
@@ -7779,21 +7991,33 @@ mod tests {
         /// Cleanup for the old incarnation must precede nodeup for the replacement.
         #[test]
         fn changed_incarnation_publishes_nodedown_before_nodeup() {
-            use dreamvm_resources::{DistEvent, DistInbox};
+            use dreamvm_resources::{DistEvent, DistInbox, DistInboxNodeDownCause};
 
             let at = atom_table();
             let mut node = dream_node(&at);
             node.pending_restart_fanouts
                 .push_back(PendingRestartFanout {
                     node: node_name("peer@host"),
-                    link_pairs: Vec::new(),
-                    local_monitors: Vec::new(),
-                    old_is_hidden: true,
+                    events: vec![
+                        DistEvent::NodeDown {
+                            node: node_name("peer@host"),
+                            cause: DistInboxNodeDownCause::ConnectionClosed,
+                            is_hidden: true,
+                            notify_node_observers: true,
+                            link_pairs: Vec::new(),
+                            local_monitors: Vec::new(),
+                        },
+                        DistEvent::NodeUp {
+                            node: node_name("peer@host"),
+                            connection_id: None,
+                            is_hidden: false,
+                        },
+                    ],
                     incarnation_changed: true,
                 });
             let (tx, rx) = DistInbox::new_in_domain(dreamvm_term::VmIdentityDomain::new());
 
-            node.drain_pending_restart_fanouts(&tx);
+            node.drain_pending_restart_fanouts(&tx).unwrap();
 
             let events = rx.drain();
             assert!(matches!(
@@ -7823,16 +8047,16 @@ mod tests {
             let mut node = dream_node(&at);
 
             // First call: record creation 10, no prior entry.
-            node.check_peer_restart(&node_name("a@b"), 10);
+            node.check_peer_restart(&node_name("a@b"), 10).unwrap();
             assert!(node.pending_restart_fanouts.is_empty());
 
             // Second call: same creation -- no restart.
-            node.check_peer_restart(&node_name("a@b"), 10);
+            node.check_peer_restart(&node_name("a@b"), 10).unwrap();
             assert!(node.pending_restart_fanouts.is_empty());
 
             // Third call: different creation -- peer restarted, but no pool entry
             // so no stale data to queue.
-            node.check_peer_restart(&node_name("a@b"), 11);
+            node.check_peer_restart(&node_name("a@b"), 11).unwrap();
             assert_eq!(
                 node.peer_creations.get(&node_name("a@b")).copied(),
                 Some(11),
