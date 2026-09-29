@@ -28,6 +28,7 @@ main(_) ->
     zlib_raw(Data),
     zlib_large(),
     zlib_params(),
+    zlib_dictionary_window(),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -92,6 +93,20 @@ zlib_params() ->
     emit("params_roundtrip", atom_to_list(
         zlib:uncompress(Compressed) =:= <<First/binary, Second/binary>>)),
     emit("params_compressed_sha", hex(crypto:hash(sha256, Compressed))).
+
+%% inflateGetDictionary reads the live decoder window, not just a preset.
+zlib_dictionary_window() ->
+    Data = binary:copy(<<"dictionary-window-payload">>, 2000),
+    Compressed = zlib:compress(Data),
+    Z = zlib:open(),
+    ok = zlib:inflateInit(Z),
+    emit("inflate_dict_fresh", atom_to_list(zlib:inflateGetDictionary(Z) =:= <<>>)),
+    Partial = b(zlib:inflate(Z, binary:part(Compressed, 0, 40))),
+    Window = zlib:inflateGetDictionary(Z),
+    emit("inflate_dict_partial", atom_to_list(
+        byte_size(Partial) > 0 andalso Window =:= Partial)),
+    emit("inflate_dict_sha", hex(crypto:hash(sha256, Window))),
+    ok = zlib:close(Z).
 "##;
 
 /// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
@@ -119,6 +134,8 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "large_gzip_roundtrip|true")
             && otp.iter().any(|l| l == "large_zip_roundtrip|true")
             && otp.iter().any(|l| l == "params_roundtrip|true")
+            && otp.iter().any(|l| l == "inflate_dict_fresh|true")
+            && otp.iter().any(|l| l == "inflate_dict_partial|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
         "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")

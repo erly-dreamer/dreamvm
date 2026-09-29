@@ -1534,6 +1534,9 @@ The preloaded reset wrappers replace their raw public callbacks.
 Selected `deflateParams_nif/3` changes the live stream after the wrapper's
 sync flush and retains the libz status across refusal. The wrapper saves the
 flush progress for the next deflate call, and its raw callback is deleted.
+Selected `inflateGetDictionary_nif/1` reads the live libz decoder window,
+including bytes produced after a partial decode, and replaces the raw public
+callback. The pinned `zlib.erl` wrapper handles unsupported host versions.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

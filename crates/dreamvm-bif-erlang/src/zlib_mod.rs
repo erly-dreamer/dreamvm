@@ -1299,6 +1299,79 @@ pub fn bif_zlib_inflate_init_nif_selected<'call>(
     outcome
 }
 
+/// Return the live inflate history window, as OTP's private NIF does.
+/// A cached preset dictionary is insufficient after decoding moves the
+/// window, so read the selected libz stream itself.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflateGetDictionary_nif",
+    arity = 1,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_get_dictionary_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(32 * 1024).is_err() {
+        return selected_zlib_raise(call, ExceptionSpec::SystemLimit);
+    }
+    bytes.resize(32 * 1024, 0);
+    let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+    let StreamState::Inflate(inflate) = &mut *state else {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("not_initialized"));
+    };
+    let decoder = inflate
+        .selected_dec
+        .as_mut()
+        .expect("selected inflate state holds its live libz decoder");
+    let window: &mut [u8; 32 * 1024] = bytes
+        .as_mut_slice()
+        .try_into()
+        .expect("reserved inflate dictionary has exact size");
+    let length = match decoder.get_dictionary(window) {
+        Ok(length) => length,
+        Err(InflateStatus::StreamError) => {
+            return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error"));
+        }
+        Err(InflateStatus::DataError) => {
+            return selected_zlib_raise(call, ExceptionSpec::ErrorName("data_error"));
+        }
+        Err(InflateStatus::MemoryError) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("mem_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+        Err(_) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("unknown_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+    };
+    drop(state);
+    bytes.truncate(length);
+    call.return_binary(args, bytes).unwrap_or_else(|rejection| {
+        selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+    })
+}
+
 /// Enqueue the binary vector produced by `erlang:iolist_to_iovec/1` in the
 /// preloaded wrapper. The selected iovec producer yields while flattening
 /// nested iodata, and this continuation copies its binary into a source-free
@@ -3642,38 +3715,6 @@ pub fn bif_zlib_inflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term
     })
 }
 
-/// `zlib:inflateGetDictionary(Z) -> Dictionary`
-///
-/// Retrieve the current inflate dictionary. Returns the bytes supplied to the
-/// last `inflateSetDictionary/2` call, or `<<>>` if no dictionary has been
-/// set.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `inflateGetDictionary/1` ->
-/// `inflateGetDictionary_nif/1`; NIF calls `inflateGetDictionary` on the
-/// underlying `z_stream`. Returns `<<>>` when no dictionary is active.
-///
-/// OTP probe (OTP 29.0.5):
-/// ```text
-/// %% With no dict set:
-/// <<>> = zlib:inflateGetDictionary(Z).          %% returns <<>>
-/// %% After inflateSetDictionary:
-/// <<"hello world dictionary">> = zlib:inflateGetDictionary(Z).
-/// ```
-#[dreamvm_bif_macro::bif(module = "zlib", name = "inflateGetDictionary", arity = 1, cost = 5)]
-pub fn bif_zlib_inflate_get_dictionary(z: Term) -> Result<Term, Exception> {
-    with_stream(&z, |stream| {
-        let guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &*guard {
-            StreamState::Inflate(is) => {
-                let bytes = is.dict.clone().unwrap_or_default();
-                Ok(binary_term(bytes))
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(not_initialized()),
-        }
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -4266,43 +4307,6 @@ mod tests {
         let err = bif_zlib_inflate_3_inner(z, Term::binary(vec![1, 2, 3, 4, 5, 6]), Term::int(42))
             .expect_err("the stream fails first");
         assert_eq!(err.value, atom_of(b"data_error"));
-    }
-
-    // -----------------------------------------------------------------------
-    // inflateSetDictionary + inflateGetDictionary tests
-    // -----------------------------------------------------------------------
-
-    /// `inflateGetDictionary/1` on an initialised stream with no dict set
-    /// returns `<<>>`.
-    ///
-    /// OTP probe (OTP 29.0.5): fresh inflateInit -> inflateGetDictionary -> `<<>>`.
-    #[test]
-    fn inflate_get_dictionary_no_dict_returns_empty_binary() {
-        let z = bif_zlib_open_inner().unwrap();
-        bif_zlib_inflate_init_1_inner(z.clone()).unwrap();
-
-        let r = bif_zlib_inflate_get_dictionary_inner(z.clone()).unwrap();
-        match r.view() {
-            ReprView::Binary(b) => assert!(b.is_empty(), "expected empty binary, got {:?}", b),
-            _ => panic!("expected binary"),
-        }
-
-        bif_zlib_close_inner(z).unwrap();
-    }
-
-    /// `inflateGetDictionary/1` on an uninitialised stream raises
-    /// `not_initialized`.
-    ///
-    /// OTP probe (OTP 29.0.5): open() -> inflateGetDictionary -> error:not_initialized.
-    #[test]
-    fn inflate_get_dictionary_on_uninit_raises_not_initialized() {
-        let z = bif_zlib_open_inner().unwrap();
-        let err = bif_zlib_inflate_get_dictionary_inner(z.clone()).unwrap_err();
-        match err.value.view() {
-            ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "not_initialized"),
-            _ => panic!("expected not_initialized, got {:?}", err.value),
-        }
-        bif_zlib_close_inner(z).unwrap();
     }
 
     // -----------------------------------------------------------------------

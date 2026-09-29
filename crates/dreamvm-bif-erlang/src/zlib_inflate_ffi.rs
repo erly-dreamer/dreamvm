@@ -23,6 +23,17 @@ use libz_sys::{
     inflateReset, uInt, z_stream, zlibVersion,
 };
 
+// libz-sys leaves this stable zlib entry point commented out in its binding.
+// OTP's zlib NIF uses it to report the decoder's current history window.
+unsafe extern "C" {
+    #[link_name = "inflateGetDictionary"]
+    fn inflate_get_dictionary(
+        strm: *mut z_stream,
+        dictionary: *mut Bytef,
+        dict_length: *mut uInt,
+    ) -> c_int;
+}
+
 /// Exact result of zlib's `inflateInit2_` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InflateInitError {
@@ -172,6 +183,24 @@ impl RawInflate {
         InflateStatus::from_zlib(unsafe { inflateReset(p) })
     }
 
+    /// Copy the current decoder history into OTP's 32 KiB dictionary buffer.
+    /// The caller owns the buffer, and libz retains no pointer to it.
+    pub(crate) fn get_dictionary(
+        &mut self,
+        output: &mut [u8; 32 * 1024],
+    ) -> Result<usize, InflateStatus> {
+        let p = self.strm.as_mut_ptr();
+        let mut len: uInt = 0;
+        // SAFETY: `p` is a live, exclusively borrowed stream. `output` is the
+        // full maximum history window and remains writable for this call.
+        let status = unsafe { inflate_get_dictionary(p, output.as_mut_ptr(), &mut len) };
+        if status == Z_OK {
+            Ok(len as usize)
+        } else {
+            Err(InflateStatus::from_zlib(status))
+        }
+    }
+
     /// End the stream once and return the exact zlib status. Consuming the
     /// owner prevents a codec call after the stream has been freed.
     pub(crate) fn end(mut self) -> InflateStatus {
@@ -248,5 +277,31 @@ mod tests {
         assert_eq!(decoded, input);
         assert_eq!(offset, compressed.len());
         assert_eq!(decoder.end(), InflateStatus::Ok);
+    }
+
+    #[test]
+    fn dictionary_reads_the_live_partial_decode_window() {
+        let input = b"dictionary-window-payload".repeat(2_000);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&input).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut decoder = RawInflate::new(15).unwrap();
+        let mut window = [0; 32 * 1024];
+        assert_eq!(decoder.get_dictionary(&mut window), Ok(0));
+
+        let mut decoded = Vec::new();
+        let mut offset = 0;
+        while decoded.is_empty() {
+            let end = (offset + 40).min(compressed.len());
+            let mut output = [0; 8 * 1024];
+            let step = decoder.step(&compressed[offset..end], &mut output).unwrap();
+            offset += step.consumed;
+            decoded.extend_from_slice(&output[..step.produced]);
+            assert_ne!(step.status, InflateStatus::StreamEnd);
+            assert!(step.consumed != 0 || step.produced != 0);
+        }
+        let len = decoder.get_dictionary(&mut window).unwrap();
+        assert_eq!(&window[..len], decoded.as_slice());
     }
 }
