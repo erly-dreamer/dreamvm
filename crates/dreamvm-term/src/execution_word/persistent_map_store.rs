@@ -14139,6 +14139,132 @@ impl OwnedSemanticNestedStoreSorter {
     }
 }
 
+pub(super) enum OwnedSemanticNestedStoreCompareProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+/// Reborrows one Store key pair from immutable physical checkpoints. Its pair
+/// cursor retains only semantic loci across reductions. Map-valued keys need
+/// the full cross-backing prepared source and remain an explicit rejection.
+pub(super) struct OwnedSemanticNestedStoreSortComparator {
+    active: Option<OwnedSemanticNestedStoreSortCompare>,
+    pair: OwnedSemanticPairCursor<ResolvedFragmentRoot>,
+}
+
+impl OwnedSemanticNestedStoreSortComparator {
+    pub(super) fn new() -> Self {
+        Self {
+            active: None,
+            pair: OwnedSemanticPairCursor::new(),
+        }
+    }
+
+    pub(super) fn reserve_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        self.pair.reserve_capacity(required_tasks, required_seen)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        sorter: &mut OwnedSemanticNestedStoreSorter,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticNestedStoreCompareProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store comparison needs work budget",
+            });
+        }
+        let request = sorter.awaiting.ok_or(PersistentMapRejection::SemanticContract {
+            message: "owned semantic nested Store sorter has no comparison request",
+        })?;
+        if self.active.is_some_and(|active| active != request) {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic nested Store comparison request changed",
+            });
+        }
+        let result = {
+            let order = sorter.current_order()?;
+            let store = sorter
+                .builder
+                .discovery
+                .stores
+                .get(request.store)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let left_checkpoint = *sorter
+                .builder
+                .discovery
+                .entry_checkpoints
+                .get(
+                    order
+                        .checkpoint_start
+                        .checked_add(request.left_entry)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let right_checkpoint = *sorter
+                .builder
+                .discovery
+                .entry_checkpoints
+                .get(
+                    order
+                        .checkpoint_start
+                        .checked_add(request.right_entry)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                )
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            let left = store
+                .map
+                .entry_from_checkpoint(left_checkpoint)
+                .map_err(map_snapshot_resume_error)?;
+            let right = store
+                .map
+                .entry_from_checkpoint(right_checkpoint)
+                .map_err(map_snapshot_resume_error)?;
+            let left_source = PersistentRootSemanticSource::new(left.key())?;
+            let right_source = PersistentRootSemanticSource::new(right.key())?;
+            self.pair
+                .resume(&left_source, &right_source, work_budget)?
+        };
+        self.active = Some(request);
+        match result {
+            OwnedSemanticPairProgress::Pending { work_charged } => {
+                Ok(OwnedSemanticNestedStoreCompareProgress::Pending { work_charged })
+            }
+            OwnedSemanticPairProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen,
+            } => Ok(OwnedSemanticNestedStoreCompareProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen,
+            }),
+            OwnedSemanticPairProgress::Ready {
+                work_charged,
+                ordering,
+            } => {
+                sorter.supply_comparison(ordering)?;
+                self.pair.reset_after_ready()?;
+                self.active = None;
+                Ok(OwnedSemanticNestedStoreCompareProgress::Ready { work_charged })
+            }
+        }
+    }
+}
+
 fn fragment_object_field_count(
     owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
@@ -19151,48 +19277,27 @@ mod tests {
         assert_eq!(builder.order_indices[0..2], [0, 1]);
         assert_eq!(builder.order_indices[2], 0);
         let mut sorter = OwnedSemanticNestedStoreSorter::new(builder).unwrap();
+        let mut comparator = OwnedSemanticNestedStoreSortComparator::new();
         loop {
             match sorter.resume(1).unwrap() {
                 OwnedSemanticNestedStoreSortProgress::Pending { work_charged: 1 } => {}
                 OwnedSemanticNestedStoreSortProgress::NeedCapacity {
                     required_scratch, ..
                 } => sorter.reserve_scratch(required_scratch).unwrap(),
-                OwnedSemanticNestedStoreSortProgress::Compare { request, .. } => {
-                    let order = sorter.builder.orders[request.store];
-                    let store = &sorter.builder.discovery.stores[request.store];
-                    let left = store
-                        .map
-                        .entry_from_checkpoint(
-                            sorter.builder.discovery.entry_checkpoints
-                                [order.checkpoint_start + request.left_entry],
-                        )
-                        .unwrap();
-                    let right = store
-                        .map
-                        .entry_from_checkpoint(
-                            sorter.builder.discovery.entry_checkpoints
-                                [order.checkpoint_start + request.right_entry],
-                        )
-                        .unwrap();
-                    let left_source = PersistentRootSemanticSource::new(left.key()).unwrap();
-                    let right_source = PersistentRootSemanticSource::new(right.key()).unwrap();
-                    let mut pair = OwnedSemanticPairCursor::<ResolvedFragmentRoot>::new();
-                    let ordering = loop {
-                        match pair.resume(&left_source, &right_source, 1).unwrap() {
-                            OwnedSemanticPairProgress::Pending { work_charged: 1 } => {}
-                            OwnedSemanticPairProgress::NeedCapacity {
+                OwnedSemanticNestedStoreSortProgress::Compare { .. } => loop {
+                    match comparator.resume(&mut sorter, 1).unwrap() {
+                        OwnedSemanticNestedStoreCompareProgress::Pending { work_charged: 1 } => {}
+                        OwnedSemanticNestedStoreCompareProgress::NeedCapacity {
                                 required_tasks,
                                 required_seen,
                                 ..
-                            } => pair
-                                .reserve_capacity(required_tasks, required_seen)
-                                .unwrap(),
-                            OwnedSemanticPairProgress::Ready { ordering, .. } => break ordering,
-                            _ => panic!("Store key comparison exceeded its one-step budget"),
-                        }
-                    };
-                    sorter.supply_comparison(ordering).unwrap();
-                }
+                        } => comparator
+                            .reserve_capacity(required_tasks, required_seen)
+                            .unwrap(),
+                        OwnedSemanticNestedStoreCompareProgress::Ready { .. } => break,
+                        _ => panic!("Store key comparison exceeded its one-step budget"),
+                    }
+                },
                 OwnedSemanticNestedStoreSortProgress::Ready { .. } => break,
                 _ => panic!("nested Store sort exceeded its one-step budget"),
             }
