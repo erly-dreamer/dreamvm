@@ -103,6 +103,10 @@ The default-session `trace_pattern('receive', Source, [])` selects the receive
 match-spec target and publishes its immutable program to the receive event
 slot at one trace generation. The receive route snapshots that program at
 enqueue. Evaluation and destination-owned event publication remain separate.
+The session-scoped private `erts_internal:trace_pattern/4` uses the same source
+holder after validating and retaining its exact live session handle. Publication
+checks that session again under the trace registry lock; a destroyed session
+raises the OTP `session` cause instead of writing into the default session.
 
 `Process` is the ordinary `LatencyPolicy` specialization. The scheduler keeps
 process ownership outside this crate and lends the interpreter the tables and

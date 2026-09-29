@@ -355,6 +355,19 @@ pub enum TermRefWalkVisit {
 }
 
 impl<'view> TermRef<'view> {
+    /// Lend the exact owner-joined lower view to one lexical consumer.
+    ///
+    /// The higher-ranked callback cannot retain the view or extract its
+    /// resident word. This joins BIF and interpreter readers at one lower
+    /// validation authority without constructing a second term owner.
+    #[doc(hidden)]
+    pub fn with_joined<R>(
+        self,
+        read: impl for<'joined> FnOnce(&'joined RegionSetTermRef<'joined>) -> R,
+    ) -> R {
+        read(self.joined)
+    }
+
     /// Compare two values' physical BEAM word identity within one lexical call.
     ///
     /// Equal heap terms with distinct cells return false. This exposes only a

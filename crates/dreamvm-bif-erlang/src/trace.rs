@@ -45,6 +45,8 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::MagicPayload;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::RegionSetTermRef;
 use dreamvm_term::Pid as DreamPid;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ErasedResource, OffHeapTerm, ReprView, ResourceRef, Term};
@@ -423,7 +425,9 @@ fn selected_monitor_session_specifier(
     if let Some(atom) = term.as_atom()? {
         return Ok((atom.as_str() == "legacy").then_some(SelectedMonitorSessionSpecifier::Legacy));
     }
-    Ok(selected_session_argument(term)?.map(SelectedMonitorSessionSpecifier::Custom))
+    Ok(term
+        .with_joined(selected_session_argument)?
+        .map(SelectedMonitorSessionSpecifier::Custom))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -464,6 +468,19 @@ pub fn resolve_selected_trace_session(
     term: TermRef<'_>,
 ) -> Result<Option<Arc<SelectedTraceSessionHandle>>, dreamvm_term::RegionSetTermProjectionRejection>
 {
+    term.with_joined(|joined| resolve_selected_trace_session_region(vm, joined))
+}
+
+/// Resolve one selected trace session from an interpreter-owned lexical view.
+///
+/// The BIF facade and interpreter both enter the same exact handle parser.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn resolve_selected_trace_session_region(
+    vm: &crate::vm_registries::VmRegistries,
+    term: &RegionSetTermRef<'_>,
+) -> Result<Option<Arc<SelectedTraceSessionHandle>>, dreamvm_term::RegionSetTermProjectionRejection>
+{
     let Some(argument) = selected_session_argument(term)? else {
         return Ok(None);
     };
@@ -479,7 +496,7 @@ pub fn resolve_selected_trace_session(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_session_weak_parts(
-    term: TermRef<'_>,
+    term: &RegionSetTermRef<'_>,
 ) -> Result<Option<(Atom, u64)>, dreamvm_term::RegionSetTermProjectionRejection> {
     if term.tuple_arity()? != Some(2) {
         return Ok(None);
@@ -498,12 +515,12 @@ fn selected_session_weak_parts(
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_session_argument(
-    term: TermRef<'_>,
+    term: &RegionSetTermRef<'_>,
 ) -> Result<Option<SelectedSessionArgument>, dreamvm_term::RegionSetTermProjectionRejection> {
     if term.tuple_arity()? != Some(2) {
         return Ok(None);
     }
-    let weak = match term.with_tuple_element(1, selected_session_weak_parts)? {
+    let weak = match term.with_tuple_element(1, |child| selected_session_weak_parts(&child))? {
         Some(Ok(Some(weak))) => weak,
         Some(Err(error)) => return Err(error),
         _ => {
@@ -512,16 +529,16 @@ fn selected_session_argument(
         }
     };
     let strong = match term.with_tuple_element(0, |first| {
-        first.with_magic_ref(|magic| {
-            magic.with_downcast::<SelectedTraceSessionHandle, _>(|handle| {
-                (magic.identity_matches(handle.reference_identity())
+        first.with_magic_ref(|identity, payload| {
+            payload.downcast_ref::<SelectedTraceSessionHandle>().and_then(|handle| {
+                (identity == handle.reference_identity()
                     && handle.identity().name() == &weak.0
                     && handle.identity().weak_id() == weak.1)
                     .then_some(handle.identity().id())
             })
         })
     })? {
-        Some(Ok(Some(Some(Some(id))))) => Some(id),
+        Some(Ok(Some(Some(id)))) => Some(id),
         Some(Err(error)) => return Err(error),
         _ => None,
     };
@@ -819,7 +836,7 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
-    let argument = match args.with_term_ref(0, selected_session_argument) {
+    let argument = match args.with_term_ref(0, |term| term.with_joined(selected_session_argument)) {
         Ok(Ok(Some(argument))) => argument,
         Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::BadOption),
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
@@ -1166,6 +1183,8 @@ pub struct SelectedTracePatternPublicationConflict {
     pub publication: SelectedTracePatternPublication,
     /// Current provider generation for an explicit retry.
     pub current_generation: u64,
+    /// The custom session was destroyed before this publication.
+    pub missing_session: bool,
 }
 
 /// Observe the current selected trace-pattern generation.
@@ -1215,16 +1234,18 @@ pub fn publish_selected_call_pattern_if_generation(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
-    if current_generation != expected_generation {
-        return Err(SelectedTracePatternPublicationConflict {
-            publication,
-            current_generation,
-        });
-    }
     if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
             current_generation,
+            missing_session: true,
+        });
+    }
+    if current_generation != expected_generation {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+            missing_session: false,
         });
     }
     let registry = sessions.get_or_default_mut(session_id);
@@ -1289,16 +1310,18 @@ pub fn publish_selected_message_pattern_if_generation(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current_generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
-    if current_generation != expected_generation {
-        return Err(SelectedTracePatternPublicationConflict {
-            publication,
-            current_generation,
-        });
-    }
     if session_id != SESSION_DEFAULT && sessions.get(session_id).is_none() {
         return Err(SelectedTracePatternPublicationConflict {
             publication,
             current_generation,
+            missing_session: true,
+        });
+    }
+    if current_generation != expected_generation {
+        return Err(SelectedTracePatternPublicationConflict {
+            publication,
+            current_generation,
+            missing_session: false,
         });
     }
     let (on, program) = match publication {
@@ -2779,7 +2802,7 @@ pub fn bif_erts_internal_trace_4_selected<'call>(
     args: BifArgs<'call>,
     _process: &mut ProcessBifContext<'_>,
 ) -> NativeOutcome<'call> {
-    let argument = match args.with_term_ref(0, selected_session_argument) {
+    let argument = match args.with_term_ref(0, |term| term.with_joined(selected_session_argument)) {
         Ok(Ok(Some(argument))) => argument,
         Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Session),
         Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),

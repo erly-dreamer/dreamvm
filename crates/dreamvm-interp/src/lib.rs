@@ -6671,8 +6671,9 @@ struct SelectedTracePatternDispatch {
 
 #[cfg(feature = "term-heap-kernel-migration")]
 struct SelectedTracePatternPlan {
-    session_id: u64,
+    session_handle: Option<Arc<dreamvm_trace::registry::SelectedTraceSessionHandle>>,
     subject: SelectedTracePatternSubject,
+    source_index: usize,
     local: bool,
     expected_vm_generation: u64,
     match_count: usize,
@@ -20709,7 +20710,7 @@ struct SelectedTracePatternCallSubject {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedTracePatternSubject {
     Call(SelectedTracePatternCallSubject),
-    Receive,
+    Message(dreamvm_trace::registry::SelectedMessageTraceClass),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -20717,7 +20718,12 @@ impl SelectedTracePatternSubject {
     fn target(&self) -> dreamvm_bif_traits::TraceMatchSpecTarget {
         match self {
             Self::Call(_) => dreamvm_bif_traits::TraceMatchSpecTarget::Call,
-            Self::Receive => dreamvm_bif_traits::TraceMatchSpecTarget::Receive,
+            Self::Message(dreamvm_trace::registry::SelectedMessageTraceClass::Send) => {
+                dreamvm_bif_traits::TraceMatchSpecTarget::Send
+            }
+            Self::Message(dreamvm_trace::registry::SelectedMessageTraceClass::Receive) => {
+                dreamvm_bif_traits::TraceMatchSpecTarget::Receive
+            }
         }
     }
 }
@@ -21538,7 +21544,14 @@ fn decode_selected_trace_pattern_subject(
 ) -> Result<SelectedTracePatternSubject, ()> {
     with_selected_resident_term(context, word, |subject| {
         if subject.atom_name_is("receive").map_err(|_| ())? {
-            return Ok(SelectedTracePatternSubject::Receive);
+            return Ok(SelectedTracePatternSubject::Message(
+                dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+            ));
+        }
+        if subject.atom_name_is("send").map_err(|_| ())? {
+            return Ok(SelectedTracePatternSubject::Message(
+                dreamvm_trace::registry::SelectedMessageTraceClass::Send,
+            ));
         }
         if subject.tuple_arity().map_err(|_| ())? != Some(3) {
             return Err(());
@@ -37842,9 +37855,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ) {
             return Err(SelectedTracePatternSourceFailure::StaleRequest);
         }
+        let source_index = self
+            .selected_trace_pattern_compile
+            .as_ref()
+            .expect("validated selected trace-pattern holder")
+            .plan
+            .source_index;
         let source = self
             .x_regs
-            .get(1)
+            .get(source_index)
             .copied()
             .ok_or(SelectedTracePatternSourceFailure::SourceUnavailable)?;
         let detach = match heap_scope.start_owned_term_cohort_detach(lease, &[source]) {
@@ -41230,6 +41249,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         function: &'static str,
         arity: usize,
     ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        self.request_bif_badarg_cause_materialization(module, function, arity, "badopt")
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_bif_session_materialization(
+        &mut self,
+        module: &'static str,
+        function: &'static str,
+        arity: usize,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
+        self.request_bif_badarg_cause_materialization(module, function, arity, "session")
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn request_bif_badarg_cause_materialization(
+        &mut self,
+        module: &'static str,
+        function: &'static str,
+        arity: usize,
+        cause: &'static str,
+    ) -> Result<InterpError, ResidentExceptionMaterializationFailure> {
         if arity > self.x_regs.len() {
             return Err(ResidentExceptionMaterializationFailure::StaleRequest);
         }
@@ -41252,7 +41292,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Atom::from_utf8(function.as_bytes())
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
             )?;
-            let cause = builder.atom(Atom::known("badopt"))?;
+            let cause = builder.atom(Atom::known(cause))?;
             let error_module = builder.atom(Atom::known("erl_erts_errors"))?;
             let error_info = builder.ordered_atom_map(&[
                 (Atom::known("cause"), cause),
@@ -63557,7 +63597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "term-heap-kernel-migration")]
         if func_name == "trace_pattern"
             && ((module_name == "erlang" && matches!(arity, 2 | 3))
-                || (module_name == "erts_internal" && arity == 3))
+                || (module_name == "erts_internal" && matches!(arity, 3 | 4)))
         {
             let module = if module_name == "erlang" {
                 "erlang"
@@ -64224,6 +64264,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]
+    fn selected_trace_pattern_session_error(&mut self) -> InterpError {
+        self.process
+            .request_bif_session_materialization("erts_internal", "trace_pattern", 4)
+            .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
     fn selected_trace_badarg(&mut self) -> InterpError {
         self.process
             .request_bif_badarg_materialization("erlang", "trace", 3)
@@ -64455,23 +64502,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         plan: &SelectedTracePatternPlan,
         publication: dreamvm_bif_erlang::trace::SelectedTracePatternPublication,
     ) -> Result<u64, dreamvm_bif_erlang::trace::SelectedTracePatternPublicationConflict> {
+        let session_id = plan
+            .session_handle
+            .as_ref()
+            .map_or(dreamvm_trace::registry::SESSION_DEFAULT, |handle| {
+                handle.identity().id()
+            });
         match &plan.subject {
             SelectedTracePatternSubject::Call(call) => {
                 dreamvm_bif_erlang::trace::publish_selected_call_pattern_if_generation(
                     vm,
                     plan.expected_vm_generation,
-                    plan.session_id,
+                    session_id,
                     call.key.clone(),
                     plan.local,
                     publication,
                 )
             }
-            SelectedTracePatternSubject::Receive => {
+            SelectedTracePatternSubject::Message(class) => {
                 dreamvm_bif_erlang::trace::publish_selected_message_pattern_if_generation(
                     vm,
                     plan.expected_vm_generation,
-                    plan.session_id,
-                    dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+                    session_id,
+                    *class,
                     publication,
                 )
             }
@@ -64498,24 +64551,42 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let (Some(vm), Some(terms)) = (ctx.vm_registries, ctx.term_context) else {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             };
-            let subject = match decode_selected_trace_pattern_subject(terms, self.process.x_regs[0])
-            {
+            let offset = usize::from(arity == 4);
+            let session_handle = if offset == 1 {
+                match with_selected_resident_term(terms, self.process.x_regs[0], |session| {
+                    dreamvm_bif_erlang::trace::resolve_selected_trace_session_region(vm, &session)
+                        .map_err(|_| ())
+                }) {
+                    Ok(Some(handle)) => Some(handle),
+                    Ok(None) | Err(()) => {
+                        return Err(self.selected_trace_pattern_session_error());
+                    }
+                }
+            } else {
+                None
+            };
+            let subject = match decode_selected_trace_pattern_subject(
+                terms,
+                self.process.x_regs[offset],
+            ) {
                 Ok(subject) => subject,
                 Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
             };
             let local = if arity == 2 {
                 false
             } else {
-                match decode_selected_trace_pattern_flags(terms, self.process.x_regs[2]) {
+                match decode_selected_trace_pattern_flags(terms, self.process.x_regs[offset + 2]) {
                     Ok(local) => local,
                     Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
                 }
             };
-            if matches!(&subject, SelectedTracePatternSubject::Receive) && local {
+            if matches!(&subject, SelectedTracePatternSubject::Message(_)) && local {
                 return Err(self.selected_trace_pattern_badarg(module, arity));
             }
-            let source = match classify_selected_trace_pattern_source(terms, self.process.x_regs[1])
-            {
+            let source = match classify_selected_trace_pattern_source(
+                terms,
+                self.process.x_regs[offset + 1],
+            ) {
                 Ok(source) => source,
                 Err(()) => return Err(self.selected_trace_pattern_badarg(module, arity)),
             };
@@ -64532,13 +64603,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         )
                     })
                     .unwrap_or(0),
-                SelectedTracePatternSubject::Receive => 1,
+                SelectedTracePatternSubject::Message(_) => 1,
             };
             let expected_vm_generation =
                 dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
             let plan = SelectedTracePatternPlan {
-                session_id: dreamvm_trace::registry::SESSION_DEFAULT,
+                session_handle,
                 subject,
+                source_index: offset + 1,
                 local,
                 expected_vm_generation,
                 match_count,
@@ -64562,9 +64634,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                         SelectedTracePatternSourceKind::Compile => unreachable!(),
                     };
-                    if Self::publish_selected_trace_pattern(vm, &plan, publication)
-                    .is_err()
+                    if let Err(conflict) =
+                        Self::publish_selected_trace_pattern(vm, &plan, publication)
                     {
+                        if conflict.missing_session {
+                            return Err(self.selected_trace_pattern_session_error());
+                        }
                         return Err(InterpError::SelectedTraceSemanticService {
                             resume_ip: self.process.ip,
                             allocation_retry: false,
@@ -64723,6 +64798,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 )
             }
             Err(conflict) => {
+                if conflict.missing_session {
+                    return Err(self.selected_trace_pattern_session_error());
+                }
                 let dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program) =
                     conflict.publication
                 else {

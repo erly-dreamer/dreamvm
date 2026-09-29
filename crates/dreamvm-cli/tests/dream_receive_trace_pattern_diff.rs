@@ -25,6 +25,13 @@ const PROBE_BODY: &str = r#"
     io:format("BAD_HEAD=~p~n", [outcome(fun() ->
         erlang:trace_pattern('receive', Bad, []) end)]),
     io:format("CLEAR=~p~n", [erlang:trace_pattern('receive', false, [])]),
+    Session = trace:session_create(pattern_diff, self(), []),
+    io:format("SESSION_COMPILE=~p~n", [outcome(fun() ->
+        trace:recv(Session, Good, []) end)]),
+    io:format("SESSION_CLEAR=~p~n", [trace:recv(Session, false, [])]),
+    trace:session_destroy(Session),
+    io:format("STALE_SESSION=~p~n", [outcome(fun() ->
+        trace:recv(Session, true, []) end)]),
     halt(0).
 
 outcome(F) ->
@@ -56,7 +63,11 @@ fn receive_trace_pattern_compiler_matches_pinned_otp() {
     };
     let script = probe();
     let otp = run(Command::new(otp_root.join("bin/escript")).arg(&script));
-    assert_eq!(otp, "COMPILE={ok,1}\nBAD_HEAD={error,badarg}\nCLEAR=1\n");
+    assert_eq!(
+        otp,
+        "COMPILE={ok,1}\nBAD_HEAD={error,badarg}\nCLEAR=1\n\
+         SESSION_COMPILE={ok,1}\nSESSION_CLEAR=1\nSTALE_SESSION={error,badarg}\n"
+    );
 
     let dream = run(Command::new(PathBuf::from(env!("CARGO_BIN_EXE_dreamvm")))
         .arg("escript")
