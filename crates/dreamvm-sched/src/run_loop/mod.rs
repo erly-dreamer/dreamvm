@@ -2509,15 +2509,18 @@ impl Scheduler {
                 SelectedSystemProfileTarget::Process(pid) => {
                     let plan = match event.destination_plan() {
                         Ok(plan) => plan,
-                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => return false,
+                        Err(
+                            dreamvm_term::RegionSetTermBuildRejection::Allocation
+                            | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                        ) => return false,
                         Err(error) => panic!("valid profile event build failed: {error:?}"),
                     };
-                    if self
+                    match self
                         .kernel
                         .publish_selected_message_build_plan(&pid, plan, true)
-                        .is_err()
                     {
-                        return false;
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(_) => return false,
                     }
                 }
                 SelectedSystemProfileTarget::Port(port) => {
