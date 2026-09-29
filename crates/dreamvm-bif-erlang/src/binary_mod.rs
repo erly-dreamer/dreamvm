@@ -3675,6 +3675,7 @@ pub fn bif_binary_encode_unsigned_2_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_decode_unsigned_1` (~line 2828).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
 pub fn bif_binary_decode_unsigned_1(bin: Term) -> Result<Term, Exception> {
     decode_unsigned_inner(&bin, true)
@@ -3684,6 +3685,7 @@ pub fn bif_binary_decode_unsigned_1(bin: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_decode_unsigned_2` (~line 2833).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
 pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term, Exception> {
     let big = parse_endianness(&endianness)?;
@@ -3695,6 +3697,7 @@ pub fn bif_binary_decode_unsigned_2(bin: Term, endianness: Term) -> Result<Term,
 /// Takes a binary and interprets it as a non-negative integer in the given
 /// byte order.  Leading zero bytes (MSB side) are ignored, matching OTP's
 /// behaviour of stripping them before constructing the integer.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception> {
     let bytes = match bin.view() {
         ReprView::Binary(b) => b,
@@ -3737,10 +3740,93 @@ fn decode_unsigned_inner(bin: &Term, big_endian: bool) -> Result<Term, Exception
     Ok(Term::bigint_or_int(n))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_decode_unsigned<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    has_endianness: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let prepared = (|| {
+        let big_endian = if has_endianness {
+            let endian = args
+                .with_term_ref(1, |value| value.as_atom())
+                .map_err(crate::arith::selected_access_exception)?
+                .map_err(crate::arith::selected_projection_exception)?
+                .ok_or(ExceptionSpec::Badarg)?;
+            match endian.as_str() {
+                "big" => true,
+                "little" => false,
+                _ => return Err(ExceptionSpec::Badarg),
+            }
+        } else {
+            true
+        };
+        let number = args
+            .with_term_ref(0, |value| {
+                value.with_binary_bytes(|bytes| {
+                    if big_endian {
+                        let first = bytes
+                            .iter()
+                            .position(|byte| *byte != 0)
+                            .unwrap_or(bytes.len());
+                        let significant = &bytes[first..];
+                        NumBigInt::from_bytes_be(Sign::Plus, significant)
+                    } else {
+                        let end = bytes
+                            .iter()
+                            .rposition(|byte| *byte != 0)
+                            .map_or(0, |index| index + 1);
+                        let significant = &bytes[..end];
+                        NumBigInt::from_bytes_le(Sign::Plus, significant)
+                    }
+                })
+            })
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        Ok::<_, ExceptionSpec>(number)
+    })();
+    match prepared {
+        Ok(number) => match call.return_built(args, &[], move |builder| {
+            let integer = builder.bigint(number)?;
+            builder.select(integer)
+        }) {
+            Ok(result) => result,
+            Err(rejection) => call
+                .raise(crate::arith::selected_install_exception(rejection))
+                .expect("rejected unsigned decoding leaves the exception terminal available"),
+        },
+        Err(exception) => call
+            .raise(exception)
+            .expect("invalid unsigned decoding leaves the exception terminal available"),
+    }
+}
+
+/// Decode a whole-byte binary using OTP's default big-endian byte order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 1, cost = 1)]
+pub fn bif_binary_decode_unsigned_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_decode_unsigned(call, args, false)
+}
+
+/// Decode a whole-byte binary using the requested big or little byte order.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "decode_unsigned", arity = 2, cost = 1)]
+pub fn bif_binary_decode_unsigned_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_decode_unsigned(call, args, true)
+}
+
 /// Parse the `big` / `little` endianness atom argument.
 ///
 /// Returns `true` for `big`, `false` for `little`.  Raises `badarg` for
 /// anything else -- including non-atom terms.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_endianness(endianness: &Term) -> Result<bool, Exception> {
     match endianness.view() {
         ReprView::Atom(a) => match a.atom().as_str() {

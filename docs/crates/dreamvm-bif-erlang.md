@@ -895,6 +895,13 @@ negative integers and other terms raise `badarg`. The pinned binary differential
 covers byte order, zero, bignums, and invalid arguments. The old owning-term
 encoder is isolated to the inverse profile while the selected provider is live.
 
+Selected `binary:decode_unsigned/1,2` borrows the exact whole-byte source
+window, including a byte-sized view at an unaligned backing bit offset. It
+discards zeros from the most significant end for the chosen byte order and
+builds the nonnegative integer in the caller's destination. Empty and all-zero
+binaries produce zero; partial-byte bitstrings and invalid byte-order atoms
+raise `badarg`. The old owning-term decoder remains inverse-only.
+
 Selected `binary:copy/1,2` retains only its source binary as a resident root.
 The unsigned `/2` count and result bit extent are checked before allocating.
 Its continuation borrows bounded source windows, appends into a host-owned
