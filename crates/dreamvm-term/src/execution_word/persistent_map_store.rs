@@ -3579,7 +3579,7 @@ enum FragmentMapValidationPolicy {
 
 struct FragmentMapSemanticSource<'owner, Owner> {
     owner: &'owner Owner,
-    plan: &'owner CanonicalFragmentMapSchedule,
+    plan: FragmentMapScheduleView<'owner>,
     opaque_maps: &'owner [FragmentOpaquePersistentMap],
     root: FragmentPlanRoot,
 }
@@ -3590,6 +3590,40 @@ struct FragmentOpaquePersistentMap {
     semantic: PersistentSemanticForest,
 }
 
+/// One borrowed view of either a finished canonical plan or the detached
+/// source's in-progress order arrays. Comparisons retain only source-relative
+/// map and pair loci across yields; this view is recreated for each call.
+#[derive(Clone, Copy)]
+struct FragmentMapScheduleView<'plan> {
+    identity: UniqueFragmentIdentity,
+    maps: &'plan [ResolvedFragmentRoot],
+    map_indices: &'plan SemanticTable<ResolvedFragmentRoot, usize>,
+    orders: &'plan [CanonicalFragmentMapOrder],
+    pair_indices: &'plan [usize],
+    loader_pair_indices: &'plan [usize],
+}
+
+impl<'plan> FragmentMapScheduleView<'plan> {
+    fn from_canonical(plan: &'plan CanonicalFragmentMapSchedule) -> Self {
+        Self {
+            identity: plan.identity,
+            maps: &plan.maps,
+            map_indices: &plan.map_indices,
+            orders: &plan.orders,
+            pair_indices: &plan.pair_indices,
+            loader_pair_indices: &plan.loader_pair_indices,
+        }
+    }
+
+    fn map_index(&self, object: ResolvedFragmentRoot) -> Option<usize> {
+        self.map_indices.get(&object).copied()
+    }
+
+    fn order(&self, map: usize) -> Option<CanonicalFragmentMapOrder> {
+        self.orders.get(map).copied()
+    }
+}
+
 impl<'owner, Owner> FragmentMapSemanticSource<'owner, Owner>
 where
     Owner: FragmentSemanticOwner,
@@ -3597,6 +3631,20 @@ where
     fn new(
         owner: &'owner Owner,
         plan: &'owner CanonicalFragmentMapSchedule,
+        opaque_maps: &'owner [FragmentOpaquePersistentMap],
+        root: FragmentPlanRoot,
+    ) -> Result<Self, PersistentMapRejection> {
+        Self::new_view(
+            owner,
+            FragmentMapScheduleView::from_canonical(plan),
+            opaque_maps,
+            root,
+        )
+    }
+
+    fn new_view(
+        owner: &'owner Owner,
+        plan: FragmentMapScheduleView<'owner>,
         opaque_maps: &'owner [FragmentOpaquePersistentMap],
         root: FragmentPlanRoot,
     ) -> Result<Self, PersistentMapRejection> {
@@ -10934,6 +10982,7 @@ pub(super) struct OwnedSemanticMapOrderBuilder {
     map: usize,
     pair: usize,
     maximum_pair_count: usize,
+    complete: bool,
 }
 
 impl OwnedSemanticMapOrderBuilder {
@@ -10953,11 +11002,28 @@ impl OwnedSemanticMapOrderBuilder {
             map: 0,
             pair: 0,
             maximum_pair_count: 0,
+            complete: false,
         })
     }
 
     pub(super) fn into_source(self) -> OwnedTerm {
         self.discovery.into_source()
+    }
+
+    fn plan_view(&self) -> Result<FragmentMapScheduleView<'_>, PersistentMapRejection> {
+        let edge = self
+            .discovery
+            .edge
+            .as_ref()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+        Ok(FragmentMapScheduleView {
+            identity: edge.identity(),
+            maps: &self.discovery.maps,
+            map_indices: &self.discovery.map_indices,
+            orders: &self.orders,
+            pair_indices: &self.pair_indices,
+            loader_pair_indices: &self.loader_pair_indices,
+        })
     }
 
     pub(super) fn reserve_capacity(
@@ -11012,6 +11078,7 @@ impl OwnedSemanticMapOrderBuilder {
         let mut charged = 0;
         while charged < work_budget {
             let Some(&object) = self.discovery.maps.get(self.map) else {
+                self.complete = true;
                 return Ok(OwnedSemanticMapOrderProgress::Ready {
                     work_charged: charged,
                 });
@@ -11083,6 +11150,405 @@ impl OwnedSemanticMapOrderBuilder {
             charged += 1;
         }
         Ok(OwnedSemanticMapOrderProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OwnedSemanticMapSortCompare {
+    map: usize,
+    left_pair: usize,
+    right_pair: usize,
+    loader_order: bool,
+}
+
+pub(super) enum OwnedSemanticMapSortProgress {
+    Pending {
+        work_charged: usize,
+    },
+    NeedCapacity {
+        work_charged: usize,
+        required_scratch: usize,
+    },
+    Compare {
+        work_charged: usize,
+        request: OwnedSemanticMapSortCompare,
+    },
+    Ready {
+        work_charged: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum OwnedSemanticMapSortPhase {
+    Canonical,
+    Loader,
+}
+
+#[derive(Clone, Copy)]
+enum OwnedSemanticMapSortStep {
+    Prepare,
+    Merge {
+        width: usize,
+        start: usize,
+        left: usize,
+        right: usize,
+        output: usize,
+    },
+    CopyBack {
+        width: usize,
+        index: usize,
+    },
+    Validate {
+        index: usize,
+    },
+    CopyLoader {
+        index: usize,
+    },
+    CompleteMap,
+}
+
+/// Reduction-bounded stable merge schedule over the source-relative pair
+/// indices. A comparator request retains only map/pair ordinals, never a
+/// borrowed Fragment word or semantic scalar. The comparator may itself yield
+/// or need capacity before supplying one completed ordering.
+pub(super) struct OwnedSemanticMapSorter {
+    builder: OwnedSemanticMapOrderBuilder,
+    scratch: Vec<usize>,
+    postorder_index: usize,
+    phase: OwnedSemanticMapSortPhase,
+    step: OwnedSemanticMapSortStep,
+    awaiting: Option<OwnedSemanticMapSortCompare>,
+}
+
+impl OwnedSemanticMapSorter {
+    pub(super) fn new(builder: OwnedSemanticMapOrderBuilder) -> Result<Self, PersistentMapRejection> {
+        if !builder.complete {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map order is incomplete",
+            });
+        }
+        Ok(Self {
+            builder,
+            scratch: Vec::new(),
+            postorder_index: 0,
+            phase: OwnedSemanticMapSortPhase::Canonical,
+            step: OwnedSemanticMapSortStep::Prepare,
+            awaiting: None,
+        })
+    }
+
+    pub(super) fn into_source(self) -> OwnedTerm {
+        self.builder.into_source()
+    }
+
+    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+        if required > self.scratch.len() {
+            let additional = required - self.scratch.len();
+            reserve_semantic_vec(
+                &mut self.scratch,
+                additional,
+                false,
+                "owned semantic map merge scratch",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn current_map(&self) -> Option<usize> {
+        self.builder
+            .discovery
+            .postorder
+            .get(self.postorder_index)
+            .copied()
+    }
+
+    fn current_order(&self) -> Result<CanonicalFragmentMapOrder, PersistentMapRejection> {
+        self.builder
+            .orders
+            .get(
+                self.current_map()
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+            )
+            .copied()
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn indices(&self) -> Result<&[usize], PersistentMapRejection> {
+        let order = self.current_order()?;
+        let end = order
+            .order_start
+            .checked_add(order.pair_count)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let all = match self.phase {
+            OwnedSemanticMapSortPhase::Canonical => &self.builder.pair_indices,
+            OwnedSemanticMapSortPhase::Loader => &self.builder.loader_pair_indices,
+        };
+        all.get(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn indices_mut(&mut self) -> Result<&mut [usize], PersistentMapRejection> {
+        let order = self.current_order()?;
+        let end = order
+            .order_start
+            .checked_add(order.pair_count)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        let all = match self.phase {
+            OwnedSemanticMapSortPhase::Canonical => &mut self.builder.pair_indices,
+            OwnedSemanticMapSortPhase::Loader => &mut self.builder.loader_pair_indices,
+        };
+        all.get_mut(order.order_start..end)
+            .ok_or(PersistentMapRejection::InvalidFragmentProjection)
+    }
+
+    fn merge_start(width: usize, start: usize, len: usize) -> OwnedSemanticMapSortStep {
+        OwnedSemanticMapSortStep::Merge {
+            width,
+            start,
+            left: start,
+            right: start.saturating_add(width).min(len),
+            output: start,
+        }
+    }
+
+    /// Commit exactly one completed semantic comparison. The pending request
+    /// remains installed until this call, so an allocation refusal in the
+    /// comparison cursor leaves both sort and detached source unchanged.
+    pub(super) fn supply_comparison(
+        &mut self,
+        ordering: Ordering,
+    ) -> Result<(), PersistentMapRejection> {
+        let request = self.awaiting.ok_or(PersistentMapRejection::SemanticContract {
+            message: "owned semantic map sort has no comparison request",
+        })?;
+        let Some(map) = self.current_map() else {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        };
+        if request.map != map
+            || request.loader_order != matches!(self.phase, OwnedSemanticMapSortPhase::Loader)
+        {
+            return Err(PersistentMapRejection::InvalidFragmentProjection);
+        }
+        match self.step {
+            OwnedSemanticMapSortStep::Merge {
+                width,
+                start,
+                mut left,
+                mut right,
+                output,
+            } => {
+                let physical = if ordering == Ordering::Greater {
+                    right += 1;
+                    request.right_pair
+                } else {
+                    left += 1;
+                    request.left_pair
+                };
+                *self
+                    .scratch
+                    .get_mut(output)
+                    .ok_or(PersistentMapRejection::InvalidFragmentProjection)? = physical;
+                self.step = OwnedSemanticMapSortStep::Merge {
+                    width,
+                    start,
+                    left,
+                    right,
+                    output: output + 1,
+                };
+            }
+            OwnedSemanticMapSortStep::Validate { index } => {
+                if ordering == Ordering::Equal {
+                    return Err(PersistentMapRejection::DuplicateKey);
+                }
+                self.step = OwnedSemanticMapSortStep::Validate { index: index + 1 };
+            }
+            _ => {
+                return Err(PersistentMapRejection::SemanticContract {
+                    message: "owned semantic map sort comparison phase changed",
+                });
+            }
+        }
+        self.awaiting = None;
+        Ok(())
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticMapSortProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map sort needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            let Some(map) = self.current_map() else {
+                return Ok(OwnedSemanticMapSortProgress::Ready {
+                    work_charged: charged,
+                });
+            };
+            if let Some(request) = self.awaiting {
+                return Ok(OwnedSemanticMapSortProgress::Compare {
+                    work_charged: charged,
+                    request,
+                });
+            }
+            let len = self.current_order()?.pair_count;
+            match self.step {
+                OwnedSemanticMapSortStep::Prepare => {
+                    if self.scratch.len() < len {
+                        let required = self.scratch.len() + 1;
+                        if self.scratch.capacity() < required {
+                            return Ok(OwnedSemanticMapSortProgress::NeedCapacity {
+                                work_charged: charged,
+                                required_scratch: required,
+                            });
+                        }
+                        self.scratch.push(0);
+                        charged += 1;
+                        continue;
+                    }
+                    self.step = if len < 2 {
+                        OwnedSemanticMapSortStep::Validate { index: 1 }
+                    } else {
+                        Self::merge_start(1, 0, len)
+                    };
+                }
+                OwnedSemanticMapSortStep::Merge {
+                    width,
+                    start,
+                    mut left,
+                    mut right,
+                    output,
+                } => {
+                    let mid = start.saturating_add(width).min(len);
+                    let end = mid.saturating_add(width).min(len);
+                    if output == end {
+                        self.step = if end == len {
+                            OwnedSemanticMapSortStep::CopyBack { width, index: 0 }
+                        } else {
+                            Self::merge_start(width, end, len)
+                        };
+                        charged += 1;
+                        continue;
+                    }
+                    let indices = self.indices()?;
+                    if left < mid && right < end {
+                        let request = OwnedSemanticMapSortCompare {
+                            map,
+                            left_pair: indices[left],
+                            right_pair: indices[right],
+                            loader_order: matches!(self.phase, OwnedSemanticMapSortPhase::Loader),
+                        };
+                        self.awaiting = Some(request);
+                        return Ok(OwnedSemanticMapSortProgress::Compare {
+                            work_charged: charged,
+                            request,
+                        });
+                    }
+                    let physical = if left < mid {
+                        let pair = indices[left];
+                        left += 1;
+                        pair
+                    } else {
+                        let pair = indices[right];
+                        right += 1;
+                        pair
+                    };
+                    self.scratch[output] = physical;
+                    self.step = OwnedSemanticMapSortStep::Merge {
+                        width,
+                        start,
+                        left,
+                        right,
+                        output: output + 1,
+                    };
+                    charged += 1;
+                }
+                OwnedSemanticMapSortStep::CopyBack { width, index } => {
+                    if index < len {
+                        let physical = self.scratch[index];
+                        self.indices_mut()?[index] = physical;
+                        self.step = OwnedSemanticMapSortStep::CopyBack {
+                            width,
+                            index: index + 1,
+                        };
+                        charged += 1;
+                        continue;
+                    }
+                    let next_width = width.checked_mul(2).unwrap_or(len);
+                    self.step = if next_width >= len {
+                        match self.phase {
+                            OwnedSemanticMapSortPhase::Canonical => {
+                                OwnedSemanticMapSortStep::Validate { index: 1 }
+                            }
+                            OwnedSemanticMapSortPhase::Loader => {
+                                OwnedSemanticMapSortStep::CompleteMap
+                            }
+                        }
+                    } else {
+                        Self::merge_start(next_width, 0, len)
+                    };
+                    charged += 1;
+                }
+                OwnedSemanticMapSortStep::Validate { index } => {
+                    if index < len {
+                        let indices = self.indices()?;
+                        let request = OwnedSemanticMapSortCompare {
+                            map,
+                            left_pair: indices[index - 1],
+                            right_pair: indices[index],
+                            loader_order: false,
+                        };
+                        self.awaiting = Some(request);
+                        return Ok(OwnedSemanticMapSortProgress::Compare {
+                            work_charged: charged,
+                            request,
+                        });
+                    }
+                    let edge = self
+                        .builder
+                        .discovery
+                        .edge
+                        .as_ref()
+                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                    let object = self.builder.discovery.maps[map];
+                    if edge.uses_loader_flat_map_order(object)? {
+                        self.phase = OwnedSemanticMapSortPhase::Loader;
+                        self.step = if len < 2 {
+                            OwnedSemanticMapSortStep::CompleteMap
+                        } else {
+                            Self::merge_start(1, 0, len)
+                        };
+                    } else {
+                        self.step = OwnedSemanticMapSortStep::CopyLoader { index: 0 };
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticMapSortStep::CopyLoader { index } => {
+                    if index < len {
+                        let order = self.current_order()?;
+                        let offset = order.order_start + index;
+                        self.builder.loader_pair_indices[offset] =
+                            self.builder.pair_indices[offset];
+                        self.step = OwnedSemanticMapSortStep::CopyLoader { index: index + 1 };
+                    } else {
+                        self.step = OwnedSemanticMapSortStep::CompleteMap;
+                    }
+                    charged += 1;
+                }
+                OwnedSemanticMapSortStep::CompleteMap => {
+                    self.postorder_index += 1;
+                    self.phase = OwnedSemanticMapSortPhase::Canonical;
+                    self.step = OwnedSemanticMapSortStep::Prepare;
+                    charged += 1;
+                }
+            }
+        }
+        Ok(OwnedSemanticMapSortProgress::Pending {
             work_charged: charged,
         })
     }
