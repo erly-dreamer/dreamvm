@@ -4277,12 +4277,6 @@ pub fn bif_monotonic_time_1(unit: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_time_sup.c` (`monotonic_time_0` in
 /// `bif.c` dispatches to `erts_get_monotonic_time`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 0, cost = 1)]
-pub fn bif_monotonic_time_0() -> Result<Term, Exception> {
-    Ok(Term::int(monotonic_time_ns()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 0, cost = 1)]
 pub fn bif_monotonic_time_0_selected<'call>(
@@ -4469,12 +4463,6 @@ fn os_system_time_ns() -> i64 {
 /// OTP source: `erl_time_sup.c` `system_time_0` -- returns `mtime + offset` in
 /// native units. DREAM reports OS wall-clock nanoseconds directly (native unit
 /// == nanosecond), which is the value `system_time/0` denotes.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
-pub fn bif_system_time_0() -> Result<Term, Exception> {
-    Ok(Term::int(os_system_time_ns()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_system_time_0_selected<'call>(
@@ -4513,12 +4501,6 @@ pub fn bif_system_time_1(unit: Term) -> Result<Term, Exception> {
 /// undef.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_info.c::os_system_time_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 0, cost = 1)]
-pub fn bif_os_system_time_0() -> Result<Term, Exception> {
-    Ok(Term::int(os_system_time_ns()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 0, cost = 1)]
 pub fn bif_os_system_time_0_selected<'call>(
@@ -4895,12 +4877,6 @@ fn days_to_civil(z: i64) -> (i64, u32, u32) {
 ///
 /// OTP source: `erts/emulator/sys/unix/erl_unix_sys_ddll.c` /
 /// `erts/emulator/beam/erl_bif_info.c::os_perf_counter_0`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 0, cost = 1)]
-pub fn bif_os_perf_counter_0() -> Result<Term, Exception> {
-    Ok(Term::int(monotonic_time_ns()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "perf_counter", arity = 0, cost = 1)]
 pub fn bif_os_perf_counter_0_selected<'call>(
@@ -4940,12 +4916,6 @@ pub fn bif_os_perf_counter_1(unit: Term) -> Result<Term, Exception> {
 /// notification here. No real consumer needs it at v0.5.
 ///
 /// OTP source: `erl_time_sup.c` `time_offset_0` / `get_time_offset`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
-pub fn bif_time_offset_0() -> Result<Term, Exception> {
-    Ok(Term::int(time_epoch().offset_ns))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 0, cost = 1)]
 pub fn bif_time_offset_0_selected<'call>(
