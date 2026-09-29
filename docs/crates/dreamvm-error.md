@@ -81,6 +81,9 @@ state, host buffers, and root IDs, then operates through one nonescaping
 returns, and raises are purpose-bound operations on that context. A CPU-only
 yield stays runnable; a completed projection may transfer host-owned work to
 one cancellable asynchronous trap.
+An owned return envelope imports one canonical `OwnedTerm` as its sole
+`ExistingRoot` role. Refusal restores the active context so the continuation
+can retry from a retained immutable source without redoing its prior effect.
 
 The closed crypto hash failure purpose includes one-shot `hash_nif/2` and
 streaming private NIFs. Its scalar variant supplies pinned OTP `hash.c`
