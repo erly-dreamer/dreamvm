@@ -498,9 +498,11 @@ therefore share one selected process authority.
 The OTP `scheduler` flag remains outside this selected row. Its result and
 effect depend on physical run-queue binding and the online scheduler set, so it
 belongs to the scheduler-ownership continuation rather than a fabricated
-process-only flag. Default builds retain their existing `ResidentOps` process
-BIF implementation; this selected cut does not replace or certify that legacy
-body.
+process-only flag. The lexical row is the sole `process_flag/2` BIF authority;
+the displaced owning-Term callback, private monitor-nodes parser, and direct
+raw callback tests are removed. Existing real BEAM differentials exercise
+`trap_exit`, `priority`, `sensitive`, `error_handler`, `fullsweep_after`, and
+heap policy through their process consumers.
 
 Selected `erts_internal:request_system_task/{3,4}` parses its request through
 lexical `BifArgs`, installs `ok`, and records only a purpose-bound post-call
