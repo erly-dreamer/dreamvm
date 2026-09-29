@@ -213,12 +213,14 @@ impl RawDeflate {
 
     /// Set a preset compression dictionary (valid only right after `new`, before
     /// any data is fed).
-    pub(crate) fn set_dictionary(&mut self, dict: &[u8]) -> Result<(), ()> {
+    pub(crate) fn set_dictionary(&mut self, dict: &[u8]) -> DeflateStepStatus {
+        let Ok(len) = uInt::try_from(dict.len()) else {
+            return DeflateStepStatus::StreamError;
+        };
         let p = self.strm.as_mut_ptr();
         // SAFETY: `p` is an initialised stream; `dict` is a valid slice the kernel
         // of zlib copies during the call. No aliasing beyond the call.
-        let rc = unsafe { deflateSetDictionary(p, dict.as_ptr(), dict.len() as uInt) };
-        if rc == Z_OK { Ok(()) } else { Err(()) }
+        DeflateStepStatus::from_zlib(unsafe { deflateSetDictionary(p, dict.as_ptr(), len) })
     }
 
     /// Invoke zlib once with bounded borrowed input and output windows. The

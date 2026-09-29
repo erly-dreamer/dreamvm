@@ -20,7 +20,7 @@ use std::os::raw::c_int;
 use libz_sys::{
     Bytef, Z_BUF_ERROR, Z_DATA_ERROR, Z_ERRNO, Z_MEM_ERROR, Z_NEED_DICT, Z_NO_FLUSH, Z_OK,
     Z_STREAM_END, Z_STREAM_ERROR, Z_VERSION_ERROR, inflate, inflateEnd, inflateInit2_,
-    inflateReset, uInt, z_stream, zlibVersion,
+    inflateReset, inflateSetDictionary, uInt, z_stream, zlibVersion,
 };
 
 // libz-sys leaves this stable zlib entry point commented out in its binding.
@@ -199,6 +199,18 @@ impl RawInflate {
         } else {
             Err(InflateStatus::from_zlib(status))
         }
+    }
+
+    /// Install the preset dictionary after zlib reports `Z_NEED_DICT`.
+    /// libz copies the borrowed bytes and retains no Rust pointer.
+    pub(crate) fn set_dictionary(&mut self, bytes: &[u8]) -> InflateStatus {
+        let Ok(len) = uInt::try_from(bytes.len()) else {
+            return InflateStatus::StreamError;
+        };
+        let p = self.strm.as_mut_ptr();
+        // SAFETY: `p` is the exclusively borrowed live decoder. `bytes`
+        // remains valid for the call and zlib copies its dictionary window.
+        InflateStatus::from_zlib(unsafe { inflateSetDictionary(p, bytes.as_ptr(), len) })
     }
 
     /// End the stream once and return the exact zlib status. Consuming the

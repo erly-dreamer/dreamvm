@@ -1372,6 +1372,334 @@ pub fn bif_zlib_inflate_get_dictionary_nif_selected<'call>(
     })
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedZlibDictionaryKind {
+    Deflate,
+    Inflate,
+}
+
+/// The private dictionary NIFs inspect arbitrary iodata before calling
+/// libz. Retain that lexical graph and copy it in bounded slices, then hold
+/// the one libz result across destination refusal.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_zlib_dictionary_start<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    kind: SelectedZlibDictionaryKind,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedZlibDictionarySeed {
+        resource,
+        kind,
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "deflateSetDictionary_nif",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_deflate_set_dictionary_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_zlib_dictionary_start(call, args, SelectedZlibDictionaryKind::Deflate)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflateSetDictionary_nif",
+    arity = 2,
+    cost = 10,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_set_dictionary_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    selected_zlib_dictionary_start(call, args, SelectedZlibDictionaryKind::Inflate)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibDictionarySeed {
+    resource: ResourceRef,
+    kind: SelectedZlibDictionaryKind,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedZlibDictionarySeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(1))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [dictionary] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedZlibDictionary {
+            resource: self.resource,
+            kind: self.kind,
+            stack: vec![*dictionary],
+            binary_offset: 0,
+            bytes: Vec::new(),
+            terminal: None,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedZlibDictionaryTerminal {
+    Checksum(u32),
+    Atom(&'static str),
+    Error(&'static str),
+    Badarg,
+    SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedZlibDictionary {
+    resource: ResourceRef,
+    kind: SelectedZlibDictionaryKind,
+    stack: Vec<YieldingRootId>,
+    binary_offset: usize,
+    bytes: Vec<u8>,
+    terminal: Option<SelectedZlibDictionaryTerminal>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedZlibDictionary {
+    const WORK_PER_SLICE: usize = 32 * 1024;
+
+    fn collect(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<usize, YieldingResumeFailure> {
+        let mut work = 0;
+        while work < Self::WORK_PER_SLICE {
+            let Some(&root) = self.stack.last() else {
+                return Ok(work);
+            };
+            if let Some(len) = context.binary_len(root)? {
+                if self.binary_offset == len {
+                    context.release_root(root)?;
+                    self.stack.pop();
+                    self.binary_offset = 0;
+                    work += 1;
+                    continue;
+                }
+                let take = (len - self.binary_offset).min(Self::WORK_PER_SLICE - work);
+                let Some(total) = self.bytes.len().checked_add(take) else {
+                    self.terminal = Some(SelectedZlibDictionaryTerminal::SystemLimit);
+                    return Ok(work);
+                };
+                if u32::try_from(total).is_err() {
+                    self.terminal = Some(SelectedZlibDictionaryTerminal::SystemLimit);
+                    return Ok(work);
+                }
+                self.bytes
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let before = self.bytes.len();
+                match context.with_binary_window(root, self.binary_offset, take, |window| {
+                    self.bytes.extend_from_slice(window);
+                }) {
+                    Ok(Some(())) => self.binary_offset += take,
+                    Ok(None) => {
+                        self.bytes.truncate(before);
+                        self.terminal = Some(SelectedZlibDictionaryTerminal::Badarg);
+                        return Ok(work);
+                    }
+                    Err(error) => {
+                        self.bytes.truncate(before);
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+            if let Some(byte) = context.small_integer(root)? {
+                if self.stack.len() == 1 || !(0..=255).contains(&byte) {
+                    self.terminal = Some(SelectedZlibDictionaryTerminal::Badarg);
+                    return Ok(work);
+                }
+                if u32::try_from(self.bytes.len().saturating_add(1)).is_err() {
+                    self.terminal = Some(SelectedZlibDictionaryTerminal::SystemLimit);
+                    return Ok(work);
+                }
+                self.bytes
+                    .try_reserve(1)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                self.bytes.push(byte as u8);
+                context.release_root(root)?;
+                self.stack.pop();
+                work += 1;
+                continue;
+            }
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            match context.pop_list_root(root)? {
+                YieldingListCell::Nil => {
+                    context.release_root(root)?;
+                    self.stack.pop();
+                }
+                YieldingListCell::Cons { head } => self.stack.push(head),
+                YieldingListCell::Improper => {
+                    self.terminal = Some(SelectedZlibDictionaryTerminal::Badarg);
+                    return Ok(work);
+                }
+            }
+            work += 1;
+        }
+        Ok(work)
+    }
+
+    fn compute(&mut self) {
+        let stream = self
+            .resource
+            .as_erased_any()
+            .downcast_ref::<ZlibStreamResource>()
+            .expect("the checked zlib resource retains its type");
+        let Some(caller) = caller_pid() else {
+            self.terminal = Some(SelectedZlibDictionaryTerminal::Error("badarg"));
+            return;
+        };
+        if stream
+            .owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            != Some(&caller)
+        {
+            self.terminal = Some(SelectedZlibDictionaryTerminal::Error(
+                "not_on_controlling_process",
+            ));
+            return;
+        }
+        let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.terminal = Some(match (&self.kind, &mut *state) {
+            (SelectedZlibDictionaryKind::Deflate, StreamState::Deflate(deflate)) => {
+                match deflate.enc.set_dictionary(&self.bytes) {
+                    DeflateStepStatus::Ok => {
+                        let checksum = if deflate.mode == ZlibMode::Raw {
+                            let mut hash = Adler32::from_checksum(0);
+                            hash.write_slice(&self.bytes);
+                            hash.checksum()
+                        } else {
+                            adler32_slice(&self.bytes)
+                        };
+                        SelectedZlibDictionaryTerminal::Checksum(checksum)
+                    }
+                    DeflateStepStatus::MemoryError => {
+                        SelectedZlibDictionaryTerminal::Atom("mem_error")
+                    }
+                    _ => SelectedZlibDictionaryTerminal::Error("stream_error"),
+                }
+            }
+            (SelectedZlibDictionaryKind::Inflate, StreamState::Inflate(inflate)) => {
+                let decoder = inflate
+                    .selected_dec
+                    .as_mut()
+                    .expect("selected inflate holds its live decoder");
+                match decoder.set_dictionary(&self.bytes) {
+                    InflateStatus::Ok => SelectedZlibDictionaryTerminal::Atom("ok"),
+                    InflateStatus::DataError => SelectedZlibDictionaryTerminal::Error("data_error"),
+                    InflateStatus::MemoryError => SelectedZlibDictionaryTerminal::Atom("mem_error"),
+                    _ => SelectedZlibDictionaryTerminal::Error("stream_error"),
+                }
+            }
+            _ => SelectedZlibDictionaryTerminal::Error("not_initialized"),
+        });
+        self.bytes.clear();
+    }
+
+    fn publish(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self
+            .terminal
+            .as_ref()
+            .expect("dictionary terminal was computed")
+        {
+            SelectedZlibDictionaryTerminal::Checksum(checksum) => {
+                let checksum = *checksum;
+                context.return_term(&[], move |builder, _| {
+                    let value = builder.small(i64::from(checksum))?;
+                    builder.select_result(value)
+                })?;
+            }
+            SelectedZlibDictionaryTerminal::Atom(name) => {
+                let name = *name;
+                context.return_term(&[], move |builder, _| {
+                    let value = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(value)
+                })?;
+            }
+            SelectedZlibDictionaryTerminal::Error(name) => {
+                let name = *name;
+                context.raise_error(&[], move |builder, _| {
+                    let reason = builder.atom(erly_symbols::Atom::known(name))?;
+                    builder.select_result(reason)
+                })?;
+            }
+            SelectedZlibDictionaryTerminal::Badarg => context.raise_badarg()?,
+            SelectedZlibDictionaryTerminal::SystemLimit => context.raise_system_limit()?,
+        }
+        Ok(YieldingBifStep::Complete { reductions: 64 })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedZlibDictionary {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = (|| {
+            if self.terminal.is_none() {
+                let work = self.collect(context)?;
+                if self.terminal.is_none() && !self.stack.is_empty() {
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: u32::try_from(work.div_ceil(32)).unwrap_or(1024).max(1),
+                    });
+                }
+                if self.terminal.is_none() {
+                    self.compute();
+                }
+            }
+            self.publish(context)
+        })();
+        match result {
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => Ok(YieldingBifStep::Yielded { reductions: 0 }),
+            result => result,
+        }
+    }
+}
+
 /// Enqueue the binary vector produced by `erlang:iolist_to_iovec/1` in the
 /// preloaded wrapper. The selected iovec producer yields while flattening
 /// nested iodata, and this continuation copies its binary into a source-free
@@ -3052,85 +3380,6 @@ pub fn bif_zlib_deflate_init_6(
     install_deflate_stream(&z, ds)
 }
 
-/// `zlib:deflateSetDictionary(Z, Dictionary) -> Adler32`
-///
-/// Set a preset compression dictionary. Must be called after `deflateInit` and
-/// before the first call to `deflate`. Returns the Adler-32 checksum of the
-/// dictionary bytes.
-///
-/// The decompressor must call `inflateSetDictionary` with the same bytes when
-/// it receives the `{need_dictionary, Adler32}` signal from `inflate` or
-/// `safeInflate`.
-///
-/// OTP source: `erts/emulator/nifs/common/zlib_nif.c` `zlib_deflateSetDictionary`
-/// (OTP 29.0.5, lines 655-664):
-///
-/// ```c
-/// if((res = deflateSetDictionary(&d->s, bin.data, bin.size)) == Z_OK) {
-///     uLong checksum = d->s.adler;
-///     /* d->s.adler is not updated in raw deflate mode, so we'll calculate it
-///      * ourselves in case the user wants to rely on that behavior. */
-///     if(d->is_raw_stream) {
-///         checksum = adler32(0, bin.data, bin.size);
-///     }
-///     return enif_make_ulong(env, checksum);
-/// }
-/// ```
-///
-/// The returned checksum differs by the Adler-32 SEED depending on the stream
-/// mode:
-/// - **zlib** (and gzip) mode: `d->s.adler`, which zlib sets to
-///   `adler32(1, dict, len)` -- the standard Adler-32 with the conventional
-///   seed of 1 (== `erlang:adler32(Dict)`).
-/// - **raw** mode (`WindowBits < 0`): zlib does NOT maintain `z_stream.adler`,
-///   so the NIF recomputes it as `adler32(0, dict, len)` -- seed 0, NOT seed 1.
-///
-/// Differential against OTP 29.0.5 with `Dict =
-/// <<"the quick brown fox dictionary preset words">>`:
-/// - zlib stream: `1718096012` == `erlang:adler32(Dict)` (seed 1)
-/// - raw stream:  `1715277963` == `adler32(0, Dict)`     (seed 0)
-///
-/// DREAM previously returned `adler32_slice(&dict)` (seed 1) for BOTH modes,
-/// diverging by exactly the seed offset on raw-deflate streams.
-#[dreamvm_bif_macro::bif(module = "zlib", name = "deflateSetDictionary", arity = 2, cost = 10)]
-pub fn bif_zlib_deflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term, Exception> {
-    let dict = flatten_iodata(&dictionary)?;
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &mut *guard {
-            StreamState::Deflate(ds) => {
-                // zlib accepts a preset dictionary only before any input has
-                // been fed and returns `Z_STREAM_ERROR` afterwards, which the
-                // NIF raises as `error:stream_error`. DREAM buffers input
-                // rather than feeding it immediately, so the encoder itself
-                // cannot tell -- the pending buffer is what records that the
-                // window has been opened. Probed OTP 29.0.5:
-                // `deflate(Z, Data, none)` then `deflateSetDictionary/2` is
-                // `stream_error`.
-                if !ds.pending.is_empty() || ds.fed {
-                    return Err(zlib_error_atom(b"stream_error"));
-                }
-                ds.enc
-                    .set_dictionary(&dict)
-                    .map_err(|_| zlib_error_atom(b"stream_error"))?;
-                // Seed depends on stream mode (see doc): raw uses seed 0, zlib
-                // (and gzip) seed 1.
-                let adler = match ds.mode {
-                    ZlibMode::Raw => {
-                        let mut h = Adler32::from_checksum(0);
-                        h.write_slice(&dict);
-                        h.checksum()
-                    }
-                    ZlibMode::Zlib | ZlibMode::Gzip => adler32_slice(&dict),
-                };
-                Ok(Term::int(adler as i64))
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(badarg()),
-        }
-    })
-}
-
 /// `zlib:deflate(Z, Data) -> Compressed`
 ///
 /// Feed `Data` into the deflate stream using the default flush mode `none`.
@@ -3668,53 +3917,6 @@ pub fn bif_zlib_safe_inflate(z: Term, data: Term) -> Result<Term, Exception> {
 // Reset + adjacent streaming BIFs
 // ---------------------------------------------------------------------------
 
-/// `zlib:inflateSetDictionary(Z, Dictionary) -> ok`
-///
-/// Supply a preset dictionary to the inflate stream after it signals
-/// `{need_dictionary, Adler32}` via `inflate/2,3` or `{need_dictionary, Adler32, []}` via
-/// `safeInflate/2`. The dictionary bytes must match those used on the deflate
-/// side (`deflateSetDictionary/2`). Returns `ok`.
-///
-/// The supplied dictionary is stored on the stream so that
-/// `inflateGetDictionary/1` can retrieve it.
-///
-/// OTP source: `erts/preloaded/src/zlib.erl` `inflateSetDictionary/2` ->
-/// `inflateSetDictionary_nif/2`; NIF calls `inflateSetDictionary` on the
-/// underlying `z_stream`.
-///
-/// OTP probe (OTP 29.0.5):
-/// ```text
-/// ok = zlib:inflateSetDictionary(Z, Dict),
-/// <<"hello world">> = iolist_to_binary(zlib:inflate(Z, <<>>)).
-/// ```
-#[dreamvm_bif_macro::bif(module = "zlib", name = "inflateSetDictionary", arity = 2, cost = 10)]
-pub fn bif_zlib_inflate_set_dictionary(z: Term, dictionary: Term) -> Result<Term, Exception> {
-    let dict = flatten_iodata(&dictionary)?;
-    with_stream(&z, |stream| {
-        let mut guard = stream.state.lock().unwrap_or_else(|p| p.into_inner());
-        match &mut *guard {
-            StreamState::Inflate(is) => {
-                // Out of sequence -- zlib only accepts a preset dictionary
-                // after `Z_NEED_DICT`, and returns `Z_STREAM_ERROR` otherwise.
-                // The NIF turns that into `error:stream_error`
-                // (`zlib_nif.c::zlib_inflate_set_dictionary`), which is what
-                // the suite asserts; DREAM raised a bare `badarg`, so the
-                // caller could not tell a mis-sequenced call from a bad
-                // argument.
-                is.dec
-                    .as_mut()
-                    .ok_or_else(|| zlib_error_atom(b"stream_error"))?
-                    .set_dictionary(&dict)
-                    .map_err(|_| zlib_error_atom(b"stream_error"))?;
-                is.dict = Some(dict);
-                Ok(atom_ok())
-            }
-            StreamState::Uninit => Err(not_initialized()),
-            _ => Err(not_initialized()),
-        }
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -3970,41 +4172,6 @@ mod tests {
         bif_zlib_close_inner(z).unwrap();
     }
 
-    /// `deflateSetDictionary` returns the adler32 of the supplied dictionary
-    /// and the resulting compressed data is decompressable with the same dict.
-    ///
-    /// OTP NIF reference: `zlib_nif.c` `zlib_deflateSetDictionary`.
-    #[test]
-    fn deflate_set_dictionary_returns_adler32_and_roundtrips() {
-        let dict = b"Content-Type: application/json\r\nAccept-Encoding: gzip\r\n";
-        let input = b"Content-Type: application/json\r\nContent-Length: 42\r\n";
-
-        let expected_adler = adler32_slice(dict);
-
-        let z = bif_zlib_open_inner().unwrap();
-        bif_zlib_deflate_init_1_inner(z.clone()).unwrap();
-
-        // Set dictionary; must return the adler32 of the dict.
-        let adler_term =
-            bif_zlib_deflate_set_dictionary_inner(z.clone(), Term::binary(dict.to_vec())).unwrap();
-        match adler_term.view() {
-            ReprView::Int(n) => assert_eq!(n as u32, expected_adler),
-            _ => panic!("expected integer adler32"),
-        }
-
-        // Compress with the preset dict.
-        let finish_atom =
-            Term::atom(erly_symbols::Atom::from_utf8(b"finish").expect("finish atom"));
-        let compressed =
-            bif_zlib_deflate_3_inner(z.clone(), Term::binary(input.to_vec()), finish_atom).unwrap();
-        bif_zlib_close_inner(z).unwrap();
-
-        // Decompress: inflate/2 on zlib-format data with a dict requires
-        // inflateSetDictionary (out of scope here). Instead, verify the
-        // compressed output is non-empty and shorter/equal-length to input.
-        assert!(!iolist_bytes(&compressed).is_empty());
-    }
-
     /// `safeInflate` returns `{finished, [Binary]}` once the stream is done.
     ///
     /// OTP NIF reference: `zlib_nif.c` `zlib_codec` -- returns `{finished, Output}`
@@ -4241,58 +4408,6 @@ mod tests {
             err.value,
             Term::tuple(vec![atom_of(b"case_clause"), Term::int(42)])
         );
-    }
-
-    /// `{exception_on_need_dict, false}` turns the raised
-    /// `{need_dictionary, Adler}` into the `{need_dictionary, Adler, Output}`
-    /// value form. The output is empty because `Z_NEED_DICT` fires out of the
-    /// stream header, before any payload byte is expanded.
-    ///
-    /// OTP 29.0.5 over a dictionary-compressed stream: the default raises
-    /// `error:{need_dictionary, 147915399}` and the option returns
-    /// `{need_dictionary, 147915399, []}`.
-    #[test]
-    fn inflate_3_exception_on_need_dict_false_returns_the_tuple() {
-        let dict = b"Content-Type: application/json\r\n";
-        let input = b"Content-Type: application/json\r\nContent-Length: 42\r\n";
-
-        let enc = bif_zlib_open_inner().unwrap();
-        bif_zlib_deflate_init_1_inner(enc.clone()).unwrap();
-        bif_zlib_deflate_set_dictionary_inner(enc.clone(), Term::binary(dict.to_vec())).unwrap();
-        let compressed = bif_zlib_deflate_3_inner(
-            enc.clone(),
-            Term::binary(input.to_vec()),
-            atom_of(b"finish"),
-        )
-        .unwrap();
-        bif_zlib_close_inner(enc).unwrap();
-
-        // Default: the need_dictionary signal is raised.
-        let dec = bif_zlib_open_inner().unwrap();
-        bif_zlib_inflate_init_1_inner(dec.clone()).unwrap();
-        let err = bif_zlib_inflate_3_inner(dec.clone(), compressed.clone(), Term::nil())
-            .expect_err("default raises");
-        let ReprView::Tuple(fields) = err.value.view() else {
-            panic!("expected {{need_dictionary, Adler}}, got {:?}", err.value);
-        };
-        assert_eq!(fields[0], atom_of(b"need_dictionary"));
-        let adler = fields[1].clone();
-        bif_zlib_close_inner(dec).unwrap();
-
-        // `false`: the same signal, as a value, with the empty output.
-        let dec = bif_zlib_open_inner().unwrap();
-        bif_zlib_inflate_init_1_inner(dec.clone()).unwrap();
-        let opts = opt_list(vec![Term::tuple(vec![
-            atom_of(b"exception_on_need_dict"),
-            atom_of(b"false"),
-        ])]);
-        let got = bif_zlib_inflate_3_inner(dec.clone(), compressed, opts)
-            .expect("false returns the tuple as a value");
-        assert_eq!(
-            got,
-            Term::tuple(vec![atom_of(b"need_dictionary"), adler, Term::nil()])
-        );
-        bif_zlib_close_inner(dec).unwrap();
     }
 
     /// A stream error wins over a malformed option list: OTP inflates before

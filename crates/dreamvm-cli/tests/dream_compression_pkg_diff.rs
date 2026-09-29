@@ -29,6 +29,7 @@ main(_) ->
     zlib_large(),
     zlib_params(),
     zlib_dictionary_window(),
+    zlib_dictionary_stream(),
     ok.
 
 emit(Tag, Val) -> io:format("~s|~s~n", [Tag, Val]).
@@ -107,6 +108,26 @@ zlib_dictionary_window() ->
         byte_size(Partial) > 0 andalso Window =:= Partial)),
     emit("inflate_dict_sha", hex(crypto:hash(sha256, Window))),
     ok = zlib:close(Z).
+
+%% Both private setters inspect nested iodata and retain one live stream.
+zlib_dictionary_stream() ->
+    Dictionary = [<<"dictionary-">>, "window-payload"],
+    Plain = <<"hello dictionary-window-payload hello">>,
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z),
+    Checksum = zlib:deflateSetDictionary(Z, Dictionary),
+    Compressed = b(zlib:deflate(Z, Plain, finish)),
+    ok = zlib:deflateEnd(Z),
+    ok = zlib:close(Z),
+    I = zlib:open(),
+    ok = zlib:inflateInit(I),
+    {need_dictionary, Wanted, []} = zlib:safeInflate(I, Compressed),
+    ok = zlib:inflateSetDictionary(I, Dictionary),
+    Output = b(zlib:inflate(I, <<>>)),
+    emit("dictionary_checksum", integer_to_list(Checksum)),
+    emit("dictionary_roundtrip", atom_to_list(
+        Checksum =:= Wanted andalso Output =:= Plain)),
+    ok = zlib:close(I).
 "##;
 
 /// `zstd` and `zlib` (zlib, raw deflate, and gzip) round-trip cleanly AND produce
@@ -136,6 +157,7 @@ fn dream_compression_matches_otp() {
             && otp.iter().any(|l| l == "params_roundtrip|true")
             && otp.iter().any(|l| l == "inflate_dict_fresh|true")
             && otp.iter().any(|l| l == "inflate_dict_partial|true")
+            && otp.iter().any(|l| l == "dictionary_roundtrip|true")
             && otp.iter().any(|l| l == "zstd_shrinks|true"),
         "OTP 29.0.5 compression oracle did not round-trip cleanly:\n{}",
         otp.join("\n")

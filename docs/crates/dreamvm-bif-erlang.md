@@ -1528,6 +1528,10 @@ flush progress for the next deflate call, and its raw callback is deleted.
 Selected `inflateGetDictionary_nif/1` reads the live libz decoder window,
 including bytes produced after a partial decode, and replaces the raw public
 callback. The pinned `zlib.erl` wrapper handles unsupported host versions.
+Selected `deflateSetDictionary_nif/2` and `inflateSetDictionary_nif/2` copy
+arbitrary nested iodata in bounded slices, then call libz once and retain
+the exact checksum, `ok`, or error across destination refusal. The public
+preloaded wrappers replace the raw dictionary callbacks.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

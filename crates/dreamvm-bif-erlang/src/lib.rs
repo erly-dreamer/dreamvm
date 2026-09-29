@@ -451,6 +451,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         zlib_mod::bif_zlib_deflate_init_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_inflate_init_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_inflate_get_dictionary_nif_selected_shim as *const (),
+        zlib_mod::bif_zlib_deflate_set_dictionary_nif_selected_shim as *const (),
+        zlib_mod::bif_zlib_inflate_set_dictionary_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_inflate_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_set_stash_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_clear_stash_nif_selected_shim as *const (),
