@@ -146,6 +146,9 @@ charged step; each key enters the process through the ETS import terminal.
 `raw_next/2` compares its rooted argument with each candidate under the heap
 owner. Hash tables require the anchor key to exist and skip duplicate bag
 keys; ordered sets choose the first greater key even when the anchor is absent.
+`erts_internal:ets_lookup_binary_info/2` reuses that exact-key selection and
+the bounded binary-info result builder. An absent key yields an empty cursor
+without scanning unrelated table objects.
 
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or

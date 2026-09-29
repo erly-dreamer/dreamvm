@@ -13,7 +13,8 @@ use dreamvm_term::{
     BinaryRefcInfo, MagicPayload, OwnedTerm, OwnedTermBoundedVisitEvent, OwnedTermBoundedVisitor,
     OwnedTermRolePath, OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection,
     OwnedTermVisitCursorProgress, OwnedTermVisitCursorRejection, Pid, Ref, ResidentEtsHashSnapshot,
-    ResidentEtsHashSnapshotStep, VmIdentityDomain, VmIdentityError, exact_hash_atom_tuple3,
+    ResidentEtsHashSnapshotStep, ResidentEtsObjectCursor, VmIdentityDomain, VmIdentityError,
+    exact_hash_atom_tuple3,
 };
 use erly_symbols::Atom;
 
@@ -306,6 +307,13 @@ pub struct ResidentEtsInfoSnapshot {
 enum ResidentEtsBinaryInfoSource {
     Hash(ResidentEtsHashSnapshot),
     Ordered(crate::ResidentEtsOrderedSnapshotCursor),
+}
+
+enum ResidentEtsBinaryInfoObjects {
+    Table(ResidentEtsBinaryInfoSource),
+    HashKey(ResidentEtsObjectCursor),
+    OrderedKey(crate::ResidentEtsOrderedObjectCursor),
+    Empty,
 }
 
 /// One immutable, work-bounded traversal of table keys in backend order.
@@ -811,7 +819,7 @@ impl ResidentAcTabApplicationMasters {
 /// One work-bounded, version-bound observation of table-owned binary leases.
 #[must_use = "an ETS binary-info cursor must be advanced or retired"]
 pub struct ResidentEtsBinaryInfoCursor {
-    source: ResidentEtsBinaryInfoSource,
+    source: ResidentEtsBinaryInfoObjects,
     current: Option<OwnedTermVisitCursor>,
 }
 
@@ -865,6 +873,33 @@ impl OwnedTermBoundedVisitor for ResidentEtsBinaryInfoObserver {
 }
 
 impl ResidentEtsBinaryInfoCursor {
+    /// Observe only the exact hash key selected by the resident ETS route.
+    #[must_use]
+    pub fn from_hash_key(objects: ResidentEtsObjectCursor) -> Self {
+        Self {
+            source: ResidentEtsBinaryInfoObjects::HashKey(objects),
+            current: None,
+        }
+    }
+
+    /// Observe only the exact ordered key selected by the resident ETS route.
+    #[must_use]
+    pub fn from_ordered_key(objects: crate::ResidentEtsOrderedObjectCursor) -> Self {
+        Self {
+            source: ResidentEtsBinaryInfoObjects::OrderedKey(objects),
+            current: None,
+        }
+    }
+
+    /// An exact key absent from a live table has no binary references.
+    #[must_use]
+    pub fn empty_key() -> Self {
+        Self {
+            source: ResidentEtsBinaryInfoObjects::Empty,
+            current: None,
+        }
+    }
+
     /// Advance at most one semantic graph event.
     ///
     /// Every object and all internal traversal owners remain held by the
@@ -875,21 +910,34 @@ impl ResidentEtsBinaryInfoCursor {
     ) -> Result<ResidentEtsBinaryInfoProgress, ResidentEtsBinaryInfoRejection> {
         if self.current.is_none() {
             let object = match &mut self.source {
-                ResidentEtsBinaryInfoSource::Hash(cursor) => match cursor.next() {
-                    Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
-                    Ok(ResidentEtsHashSnapshotStep::End) => None,
-                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
-                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                ResidentEtsBinaryInfoObjects::Table(ResidentEtsBinaryInfoSource::Hash(cursor)) => {
+                    match cursor.next() {
+                        Ok(ResidentEtsHashSnapshotStep::Object(object)) => Some(object),
+                        Ok(ResidentEtsHashSnapshotStep::End) => None,
+                        Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                            return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                        }
+                        Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
                     }
-                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
-                },
-                ResidentEtsBinaryInfoSource::Ordered(cursor) => match cursor.next() {
+                }
+                ResidentEtsBinaryInfoObjects::Table(ResidentEtsBinaryInfoSource::Ordered(
+                    cursor,
+                )) => match cursor.next() {
                     Ok(object) => object,
                     Err(crate::ResidentEtsOrderedRejection::Allocation) => {
                         return Err(ResidentEtsBinaryInfoRejection::Allocation);
                     }
                     Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
                 },
+                ResidentEtsBinaryInfoObjects::HashKey(cursor) => match cursor.next() {
+                    Ok(object) => object,
+                    Err(dreamvm_term::ResidentEtsSetStoreRejection::Allocation) => {
+                        return Err(ResidentEtsBinaryInfoRejection::Allocation);
+                    }
+                    Err(_) => return Err(ResidentEtsBinaryInfoRejection::Projection),
+                },
+                ResidentEtsBinaryInfoObjects::OrderedKey(cursor) => cursor.next(),
+                ResidentEtsBinaryInfoObjects::Empty => None,
             };
             let Some(object) = object else {
                 return Ok(ResidentEtsBinaryInfoProgress::End);
@@ -1398,7 +1446,7 @@ impl ResidentEtsTable {
             ),
         };
         Ok(ResidentEtsBinaryInfoCursor {
-            source,
+            source: ResidentEtsBinaryInfoObjects::Table(source),
             current: None,
         })
     }
@@ -3297,6 +3345,29 @@ mod tests {
             frozen.advance().unwrap(),
             ResidentEtsBinaryInfoProgress::End,
             "a completed cursor never recaptures a newer table publication"
+        );
+
+        let selected = table
+            .hash()
+            .unwrap()
+            .snapshot()
+            .query(0x71)
+            .unwrap()
+            .select(0)
+            .unwrap();
+        let mut keyed = ResidentEtsBinaryInfoCursor::from_hash_key(selected.objects().unwrap());
+        assert!(matches!(
+            keyed.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending { work_charged: 0 }
+        ));
+        assert!(matches!(
+            keyed.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::Pending { work_charged: 1 }
+        ));
+        assert_eq!(
+            keyed.advance().unwrap(),
+            ResidentEtsBinaryInfoProgress::End,
+            "a keyed cursor does not enter a second table key"
         );
     }
 }

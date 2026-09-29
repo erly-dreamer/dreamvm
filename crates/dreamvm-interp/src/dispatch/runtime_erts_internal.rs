@@ -20,6 +20,7 @@ pub(crate) fn selected_ets_operation(
         ("ets_raw_first", 1) => Some(crate::ResidentEtsOperation::RawFirst),
         ("ets_raw_next", 2) => Some(crate::ResidentEtsOperation::RawNext),
         ("ets_super_user", 1) => Some(crate::ResidentEtsOperation::SuperUser),
+        ("ets_lookup_binary_info", 2) => Some(crate::ResidentEtsOperation::LookupBinaryInfo),
         _ => None,
     }
 }

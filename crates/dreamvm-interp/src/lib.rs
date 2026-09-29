@@ -5068,6 +5068,7 @@ pub enum ResidentEtsOperation {
     RawFirst,
     RawNext,
     SuperUser,
+    LookupBinaryInfo,
 }
 
 /// Failure to preserve one selected ETS point transaction.
@@ -5142,7 +5143,7 @@ enum ResidentEtsStage {
         value: ResidentEtsInfoValue,
     },
     InfoBinaryStart {
-        table: Arc<ResidentEtsTable>,
+        source: ResidentEtsBinaryInfoStart,
     },
     InfoBinaryScan {
         cursor: ResidentEtsBinaryInfoCursor,
@@ -5298,6 +5299,12 @@ enum ResidentEtsStage {
     Ready,
     Badarg,
     SystemLimit,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum ResidentEtsBinaryInfoStart {
+    Table(Arc<ResidentEtsTable>),
+    Key(Option<ResidentEtsBinaryInfoCursor>),
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -20573,6 +20580,7 @@ fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> 
                 | ("ets_raw_first", 1)
                 | ("ets_raw_next", 2)
                 | ("ets_super_user", 1)
+                | ("ets_lookup_binary_info", 2)
                 | ("notify_breakpoint_hit", 3)
         ),
         "erlang" => {
@@ -25002,7 +25010,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             lookup_element_index: None,
             key_root: matches!(
                 operation,
-                ResidentEtsOperation::MatchObject | ResidentEtsOperation::RawNext
+                ResidentEtsOperation::MatchObject
+                    | ResidentEtsOperation::RawNext
+                    | ResidentEtsOperation::LookupBinaryInfo
             )
             .then_some(self.x_regs[1]),
             candidate_root: None,
@@ -25324,7 +25334,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentEtsFailure::StaleRequest);
         }
-        holder.stage = ResidentEtsStage::InfoBinaryStart { table };
+        holder.stage = ResidentEtsStage::InfoBinaryStart {
+            source: ResidentEtsBinaryInfoStart::Table(table),
+        };
         Ok(())
     }
 
@@ -25339,15 +25351,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), ResidentEtsFailure> {
         self.validate_ets_request(request)?;
         let holder = self.resident_ets.as_mut().expect("validated holder");
-        let ResidentEtsStage::InfoBinaryStart { table } = &holder.stage else {
+        let ResidentEtsStage::InfoBinaryStart { source } = &mut holder.stage else {
             return Err(ResidentEtsFailure::StaleRequest);
         };
-        let cursor = table
-            .begin_binary_info()
-            .map_err(|rejection| match rejection {
-                ResidentEtsBinaryInfoRejection::Allocation => ResidentEtsFailure::Allocation,
-                ResidentEtsBinaryInfoRejection::Projection => ResidentEtsFailure::Projection,
-            })?;
+        let cursor = match source {
+            ResidentEtsBinaryInfoStart::Table(table) => {
+                table
+                    .begin_binary_info()
+                    .map_err(|rejection| match rejection {
+                        ResidentEtsBinaryInfoRejection::Allocation => {
+                            ResidentEtsFailure::Allocation
+                        }
+                        ResidentEtsBinaryInfoRejection::Projection => {
+                            ResidentEtsFailure::Projection
+                        }
+                    })?
+            }
+            ResidentEtsBinaryInfoStart::Key(cursor) => {
+                cursor.take().ok_or(ResidentEtsFailure::StaleRequest)?
+            }
+        };
         holder.result_root = Some(tail);
         holder.stage = ResidentEtsStage::InfoBinaryScan {
             cursor,
@@ -26419,6 +26442,47 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 Ok(ResidentEtsAction::ImportCandidate)
             }
             ResidentEtsStage::CandidateImport { .. } => Ok(ResidentEtsAction::ImportCandidate),
+            ResidentEtsStage::SelectedHash { selected, .. }
+                if operation == ResidentEtsOperation::LookupBinaryInfo =>
+            {
+                let objects = selected.objects().map_err(|rejection| {
+                    if matches!(
+                        rejection,
+                        dreamvm_term::ResidentEtsSetStoreRejection::Allocation
+                    ) {
+                        ResidentEtsFailure::Allocation
+                    } else {
+                        ResidentEtsFailure::Table
+                    }
+                })?;
+                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                    source: ResidentEtsBinaryInfoStart::Key(Some(
+                        ResidentEtsBinaryInfoCursor::from_hash_key(objects),
+                    )),
+                };
+                Ok(ResidentEtsAction::BeginInfoBinary)
+            }
+            ResidentEtsStage::SelectedOrdered { selected, .. }
+                if operation == ResidentEtsOperation::LookupBinaryInfo =>
+            {
+                let objects = selected.objects().ok_or(ResidentEtsFailure::Table)?;
+                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                    source: ResidentEtsBinaryInfoStart::Key(Some(
+                        ResidentEtsBinaryInfoCursor::from_ordered_key(objects),
+                    )),
+                };
+                Ok(ResidentEtsAction::BeginInfoBinary)
+            }
+            ResidentEtsStage::Missing { .. }
+                if operation == ResidentEtsOperation::LookupBinaryInfo =>
+            {
+                holder.stage = ResidentEtsStage::InfoBinaryStart {
+                    source: ResidentEtsBinaryInfoStart::Key(Some(
+                        ResidentEtsBinaryInfoCursor::empty_key(),
+                    )),
+                };
+                Ok(ResidentEtsAction::BeginInfoBinary)
+            }
             ResidentEtsStage::SelectedHash { selected, .. }
                 if operation == ResidentEtsOperation::Take =>
             {
@@ -67151,7 +67215,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 | ResidentEtsOperation::Member
                                 | ResidentEtsOperation::MatchObject
                                 | ResidentEtsOperation::RawFirst
-                                | ResidentEtsOperation::RawNext,
+                                | ResidentEtsOperation::RawNext
+                                | ResidentEtsOperation::LookupBinaryInfo,
                                 dreamvm_ets::AccessMode::Public
                                 | dreamvm_ets::AccessMode::Protected,
                             ) => true,

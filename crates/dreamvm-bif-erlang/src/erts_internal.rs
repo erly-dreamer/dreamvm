@@ -2189,14 +2189,14 @@ pub fn bif_erts_internal_abort_pending_connection(
 /// `{BinaryRef, RefCount, VirtualHeapSize}` tuples for every sub-binary
 /// held by the object.
 ///
-/// DREAM does not track binary references inside ETS objects; return `[]`
-/// (empty list), which is the well-shaped stub: callers like
-/// `erts_internal:ets_info_binary/1` accumulate the results with
-/// `++ Acc` and a consistent `[]` produces a correct empty accumulation.
+/// Selected execution reads the exact keyed object publication through its
+/// resident ETS holder and counts retained binary leases in bounded steps.
+/// This raw empty-list fallback remains only for the inverse profile.
 ///
 /// OTP source: `erts/emulator/beam/erl_db.c:4648`
 ///   (`erts_internal_ets_lookup_binary_info_2`);
 ///   `erts/preloaded/src/erts_internal.erl:920` (spec).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "ets_lookup_binary_info",
