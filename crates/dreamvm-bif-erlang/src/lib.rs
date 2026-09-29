@@ -309,6 +309,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         dist_ctrl::bif_dist_ctrl_set_opt_3_selected_shim as *const (),
         dist_ctrl::bif_dist_get_stat_1_selected_shim as *const (),
         exc::bif_error_selected_shim as *const (),
+        exc::bif_error_2_selected_shim as *const (),
         exc::bif_throw_selected_shim as *const (),
         exc::bif_exit_selected_shim as *const (),
         dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),

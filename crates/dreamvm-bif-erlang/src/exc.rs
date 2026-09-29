@@ -18,6 +18,8 @@ use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::Class;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_term::LexicalTermClass;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
 
@@ -199,6 +201,26 @@ fn selected_raise_value<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     call.raise_user(args, class, 0, None, None, false)
         .expect("one original reason installs a caller-frame exception")
+}
+
+/// Raise the original reason and retain `Args` only when OTP would display
+/// it in the caller's top stacktrace frame.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "error", arity = 2, cost = 1)]
+pub fn bif_error_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let display_args = args
+        .with_term_ref(1, |value| {
+            matches!(
+                value.class().expect("the error/2 Args role is valid"),
+                LexicalTermClass::ListCell | LexicalTermClass::Nil
+            )
+        })
+        .expect("the exact error/2 argument is resident");
+    call.raise_user(args, Class::Error, 0, display_args.then_some(1), None, true)
+        .expect("original reason and optional Args install a caller-frame exception")
 }
 
 /// Raise the original resident reason with the live BEAM caller as top frame.
