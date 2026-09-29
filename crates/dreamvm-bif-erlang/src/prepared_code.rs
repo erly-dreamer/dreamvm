@@ -22,8 +22,26 @@ pub type Prepared = (Atom, Vec<u8>);
 /// Prepared loader state owned by one VM and shared by its schedulers.
 #[derive(Debug, Default)]
 pub struct PreparedCodeRegistry {
-    entries: Mutex<HashMap<Ref, Prepared>>,
+    entries: Mutex<PreparedCodeEntries>,
+    #[cfg(test)]
+    fail_next_claim_allocation: AtomicBool,
     selected_handles: Mutex<HashMap<Ref, Weak<SelectedPreparedCodeHandle>>>,
+}
+
+#[derive(Debug, Default)]
+struct PreparedCodeEntries {
+    images: HashMap<Ref, Prepared>,
+    // Every removed image retains a seat until its claim commits or restores it.
+    rollback_reserved: usize,
+}
+
+/// Rejection before a complete prepared-code batch becomes exclusively owned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreparedCodeClaimRejection {
+    /// A capability is foreign, consumed, or does not name prepared code.
+    InvalidHandle,
+    /// Scratch storage cannot be reserved without changing the registry.
+    Allocation,
 }
 
 /// The live capability behind one selected prepared-code magic reference.
@@ -59,6 +77,7 @@ impl Drop for SelectedPreparedCodeHandle {
                 .entries
                 .lock()
                 .expect("prepared-code registry is not poisoned")
+                .images
                 .remove(&self.reference);
             registry
                 .selected_handles
@@ -80,7 +99,7 @@ impl Drop for SelectedPreparedCodeHandle {
 pub struct PreparedCodeBatchClaim {
     registry: Arc<PreparedCodeRegistry>,
     owned: Vec<(Ref, Prepared)>,
-    prepared: Vec<Prepared>,
+    order: Vec<usize>,
     committed: bool,
     // A retry restores its entries before releasing their final capabilities.
     selected_payloads: Vec<dreamvm_term::MagicPayload>,
@@ -90,7 +109,7 @@ impl std::fmt::Debug for PreparedCodeBatchClaim {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("PreparedCodeBatchClaim")
-            .field("prepared", &self.prepared.len())
+            .field("prepared", &self.order.len())
             .field("committed", &self.committed)
             .finish_non_exhaustive()
     }
@@ -98,8 +117,8 @@ impl std::fmt::Debug for PreparedCodeBatchClaim {
 
 impl PreparedCodeBatchClaim {
     /// Borrow the complete input list in caller order.
-    pub fn prepared(&self) -> &[Prepared] {
-        &self.prepared
+    pub fn prepared(&self) -> impl ExactSizeIterator<Item = &Prepared> {
+        self.order.iter().map(|&index| &self.owned[index].1)
     }
 
     /// Consume the prepared handles after the exact batch reaches a durable
@@ -118,16 +137,21 @@ impl PreparedCodeBatchClaim {
 
 impl Drop for PreparedCodeBatchClaim {
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
         let mut entries = self
             .registry
             .entries
             .lock()
             .expect("prepared-code registry is not poisoned");
+        entries.rollback_reserved = entries
+            .rollback_reserved
+            .checked_sub(self.owned.len())
+            .expect("a prepared claim retains its rollback seats");
+        if self.committed {
+            return;
+        }
+        debug_assert!(entries.images.capacity() >= entries.images.len() + self.owned.len());
         for (handle, prepared) in self.owned.drain(..) {
-            let replaced = entries.insert(handle, prepared);
+            let replaced = entries.images.insert(handle, prepared);
             assert!(
                 replaced.is_none(),
                 "an exclusively claimed prepared handle cannot be replaced"
@@ -169,14 +193,15 @@ impl PreparedCodeRegistry {
             .entries
             .lock()
             .expect("prepared-code registry is not poisoned");
-        entries.try_reserve(1)?;
+        let additional = entries.rollback_reserved.saturating_add(1);
+        entries.images.try_reserve(additional)?;
         let mut handles = self
             .selected_handles
             .lock()
             .expect("prepared-code recovery is not poisoned");
         handles.try_reserve(1)?;
         assert!(
-            !entries.contains_key(&reference),
+            !entries.images.contains_key(&reference),
             "a freshly minted prepared-code identity is unique"
         );
         let handle = Arc::new(SelectedPreparedCodeHandle {
@@ -185,27 +210,39 @@ impl PreparedCodeRegistry {
             on_load: AtomicBool::new(on_load),
         });
         handles.insert(reference.clone(), Arc::downgrade(&handle));
-        entries.insert(reference, (module, beam));
+        entries.images.insert(reference, (module, beam));
         Ok(dreamvm_term::MagicPayload::new(handle))
     }
 
     /// Claim exact typed magic handles while retaining their finalizers.
     ///
-    /// Returns `None` for a foreign, consumed, or non-loader capability.
+    /// The serialized code service calls this after earlier loading operations
+    /// have committed or restored their handles. No image bytes are copied.
+    ///
+    /// # Errors
+    ///
+    /// Invalid capabilities reject the complete batch. Allocation rejection
+    /// leaves all images and markers unchanged.
     pub fn claim_selected_many(
         self: &Arc<Self>,
         payloads: Vec<dreamvm_term::MagicPayload>,
-    ) -> Option<PreparedCodeBatchClaim> {
+    ) -> Result<PreparedCodeBatchClaim, PreparedCodeClaimRejection> {
         let mut references = Vec::new();
-        references.try_reserve_exact(payloads.len()).ok()?;
+        references
+            .try_reserve_exact(payloads.len())
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
         for payload in &payloads {
-            let handle = payload.downcast_ref::<SelectedPreparedCodeHandle>()?;
-            handle.on_load_in(self)?;
+            let handle = payload
+                .downcast_ref::<SelectedPreparedCodeHandle>()
+                .ok_or(PreparedCodeClaimRejection::InvalidHandle)?;
+            handle
+                .on_load_in(self)
+                .ok_or(PreparedCodeClaimRejection::InvalidHandle)?;
             references.push(handle.reference.clone());
         }
-        let mut claim = self.claim_many(&references)?;
+        let mut claim = self.try_claim_many(&references)?;
         claim.selected_payloads = payloads;
-        Some(claim)
+        Ok(claim)
     }
 
     /// Stash a validated image under a freshly minted handle.
@@ -215,10 +252,13 @@ impl PreparedCodeRegistry {
     /// Panics if `entries`' `Mutex` is poisoned, i.e. a prior holder of the
     /// lock panicked while holding it.
     pub fn stash(&self, handle: Ref, module: Atom, beam: Vec<u8>) {
-        self.entries
+        let mut entries = self
+            .entries
             .lock()
-            .expect("prepared-code registry is not poisoned")
-            .insert(handle, (module, beam));
+            .expect("prepared-code registry is not poisoned");
+        let additional = entries.rollback_reserved.saturating_add(1);
+        entries.images.reserve(additional);
+        entries.images.insert(handle, (module, beam));
     }
 
     /// Read a stashed image without consuming it.
@@ -231,6 +271,7 @@ impl PreparedCodeRegistry {
         self.entries
             .lock()
             .expect("prepared-code registry is not poisoned")
+            .images
             .get(handle)
             .cloned()
     }
@@ -245,6 +286,7 @@ impl PreparedCodeRegistry {
         self.entries
             .lock()
             .expect("prepared-code registry is not poisoned")
+            .images
             .remove(handle)
     }
 
@@ -264,39 +306,72 @@ impl PreparedCodeRegistry {
     /// present via `contains_key` disappears before the subsequent `remove`.
     /// The single `entries` lock held for the whole call makes that impossible.
     pub fn claim_many(self: &Arc<Self>, handles: &[Ref]) -> Option<PreparedCodeBatchClaim> {
+        self.try_claim_many(handles).ok()
+    }
+
+    fn try_claim_many(
+        self: &Arc<Self>,
+        handles: &[Ref],
+    ) -> Result<PreparedCodeBatchClaim, PreparedCodeClaimRejection> {
         let mut entries = self
             .entries
             .lock()
             .expect("prepared-code registry is not poisoned");
-        if handles.iter().any(|handle| !entries.contains_key(handle)) {
-            return None;
-        }
-        let prepared = handles
+        if handles
             .iter()
-            .map(|handle| {
-                entries
-                    .get(handle)
-                    .expect("validated prepared handle disappeared while locked")
-                    .clone()
-            })
-            .collect();
+            .any(|handle| !entries.images.contains_key(handle))
+        {
+            return Err(PreparedCodeClaimRejection::InvalidHandle);
+        }
+        let mut unique = HashMap::new();
         let mut owned = Vec::new();
+        let mut order = Vec::new();
+        unique
+            .try_reserve(handles.len())
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
+        owned
+            .try_reserve_exact(handles.len())
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
+        order
+            .try_reserve_exact(handles.len())
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
         for handle in handles {
-            if owned.iter().any(|(owned_handle, _)| owned_handle == handle) {
+            let next_index = unique.len();
+            let index = *unique.entry(handle.clone()).or_insert(next_index);
+            order.push(index);
+        }
+        let rollback_reserved = entries
+            .rollback_reserved
+            .checked_add(unique.len())
+            .ok_or(PreparedCodeClaimRejection::Allocation)?;
+        #[cfg(test)]
+        if self
+            .fail_next_claim_allocation
+            .swap(false, Ordering::Relaxed)
+        {
+            return Err(PreparedCodeClaimRejection::Allocation);
+        }
+        // All scratch allocations finish before any image is removed. The
+        // existing directory capacity covers images plus all rollback seats.
+        for handle in handles {
+            let index = unique[handle];
+            if index != owned.len() {
                 continue;
             }
             owned.push((
                 handle.clone(),
                 entries
+                    .images
                     .remove(handle)
                     .expect("validated prepared handle disappeared while locked"),
             ));
         }
+        entries.rollback_reserved = rollback_reserved;
         drop(entries);
-        Some(PreparedCodeBatchClaim {
+        Ok(PreparedCodeBatchClaim {
             registry: Arc::clone(self),
             owned,
-            prepared,
+            order,
             committed: false,
             selected_payloads: Vec::new(),
         })
@@ -312,6 +387,7 @@ impl PreparedCodeRegistry {
         self.entries
             .lock()
             .expect("prepared-code registry is not poisoned")
+            .images
             .len()
     }
 
@@ -392,15 +468,15 @@ mod tests {
             .claim_many(&[first.clone(), first.clone()])
             .expect("repeated live handles are valid input");
         assert_eq!(repeated.prepared().len(), 2);
-        assert_eq!(repeated.prepared()[0].0.as_str(), "first");
-        assert_eq!(repeated.prepared()[1].0.as_str(), "first");
+        assert_eq!(repeated.prepared().nth(0).unwrap().0.as_str(), "first");
+        assert_eq!(repeated.prepared().nth(1).unwrap().0.as_str(), "first");
         assert_eq!(registry.len(), 1);
         drop(repeated);
         assert_eq!(registry.len(), 2);
 
         let batch = registry.claim_many(&[first, second]).expect("valid batch");
-        assert_eq!(batch.prepared()[0].0.as_str(), "first");
-        assert_eq!(batch.prepared()[1].0.as_str(), "second");
+        assert_eq!(batch.prepared().nth(0).unwrap().0.as_str(), "first");
+        assert_eq!(batch.prepared().nth(1).unwrap().0.as_str(), "second");
         batch.commit();
         assert!(registry.is_empty());
     }
@@ -423,11 +499,9 @@ mod tests {
                 .on_load_in(&registry),
             Some(false)
         );
-        assert!(
-            dreamvm_term::VmIdentityDomain::new()
-                .recover_magic_reference(&reference)
-                .is_none()
-        );
+        assert!(dreamvm_term::VmIdentityDomain::new()
+            .recover_magic_reference(&reference)
+            .is_none());
         drop(payload);
         assert_eq!(registry.len(), 1);
         drop(recovered);
@@ -478,11 +552,7 @@ mod tests {
         drop(retry);
         assert_eq!(registry.len(), 1);
         let committed = registry.claim_selected_many(vec![payload.clone()]).unwrap();
-        assert!(
-            registry
-                .claim_selected_many(vec![payload.clone()])
-                .is_none()
-        );
+        assert!(registry.claim_selected_many(vec![payload.clone()]).is_err());
         committed.commit();
         assert_eq!(
             payload
@@ -503,5 +573,68 @@ mod tests {
             registry.is_empty(),
             "retry releases an image whose last handle is gone"
         );
+    }
+    #[test]
+    fn rejected_claim_allocation_preserves_images_and_live_markers() {
+        let registry = Arc::new(PreparedCodeRegistry::new());
+        let payload = registry
+            .prepare_selected(handle(31), atom("retry_module"), vec![1, 2, 3], true)
+            .unwrap();
+        registry
+            .fail_next_claim_allocation
+            .store(true, Ordering::Relaxed);
+        assert!(matches!(
+            registry.claim_selected_many(vec![payload.clone()]),
+            Err(PreparedCodeClaimRejection::Allocation)
+        ));
+        assert_eq!(registry.len(), 1);
+        assert_eq!(
+            payload
+                .downcast_ref::<SelectedPreparedCodeHandle>()
+                .unwrap()
+                .on_load_in(&registry),
+            Some(true)
+        );
+        let claim = registry.claim_selected_many(vec![payload]).unwrap();
+        assert_eq!(claim.prepared().next().unwrap().1, vec![1, 2, 3]);
+        claim.commit();
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn preparation_cannot_spend_claimed_rollback_capacity() {
+        let registry = Arc::new(PreparedCodeRegistry::new());
+        let original = registry
+            .prepare_selected(handle(32), atom("original"), vec![1], false)
+            .unwrap();
+        let claim = registry
+            .claim_selected_many(vec![original.clone()])
+            .unwrap();
+        let producer = Arc::clone(&registry);
+        let added = std::thread::spawn(move || {
+            (33..65)
+                .map(|id| {
+                    producer
+                        .prepare_selected(handle(id), atom("new_module"), vec![2], false)
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        })
+        .join()
+        .unwrap();
+        let before = registry.entries.lock().unwrap().images.capacity();
+        drop(claim);
+        let entries = registry.entries.lock().unwrap();
+        assert_eq!(
+            entries.images.capacity(),
+            before,
+            "rollback allocates no new directory"
+        );
+        assert_eq!(entries.images.len(), added.len() + 1);
+        assert_eq!(entries.rollback_reserved, 0);
+        drop(entries);
+        drop(added);
+        drop(original);
+        assert!(registry.is_empty());
     }
 }
