@@ -1381,7 +1381,13 @@ The selected call-trace surface uses explicit `VmRegistries` rather than the
 ambient compatibility registry. Its current `erlang:trace/3` contract accepts
 an exact pid, a boolean, and only `call`, `arity`, and one pid tracer option.
 Enabling requires both `call` and `arity`; every unsupported flag or option is
-rejected before process or registry mutation. Selected `trace_pattern` compiles
+rejected before process or registry mutation. Raw owning-term session parsing,
+module-tracer writers, and slot-local module and IP trace queues are inverse
+only. Selected per-session membership and typed destinations reside in
+`SessionMap`; the selected exit snapshot still has a retired side-map read
+until its scheduler terminal can carry every session route. Private
+`erts_internal:trace/4` awaits a complete VM-wide bulk and future-process
+settlement before registration. Selected `trace_pattern` compiles
 nonempty source through one process-owned cohort detach and the owned ETS
 compiler, then publishes it only when the program is the live rootless
 local-call subset. The source remains in the complete scheduler root inventory

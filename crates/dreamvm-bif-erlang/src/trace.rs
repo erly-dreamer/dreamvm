@@ -21,9 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::{
     TraceMatchSpecTarget, TraceMatchSpecValidationError, TraceMatchSpecValidator,
 };
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{
@@ -40,13 +42,19 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::MagicPayload;
-use dreamvm_term::{ErasedResource, OffHeapTerm, Pid as DreamPid, ReprView, ResourceRef, Term};
+use dreamvm_term::Pid as DreamPid;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_term::{ErasedResource, OffHeapTerm, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
-use dreamvm_trace::message::{CallTraceDecision, SystemMonitorSnapshot, finish_trace_message};
+use dreamvm_trace::message::SystemMonitorSnapshot;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_trace::message::{CallTraceDecision, finish_trace_message};
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+use dreamvm_trace::registry::TraceSessionHandle;
 use dreamvm_trace::registry::{
     CallMemoryFrame, CallTimeFrame, EventTracing, MatchSpecValue, MetaPattern, MetaTracer, MfaKey,
     OnLoadPattern, ProfilePatternState, SESSION_DEFAULT, SessionMap, TraceRegistry,
-    TraceSessionHandle, monotonic_micros,
+    monotonic_micros,
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_trace::registry::{
@@ -379,7 +387,7 @@ pub fn drain_selected_trace_session_retirements_on(
     retired
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 fn trace_session_free(session_term: &Term) -> bool {
     trace_session_destroy(session_term).unwrap_or(false)
 }
@@ -867,6 +875,7 @@ pub fn bif_erts_internal_trace_session_destroy_selected<'call>(
 ///
 /// Returns `None` for any other term (including a `nil()` placeholder used by
 /// the legacy default-session path stubs).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn session_id_from_term(term: &Term) -> Option<u64> {
     match term.view() {
         ReprView::Tuple(elems) => match elems.len() {
@@ -916,6 +925,7 @@ pub fn session_id_from_term(term: &Term) -> Option<u64> {
 /// Session-scoped BIFs use this after decoding the handle. Keeping the live
 /// check at the boundary prevents a destroyed strong handle from recreating
 /// its `SessionMap` entry through a later write.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn live_session_id_from_term(term: &Term) -> Result<u64, Exception> {
     let id = session_id_from_term(term).ok_or_else(Exception::badarg_no_interner)?;
     let vm = trace_vm();
@@ -928,6 +938,7 @@ pub(crate) fn live_session_id_from_term(term: &Term) -> Result<u64, Exception> {
 }
 
 /// Resolve a weak session reference against the current live session set.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn session_id_for_weak_ref(name: &str, index: u64) -> Option<u64> {
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
@@ -963,20 +974,24 @@ fn trace_vm() -> std::sync::Arc<crate::vm_registries::VmRegistries> {
 // ---------------------------------------------------------------------------
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_named(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn atom_undefined() -> Term {
     atom_named("undefined")
 }
 
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_nil() -> Term {
     Term::nil()
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn local_pid_key(
     pid: &DreamPid,
     table: &dreamvm_process::ResidentOps<'_>,
@@ -986,6 +1001,7 @@ fn local_pid_key(
     Ok(pid.clone())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn live_local_pid(
     table: &dreamvm_process::ResidentOps<'_>,
     pid: &DreamPid,
@@ -995,6 +1011,7 @@ pub(crate) fn live_local_pid(
         .ok_or_else(Exception::badarg_no_interner)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn pid_term(table: &dreamvm_process::ResidentOps<'_>, pid: &DreamPid) -> Term {
     Term::pid(table.resident_pid(pid).unwrap_or_else(|| pid.clone()))
 }
@@ -1016,6 +1033,7 @@ fn pid_term(table: &dreamvm_process::ResidentOps<'_>, pid: &DreamPid) -> Term {
 /// `cpu_timestamp` is not supported: it is not decoded into a TS bit, so
 /// requesting it leaves events in the plain `{trace, ...}` form (the loud
 /// `notsup` stance, not a silent NOW-timestamp substitution).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
     let mut flags: u32 = 0;
     let mut tracer: Option<DreamPid> = None;
@@ -1113,6 +1131,7 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
 /// The timestamp-type bits ride inside `flags` (OTP's `erl_trace.h:32-43`
 /// layout); the trace-emit path derives the timestamp form via
 /// `trace_flags::ts_type(flags)`, so no separate `has_timestamp` field is kept.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct ParsedTraceFlags {
     flags: u32,
     tracer: Option<DreamPid>,
@@ -1612,6 +1631,7 @@ pub fn port_tracer_for(tracee: &DreamPid) -> Option<dreamvm_term::Port> {
 /// Module, State}` paired with an `all` / `new` / `existing` spec (broadcasting
 /// a module tracer across many processes) is the scheduler-side broadcast
 /// integration, not this BIF-boundary record.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
     let ReprView::Pid(p) = spec.view() else {
         return;
@@ -1646,6 +1666,7 @@ fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
 ///
 /// Panics if the current VM's `module_tracers` `RwLock` is poisoned, i.e. a
 /// prior holder of the lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
     let vm = trace_vm();
     let map = vm.module_tracers.read().unwrap();
@@ -1665,6 +1686,7 @@ pub fn module_tracer_for(tracee: &DreamPid) -> Option<(Atom, Term)> {
 ///
 /// Panics if the current VM's `module_tracers` `RwLock` is poisoned, i.e. a
 /// prior holder of the lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn remove_module_tracer(table: &mut dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) {
     {
         let vm = trace_vm();
@@ -1705,21 +1727,24 @@ thread_local! {
 /// Whether any module tracer has ever been registered in this VM. Once true,
 /// stays true for the VM lifetime. The scheduler checks this before paying the
 /// per-slot thread-local access in `has_pending_module_traces`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 static MODULE_TRACER_EVER_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Mark that a module tracer exists. Called from `record_module_tracer`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mark_module_tracer_active() {
     MODULE_TRACER_EVER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether any module tracer has ever been registered. A `false` result means
 /// `has_pending_module_traces` is guaranteed false without a thread-local access.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn has_module_tracers() -> bool {
     MODULE_TRACER_EVER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "term-heap-kernel-migration")))]
 thread_local! {
     /// The number of interpreter INTERCEPT calls on this thread whose `call`
     /// trace event has been snapshotted but not yet delivered.
@@ -1750,7 +1775,7 @@ thread_local! {
 /// ends run inside one `dispatch_resolved_mfa` call with no suspension between
 /// them, so the thread-local is the right scope: a process cannot migrate
 /// between the open and the close.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "term-heap-kernel-migration")))]
 pub fn intercept_call_event_pending() {
     UNDELIVERED_INTERCEPT_CALL_EVENTS.with(|c| c.set(c.get().saturating_add(1)));
 }
@@ -1758,14 +1783,14 @@ pub fn intercept_call_event_pending() {
 /// Close the window opened by [`intercept_call_event_pending`]: the `call` event
 /// is about to be delivered, or the chain declined the call and will deliver
 /// none.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "term-heap-kernel-migration")))]
 pub fn intercept_call_event_delivered() {
     UNDELIVERED_INTERCEPT_CALL_EVENTS.with(|c| c.set(c.get().saturating_sub(1)));
 }
 
 /// The invariant [`route_trace_event_with_prepared_nif`] asserts: no intercept
 /// `call` event is still owed at a delivery.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, not(feature = "term-heap-kernel-migration")))]
 fn no_intercept_call_event_is_owed() -> bool {
     UNDELIVERED_INTERCEPT_CALL_EVENTS.with(std::cell::Cell::get) == 0
 }
@@ -1856,6 +1881,7 @@ fn route_trace_event(
 // Module-tracer emit routing: decompose the process-tuple, queue for the drain
 // ---------------------------------------------------------------------------
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 thread_local! {
     /// Trace intents destined for a custom `erl_tracer` MODULE, queued by the
     /// emit sites during a dispatch slot and drained by the scheduler at the
@@ -1882,6 +1908,7 @@ thread_local! {
 /// TraceTerm, Opts)`. The terms are VM terms valid for the emitting slot only
 /// (the drain runs same-slot); the scheduler off-heaps / ETF-encodes the
 /// follow-on payload before the enabled applier resolves on a later slot.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub struct ModuleTraceIntent {
     /// The tracer module implementing the `erl_tracer` behaviour.
     pub module: Atom,
@@ -1912,6 +1939,7 @@ pub struct ModuleTraceIntent {
 /// requested type atom) and lets the tracer read the clock itself
 /// (`erl_trace.c:3220-3231`). Returns `None` for a malformed tuple (defensive;
 /// every emit helper builds a well-formed one).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn decompose_for_module_tracer(
     table: &dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
@@ -1964,6 +1992,7 @@ fn decompose_for_module_tracer(
 /// TYPE atom (`timestamp` / `strict_monotonic` / `monotonic`), NOT a clock
 /// reading. OTP `send_to_tracer_nif_raw` maps the tracee's ts-type flag to the
 /// atom the tracer receives (`erl_trace.c:3220-3231`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn ts_type_atom(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> Term {
     match tracee_ts_type(table, tracee) {
         x if x == trace_flags::TRACE_TS_STRICT_MONOTONIC => atom_named("strict_monotonic"),
@@ -1975,11 +2004,13 @@ fn ts_type_atom(table: &dreamvm_process::ResidentOps<'_>, tracee: &DreamPid) -> 
 
 /// Drain the module-trace intents queued this slot (FIFO), for the scheduler's
 /// post-slot module-tracer applier spawn. Mirrors the default IP-tracer drain.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn drain_pending_module_traces() -> Vec<ModuleTraceIntent> {
     PENDING_MODULE_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 /// `true` when this scheduler thread has module-trace intents queued.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn has_pending_module_traces() -> bool {
     PENDING_MODULE_TRACE.with(|q| !q.borrow().is_empty())
 }
@@ -2014,6 +2045,7 @@ pub fn has_pending_ip_traces() -> bool {
 ///
 /// The session registry write (`tracees`) is handled by the caller
 /// (`apply_trace_spec`) which already holds or can acquire the registry lock.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_trace_to_pid(
     table: &mut dreamvm_process::ResidentOps<'_>,
     pid: &DreamPid,
@@ -2038,6 +2070,7 @@ fn apply_trace_to_pid(
 /// `tracees` map so that `call_trace_active` and `emit_call_event` can
 /// walk all sessions and find the correct per-session tracer without
 /// reading the PCB (which only carries the last-writer's tracer).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_trace_spec(
     table: &mut dreamvm_process::ResidentOps<'_>,
@@ -2169,6 +2202,7 @@ fn apply_trace_spec(
 
 /// Borrow a registry for a write without resurrecting a destroyed custom
 /// session. The legacy session remains lazily initialized for the `/3` BIFs.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_registry_mut(
     map: &mut SessionMap,
     session_id: u64,
@@ -2194,6 +2228,7 @@ fn trace_registry_mut(
 /// We store `(flags, resolved_tracer)` -- the flags the caller asked to set
 /// for this session, not the PCB union.  Call-dispatch uses this to check
 /// whether TRACE_CALLS is set for this specific session.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn update_session_tracee(
     reg: &mut TraceRegistry,
     pid: &DreamPid,
@@ -2223,6 +2258,7 @@ fn update_session_tracee(
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn update_new_process_flags(
     reg: &mut TraceRegistry,
     flags: u32,
@@ -2360,6 +2396,7 @@ pub fn bif_erts_internal_trace_4(
 /// atom happens to be `$event$` or `$on_load$` from colliding with an internal
 /// string sentinel.
 #[derive(Debug, Clone, Eq, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 enum TracePatternSubject {
     /// A function pattern. `None` in any slot is the `'_'` wildcard.
     Mfa {
@@ -2382,6 +2419,7 @@ enum TracePatternSubject {
 /// function special-cases only the atoms `send` and `receive`; malformed
 /// tuples and every other term compile with the Call flags before
 /// `trace_pattern` validates the subject itself.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_match_spec_target(subject: &Term) -> TraceMatchSpecTarget {
     match subject.view() {
         ReprView::Atom(atom) if atom.atom().as_str() == "send" => TraceMatchSpecTarget::Send,
@@ -2390,6 +2428,7 @@ fn trace_match_spec_target(subject: &Term) -> TraceMatchSpecTarget {
     }
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_trace_pattern_subject(subject: &Term) -> Result<TracePatternSubject, Exception> {
     const OTP_SMALL_MIN: i64 = -(1_i64 << 59);
     const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
@@ -2451,6 +2490,7 @@ fn parse_trace_pattern_subject(subject: &Term) -> Result<TracePatternSubject, Ex
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
     match ms.view() {
         ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(MatchSpecValue::Enable),
@@ -2482,6 +2522,7 @@ fn parse_match_spec(ms: &Term) -> Result<MatchSpecValue, Exception> {
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_trace.c::trace_pattern`.
 #[derive(Debug, Clone, Default)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct PatternFlags {
     /// `call_count` present (cprof).
     call_count: bool,
@@ -2509,6 +2550,7 @@ struct PatternFlags {
 /// `global`/breakpoint scopes are `badarg`; no entry is accepted merely because
 /// DREAM does not consume it yet. A `{meta, ...}` tuple is only legal when the
 /// session has no tracer, matching `erl_bif_trace.c::trace_pattern`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_pattern_flag_list(
     flag_list: &Term,
@@ -2614,6 +2656,7 @@ fn parse_pattern_flag_list(
 ///
 /// OTP sets `fvalue = am_call_count` for all three profile classes after the
 /// compiler succeeds, then raises `BADARG | EXF_HAS_EXT_INFO`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_pattern_profile_source_badarg() -> Exception {
     let atom =
         |name: &str| Term::atom(Atom::from_utf8(name.as_bytes()).expect("valid static atom"));
@@ -2760,6 +2803,7 @@ fn module_scope_key(module: &str) -> MfaKey {
 ///
 /// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior holder
 /// of the write lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn forget_module_breakpoints(module: &str) {
     let vm = trace_vm();
     let any_installed = vm.sessions_with_patterns.load(Ordering::Relaxed) != 0
@@ -2811,6 +2855,40 @@ pub fn forget_module_breakpoints(module: &str) {
     }
 }
 
+/// Retire selected call breakpoints when a module's code generation changes.
+/// The selected pattern table is the only source of call routes, so a module
+/// tombstone also prevents an earlier wildcard from tracing the new code.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub fn forget_module_breakpoints(module: &str) {
+    let vm = trace_vm();
+    if vm.sessions_with_patterns.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut sessions = vm
+        .trace
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for registry in sessions.0.values_mut() {
+        let before = ordinary_patterns_active(registry);
+        forget_module_in_ordinary_surface(&mut registry.patterns, module);
+        forget_module_in_ordinary_surface(&mut registry.local_patterns, module);
+        if before && !ordinary_patterns_active(registry) {
+            let _ = vm.sessions_with_patterns.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |count| Some(count.saturating_sub(1)),
+            );
+        }
+    }
+    let generation = vm.selected_trace_pattern_generation.load(Ordering::Relaxed);
+    vm.selected_trace_pattern_generation.store(
+        generation
+            .checked_add(1)
+            .expect("selected trace-pattern generation exhausted"),
+        Ordering::Release,
+    );
+}
+
 /// Whether `reg` still holds an ordinary (global or local) call pattern that
 /// installs a breakpoint. Mirrors the predicate `trace_session_destroy` uses to
 /// retire the `sessions_with_patterns` fast-path counter.
@@ -2838,6 +2916,7 @@ fn forget_module_in_ordinary_surface(
 }
 
 /// The call-profile analogue of [`forget_module_in_ordinary_surface`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn forget_module_in_profile_surface(
     patterns: &mut std::collections::HashMap<MfaKey, ProfilePatternState>,
     module: &str,
@@ -2870,6 +2949,7 @@ fn pattern_key_breadth(key: &MfaKey) -> u8 {
 /// flags drop to zero is unlinked and freed by
 /// `beam_bp.c::consolidate_bp_data`. Global (export) tracing lives on the
 /// export entry's code info and is deliberately not part of this predicate.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shared_breakpoint_exists(reg: &TraceRegistry, key: &MfaKey) -> bool {
     let local = surface_covering_pattern(&reg.local_patterns, key)
         .is_some_and(|(_, value)| !matches!(value, MatchSpecValue::Disable));
@@ -2891,6 +2971,7 @@ fn shared_breakpoint_exists(reg: &TraceRegistry, key: &MfaKey) -> bool {
 /// patterns whose coverage sets nest as a tree, so a function's breakpoint
 /// state is piecewise constant over the cells these keys delimit; deciding
 /// each key once reproduces the per-function result exactly.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn shared_breakpoint_view(reg: &TraceRegistry, key: &MfaKey) -> Vec<(MfaKey, bool)> {
     let mut keys: Vec<&MfaKey> = reg
         .local_patterns
@@ -3021,7 +3102,7 @@ fn apply_profile_breakpoint_op<V>(
 /// count falls back to 1 in that case; the real BIF entry points call
 /// [`apply_trace_pattern_body_with_exports`] with the live lookup so cprof /
 /// dbg / direct `erlang:trace_pattern/3` get OTP's true match count.
-#[cfg(test)]
+#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
 fn apply_trace_pattern_body(
     mfa: &Term,
     match_spec: &Term,
@@ -3053,6 +3134,7 @@ fn apply_trace_pattern_body(
 /// loaded-module function table the match-count enumeration walks (`None` only
 /// for the `#[cfg(test)]` wrapper above). `validator` is the sole trace-dialect
 /// compiler capability installed by runtime assembly.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_trace_pattern_body_with_exports(
     subject_term: &Term,
@@ -3306,6 +3388,7 @@ fn apply_trace_pattern_body_with_exports(
 /// whether the profile classes come along, so `pause` on an on-load pattern
 /// keeps the classes it already had and adds none.
 #[derive(Clone, Copy, Debug)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct OnLoadRequest {
     /// `How` was `false`: remove the named classes.
     off: bool,
@@ -3331,6 +3414,7 @@ struct OnLoadRequest {
 /// `{traced, local}` and the spec intact while adding the counter, `pause`
 /// leaving `{call_count, true}` where `false` clears it, and a later global
 /// request replacing every breakpoint class at once.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn change_on_load_pattern(
     on_load: &mut OnLoadPattern,
     msv: &MatchSpecValue,
@@ -3436,6 +3520,7 @@ fn change_on_load_pattern(
 /// value handed to the per-module meta record, which nothing evaluates while
 /// meta events are retained rather than executed. When meta execution lands,
 /// this call gains the second source.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn replay_on_load_pattern(reg: &mut TraceRegistry, module: &str) {
     if !reg.on_load.is_on {
         return;
@@ -3481,6 +3566,7 @@ fn replay_on_load_pattern(reg: &mut TraceRegistry, module: &str) {
 /// which is a net no-change that a per-step count would report as a spurious
 /// decrement followed by a spurious increment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 struct ArmedClasses {
     ordinary: bool,
     call_count: bool,
@@ -3488,6 +3574,7 @@ struct ArmedClasses {
     call_memory: bool,
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 impl ArmedClasses {
     fn sample(reg: &TraceRegistry) -> Self {
         Self {
@@ -3500,6 +3587,7 @@ impl ArmedClasses {
 }
 
 /// `1` for an off->on transition, `-1` for on->off, `0` for no change.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn armed_delta(before: bool, after: bool) -> i64 {
     i64::from(after) - i64::from(before)
 }
@@ -3508,6 +3596,7 @@ fn armed_delta(before: bool, after: bool) -> i64 {
 ///
 /// Call with the write lock released: these touch VM-level atomics, not the
 /// registry map.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn publish_armed_deltas(before: ArmedClasses, after: ArmedClasses) {
     for (delta, publish) in [
         (
@@ -3547,6 +3636,7 @@ fn publish_armed_deltas(before: ArmedClasses, after: ArmedClasses) {
 /// `is_pause`, `is_restart` and `is_false` carry the raw match-spec atom that
 /// `msv` alone cannot express: `pause` and `false` both classify as
 /// [`MatchSpecValue::Disable`] but mean different things to a profile class.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_pattern_to_registry(
     reg: &mut TraceRegistry,
     key: &MfaKey,
@@ -3799,6 +3889,7 @@ fn compute_trace_pattern_count(
 /// the registry. Without this, a `trace_pattern` call made from inside a
 /// compiled region (cprof-style setup followed by calls in the same caller)
 /// left the remainder of that region uncounted and untraced.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn run_trace_code_barrier(
     table: &dreamvm_process::ResidentOps<'_>,
     result: &Result<Term, Exception>,
@@ -3990,6 +4081,7 @@ pub fn bif_erlang_trace_3(
     cost = 4,
     wants_process = true
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_erts_internal_trace_pattern_4_impl(
     caller: &DreamPid,
     session: Term,
@@ -4177,6 +4269,7 @@ pub(crate) fn trace_info_body(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_trace.c::erts_internal_trace_info_3`
 /// (`am_session` item) -> `build_trace_sessions_term`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn trace_info_session_list(target: &Term) -> Term {
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
@@ -4227,6 +4320,7 @@ pub(crate) fn trace_info_session_list(target: &Term) -> Term {
     Term::tuple(vec![atom_named("session"), list])
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_pid_item(
     item: &str,
     flags: u32,
@@ -4271,6 +4365,7 @@ fn trace_info_pid_item(
 /// A non-concrete key (a `'_'` component, which reaches here only through the
 /// internal callers) is never resolvable to one function, so it too is treated
 /// as existing and falls through to the pattern read-back below.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn mfa_function_exists(table: Option<&dreamvm_process::ResidentOps<'_>>, key: &MfaKey) -> bool {
     if key.module == "$unknown$" || key.function == "$unknown$" || key.arity == u32::MAX {
         return true;
@@ -4316,6 +4411,7 @@ const MFA_TRACE_INFO_ITEMS: [&str; 8] = [
 /// every item answers `undefined`, which is what separates "there is no such
 /// function" from "this function carries no breakpoint" (`false`) and from
 /// "it is armed and has not been called" (`0`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_mfa_item_with_key(
     item: &str,
@@ -4486,6 +4582,7 @@ fn trace_info_mfa_item_with_key(
 /// Returns `(MatchSpecValue, is_local)` for the covering pattern, or `None`
 /// when no active (non-`Disable`) pattern covers the MFA. Uses the same
 /// wildcard precedence as the call-site dispatch ([`registry_mfa_pattern`]).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn resolve_mfa_pattern(key: &MfaKey, session_id: u64) -> Option<(MatchSpecValue, bool)> {
     let vm = trace_vm();
     let map = vm.trace.read().unwrap();
@@ -4505,6 +4602,7 @@ fn resolve_mfa_pattern(key: &MfaKey, session_id: u64) -> Option<(MatchSpecValue,
 /// `Disable` tombstone shadows broader entries on its own surface, then lookup
 /// falls through to the other surface. Returns `(key, is_local)` only for an
 /// active pattern.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<(MfaKey, bool)> {
     if let Some((covering_key, value)) = surface_covering_pattern(&reg.local_patterns, key)
         && !matches!(value, MatchSpecValue::Disable)
@@ -4520,6 +4618,7 @@ fn covering_pattern_key(reg: &TraceRegistry, key: &MfaKey) -> Option<(MfaKey, bo
 }
 
 /// Resolve one independently stored ordinary pattern surface.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn surface_covering_pattern<'a>(
     patterns: &'a std::collections::HashMap<MfaKey, MatchSpecValue>,
     key: &MfaKey,
@@ -4548,6 +4647,7 @@ fn surface_covering_pattern<'a>(
 }
 
 /// `trace_info(MFA, traced)` value: `local` / `global` / `false`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_mfa_traced(key: &MfaKey, session_id: u64) -> Term {
     match resolve_mfa_pattern(key, session_id) {
         Some((_, true)) => atom_named("local"),
@@ -4559,6 +4659,7 @@ fn trace_info_mfa_traced(key: &MfaKey, session_id: u64) -> Term {
 /// `trace_info(MFA, match_spec)` value: the stored match-spec list, `[]` when
 /// the function is traced with no spec (plain `true`), or `false` when
 /// untraced. Matches OTP's `am_match_spec` read-back.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
     match resolve_mfa_pattern(key, session_id) {
@@ -4595,6 +4696,7 @@ fn trace_info_mfa_match_spec(key: &MfaKey, session_id: u64) -> Term {
 ///
 /// Measured against OTP 29.0.5 rather than inferred; the differential asserts
 /// the oracle's own answers before comparing.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_on_load_item(
     item: &Term,
@@ -4668,6 +4770,7 @@ fn trace_info_on_load_item(
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> {
     // Compute each sub-item via the existing per-item resolvers.
     let traced = trace_info_mfa_traced(key, session_id);
@@ -4706,12 +4809,14 @@ fn trace_info_mfa_all(key: &MfaKey, session_id: u64) -> Result<Term, Exception> 
 }
 
 /// True when `t` is the atom `false`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn is_false_atom(t: &Term) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "false")
 }
 
 /// True when `t` is a `{item, false}` 2-tuple (the untraced read-back shape for
 /// `call_count` / `call_time` / `call_memory`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn is_pair_false(t: &Term) -> bool {
     if let ReprView::Tuple(elems) = t.view()
         && elems.len() == 2
@@ -4788,6 +4893,7 @@ pub fn bif_erlang_trace_info(
     cost = 2,
     wants_process = true
 )]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_trace_delivered(
     caller: &DreamPid,
     tracee: Term,
@@ -4917,6 +5023,7 @@ pub fn system_profile_is_active_on(vm: &crate::vm_registries::VmRegistries) -> b
 /// `erlang:system_profile() -> undefined | {ProfilerPid, Options}`.
 ///
 /// OTP source: `erlang.erl::system_profile/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 0, cost = 1)]
 pub fn bif_system_profile_0() -> Result<Term, Exception> {
     let vm = trace_vm();
@@ -4945,6 +5052,7 @@ pub fn bif_system_profile_0() -> Result<Term, Exception> {
 ///
 /// OTP source: `erl_bif_trace.c::system_profile_2` (parse) and
 /// `system_profile_get` (fixed read-back order).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn canonicalize_system_profile_opts(opts: &Term) -> Result<Term, Exception> {
     let mut runnable_procs = false;
     let mut runnable_ports = false;
@@ -5063,6 +5171,7 @@ pub fn bif_system_profile_2(
 /// activities and timestamp type from the option list and builds the
 /// `{profile, ...}` messages. Kept here so the `system_profile` store stays a
 /// single source of truth.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn system_profile_target() -> Option<(DreamPid, Term)> {
     let vm = trace_vm();
     system_profile_target_on(&vm)
@@ -5077,6 +5186,7 @@ pub fn system_profile_target() -> Option<(DreamPid, Term)> {
 ///
 /// Panics if `vm.system_profile`'s `RwLock` is poisoned, i.e. a prior
 /// holder of the lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn system_profile_target_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> Option<(DreamPid, Term)> {
@@ -5794,6 +5904,7 @@ pub fn bif_erts_internal_system_monitor_3_selected<'call>(
 ///
 /// Called by the legacy system monitor BIFs. The default trace session is the
 /// single owner of the legacy settings.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
     let vm = trace_vm();
     let mut sessions = vm.trace.write().unwrap();
@@ -5829,11 +5940,13 @@ pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
 /// function currently always returns `Ok` -- reading back the stored
 /// monitor target never fails.
 ///
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn read_system_monitor() -> Result<Term, Exception> {
     read_system_monitor_session(SESSION_DEFAULT)
 }
 
 /// Read one live trace session's monitor settings from its typed owner.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn read_system_monitor_session(session_id: u64) -> Result<Term, Exception> {
     let vm = trace_vm();
     let sessions = vm.trace.read().unwrap();
@@ -5946,6 +6059,7 @@ pub fn get_system_monitor_snapshot_on(
 }
 
 /// Convert already-validated canonical legacy options to a rootless snapshot.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn monitor_snapshot_from_opts(pid: DreamPid, opts: &Term) -> SystemMonitorSnapshot {
     let mut snap = SystemMonitorSnapshot {
         pid: Some(pid),
@@ -5994,6 +6108,7 @@ fn monitor_snapshot_from_opts(pid: DreamPid, opts: &Term) -> SystemMonitorSnapsh
     snap
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn render_system_monitor(snap: &SystemMonitorSnapshot) -> Term {
     let Some(pid) = &snap.pid else {
         return atom_undefined();
@@ -6060,6 +6175,7 @@ fn system_monitor_snapshot_mask(snap: &SystemMonitorSnapshot) -> usize {
         })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn system_monitor_feature_mask(opts: &Term) -> usize {
     let mut mask = 0;
     let mut cur = opts.clone();
@@ -6108,6 +6224,7 @@ fn system_monitor_feature_mask(opts: &Term) -> usize {
     mask
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn system_monitor_bool_enabled(term: &Term) -> bool {
     matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
@@ -6151,6 +6268,7 @@ pub fn system_monitor_gc_on(vm: &crate::vm_registries::VmRegistries) -> bool {
 ///
 /// Thresholds and watermarks are always human-scale (ms / words / message
 /// counts), so saturation is a safe upper bound for the comparison sites.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn term_as_u64(t: &Term) -> Option<u64> {
     match t.view() {
         ReprView::Int(n) if n >= 0 => Some(n as u64),
@@ -6180,6 +6298,7 @@ struct SysmonWant {
 /// A threshold value: a non-negative integer (clamped up to `min`), or the atom
 /// `false` -> `0` (off). OTP's `term_to_limit` (`erl_bif_trace.c`); anything
 /// else is `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sysmon_term_to_limit(t: &Term, min: u64) -> Result<u64, Exception> {
     match t.view() {
         ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(0),
@@ -6192,6 +6311,7 @@ fn sysmon_term_to_limit(t: &Term, min: u64) -> Result<u64, Exception> {
 
 /// A boolean flag value: the atoms `true` / `false` (OTP's `term_to_boolean`);
 /// anything else is `badarg`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn sysmon_term_to_boolean(t: &Term) -> Result<bool, Exception> {
     match t.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -6234,6 +6354,7 @@ fn sysmon_term_to_boolean(t: &Term) -> Result<bool, Exception> {
 /// value of the wrong shape for its tag (e.g. a non-boolean `busy_port`
 /// value, or a `long_message_queue` value other than `false` or a valid
 /// `{Off, On}` pair with `Off >= 0`, `On > 0`, `Off < On`).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn canonicalize_system_monitor_opts(opts: &Term) -> Result<Term, Exception> {
     let mut want = SysmonWant::default();
     let mut cur = opts.clone();
@@ -6323,6 +6444,7 @@ pub fn canonicalize_system_monitor_opts(opts: &Term) -> Result<Term, Exception> 
 
 /// Apply one custom-session option diff to a private scalar copy. A rejected
 /// list leaves the live session untouched.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn apply_system_monitor_option_diff(
     opts: &Term,
     want: &mut SystemMonitorSnapshot,
@@ -6373,6 +6495,7 @@ fn apply_system_monitor_option_diff(
 
 /// OTP's custom-session `/3` applies a diff and returns `ok`; its session
 /// tracer, rather than the `session` marker, receives monitor events.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn apply_session_system_monitor(
     session_id: u64,
     receiver: &Term,
@@ -6464,6 +6587,7 @@ pub fn bif_system_monitor_0() -> Result<Term, Exception> {
 /// erlang:system_monitor(notapid, [{long_gc, 1}])    %% badarg
 /// erlang:system_monitor(undefined, badopts)         %% badarg
 /// ```
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub(crate) fn apply_system_monitor(
     monitor_pid: &Term,
     options: &Term,
@@ -7729,6 +7853,7 @@ pub fn emit_exception_from_event(
 /// dispatch walks. A tracee no session claims for this class carries the
 /// legacy `erlang:trace/3` registration, whose pattern is the default
 /// session's slot.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn event_class_reported(
     table: &dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
@@ -7776,6 +7901,7 @@ fn event_class_reported(
         .is_none_or(|reg| slot_of(reg, class).on)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn build_send_event(
     table: &dreamvm_process::ResidentOps<'_>,
     tracee: &DreamPid,
@@ -8076,6 +8202,7 @@ pub fn emit_exit_event(
 /// serve point and the scheduler's GC-trace emit point do not and pass `0`.
 /// `mbuf_size` is `0` by construction: DREAM has no off-heap message-fragment
 /// (`MBUF`) chain to size. Both bounds are documented on [`GcInfoSnapshot`].
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn gc_info_proplist(gc: &GcInfoSnapshot, stack_size: usize) -> Term {
     let kv = |k: &str, v: usize| Term::tuple(vec![atom_named(k), Term::int(v as i64)]);
     [
@@ -8291,6 +8418,7 @@ pub fn process_trace_pair(
 ///
 /// Panics if the current VM's `trace` `RwLock` is poisoned, i.e. a prior
 /// holder of the read lock panicked while holding it.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn call_trace_active(
     process_trace_flags: u32,
     module: &str,
@@ -8346,6 +8474,7 @@ pub fn call_trace_active(
 ///
 /// OTP: the per-function breakpoint lookup in `erts_call_trace` /
 /// `erts_bif_trace_pattern_helper`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn registry_mfa_pattern<'a>(
     reg: &'a TraceRegistry,
     module: &str,
@@ -8376,8 +8505,10 @@ fn registry_mfa_pattern<'a>(
 
 /// Shared `Disable` value returned by [`registry_mfa_pattern`] when patterns
 /// exist but none cover the queried MFA (explicit-whitelist semantics).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 static DISABLE_SENTINEL: MatchSpecValue = MatchSpecValue::Disable;
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn registry_mfa_trace_active(
     reg: &TraceRegistry,
     module: &str,
