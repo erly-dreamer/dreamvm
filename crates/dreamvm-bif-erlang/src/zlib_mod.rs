@@ -93,6 +93,8 @@ use crate::zlib_deflate_ffi::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use crate::zlib_deflate_ffi::{DeflateInitError, DeflateStepStatus};
+#[cfg(feature = "term-heap-kernel-migration")]
+use crate::zlib_inflate_ffi::{InflateInitError, RawInflate};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, Pid, ReprView, ResourceRef, Term};
@@ -357,10 +359,14 @@ pub(crate) enum EosBehavior {
 
 /// Stateful inflate decoder.
 ///
-/// Holds the live `flate2::Decompress` object so that `safeInflate/2` can
-/// detect `Status::StreamEnd` across calls.
+/// The selected path holds an exact-window libz stream across calls. The
+/// inverse raw callbacks retain their flate2 decoder until retirement.
 pub(crate) struct InflateStream {
     pub(crate) mode: InflateMode,
+    /// Selected exact-window libz owner. The inverse flate2 decoder below is
+    /// retained only until its raw callbacks are retired.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    selected_dec: Option<RawInflate>,
     /// `None` while auto-detect mode is waiting for a complete wrapper header.
     pub(crate) dec: Option<Box<Decompress>>,
     /// Buffered compressed bytes not yet consumed by the decompressor.
@@ -953,6 +959,104 @@ pub fn bif_zlib_deflate_init_nif_selected<'call>(
         pending: Vec::new(),
         saved: Vec::new(),
         fed: false,
+    }));
+    let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            return selected_zlib_raise(call, crate::arith::selected_install_exception(rejection));
+        }
+    };
+    *state = prepared;
+    outcome
+}
+
+/// Private OTP initializer. `inflateInit/1,2,3` validates the public atoms
+/// and forwards exact numeric window bits and end-of-stream behavior here.
+/// Prepare the live libz stream before result installation, then commit it
+/// only after `ok` is visible to the caller.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(
+    module = "zlib",
+    name = "inflateInit_nif",
+    arity = 3,
+    cost = 5,
+    visibility = "private_nif"
+)]
+pub fn bif_zlib_inflate_init_nif_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let resource = match selected_zlib_resource(args) {
+        Ok(resource) => resource,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let options: Result<[c_int; 2], ExceptionSpec> =
+        (|| Ok([selected_zlib_int(args, 1)?, selected_zlib_int(args, 2)?]))();
+    let [window_bits, eos_behavior] = match options {
+        Ok(options) => options,
+        Err(reason) => return selected_zlib_raise(call, reason),
+    };
+    let eos_behavior = match eos_behavior {
+        0 => EosBehavior::Error,
+        1 => EosBehavior::Reset,
+        2 => EosBehavior::Cut,
+        _ => return selected_zlib_raise(call, ExceptionSpec::Badarg),
+    };
+    let stream = resource
+        .as_erased_any()
+        .downcast_ref::<ZlibStreamResource>()
+        .expect("the checked zlib resource retains its type");
+    if let Err(reason) = selected_zlib_check_controller(stream) {
+        return selected_zlib_raise(call, reason);
+    }
+    let mut state = stream.state.lock().unwrap_or_else(|p| p.into_inner());
+    if !matches!(&*state, StreamState::Uninit) {
+        return selected_zlib_raise(call, ExceptionSpec::ErrorName("already_initialized"));
+    }
+    let mode = if window_bits < 0 {
+        InflateMode::Raw
+    } else if window_bits >= 32 {
+        InflateMode::Auto
+    } else if window_bits >= 16 {
+        InflateMode::Gzip
+    } else {
+        InflateMode::Zlib
+    };
+    let decoder = match RawInflate::new(window_bits) {
+        Ok(decoder) => decoder,
+        Err(InflateInitError::Stream) => {
+            return selected_zlib_raise(call, ExceptionSpec::ErrorName("stream_error"));
+        }
+        Err(InflateInitError::Memory) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("mem_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+        Err(InflateInitError::Version) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("version_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+        Err(InflateInitError::Other) => {
+            return call
+                .return_atom(args, erly_symbols::Atom::known("unknown_error"))
+                .unwrap_or_else(|rejection| {
+                    selected_zlib_raise(call, crate::arith::selected_install_exception(rejection))
+                });
+        }
+    };
+    let prepared = StreamState::Inflate(Box::new(InflateStream {
+        mode,
+        selected_dec: Some(decoder),
+        dec: None,
+        pending: Vec::new(),
+        eos: false,
+        eos_behavior,
+        dict: None,
     }));
     let outcome = match call.return_atom(args, erly_symbols::Atom::known("ok")) {
         Ok(outcome) => outcome,
@@ -1903,6 +2007,8 @@ pub fn bif_zlib_inflate_init_1(z: Term) -> Result<Term, Exception> {
         require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode: InflateMode::Zlib,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dec: None,
             dec: new_inflate_decoder(InflateMode::Zlib),
             pending: Vec::new(),
             eos: false,
@@ -1938,6 +2044,8 @@ pub fn bif_zlib_inflate_init_2(z: Term, window_bits: Term) -> Result<Term, Excep
         require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dec: None,
             dec: new_inflate_decoder(mode),
             pending: Vec::new(),
             eos: false,
@@ -2000,6 +2108,8 @@ pub fn bif_zlib_inflate_init_3(
         require_uninitialized(&guard)?;
         *guard = StreamState::Inflate(Box::new(InflateStream {
             mode,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            selected_dec: None,
             dec: new_inflate_decoder(mode),
             pending: Vec::new(),
             eos: false,
