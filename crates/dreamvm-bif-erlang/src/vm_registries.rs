@@ -55,10 +55,9 @@ pub enum SystemLoggerDestination {
 
 /// Mutable `erlang:system_flag/2` values that belong to one VM.
 ///
-/// The system logger retains only a rootless scalar or PID identity. Other
-/// legacy flags still detach their boxed values before entering this store.
+/// The system logger retains only a rootless scalar or PID identity. The
+/// remaining legacy CPU-topology flag detaches its boxed value.
 pub struct SystemFlagState {
-    error_logger: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
     system_logger: std::sync::Mutex<SystemLoggerDestination>,
     identity_domain: dreamvm_term::VmIdentityDomain,
     cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
@@ -73,7 +72,6 @@ impl SystemFlagState {
             )
         };
         Self {
-            error_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(b"false"))),
             // `logger`, not `undefined`: the emulator boots with the kernel
             // `logger` process as its system logger and only ever leaves that
             // atom when `logger_proxy` claims the role.
@@ -86,24 +84,6 @@ impl SystemFlagState {
             ))),
             outstanding_system_requests_limit: AtomicUsize::new(64),
         }
-    }
-
-    /// Replace the legacy error-logger destination and return its prior value.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the `error_logger` `Mutex` is poisoned, i.e. a prior holder
-    /// of the lock panicked while holding it.
-    pub fn swap_error_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
-        let detached = dreamvm_term::OffHeapTerm::detach(value);
-        std::mem::replace(
-            &mut *self
-                .error_logger
-                .lock()
-                .expect("error_logger lock poisoned"),
-            detached,
-        )
-        .into_term()
     }
 
     /// Replace the system-logger destination and return its prior value.

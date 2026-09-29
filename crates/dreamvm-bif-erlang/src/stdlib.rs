@@ -2597,13 +2597,12 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   OTP: `bif.c::system_flag_2` `am_microstate_accounting` (conditional on
 ///   `ERTS_ENABLE_MSACC`).
 ///
-/// - `error_logger` -- set or clear the legacy error_logger process/atom.
-///   OTP 21+ uses `logger`; this flag is the backward-compat surface.
-///   Accepts `silent`, `tty`, `false`, or a PID/port; tracks the value
-///   per VM and returns the prior value.
-///
 /// - `system_logger` -- stores the VM's system-level log destination and
 ///   returns the prior value.
+///
+/// The retired `error_logger` key is not an OTP system flag. Calls with that
+/// key raise `badarg` with the `badopt` cause; the `error_logger` option inside
+/// `max_heap_size` remains a separate supported key.
 ///
 /// All other flags raise `badarg`, matching OTP's runtime behaviour for
 /// unknown flags.
@@ -2986,25 +2985,6 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
-                // Legacy error_logger sink.
-                // ----------------------------------------------------------
-                "error_logger" => {
-                    // Accepted: `silent`, `tty`, `false`, `{file, Filename}`, PID,
-                    // or port.  DREAM has no kernel-level error_logger routing;
-                    // track the value for honest read-back only.
-                    // Validate: must be an atom or pid/port or 2-tuple.
-                    match value.view() {
-                        ReprView::Atom(_) | ReprView::Pid(_) | ReprView::Port(_) => {}
-                        // `{file, Filename}` tuple form.
-                        ReprView::Tuple(v) if v.len() == 2 => {}
-                        _ => return Err(Exception::badarg_no_interner()),
-                    }
-                    Ok(crate::vm_registries::with_current_or_fallback(|vm| {
-                        vm.system_flags.swap_error_logger(&value)
-                    }))
-                }
-
-                // ----------------------------------------------------------
                 // sequential_tracer -- the node-global seq_trace system tracer.
                 //
                 // `seq_trace:set_system_tracer/1` calls
@@ -3139,6 +3119,10 @@ pub fn bif_system_flag_2(
                         vm.system_flags.swap_system_logger(&value)
                     }))
                 }
+
+                // OTP 29 has no `error_logger` system flag. Reject the old
+                // DREAM read-back extension with OTP's bad-option cause.
+                "error_logger" => Err(os_badopt()),
 
                 _ => Err(Exception::badarg_no_interner()),
             }
@@ -13604,30 +13588,15 @@ mod phase4_iter_tests {
         let vm_a = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
         let vm_b = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
 
-        let file_destination = Term::tuple(vec![atom("file"), bin("a.log")]);
-        let prior_a = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_a),
-            atom("error_logger"),
-            file_destination,
-        )
-        .unwrap();
-        assert_eq!(prior_a, atom("false"));
-
-        let prior_b = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_b),
-            atom("error_logger"),
-            atom("silent"),
-        )
-        .unwrap();
-        assert_eq!(prior_b, atom("false"));
-
-        let stored_a = sysflag_on_vm(
-            std::sync::Arc::clone(&vm_a),
-            atom("error_logger"),
-            atom("tty"),
-        )
-        .unwrap();
-        assert_eq!(stored_a, Term::tuple(vec![atom("file"), bin("a.log")]));
+        assert!(
+            sysflag_on_vm(
+                std::sync::Arc::clone(&vm_a),
+                atom("error_logger"),
+                atom("false"),
+            )
+            .is_err(),
+            "pinned OTP rejects the removed error_logger system flag"
+        );
 
         let prior_limit_a = sysflag_on_vm(
             std::sync::Arc::clone(&vm_a),
@@ -13656,7 +13625,7 @@ mod phase4_iter_tests {
         .unwrap();
         assert_eq!(prior_system_logger, atom("logger"));
         // Only `logger`, `undefined`, and a local pid are accepted; the
-        // `{file, _}` shape `error_logger` takes is `badarg` here.
+        // A `{file, _}` destination is invalid for the system logger.
         assert!(
             sysflag_on_vm(
                 std::sync::Arc::clone(&vm_a),
