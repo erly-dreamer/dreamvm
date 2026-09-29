@@ -1901,6 +1901,10 @@ impl Scheduler {
         // Finish both sides of the controller transfer/exit handshake before
         // any BEAM process can open or transfer a socket in this VM.
         let live_set = kernel.state().live_set_handle();
+        env.vm_registries.bind_system_monitor_receiver_liveness({
+            let live_set = Arc::clone(&live_set);
+            Arc::new(move |pid| live_set.contains(pid))
+        });
         live_set.register_close_observer({
             let sockets = Arc::downgrade(&env.prim_socket_registry);
             let vm_registries = Arc::downgrade(&env.vm_registries);

@@ -20,11 +20,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_bif_traits::{
     TraceMatchSpecTarget, TraceMatchSpecValidationError, TraceMatchSpecValidator,
 };
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingListCell,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
 use dreamvm_process::GcInfoSnapshot;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_process::PreparedNifSend;
@@ -4571,6 +4576,539 @@ const SYSMON_LONG_MSGQ: usize = 1 << 3;
 const SYSMON_BUSY_PORT: usize = 1 << 4;
 const SYSMON_BUSY_DIST_PORT: usize = 1 << 5;
 
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_projection(
+    error: dreamvm_term::RegionSetTermProjectionRejection,
+) -> ExceptionSpec {
+    match error {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => ExceptionSpec::SystemLimit,
+        _ => ExceptionSpec::RustPanic,
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn yielding_monitor_uint(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<u64>, YieldingResumeFailure> {
+    Ok(match context.integer_sign_magnitude(root)? {
+        dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(value) => Some(value),
+        _ => None,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn yielding_monitor_limit(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+    minimum: u64,
+) -> Result<Option<u64>, YieldingResumeFailure> {
+    if context
+        .atom_identity(root)?
+        .is_some_and(|atom| atom.as_str() == "false")
+    {
+        return Ok(Some(0));
+    }
+    Ok(yielding_monitor_uint(context, root)?.map(|value| value.max(minimum)))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn yielding_monitor_bool(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+) -> Result<Option<bool>, YieldingResumeFailure> {
+    Ok(
+        match context.atom_identity(root)?.as_ref().map(Atom::as_str) {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        },
+    )
+}
+
+/// Apply one completely projected option to a private copy. `false` means an
+/// OTP badarg, while a typed failure leaves the pending option root available
+/// for a later slice.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn yielding_monitor_apply_option(
+    context: &mut YieldingResumeContext<'_>,
+    name: &str,
+    value: Option<YieldingRootId>,
+    want: &mut SystemMonitorSnapshot,
+) -> Result<bool, YieldingResumeFailure> {
+    match name {
+        "busy_port" | "busy_dist_port" => {
+            let enabled = match value {
+                Some(value) => yielding_monitor_bool(context, value)?,
+                None => Some(true),
+            };
+            let Some(enabled) = enabled else {
+                return Ok(false);
+            };
+            if name == "busy_port" {
+                want.busy_port = enabled;
+            } else {
+                want.busy_dist_port = enabled;
+            }
+        }
+        "long_gc" | "long_schedule" | "large_heap" => {
+            let Some(value) = value else { return Ok(false) };
+            let minimum = if name == "large_heap" { 16_384 } else { 1 };
+            let Some(limit) = yielding_monitor_limit(context, value, minimum)? else {
+                return Ok(false);
+            };
+            match name {
+                "long_gc" => want.long_gc_ms = limit,
+                "long_schedule" => want.long_schedule_ms = limit,
+                _ => {
+                    let Ok(limit) = usize::try_from(limit) else {
+                        return Ok(false);
+                    };
+                    want.large_heap = limit;
+                }
+            }
+        }
+        "long_message_queue" => {
+            let Some(value) = value else { return Ok(false) };
+            if context
+                .atom_identity(value)?
+                .is_some_and(|atom| atom.as_str() == "false")
+            {
+                want.long_msgq_on = 0;
+                want.long_msgq_off = 0;
+            } else {
+                if context.tuple_arity(value)? != Some(2) {
+                    return Ok(false);
+                }
+                let off_root = context.retain_tuple_element(value, 0)?;
+                let on_root = match context.retain_tuple_element(value, 1) {
+                    Ok(on_root) => on_root,
+                    Err(error) => {
+                        context.release_root(off_root)?;
+                        return Err(error);
+                    }
+                };
+                let parsed = (|| {
+                    let off = yielding_monitor_uint(context, off_root)?;
+                    let on = yielding_monitor_limit(context, on_root, 0)?;
+                    Ok::<_, YieldingResumeFailure>((off, on))
+                })();
+                context.release_root(on_root)?;
+                context.release_root(off_root)?;
+                let (Some(off), Some(on)) = parsed? else {
+                    return Ok(false);
+                };
+                if off > i64::MAX as u64 || on == 0 || off >= on {
+                    return Ok(false);
+                }
+                let (Ok(off), Ok(on)) = (usize::try_from(off), usize::try_from(on)) else {
+                    return Ok(false);
+                };
+                want.long_msgq_off = off;
+                want.long_msgq_on = on;
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn yielding_monitor_option(
+    context: &mut YieldingResumeContext<'_>,
+    root: YieldingRootId,
+    want: &mut SystemMonitorSnapshot,
+) -> Result<bool, YieldingResumeFailure> {
+    if let Some(name) = context.atom_identity(root)? {
+        return yielding_monitor_apply_option(context, name.as_str(), None, want);
+    }
+    if context.tuple_arity(root)? != Some(2) {
+        return Ok(false);
+    }
+    let key = context.retain_tuple_element(root, 0)?;
+    let value = match context.retain_tuple_element(root, 1) {
+        Ok(value) => value,
+        Err(error) => {
+            context.release_root(key)?;
+            return Err(error);
+        }
+    };
+    let parsed = (|| {
+        let Some(name) = context.atom_identity(key)? else {
+            return Ok(false);
+        };
+        yielding_monitor_apply_option(context, name.as_str(), Some(value), want)
+    })();
+    context.release_root(value)?;
+    context.release_root(key)?;
+    parsed
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const SYSTEM_MONITOR_OPTIONS_PER_SLICE: usize = 64;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedLegacySystemMonitorSeed {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    next: SystemMonitorSnapshot,
+    clear: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedLegacySystemMonitorSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(if self.clear {
+            YieldingRootSeed::Nil
+        } else {
+            YieldingRootSeed::Argument(2)
+        })
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [options] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedLegacySystemMonitorContinuation {
+            vm: self.vm,
+            next: self.next,
+            options: *options,
+            pending_head: None,
+            phase: SelectedMonitorPhase::Options,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedMonitorPhase {
+    Options,
+    Settle,
+    Badarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedLegacySystemMonitorContinuation {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    next: SystemMonitorSnapshot,
+    options: YieldingRootId,
+    pending_head: Option<YieldingRootId>,
+    phase: SelectedMonitorPhase,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedLegacySystemMonitorContinuation {
+    fn settle(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut sessions = self
+            .vm
+            .trace
+            .write()
+            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        if sessions.0.try_reserve(1).is_err() {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: reductions.max(1),
+            });
+        }
+        if let Some(receiver) = self.next.pid.as_ref() {
+            match self.vm.system_monitor_receiver_is_alive(receiver) {
+                Some(true) => {}
+                Some(false) => {
+                    drop(sessions);
+                    self.phase = SelectedMonitorPhase::Badarg;
+                    return self.resume(context);
+                }
+                None => return Err(YieldingResumeFailure::BackendInvariant),
+            }
+        }
+        let previous = sessions
+            .get(SESSION_DEFAULT)
+            .map(|session| session.system_monitor.clone())
+            .unwrap_or_default();
+        let mut next = self.next.clone();
+        next.long_msgq_epoch = previous.long_msgq_epoch;
+        if (next.long_msgq_on, next.long_msgq_off)
+            != (previous.long_msgq_on, previous.long_msgq_off)
+        {
+            next.long_msgq_epoch = next
+                .long_msgq_epoch
+                .checked_add(1)
+                .ok_or(YieldingResumeFailure::Build)?;
+        }
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let previous = selected_build_monitor_snapshot(builder, &previous)?;
+            builder.select_result(previous)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                });
+            }
+            Err(_) => return Err(YieldingResumeFailure::Build),
+        };
+        match context.return_prepared_term_plan(plan) {
+            Ok(()) => {}
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        sessions.get_or_default_mut(SESSION_DEFAULT).system_monitor = next;
+        let feature_mask = sessions.0.values().fold(0, |mask, session| {
+            mask | system_monitor_snapshot_mask(&session.system_monitor)
+        });
+        self.vm
+            .system_monitor_features
+            .store(feature_mask, Ordering::Relaxed);
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedLegacySystemMonitorContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0usize;
+        loop {
+            match self.phase {
+                SelectedMonitorPhase::Badarg => match context.raise_badarg() {
+                    Ok(()) => {
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: (work as u32).div_ceil(16),
+                        });
+                    }
+                    Err(YieldingResumeFailure::Allocation | YieldingResumeFailure::Build) => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    Err(error) => return Err(error),
+                },
+                SelectedMonitorPhase::Settle => {
+                    return self.settle(context, (work as u32).div_ceil(16));
+                }
+                SelectedMonitorPhase::Options => {
+                    if work >= SYSTEM_MONITOR_OPTIONS_PER_SLICE {
+                        return Ok(YieldingBifStep::Yielded {
+                            reductions: (work as u32).div_ceil(16),
+                        });
+                    }
+                    if self.pending_head.is_none() {
+                        match context.pop_list_root(self.options) {
+                            Ok(YieldingListCell::Cons { head }) => self.pending_head = Some(head),
+                            Ok(YieldingListCell::Nil) => {
+                                context.release_root(self.options)?;
+                                self.phase = SelectedMonitorPhase::Settle;
+                                continue;
+                            }
+                            Ok(YieldingListCell::Improper) => {
+                                self.phase = SelectedMonitorPhase::Badarg;
+                                continue;
+                            }
+                            Err(YieldingResumeFailure::Allocation) => {
+                                return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let head = self
+                        .pending_head
+                        .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                    let mut candidate = self.next.clone();
+                    match yielding_monitor_option(context, head, &mut candidate) {
+                        Ok(valid) => {
+                            context.release_root(head)?;
+                            self.pending_head = None;
+                            work += 1;
+                            if valid {
+                                self.next = candidate;
+                            } else {
+                                self.phase = SelectedMonitorPhase::Badarg;
+                            }
+                        }
+                        Err(YieldingResumeFailure::Allocation) => {
+                            return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_monitor_snapshot<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    snapshot: &SystemMonitorSnapshot,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(pid) = snapshot.pid.as_ref() else {
+        return builder.atom(Atom::known("undefined"));
+    };
+    let mut options = builder.nil()?;
+    if snapshot.long_msgq_on != 0 {
+        let tag = builder.atom(Atom::known("long_message_queue"))?;
+        let off = builder.unsigned_integer(snapshot.long_msgq_off as u64)?;
+        let on = builder.unsigned_integer(snapshot.long_msgq_on as u64)?;
+        let limits = builder.tuple(&[off, on])?;
+        let option = builder.tuple(&[tag, limits])?;
+        options = builder.cons(option, options)?;
+    }
+    for (name, limit) in [
+        ("long_gc", snapshot.long_gc_ms),
+        ("long_schedule", snapshot.long_schedule_ms),
+        ("large_heap", snapshot.large_heap as u64),
+    ] {
+        if limit != 0 {
+            let tag = builder.atom(Atom::known(name))?;
+            let limit = builder.unsigned_integer(limit)?;
+            let option = builder.tuple(&[tag, limit])?;
+            options = builder.cons(option, options)?;
+        }
+    }
+    if snapshot.busy_port {
+        let option = builder.atom(Atom::known("busy_port"))?;
+        options = builder.cons(option, options)?;
+    }
+    if snapshot.busy_dist_port {
+        let option = builder.atom(Atom::known("busy_dist_port"))?;
+        options = builder.cons(option, options)?;
+    }
+    let receiver = builder.pid(pid.clone())?;
+    builder.tuple(&[receiver, options])
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_monitor_raise<'call>(
+    call: &mut NativeCall<'call>,
+    error: ExceptionSpec,
+) -> NativeOutcome<'call> {
+    call.raise(error)
+        .expect("a rejected monitor input leaves its exception terminal available")
+}
+
+/// Selected private OTP legacy monitor reader used by
+/// `erlang:system_monitor/0` in the loaded wrapper.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 1, cost = 1)]
+pub fn bif_erts_internal_system_monitor_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let session_is_legacy = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "legacy",
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !session_is_legacy {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
+    let vm = trace_vm();
+    let snapshot = vm
+        .trace
+        .read()
+        .unwrap()
+        .get(SESSION_DEFAULT)
+        .map(|session| session.system_monitor.clone())
+        .unwrap_or_default();
+    match call.return_built(args, &[], move |builder| {
+        let value = selected_build_monitor_snapshot(builder, &snapshot)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(dreamvm_bif_traits::NativeCallInstallRejection::Allocation) => {
+            selected_monitor_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Err(_) => selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+/// Selected private OTP legacy monitor setter. The lexical stage retains only
+/// validated scalar settings and receiver identity; settlement owns the old
+/// return, receiver liveness check, and state publication together.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "system_monitor", arity = 3, cost = 1)]
+pub fn bif_erts_internal_system_monitor_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let session_is_legacy = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "legacy",
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    if !session_is_legacy {
+        return selected_monitor_raise(call, ExceptionSpec::Badarg);
+    }
+    let options_nil = match args.with_term_ref(2, |value| {
+        let class = value.class()?;
+        Ok::<_, dreamvm_term::RegionSetTermProjectionRejection>(match class {
+            dreamvm_term::LexicalTermClass::Nil => Some(true),
+            dreamvm_term::LexicalTermClass::ListCell => Some(false),
+            _ => None,
+        })
+    }) {
+        Ok(Ok(Some(value))) => value,
+        Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let receiver = if options_nil {
+        None
+    } else {
+        match args.with_term_ref(1, |value| {
+            if value
+                .as_atom()?
+                .is_some_and(|atom| atom.as_str() == "undefined")
+            {
+                return Ok(Some(None));
+            }
+            value.with_pid(Clone::clone).map(|pid| pid.map(Some))
+        }) {
+            Ok(Ok(Some(receiver))) => receiver,
+            Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+            Ok(Err(error)) => {
+                return selected_monitor_raise(call, selected_monitor_projection(error));
+            }
+            Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+        }
+    };
+    let clear = receiver.is_none();
+    let next = SystemMonitorSnapshot {
+        pid: receiver,
+        ..Default::default()
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedLegacySystemMonitorSeed {
+        vm: trace_vm(),
+        next,
+        clear,
+    }))
+}
+
 /// Common implementation for setting/reading the system monitor.
 ///
 /// Called by the legacy system monitor BIFs. The default trace session is the
@@ -5198,6 +5736,7 @@ pub(crate) fn apply_session_system_monitor(
 /// `erlang:system_monitor() -> undefined | {MonitorPid, Options}`.
 ///
 /// OTP source: `erlang.erl::system_monitor/0`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_monitor", arity = 0, cost = 1)]
 pub fn bif_system_monitor_0() -> Result<Term, Exception> {
     read_system_monitor()

@@ -36,6 +36,8 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -623,6 +625,13 @@ pub struct VmRegistries {
     /// each session's `TraceRegistry::system_monitor`.
     pub system_monitor_features: AtomicUsize,
 
+    /// VM-bound liveness query used only while settling a selected legacy
+    /// system-monitor receiver under the trace owner lock. The scheduler binds
+    /// the same LiveSet that invokes receiver-close cleanup.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    system_monitor_receiver_liveness:
+        OnceLock<Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>>,
+
     /// The registered system profiler target: `(ProfilerPid, Options)`.
     ///
     /// Set by `erlang:system_profile/2` (via `bif_system_profile_2`) and read by
@@ -816,6 +825,29 @@ impl VmRegistries {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
     }
 
+    /// Bind the scheduler's exact LiveSet before selected BEAM dispatch starts.
+    /// The close observer uses that same publication owner.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn bind_system_monitor_receiver_liveness(
+        &self,
+        check: Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>,
+    ) {
+        assert!(
+            self.system_monitor_receiver_liveness.set(check).is_ok(),
+            "one VM binds its system-monitor liveness owner once"
+        );
+    }
+
+    /// Query receiver liveness without exposing process or LiveSet authority.
+    /// `None` means VM activation omitted the required scheduler binding.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn system_monitor_receiver_is_alive(&self, pid: &dreamvm_term::Pid) -> Option<bool> {
+        self.system_monitor_receiver_liveness
+            .get()
+            .map(|check| check(pid))
+    }
+
     /// Record the construction-time test capability tags for this VM.
     /// Called once during scheduler construction with the same set that built
     /// the BIF table. Idempotent per tag.
@@ -958,6 +990,8 @@ impl VmRegistries {
             selected_trace_pattern_generation: AtomicU64::new(1),
             system_seq_tracer: RwLock::new(None),
             system_monitor_features: AtomicUsize::new(0),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_monitor_receiver_liveness: OnceLock::new(),
             system_profile: RwLock::new(None),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
