@@ -204,8 +204,9 @@ pub const NODEDOWN_FORWARD_SENTINEL: &str = "$nodedown";
 
 /// The error a [`DreamSubstrateTx`] op can fail with.
 ///
-/// An operation fails when the VM has stopped accepting host effects or when
-/// an ETF value has no corresponding DREAM term representation.
+/// An operation fails when the VM has stopped accepting host effects, when
+/// an ETF value has no corresponding DREAM term representation, or when an
+/// inverse-only effect route has been retired.
 #[derive(Debug, thiserror::Error)]
 pub enum SubstrateError {
     /// The VM resident authority rejected creation of a native host process.
@@ -220,6 +221,11 @@ pub enum SubstrateError {
     /// undeliverable.
     #[error("scheduler HostOp channel closed; effect dropped")]
     ChannelClosed,
+
+    /// The inverse hosted-exit reason carrier has been retired.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
+    #[error("inverse hosted exit route is unavailable")]
+    HostedExitUnavailable,
 
     /// A term could not be converted across the `erly_etf` <-> `dreamvm_term`
     /// boundary (a shape with no DREAM analogue).
@@ -965,26 +971,30 @@ impl DreamSubstrateTx {
         })
     }
 
-    /// Mark a callback-requested hosted-service exit before cleanup effects.
+    /// Inverse hosted-exit entry point retained until feature-tree removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::HostedExitUnavailable`].
     #[doc(hidden)]
     #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub fn begin_hosted_exit(&mut self, pid: Pid, reason: DreamTerm) -> Result<(), SubstrateError> {
-        let pid = self.import_source_erased_pid(pid);
-        let reason =
-            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
-        self.push(HostOp::BeginHostedExit { pid, reason })
+    pub fn begin_hosted_exit(&mut self, _pid: Pid, _reason: DreamTerm) -> Result<(), SubstrateError> {
+        Err(SubstrateError::HostedExitUnavailable)
     }
 
-    /// ETF-boundary form of the default hosted-exit transaction.
+    /// Inverse ETF hosted-exit entry point retained until feature-tree removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::HostedExitUnavailable`].
     #[doc(hidden)]
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn begin_hosted_exit_etf(
         &mut self,
-        pid: Pid,
-        reason: EtfTerm,
+        _pid: Pid,
+        _reason: EtfTerm,
     ) -> Result<(), SubstrateError> {
-        let reason = self.to_dream(&reason)?;
-        self.begin_hosted_exit(pid, reason)
+        Err(SubstrateError::HostedExitUnavailable)
     }
 
     /// Selected ETF-boundary hosted exit without constructing a DREAM term on
@@ -1058,18 +1068,19 @@ impl DreamSubstrateTx {
         }
     }
 
-    /// Complete a hosted-service exit after its termination callback returns.
+    /// Inverse hosted-exit completion retained until feature-tree removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::HostedExitUnavailable`].
     #[doc(hidden)]
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn complete_hosted_exit(
         &mut self,
-        pid: Pid,
-        reason: DreamTerm,
+        _pid: Pid,
+        _reason: DreamTerm,
     ) -> Result<(), SubstrateError> {
-        let pid = self.import_source_erased_pid(pid);
-        let reason =
-            transfer_off_heap_term_to_vm(OffHeapTerm::detach(&reason), &self.identity_domain)?;
-        self.push(HostOp::CompleteHostedExit { pid, reason })
+        Err(SubstrateError::HostedExitUnavailable)
     }
 
     /// Complete a selected hosted exit after consuming its callback-owned
@@ -1084,16 +1095,19 @@ impl DreamSubstrateTx {
         self.push(HostOp::CompleteHostedExitOwned { pid })
     }
 
-    /// ETF-boundary form of the default hosted-exit completion.
+    /// Inverse ETF completion retained until feature-tree removal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SubstrateError::HostedExitUnavailable`].
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     #[doc(hidden)]
     pub fn complete_hosted_exit_etf(
         &mut self,
-        pid: Pid,
-        reason: EtfTerm,
+        _pid: Pid,
+        _reason: EtfTerm,
     ) -> Result<(), SubstrateError> {
-        let reason = self.to_dream(&reason)?;
-        self.complete_hosted_exit(pid, reason)
+        Err(SubstrateError::HostedExitUnavailable)
     }
 
     fn wait_for_timer(

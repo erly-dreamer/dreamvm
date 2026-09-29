@@ -1638,9 +1638,9 @@ impl HostAttachmentStore {
 
     /// Retain a host-owned terminal request without calling its callback.
     ///
-    /// `BeginHostedExit` is emitted by the drive task itself, so invoking
-    /// `DriveRustProcess::exit` here would select the same terminal twice. The
-    /// exact host payload remains installed for the later composite close.
+    /// This inverse helper retains the host payload without invoking
+    /// `DriveRustProcess::exit` again. Selected `BeginHostedExitSource` parks a
+    /// generation-bound owner-exit transaction through its separate terminal.
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub(crate) fn mark_terminal_pending(
         &mut self,

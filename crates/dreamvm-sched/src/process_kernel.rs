@@ -11707,29 +11707,6 @@ impl PreparedResidentTerminal {
         Ok(reason)
     }
 
-    /// Select completion of a callback-owned or previously deferred terminal.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    fn select_completion(
-        &mut self,
-        lease: &mut RunLease<'_>,
-        event_reason: ExitReason,
-    ) -> Result<ExitReason, ResidentTerminalPrepareError> {
-        let PreparedTerminalAttachment::RustHost(host) = &self.attachment else {
-            return Err(ResidentTerminalPrepareError::HostTerminalNotDeferred);
-        };
-        if host.is_deferred() {
-            return Err(ResidentTerminalPrepareError::HostTerminalNotDeferred);
-        }
-        if !host.is_terminal_pending() {
-            return Err(ResidentTerminalPrepareError::HostTerminalNotDeferred);
-        }
-        lease.process_mut().transition_to_exiting(ExitStatusReason {
-            is_normal: event_reason.is_normal(),
-        });
-        self.select_startup(lease, event_reason.clone())?;
-        Ok(event_reason)
-    }
-
     /// Select terminal handling for a supervised host task which stopped
     /// without publishing its ordinary completion fence.
     ///
@@ -45210,81 +45187,6 @@ impl ProcessKernel {
         }))
     }
 
-    /// Select completion of an exact host tombstone without repeating exit.
-    pub(crate) fn select_hosted_exit_completion(
-        &mut self,
-        pid: &DreamPid,
-        event_reason: ExitReason,
-    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        #[cfg(feature = "term-heap-kernel-migration")]
-        {
-            let _ = event_reason;
-            return self.select_hosted_exit_owned_completion(pid);
-        }
-        #[cfg(not(feature = "term-heap-kernel-migration"))]
-        {
-            self.residents
-                .claim_current_thread()
-                .map_err(ResidentTerminalPrepareError::Resident)?;
-            #[cfg(feature = "term-heap-kernel-migration")]
-            let retry = self
-                .residents
-                .prepare_pending_pid(pid, PendingResidentKind::OwnerExit)
-                .map_err(ResidentTerminalPrepareError::Resident)?;
-            let Some(mut lease) = self
-                .residents
-                .lease_pid(pid)
-                .map_err(ResidentTerminalPrepareError::Resident)?
-            else {
-                return Ok(ResidentTerminalStart::Missing);
-            };
-            let mut prepared =
-                match prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers) {
-                    Ok(prepared) => prepared,
-                    Err(error) => {
-                        lease.finish_parked();
-                        return Err(error);
-                    }
-                };
-            let selected = match &prepared.attachment {
-                PreparedTerminalAttachment::RustHost(host) if host.is_deferred() => {
-                    prepared.select_deferred_completion(&mut lease, &self.host_attachments)
-                }
-                PreparedTerminalAttachment::RustHost(host) if host.is_terminal_pending() => {
-                    prepared.select_completion(&mut lease, event_reason)
-                }
-                _ => Err(ResidentTerminalPrepareError::HostTerminalNotDeferred),
-            };
-            let reason = match selected {
-                Ok(reason) => reason,
-                Err(error) => {
-                    // Completion can have selected startup cleanup after a host
-                    // phase already changed. Preserve that fail-closed parked
-                    // state while returning the typed error.
-                    lease.finish_parked();
-                    return Err(error);
-                }
-            };
-            #[cfg(feature = "term-heap-kernel-migration")]
-            if let Err(error) = prepared.reproject_selected_holder(
-                &mut lease,
-                &mut self.host_attachments,
-                &mut self.fibers,
-            ) {
-                lease.finish_parked();
-                return Err(error);
-            }
-            lease.finish_parked();
-            Ok(ResidentTerminalStart::Ready(SelectedResidentTerminal {
-                prepared,
-                reason,
-                halted: false,
-                #[cfg(feature = "term-heap-kernel-migration")]
-                retry: Some(retry),
-            }))
-        }
-    }
-
     /// Select the rootless completion fence for one deferred selected host.
     ///
     /// The parked prepared transaction owns every reason carrier. The host
@@ -50935,36 +50837,6 @@ impl ProcessKernel {
             .collect()
     }
 
-    /// Mark a callback-requested hosted exit before applying its cleanup
-    /// effects. The drive task is already running `terminate`, so this path
-    /// does not send a second terminal event.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    pub(crate) fn mark_hosted_exit(&mut self, pid: &DreamPid, reason: &ExitReason) {
-        self.residents
-            .claim_current_thread()
-            .expect("host terminal requests run on the Store home");
-        let Some(mut lease) = self
-            .residents
-            .lease_pid(pid)
-            .expect("a host terminal request retains Store identity")
-        else {
-            return;
-        };
-        let prepared = prepare_resident_terminal(&lease, &self.host_attachments, &self.fibers)
-            .expect("a callback-owned terminal retains exact attachment authority");
-        let PreparedTerminalAttachment::RustHost(host) = &prepared.attachment else {
-            panic!("BeginHostedExit requires an exact Rust host attachment");
-        };
-        self.host_attachments
-            .mark_terminal_pending(host, reason.term_clone(self.state.atom_table()), || {
-                lease.process_mut().transition_to_exiting(ExitStatusReason {
-                    is_normal: reason.is_normal(),
-                });
-            })
-            .expect("a callback-owned terminal is selected exactly once");
-        lease.finish_parked();
-    }
-
     #[cfg_attr(feature = "beam", allow(dead_code))]
     fn spawn_fiber(&mut self, future: FiberFuture, mut opts: SpawnOpts) -> DreamPid {
         let install_identity_domain = future.identity_domain_setter();
@@ -52635,43 +52507,6 @@ impl ProcessKernel {
                     ExitReason::from_exit_term(term.into_term())
                 });
                 self.exit_process(&pid, reason);
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::BeginHostedExit { pid, reason } => {
-                if pid.local_parts(self.state().identity_domain()).is_none() {
-                    return;
-                }
-                let reason = ExitReason::from_exit_term(reason.into_term());
-                self.mark_hosted_exit(&pid, &reason);
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CompleteHostedExit { pid, reason } => {
-                if pid.local_parts(self.state().identity_domain()).is_none() {
-                    return;
-                }
-                if self.with_resident(&pid, |process| {
-                    matches!(process.status, ProcessStatus::Exiting(_))
-                }) != Some(true)
-                {
-                    return;
-                }
-                let reason = ExitReason::from_exit_term(reason.into_term());
-                match self
-                    .select_hosted_exit_completion(&pid, reason)
-                    .expect("host completion retains exact terminal authority")
-                {
-                    ResidentTerminalStart::Ready(selected) => {
-                        self.finish_selected_resident_terminal(selected)
-                    }
-                    #[cfg(feature = "term-heap-kernel-migration")]
-                    ResidentTerminalStart::Prepared(prepared) => {
-                        self.finish_prepared_selected_resident_terminal(prepared)
-                    }
-                    ResidentTerminalStart::Missing => {}
-                    ResidentTerminalStart::Deferred => {
-                        unreachable!("a host completion cannot defer again")
-                    }
-                }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::CompleteHostedExitOwned { pid } => {
@@ -68883,7 +68718,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_terminal_selection_errors_settle_the_lease_before_retry() {
+    fn typed_resident_exit_selection_errors_settle_the_lease_before_retry() {
         let mut kernel = ProcessKernel::with_atom_table_and_runtime_limits(
             AtomTable::default(),
             ProcessLimit::new(1).unwrap(),
@@ -68906,17 +68741,6 @@ mod tests {
             .expect("the resident has one directory generation");
         let key = HostAttachmentKey::validated(kernel.state().identity_domain(), &pid, directory)
             .expect("the admitted host has a local attachment key");
-
-        assert!(matches!(
-            kernel.select_hosted_exit_completion(&pid, ExitReason::Normal),
-            Err(ResidentTerminalPrepareError::HostTerminalNotDeferred)
-        ));
-        let lease = kernel
-            .residents
-            .lease_pid(&pid)
-            .expect("a typed completion error settles Store recovery")
-            .expect("a typed completion error preserves the resident");
-        lease.finish_parked();
 
         let mut lease = kernel
             .residents

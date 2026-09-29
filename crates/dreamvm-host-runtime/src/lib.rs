@@ -360,14 +360,6 @@ impl RuntimeHostEffects {
             HostOp::TerminateLocal { pid, reason } if &pid == resident => {
                 ResidentHostOp::TerminateSelf { reason }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::BeginHostedExit { pid, reason } if &pid == resident => {
-                ResidentHostOp::BeginHostedExit { reason }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
-                ResidentHostOp::CompleteHostedExit { reason }
-            }
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {
                 ResidentHostOp::CompleteHostedExitOwned

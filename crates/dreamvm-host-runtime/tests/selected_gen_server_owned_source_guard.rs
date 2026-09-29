@@ -220,21 +220,21 @@ fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
     }
 
     let host_ops = item_body(&host_op, "pub enum HostOp");
-    for raw_variant in ["Reply {", "BeginHostedExit {", "CompleteHostedExit {"] {
-        assert!(host_ops.contains(&format!(
-            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    {raw_variant}"
-        )));
-    }
+    assert!(host_ops.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    Reply {"
+    ));
+    assert!(!host_ops.contains("BeginHostedExit {"));
+    assert!(!host_ops.contains("CompleteHostedExit {"));
     assert!(host_ops.contains(
         "#[cfg(feature = \"term-heap-kernel-migration\")]\n    #[doc(hidden)]\n    CompleteHostedExitOwned {"
     ));
 
     let resident_ops = item_body(&host_op, "pub enum ResidentHostOp");
-    for raw_variant in ["Reply {", "BeginHostedExit {", "CompleteHostedExit {"] {
-        assert!(resident_ops.contains(&format!(
-            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    {raw_variant}"
-        )));
-    }
+    assert!(resident_ops.contains(
+        "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n    Reply {"
+    ));
+    assert!(!resident_ops.contains("BeginHostedExit {"));
+    assert!(!resident_ops.contains("CompleteHostedExit {"));
 
     assert!(
         substrate.contains(
@@ -331,15 +331,11 @@ fn selected_closes_raw_timeout_reply_and_hosted_exit_surfaces() {
         item_body(&kernel, "fn apply_host_op(&mut self, op: HostOp)"),
         item_body(&drain, "fn apply_host_op(&mut self, op: HostOp)"),
     ] {
-        for raw_arm in [
-            "HostOp::Reply { from, to, msg }",
-            "HostOp::BeginHostedExit { pid, reason }",
-            "HostOp::CompleteHostedExit { pid, reason }",
-        ] {
-            assert!(apply.contains(&format!(
-                "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            {raw_arm}"
-            )));
-        }
+        assert!(apply.contains(
+            "#[cfg(not(feature = \"term-heap-kernel-migration\"))]\n            HostOp::Reply { from, to, msg }"
+        ));
+        assert!(!apply.contains("HostOp::BeginHostedExit {"));
+        assert!(!apply.contains("HostOp::CompleteHostedExit {"));
         assert!(apply.contains(
             "#[cfg(feature = \"term-heap-kernel-migration\")]\n            HostOp::CompleteHostedExitOwned { pid }"
         ));

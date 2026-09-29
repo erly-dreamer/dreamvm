@@ -5439,36 +5439,12 @@ impl Scheduler {
                 }
             }
 
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::BeginHostedExit { pid, reason } => {
-                let reason = term_to_exit_reason_sched(reason.into_term());
-                if self.local_pid_key(&pid).is_some() {
-                    self.kernel.mark_hosted_exit(&pid, &reason);
-                }
-            }
-
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::BeginHostedExitSource { source, ack, .. } => {
                 if let Some(ack) = ack {
                     ack.complete(dreamvm_node_substrate::SelectedHostedExitBuildOutcome::Rejected);
                 }
                 drop(source);
-            }
-
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CompleteHostedExit { pid, reason } => {
-                let Some(pid_key) = self.local_pid_key(&pid) else {
-                    return;
-                };
-                if !matches!(
-                    self.kernel
-                        .with_resident(&pid_key, |process| process.status.clone()),
-                    Some(ProcessStatus::Exiting(_))
-                ) {
-                    return;
-                }
-                let reason = term_to_exit_reason_sched(reason.into_term());
-                self.complete_hosted_exit_immediately(&pid, reason);
             }
 
             #[cfg(feature = "term-heap-kernel-migration")]

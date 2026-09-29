@@ -2208,19 +2208,6 @@ pub enum HostOp {
         reason: Option<OffHeapTerm>,
     },
 
-    /// Start an orderly exit initiated by the hosted service itself.
-    ///
-    /// The scheduler keeps the resident alive and marks it `Exiting`. Callback
-    /// effects queued after this operation therefore run before
-    /// [`Self::CompleteHostedExit`] publishes links and monitors.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    BeginHostedExit {
-        /// The hosted service pid.
-        pid: Pid,
-        /// The exact exit reason retained for the completion operation.
-        reason: OffHeapTerm,
-    },
-
     /// Start an orderly selected hosted exit from one semantic or owned
     /// callback reason.
     #[cfg(feature = "term-heap-kernel-migration")]
@@ -2233,20 +2220,6 @@ pub enum HostOp {
         /// Optional semantic-build acknowledgement for a callback which needs
         /// the exact built owner.
         ack: Option<SelectedHostedExitAck>,
-    },
-
-    /// Finish an orderly hosted-service exit.
-    ///
-    /// The drive task queues this only after `terminate` returns. Because it
-    /// uses the same FIFO lane as callback sends and timer operations, the
-    /// scheduler applies those cleanup effects before removing the process and
-    /// publishing `EXIT` and `DOWN`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    CompleteHostedExit {
-        /// The hosted service pid.
-        pid: Pid,
-        /// The exact reason used for link and monitor propagation.
-        reason: OffHeapTerm,
     },
 
     /// Finish an orderly selected hosted-service exit whose complete prepared
@@ -2838,12 +2811,6 @@ pub enum ResidentHostOp {
         /// Move-only terminal source built under the resident's inventory.
         envelope: SelectedNativeExitEnvelope,
     },
-    /// Begin this resident's orderly hosted exit.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    BeginHostedExit {
-        /// Exact exit reason.
-        reason: OffHeapTerm,
-    },
     /// Begin this resident's selected hosted exit from an exact source.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
@@ -2852,12 +2819,6 @@ pub enum ResidentHostOp {
         source: SelectedHostedExitSource,
         /// Optional semantic-build acknowledgement.
         ack: Option<SelectedHostedExitAck>,
-    },
-    /// Complete this resident's orderly hosted exit.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    CompleteHostedExit {
-        /// Exact exit reason.
-        reason: OffHeapTerm,
     },
     /// Complete a selected hosted exit whose reason owners remain parked with
     /// the resident.
@@ -3067,14 +3028,10 @@ impl ResidentHostOp {
                 retire_selected_native_exit_source(envelope.into_source());
                 panic!("a selected native exit source must enter its resident terminal")
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::BeginHostedExit { reason } => HostOp::BeginHostedExit { pid, reason },
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::BeginHostedExitSource { source, ack } => {
                 HostOp::BeginHostedExitSource { pid, source, ack }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            Self::CompleteHostedExit { reason } => HostOp::CompleteHostedExit { pid, reason },
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::CompleteHostedExitOwned => HostOp::CompleteHostedExitOwned { pid },
             Self::SupervisedHostTaskStopped { role, outcome } => {
@@ -3282,9 +3239,7 @@ impl ResidentHostOp {
             Self::Reply { .. }
             | Self::Send { .. }
             | Self::LargestProcessMemory { .. }
-            | Self::Exit { .. }
-            | Self::BeginHostedExit { .. }
-            | Self::CompleteHostedExit { .. } => {}
+            | Self::Exit { .. } => {}
             #[cfg(feature = "term-heap-kernel-migration")]
             Self::CompleteHostedExitOwned => {}
             #[cfg(feature = "term-heap-kernel-migration")]
@@ -3732,17 +3687,9 @@ impl ResidentHostEffects {
             HostOp::TerminateLocal { pid, reason } if &pid == resident => {
                 ResidentHostOp::TerminateSelf { reason }
             }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::BeginHostedExit { pid, reason } if &pid == resident => {
-                ResidentHostOp::BeginHostedExit { reason }
-            }
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::BeginHostedExitSource { pid, source, ack } if &pid == resident => {
                 ResidentHostOp::BeginHostedExitSource { source, ack }
-            }
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
-            HostOp::CompleteHostedExit { pid, reason } if &pid == resident => {
-                ResidentHostOp::CompleteHostedExit { reason }
             }
             #[cfg(feature = "term-heap-kernel-migration")]
             HostOp::CompleteHostedExitOwned { pid } if &pid == resident => {

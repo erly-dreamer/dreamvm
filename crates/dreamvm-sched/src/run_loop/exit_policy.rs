@@ -574,31 +574,6 @@ impl Scheduler {
         }
     }
 
-    /// Finish a host FIFO completion through its already-selected tombstone.
-    pub(crate) fn complete_hosted_exit_immediately(
-        &mut self,
-        pid: &DreamPid,
-        event_reason: ExitReason,
-    ) {
-        let selected = match self
-            .kernel
-            .select_hosted_exit_completion(pid, event_reason)
-            .expect("host completion retains exact terminal authority")
-        {
-            crate::process_kernel::ResidentTerminalStart::Missing => return,
-            crate::process_kernel::ResidentTerminalStart::Deferred => {
-                unreachable!("a host completion cannot defer again")
-            }
-            crate::process_kernel::ResidentTerminalStart::Ready(selected) => selected,
-            #[cfg(feature = "term-heap-kernel-migration")]
-            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
-                let _ = self.finish_prepared_selected_process_immediately(prepared);
-                return;
-            }
-        };
-        self.finish_selected_process_immediately(selected, 0);
-    }
-
     /// Finish the rootless completion fence for one deferred selected host.
     #[cfg(feature = "term-heap-kernel-migration")]
     pub(crate) fn complete_hosted_exit_owned_immediately(&mut self, pid: &DreamPid) {

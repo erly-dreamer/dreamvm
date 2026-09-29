@@ -157,6 +157,13 @@ pending-future retirement drops it and the source under unwind containment.
 The default composition retains its detached compatibility reason until that
 runtime authority is removed.
 
+Selected hosted-service exits publish a generation-bound
+`BeginHostedExitSource`, then keep its prepared owner-exit transaction with the
+resident while the callback runs. `CompleteHostedExitOwned` is an ordered,
+rootless completion fence. The inverse begin and completion entry points now
+return `HostedExitUnavailable`; their detached reason HostOps have been
+retired pending final removal of the inverse feature tree.
+
 ## Authoritative reads
 
 Some erly host operations are synchronous even though their answer lives in a
