@@ -1219,6 +1219,10 @@ Selected `prim_tty:isprint/1` reads the host libc byte classification in the
 same locale that the terminal NIF uses for width calculations.
 Selected `prim_tty:wcwidth/1` reads the host libc column width and installs
 either the scalar width or `{error, not_printable}` in the caller destination.
+Selected `prim_tty:wcswidth/1` traverses the OTP byte iolist grammar in bounded
+steps, groups complete native-endian `wchar_t` words, and calls host libc
+`wcswidth`. It ignores a final one-to-three-byte fragment as the pinned NIF
+does, but still validates every input byte after a NUL wide character.
 
 Under the selected heap, the readiness watcher carries only the exact TTY
 resource and reader reference. It publishes a preserve-token

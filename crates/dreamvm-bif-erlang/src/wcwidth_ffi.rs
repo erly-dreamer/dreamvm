@@ -36,7 +36,11 @@ use std::sync::Once;
 unsafe extern "C" {
     #[link_name = "wcwidth"]
     fn c_wcwidth(c: libc::wchar_t) -> libc::c_int;
+    #[link_name = "wcswidth"]
+    fn c_wcswidth(chars: *const libc::wchar_t, len: libc::size_t) -> libc::c_int;
 }
+
+const _: [(); 4] = [(); std::mem::size_of::<libc::wchar_t>()];
 
 /// Run `setlocale(LC_CTYPE, "")` exactly once, mirroring OTP's `setlocale_nif`.
 ///
@@ -70,6 +74,18 @@ pub fn wcwidth(cp: i32) -> i32 {
     // no memory through `cp` (the arg is passed by value). `wchar_t` is `i32` on
     // the Unix targets DREAM builds for, so the cast is value-preserving.
     unsafe { c_wcwidth(cp as libc::wchar_t) }
+}
+
+/// Host libc `wcswidth` for one bounded native-wchar slice.
+///
+/// OTP's `prim_tty:wcswidth/1` NIF passes the byte iolist backing directly to
+/// this C function after dividing its byte length by `sizeof(wchar_t)`.
+pub fn wcswidth(chars: &[i32]) -> i32 {
+    ensure_locale();
+    // SAFETY: on DREAM's Unix targets `libc::wchar_t` is the asserted 32-bit
+    // signed integer. The slice pointer and length remain valid for the call;
+    // libc reads but does not retain the characters.
+    unsafe { c_wcswidth(chars.as_ptr().cast(), chars.len()) }
 }
 
 /// Host libc byte printability under the same locale as OTP's terminal NIF.

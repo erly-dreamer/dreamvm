@@ -99,7 +99,11 @@ use std::sync::{Arc, Mutex};
 use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_error::ExceptionSpec;
+use dreamvm_error::{
+    ExceptionSpec, YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingListCell, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
+    YieldingRootSeed,
+};
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -1224,35 +1228,298 @@ pub fn bif_prim_tty_wcwidth_selected<'call>(
 
 /// `prim_tty:wcswidth(List) -> {ok, Cols} | {error, Reason}`.
 ///
-/// OTP source: `prim_tty_nif.c::wcswidth_nif`. Calls libc `wcswidth`, which
-/// returns -1 if ANY character is non-printable and the column sum otherwise;
-/// on -1 OTP returns `{error, not_printable}`. DREAM sums the host
-/// [`crate::wcwidth_ffi::wcwidth`] over the list and bails to
-/// `{error, not_printable}` at the first non-printable character -- the same
-/// total for an all-printable list, the same error otherwise.
+/// OTP source: `prim_tty_nif.c::wcswidth_nif`. The NIF inspects one byte
+/// iolist, interprets complete native-endian `wchar_t` words, and calls libc
+/// `wcswidth`. A result of -1 becomes `{error, not_printable}`; otherwise the
+/// returned column count is wrapped in `{ok, Width}`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "wcswidth", arity = 1, cost = 1)]
-pub fn bif_prim_tty_wcswidth(list: Term) -> Result<Term, Exception> {
-    let mut total: i64 = 0;
-    let mut cursor = &list;
-    loop {
-        match cursor.view() {
-            ReprView::Nil => return Ok(ok_tuple(Term::int(total))),
-            ReprView::Cons(cell_h, cell_t) => {
-                let (head, tail) = (cell_h, cell_t);
-                let ReprView::Int(n) = head.view() else {
-                    return Err(badarg());
-                };
-                let Ok(i) = i32::try_from(n) else {
-                    return Err(badarg());
-                };
-                let w = crate::wcwidth_ffi::wcwidth(i);
-                if w < 0 {
-                    return Ok(err_tuple(cached_atom!(NOT_PRINTABLE, b"not_printable")));
-                }
-                total += w as i64;
-                cursor = tail;
+pub fn bif_prim_tty_wcswidth_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(WcsWidthSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const WCSWIDTH_WORK_PER_SLICE: usize = 32_000;
+#[cfg(feature = "term-heap-kernel-migration")]
+const WCSWIDTH_CHARS_PER_CHUNK: usize = 4096;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct WcsWidthSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for WcsWidthSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(WcsWidthContinuation {
+            source: *source,
+            stack: Vec::new(),
+            started: false,
+            partial: [0; 4],
+            partial_len: 0,
+            chars: Vec::new(),
+            width: 0,
+            not_printable: false,
+            terminated: false,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WcsFrameRole {
+    Top,
+    Head,
+    Tail,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+struct WcsFrame {
+    root: YieldingRootId,
+    role: WcsFrameRole,
+    binary: Option<(usize, usize)>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct WcsWidthContinuation {
+    source: YieldingRootId,
+    stack: Vec<WcsFrame>,
+    started: bool,
+    partial: [u8; 4],
+    partial_len: usize,
+    chars: Vec<i32>,
+    width: i64,
+    not_printable: bool,
+    terminated: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl WcsWidthContinuation {
+    fn reductions(work: usize) -> u32 {
+        u32::try_from(work.div_ceil(32)).expect("one wchar scan slice has bounded work")
+    }
+
+    fn feed_byte(&mut self, byte: u8) {
+        self.partial[self.partial_len] = byte;
+        self.partial_len += 1;
+        if self.partial_len == 4 {
+            debug_assert!(self.chars.len() < WCSWIDTH_CHARS_PER_CHUNK);
+            self.chars.push(i32::from_ne_bytes(self.partial));
+            self.partial_len = 0;
+        }
+    }
+
+    fn flush_chars(&mut self) -> Result<(), YieldingResumeFailure> {
+        if self.chars.is_empty() {
+            return Ok(());
+        }
+        if self.terminated {
+            self.chars.clear();
+            return Ok(());
+        }
+        let through_nul = self.chars.iter().position(|char| *char == 0);
+        let chars = through_nul
+            .map(|index| &self.chars[..=index])
+            .unwrap_or(&self.chars);
+        let width = crate::wcwidth_ffi::wcswidth(chars);
+        self.terminated = through_nul.is_some();
+        if width == -1 {
+            self.not_printable = true;
+        } else {
+            self.width = self
+                .width
+                .checked_add(i64::from(width))
+                .ok_or(YieldingResumeFailure::Build)?;
+        }
+        self.chars.clear();
+        Ok(())
+    }
+
+    fn publish(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let width = self.width;
+        let not_printable = self.not_printable;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let tag = builder.atom(erly_symbols::Atom::known(if not_printable {
+                "error"
+            } else {
+                "ok"
+            }))?;
+            let value = if not_printable {
+                builder.atom(erly_symbols::Atom::known("not_printable"))?
+            } else {
+                builder.signed_integer(width)?
+            };
+            let result = builder.tuple(&[tag, value])?;
+            builder.select_result(result)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        Ok(YieldingBifStep::Complete {
+            reductions: Self::reductions(work),
+        })
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.started {
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            self.chars
+                .try_reserve_exact(WCSWIDTH_CHARS_PER_CHUNK)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let root = context.retain_root(self.source)?;
+            self.stack.push(WcsFrame {
+                root,
+                role: WcsFrameRole::Top,
+                binary: None,
+            });
+            self.started = true;
+        }
+        let mut work = 0;
+        loop {
+            if self.stack.is_empty() {
+                self.flush_chars()?;
+                // OTP divides the inspected iolist's byte length by
+                // sizeof(wchar_t), so an incomplete final 1-3 bytes vanish.
+                return self.publish(context, work);
             }
-            _ => return Err(badarg()),
+            if work >= WCSWIDTH_WORK_PER_SLICE {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: Self::reductions(work),
+                });
+            }
+            if self.chars.len() == WCSWIDTH_CHARS_PER_CHUNK {
+                self.flush_chars()?;
+                continue;
+            }
+            let index = self.stack.len() - 1;
+            let frame = self.stack[index];
+            if let Some((len, offset)) = frame.binary {
+                if offset == len {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 1;
+                    continue;
+                }
+                let char_space =
+                    (WCSWIDTH_CHARS_PER_CHUNK - self.chars.len()) * 4 - self.partial_len;
+                let take = (len - offset)
+                    .min(WCSWIDTH_WORK_PER_SLICE - work)
+                    .min(char_space);
+                let before_chars = self.chars.len();
+                let before_partial = self.partial;
+                let before_partial_len = self.partial_len;
+                match context.with_binary_window(frame.root, offset, take, |bytes| {
+                    for byte in bytes {
+                        self.feed_byte(*byte);
+                    }
+                }) {
+                    Ok(Some(())) => self.stack[index].binary = Some((len, offset + take)),
+                    Ok(None) => {
+                        self.chars.truncate(before_chars);
+                        self.partial = before_partial;
+                        self.partial_len = before_partial_len;
+                        return Err(YieldingResumeFailure::Projection);
+                    }
+                    Err(error) => {
+                        self.chars.truncate(before_chars);
+                        self.partial = before_partial;
+                        self.partial_len = before_partial_len;
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+            if let Some(len) = context.binary_len(frame.root)? {
+                self.stack[index].binary = Some((len, 0));
+                work += 1;
+                continue;
+            }
+            if frame.role == WcsFrameRole::Head {
+                if let Some(byte) = context.small_integer(frame.root)? {
+                    if !(0..=255).contains(&byte) {
+                        context.raise_badarg()?;
+                        return Ok(YieldingBifStep::Complete {
+                            reductions: Self::reductions(work),
+                        });
+                    }
+                    self.feed_byte(byte as u8);
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 1;
+                    continue;
+                }
+            }
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            match context.pop_list_root(frame.root)? {
+                YieldingListCell::Nil => {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                }
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete {
+                        reductions: Self::reductions(work),
+                    });
+                }
+                YieldingListCell::Cons { head } => {
+                    self.stack[index].role = WcsFrameRole::Tail;
+                    self.stack.push(WcsFrame {
+                        root: head,
+                        role: WcsFrameRole::Head,
+                        binary: None,
+                    });
+                }
+            }
+            work += 1;
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for WcsWidthContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
         }
     }
 }
