@@ -340,6 +340,9 @@ main(_) ->
     Pr("erl_i2b_nested", erlang:iolist_to_binary([97, [98, <<"c">>]])),
     Pr("erl_i2b_tail", erlang:iolist_to_binary([1|<<2>>])),
     Pr("erl_i2b_partial", Bg(fun() -> erlang:iolist_to_binary([Partial]) end)),
+    Pr("erl_iovec_nested", erlang:iolist_to_iovec([<<1,2>>,3,<<4>>])),
+    Pr("erl_iovec_empty", erlang:iolist_to_iovec([])),
+    Pr("erl_iovec_bad_tail", Bg(fun() -> erlang:iolist_to_iovec([1|Partial]) end)),
 
     %% --- binary:compile_pattern/1: shape only (tag atom, resource is opaque) ---
     {bm, _} = binary:compile_pattern(<<"rain">>),

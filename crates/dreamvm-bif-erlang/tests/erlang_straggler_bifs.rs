@@ -7,7 +7,6 @@
 //!   - `erlang:adler32_combine/3`   -- combine == checksum of the concatenation.
 //!   - `erlang:unique_integer/0,1`  -- option combos, monotonicity, errors.
 //!   - `erlang:split_binary/2`      -- range + error edges.
-//!   - `erlang:iolist_to_iovec/1`   -- bare binary, nested, binary tail, errors.
 //!   - `erlang:binary_to_list/3`    -- 1-based inclusive range edges.
 //!   - `erlang:fun_info_mfa/1`      -- `{M,F,A}` shape for external/local funs.
 //!   - `erlang:max/2` + `min/2`     -- numeric-tie first-arg + cross-type order.
@@ -393,64 +392,6 @@ fn split_binary_error_edges() {
     assert_badarg(call("split_binary", 2, &[binary(vec![1, 2, 3]), int(5)]));
     assert_badarg(call("split_binary", 2, &[binary(vec![1, 2, 3]), int(-1)]));
     assert_badarg(call("split_binary", 2, &[atom_term("foo"), int(1)]));
-}
-
-// ---------------------------------------------------------------------------
-// erlang:iolist_to_iovec/1
-// ---------------------------------------------------------------------------
-
-/// Concatenate all binaries in an iovec (a proper list of binaries).
-fn iovec_bytes(t: &Term) -> Vec<u8> {
-    use dreamvm_term::ReprOwned;
-    let mut out = Vec::new();
-    let mut cur = t.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => return out,
-            ReprOwned::Cons(h, tail) => {
-                match h.view() {
-                    ReprView::Binary(b) => out.extend_from_slice(b),
-                    other => panic!("iovec element must be a binary, got {other:?}"),
-                }
-                cur = tail;
-            }
-            other => panic!("iovec must be a proper list, got {other:?}"),
-        }
-    }
-}
-
-#[test]
-fn iolist_to_iovec_flattens_nested_and_bytes() {
-    // OTP: iolist_to_iovec([<<"a">>, "bc", [<<"d">>]]) flattens to <<"abcd">>.
-    let input = list_of(&[
-        binary(b"a".to_vec()),
-        list_of(&[int(b'b' as i64), int(b'c' as i64)]),
-        list_of(&[binary(b"d".to_vec())]),
-    ]);
-    let r = call("iolist_to_iovec", 1, &[input]).unwrap();
-    assert_eq!(iovec_bytes(&r), b"abcd".to_vec());
-}
-
-#[test]
-fn iolist_to_iovec_accepts_bare_binary() {
-    // OTP: iolist_to_iovec(<<1,2>>) = [<<1,2>>].
-    let r = call("iolist_to_iovec", 1, &[binary(vec![1, 2])]).unwrap();
-    assert_eq!(iovec_bytes(&r), vec![1, 2]);
-}
-
-#[test]
-fn iolist_to_iovec_binary_tail_is_accepted() {
-    // OTP: improper list with a binary tail is valid iodata:
-    //   iolist_to_binary([1,2|<<3,4>>]) = <<1,2,3,4>>.
-    let input = cons(int(1), cons(int(2), binary(vec![3, 4])));
-    let r = call("iolist_to_iovec", 1, &[input]).unwrap();
-    assert_eq!(iovec_bytes(&r), vec![1, 2, 3, 4]);
-}
-
-#[test]
-fn iolist_to_iovec_out_of_range_byte_is_badarg() {
-    // OTP: iolist_to_iovec([256]) -> badarg.
-    assert_badarg(call("iolist_to_iovec", 1, &[list_of(&[int(256)])]));
 }
 
 // ---------------------------------------------------------------------------

@@ -112,7 +112,7 @@ impl<T> ResultExt<T> for Result<T, dreamvm_error::Exception> {
 }
 
 // ===========================================================================
-// iolist_size / iolist_to_iovec / list_to_binary
+// iolist_size / list_to_binary
 // ===========================================================================
 
 #[test]
@@ -128,22 +128,6 @@ fn iolist_size_counts_and_rejects() {
     assert_badarg("iolist_size", 1, &[list_of(&[bits(1, 4)])]);
     assert_badarg("iolist_size", 1, &[cons(int(1), bits(1, 4))]);
     assert_badarg("iolist_size", 1, &[bits(1, 4)]);
-}
-
-#[test]
-fn iolist_to_iovec_flattens() {
-    // OTP: iolist_to_iovec([<<1,2>>,3,<<4>>]) -> [<<1,2,3,4>>]
-    let r = call(
-        "iolist_to_iovec",
-        1,
-        &[list_of(&[binary(&[1, 2]), int(3), binary(&[4])])],
-    )
-    .unwrap();
-    assert_eq!(r, list_of(&[binary(&[1, 2, 3, 4])]));
-    // OTP: iolist_to_iovec([]) -> []
-    assert_eq!(call("iolist_to_iovec", 1, &[nil()]).unwrap(), nil());
-    // OTP rejects a bitstring tail.
-    assert_badarg("iolist_to_iovec", 1, &[cons(int(1), bits(1, 4))]);
 }
 
 // ===========================================================================

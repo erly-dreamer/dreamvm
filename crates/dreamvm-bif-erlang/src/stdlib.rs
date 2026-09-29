@@ -6816,43 +6816,8 @@ pub fn bif_iolist_to_binary_1_selected<'call>(
 // erlang:iolist_to_iovec/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:iolist_to_iovec/1` -- flatten an iolist into a list of binaries
-/// (iovec / scatter-gather vector).
-///
-/// An iovec is a flat proper list of binaries, all of which when
-/// concatenated equal `iolist_to_binary(IoListOrBinary)`.  The function
-/// accepts the same input shapes as `iolist_to_binary/1` (byte integers,
-/// binaries, nested iolists, bare binary at top level).
-///
-/// The canonical use case is `gen_tcp` / `ssl` scatter-gather send: rather
-/// than materialising one large binary the caller passes the iovec directly
-/// to the OS writev(2) path.  DREAM's implementation is simple: flatten via
-/// `collect_iolist`, then emit a one-element list holding the single binary.
-/// That is semantically correct (the spec allows any partition into
-/// non-empty binaries; a single chunk is the degenerate but valid case) and
-/// interoperates with all OTP consumers since they all accept `[binary()]`.
-///
-/// A future micro-optimisation could walk the iolist and materialise one
-/// element per top-level binary without the intermediate `Vec<u8>`, but the
-/// semantics are identical and no v0.6 workload profiles this path.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` + `lib/stdlib/src/erl_iovec.erl`.
-/// OTP's implementation uses `erlang:nif_error(undef)` as a stub and the NIF
-/// walks the iolist building a driver-level iovec.
-///
-/// Raises `error:badarg` on invalid iolist elements (matches `iolist_to_binary`).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
-pub fn bif_iolist_to_iovec(iolist: Term) -> Result<Term, Exception> {
-    let mut buf: Vec<u8> = Vec::new();
-    collect_iolist(&iolist, &mut buf)?;
-    if buf.is_empty() {
-        return Ok(Term::nil());
-    }
-    let bin = Term::binary(buf);
-    Ok(Term::cons(bin, Term::nil()))
-}
-
+/// `erlang:iolist_to_iovec/1` follows OTP's byte-aligned iodata
+/// traversal and returns one binary segment for nonempty input.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_iovec", arity = 1, cost = 1)]
 pub fn bif_iolist_to_iovec_selected<'call>(
