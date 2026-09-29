@@ -8693,43 +8693,6 @@ mod selected_binary_to_list_tests {
 /// - Start < 1 or Start > byte_size(Bin).
 /// - Stop < 1 or Stop > byte_size(Bin).
 /// - Stop < Start.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_list", arity = 3, cost = 1)]
-pub fn bif_binary_to_list_3(binary: Term, start: Term, stop: Term) -> Result<Term, Exception> {
-    // The payload is only read, and only within `[Start, Stop]`. Copying it
-    // first meant a 100 MB subject was duplicated to answer a one-byte
-    // request -- and duplicated again on the way to a `badarg` that the range
-    // check below was always going to raise.
-    let bytes: &[u8] = match binary.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let start_1based = match start.view() {
-        ReprView::Int(n) if n >= 1 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let stop_1based = match stop.view() {
-        ReprView::Int(n) if n >= 1 => n as usize,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // OTP `binary.c:binary_to_list_3` line 377:
-    //   `if (start < 1 || start > size || stop < 1 || stop > size || stop < start)`
-    // We already ensured start >= 1 and stop >= 1 above; check the rest.
-    if start_1based > bytes.len() || stop_1based > bytes.len() || stop_1based < start_1based {
-        return Err(Exception::badarg_no_interner());
-    }
-
-    // Convert 1-based inclusive range to 0-based slice.
-    let slice = &bytes[(start_1based - 1)..stop_1based];
-    let mut acc = Term::nil();
-    for &b in slice.iter().rev() {
-        acc = Term::cons(Term::int(b as i64), acc);
-    }
-    Ok(acc)
-}
-
 /// Selected `erlang:binary_to_list/3` uses the `/1` retained-root chunk
 /// builder with a validated one-based inclusive range.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -13406,84 +13369,6 @@ mod phase4_iter_tests {
     #[test]
     fn binary_to_list_rejects_non_binary() {
         let r = bif_binary_to_list_inner(Term::int(42));
-        assert!(r.is_err());
-    }
-
-    // ---- binary_to_list/3 (1-based range) ----
-
-    /// `erlang:binary_to_list(<<"abc">>, 1, 3)` -> `[97, 98, 99]`.
-    ///
-    /// OTP `bif.c:binary_to_list_3`: full range returns all bytes.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_full_range() {
-        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(3)).unwrap();
-        assert_eq!(r, list_of_ints(&[97, 98, 99]));
-    }
-
-    /// `erlang:binary_to_list(<<"abc">>, 2, 2)` -> `[98]`.
-    ///
-    /// OTP: single-byte slice at 1-based position 2.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_single_byte() {
-        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(2), Term::int(2)).unwrap();
-        assert_eq!(r, list_of_ints(&[98]));
-    }
-
-    /// `erlang:binary_to_list(<<"abcde">>, 2, 4)` -> `[98, 99, 100]`.
-    ///
-    /// OTP: mid-range slice.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_mid_range() {
-        let r = bif_binary_to_list_3_inner(bin("abcde"), Term::int(2), Term::int(4)).unwrap();
-        assert_eq!(r, list_of_ints(&[98, 99, 100]));
-    }
-
-    /// `erlang:binary_to_list(<<"ab">>, 2, 1)` -- Stop < Start is badarg.
-    ///
-    /// OTP `binary.c:binary_to_list_3` line 377: `stop < start` -> `BADARG`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_start_gt_stop_badarg() {
-        let r = bif_binary_to_list_3_inner(bin("ab"), Term::int(2), Term::int(1));
-        assert!(r.is_err());
-    }
-
-    /// `erlang:binary_to_list(<<"abc">>, 3, 2)` -- Stop < Start is badarg.
-    ///
-    /// OTP: any `stop < start` is badarg, including this adjacent case.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_stop_just_below_start_is_badarg() {
-        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(3), Term::int(2));
-        assert!(r.is_err());
-    }
-
-    /// `erlang:binary_to_list(<<"abc">>, 1, 5)` -- Stop > byte_size is badarg.
-    ///
-    /// OTP `bif.c:binary_to_list_3`: `stop > byte_size(Bin)` -> `BADARG`.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_stop_out_of_range_badarg() {
-        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(1), Term::int(5));
-        assert!(r.is_err());
-    }
-
-    /// Non-binary first arg is badarg.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_non_binary_badarg() {
-        let r = bif_binary_to_list_3_inner(Term::int(42), Term::int(1), Term::int(1));
-        assert!(r.is_err());
-    }
-
-    /// Start = 0 is badarg (must be >= 1).
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn binary_to_list_3_zero_start_badarg() {
-        let r = bif_binary_to_list_3_inner(bin("abc"), Term::int(0), Term::int(1));
         assert!(r.is_err());
     }
 
