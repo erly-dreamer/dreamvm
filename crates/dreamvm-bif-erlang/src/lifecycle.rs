@@ -1749,6 +1749,7 @@ impl ResumeRecipe for NetTicktimeResumeRecipe {
 ///
 /// stability: internal -- VM plumbing behind the `net_kernel:connect_node/1`
 /// surrogate, not an author-facing verb. Call `net_kernel:connect_node/1`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(
     module = "dreamvm_internal",
     name = "connect_node",
@@ -1772,37 +1773,87 @@ pub fn bif_dreamvm_internal_connect_node(node: Term) -> Result<NativeOutcome, Ex
         return Ok(NativeOutcome::Return(atom(b"false")));
     };
 
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    {
-        // Trap until the daemon serve loop drives the dial and answers the
-        // one-shot.
-        let fut: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            // Preserve normal wake behavior while exempting this manually
-            // polled VM trap from Tokio's cooperative task budget.
-            let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
-            Ok(connect_node_term(connected))
-        });
-        Ok(NativeOutcome::Trap(fut))
-    }
-    #[cfg(feature = "term-heap-kernel-migration")]
-    {
-        dreamvm_resources::native_trap::trap_future_resume_with(
-            async move { tokio::task::unconstrained(rx).await.unwrap_or(false) },
-            |connected| Ok(connect_node_term(connected)),
-            || Ok(connect_node_term(false)),
-            |connected| Box::new(ConnectNodeResumeRecipe { connected }),
-            || Box::new(ConnectNodeResumeRecipe { connected: false }),
-        )
-    }
+    // Trap until the daemon serve loop drives the dial and answers the
+    // one-shot.
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+    > = Box::pin(async move {
+        // Preserve normal wake behavior while exempting this manually
+        // polled VM trap from Tokio's cooperative task budget.
+        let connected = tokio::task::unconstrained(rx).await.unwrap_or(false);
+        Ok(connect_node_term(connected))
+    });
+    Ok(NativeOutcome::Trap(fut))
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn connect_node_term(connected: bool) -> Term {
     if connected {
         atom_true()
     } else {
         atom(b"false")
+    }
+}
+
+/// Queue a selected connection request after trap admission and retain its
+/// boolean answer until the caller's result can be published.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(
+    module = "dreamvm_internal",
+    name = "connect_node",
+    arity = 1,
+    cost = 2
+)]
+pub fn bif_dreamvm_internal_connect_node_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let node = match selected_cookie_atom(args, 0) {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("node argument terminal");
+        }
+        Err(spec) => return call.raise(spec).expect("node argument terminal"),
+    };
+    let node_name = match selected_cookie_string(&node) {
+        Ok(node_name) => node_name,
+        Err(spec) => return call.raise(spec).expect("node name terminal"),
+    };
+    if node_name == local_node_name_str() {
+        return selected_connect_node_reply(call, args, true);
+    }
+    if !is_alive_override() {
+        return selected_connect_node_reply(call, args, false);
+    }
+    dreamvm_bif_traits::NativeOutcome::TrapFuture(Box::pin(async move {
+        let connected = match request_connect_node(&node_name) {
+            Some(receiver) => tokio::task::unconstrained(receiver).await.unwrap_or(false),
+            None => false,
+        };
+        dreamvm_error::TrapCompletion::Resume(Box::new(ConnectNodeResumeRecipe { connected }))
+    }))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_connect_node_reply<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    connected: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    match call.return_built(args, &[], move |builder| {
+        let result = builder.atom(erly_symbols::Atom::known(if connected {
+            "true"
+        } else {
+            "false"
+        }))?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected connect result leaves the exception terminal available"),
     }
 }
 
@@ -1817,9 +1868,10 @@ impl ResumeRecipe for ConnectNodeResumeRecipe {
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        context.return_term(move |builder, roots| {
+        let connected = self.connected;
+        context.return_term_or_retry(self, move |builder, roots| {
             debug_assert!(roots.is_empty());
-            let reply = builder.atom(erly_symbols::Atom::known(if self.connected {
+            let reply = builder.atom(erly_symbols::Atom::known(if connected {
                 "true"
             } else {
                 "false"

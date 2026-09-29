@@ -1793,7 +1793,8 @@ fn selected_not_exception<'call>(
 ///
 /// Raises `error:badarg` if either argument is not a boolean atom.
 ///
-/// OTP source: `bif.c` `xor_2`.
+/// OTP source: `erts/emulator/beam/erl_bif_op.c::xor_2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
 pub fn bif_xor(a: Term, b: Term) -> Result<Term, Exception> {
     let av = bool_val(&a)?;
@@ -1801,8 +1802,55 @@ pub fn bif_xor(a: Term, b: Term) -> Result<Term, Exception> {
     Ok(bool_term(av ^ bv))
 }
 
+/// Selected strict Boolean XOR over two lexical atom projections.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "xor", arity = 2, cost = 1)]
+pub fn bif_xor_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let (left, right) =
+        match args.with_term_ref_pair(0, 1, |left, right| (left.as_atom(), right.as_atom())) {
+            Ok(pair) => pair,
+            Err(rejection) => {
+                return call
+                    .raise(crate::arith::selected_access_exception(rejection))
+                    .expect("xor projection leaves the exception terminal available");
+            }
+        };
+    let (left, right) = match (left, right) {
+        (Ok(Some(left)), Ok(Some(right))) => (left, right),
+        (Err(rejection), _) | (_, Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("xor projection leaves the exception terminal available");
+        }
+        _ => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("xor operands leave the exception terminal available");
+        }
+    };
+    let value = match (left.as_str(), right.as_str()) {
+        ("true", "true") | ("false", "false") => false,
+        ("true", "false") | ("false", "true") => true,
+        _ => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("xor operands leave the exception terminal available");
+        }
+    };
+    match call.return_bool(args, value) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("xor result refusal leaves the exception terminal available"),
+    }
+}
+
 /// Extract a boolean from a `Term`, raising `badarg` on non-booleans.
 #[inline]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn bool_val(t: &Term) -> Result<bool, Exception> {
     match t.view() {
         ReprView::Atom(idx) => match idx.atom().as_str() {

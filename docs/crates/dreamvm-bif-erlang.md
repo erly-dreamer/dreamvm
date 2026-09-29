@@ -305,6 +305,12 @@ bitstring. It floors partial bytes, following OTP's `BYTE_SIZE` operation;
 `byte_size/1` retains its separate ceiling rule. The result is constructed as
 an exact destination integer, and other term classes raise `badarg`.
 
+Selected `erlang:xor/2` projects both operands as canonical atoms before
+computing strict Boolean XOR. Its four accepted pairs match OTP's
+`erl_bif_op.c::xor_2`; every other pair raises `badarg`. The result is installed
+through the lexical destination, while the owning-term callback is confined
+to the inverse profile.
+
 Selected `erlang:is_reference/1` uses the same borrowed lexical classification.
 Ordinary and magic references and DREAM's BEAM-visible resource references
 return `true`; other families return `false`. OTP boot module `qlc_pt` reaches
@@ -1016,6 +1022,8 @@ the loaded `net_kernel` wrapper converts that internal value to seconds.
 The selected setter validates both millisecond arguments before trapping,
 queues the request when the accepted future first polls, and retains the
 owner's reply across caller heap allocation retries.
+The selected `connect_node` request also begins on the trap's first poll;
+its boolean reply remains in a source-free recipe until caller publication.
 Certificate trust-store state follows OTP's `pubkey_os_cacerts.beam` through
 `persistent_term`, outside `VmRegistries`.
 Under the selected heap, the mutation future carries only `NetTicktimeReply`
