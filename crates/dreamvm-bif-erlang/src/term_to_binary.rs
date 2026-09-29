@@ -40,6 +40,8 @@ use num_traits::ToPrimitive;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use smallvec::SmallVec;
 #[cfg(feature = "term-heap-kernel-migration")]
+use std::collections::VecDeque;
+#[cfg(feature = "term-heap-kernel-migration")]
 use std::sync::Arc;
 
 /// Walk a proper Erlang list into a `Vec` of its elements.
@@ -483,8 +485,16 @@ enum SelectedEtfRuntime {
     },
     EncodeFinish(dreamvm_etf::SelectedEtfEncodeFinishSession),
     EncodeReady {
-        chunks: Vec<Box<[u8]>>,
+        chunks: VecDeque<Box<[u8]>>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
+        next: usize,
+        total: usize,
+    },
+    EncodeFlatten {
+        chunks: VecDeque<Box<[u8]>>,
+        magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
+        bytes: Vec<u8>,
+        chunk_offset: usize,
     },
     EncodeTerminal {
         bytes: Vec<u8>,
@@ -1913,8 +1923,10 @@ impl SelectedEtfContinuation {
                     } => {
                         let (chunks, magic) = encoded.into_parts();
                         self.runtime = SelectedEtfRuntime::EncodeReady {
-                            chunks,
+                            chunks: chunks.into(),
                             magic: Some(magic),
+                            next: 0,
+                            total: 0,
                         };
                         Ok(YieldingBifStep::Yielded {
                             reductions: self.reductions_for(work_charged, 256, false),
@@ -1938,24 +1950,106 @@ impl SelectedEtfContinuation {
                     }
                 }
             }
-            SelectedEtfRuntime::EncodeReady { chunks, magic } => {
-                let total = chunks
-                    .iter()
-                    .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()));
-                let Some(total) = total else {
-                    Self::raise_system_limit(context)?;
-                    return Ok(YieldingBifStep::Complete { reductions: 1 });
-                };
+            SelectedEtfRuntime::EncodeReady {
+                chunks,
+                magic,
+                mut next,
+                mut total,
+            } => {
+                let mut measured = 0;
+                while next < chunks.len() && measured < SELECTED_ETF_WORK_PER_SLICE as usize {
+                    let Some(next_total) = total.checked_add(chunks[next].len()) else {
+                        self.runtime = SelectedEtfRuntime::EncodeReady {
+                            chunks,
+                            magic,
+                            next,
+                            total,
+                        };
+                        return match Self::raise_system_limit(context) {
+                            Ok(()) => Ok(YieldingBifStep::Complete { reductions: 1 }),
+                            Err(
+                                YieldingResumeFailure::Allocation
+                                | YieldingResumeFailure::Build
+                                | YieldingResumeFailure::RootInventory,
+                            ) => Ok(YieldingBifStep::Yielded { reductions: 1 }),
+                            Err(error) => Err(error),
+                        };
+                    };
+                    total = next_total;
+                    next += 1;
+                    measured += 1;
+                }
+                if next < chunks.len() {
+                    self.runtime = SelectedEtfRuntime::EncodeReady {
+                        chunks,
+                        magic,
+                        next,
+                        total,
+                    };
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: self.reductions_for(measured, 32, true).max(1),
+                    });
+                }
                 let mut bytes = Vec::new();
                 if bytes.try_reserve_exact(total).is_err() {
-                    self.runtime = SelectedEtfRuntime::EncodeReady { chunks, magic };
-                    return Ok(YieldingBifStep::Yielded { reductions: 0 });
+                    self.runtime = SelectedEtfRuntime::EncodeReady {
+                        chunks,
+                        magic,
+                        next,
+                        total,
+                    };
+                    return Ok(YieldingBifStep::Yielded {
+                        reductions: self.reductions_for(measured, 32, true).max(1),
+                    });
                 }
-                for chunk in &chunks {
-                    bytes.extend_from_slice(chunk);
+                self.runtime = SelectedEtfRuntime::EncodeFlatten {
+                    chunks,
+                    magic,
+                    bytes,
+                    chunk_offset: 0,
+                };
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(measured, 32, true).max(1),
+                })
+            }
+            SelectedEtfRuntime::EncodeFlatten {
+                mut chunks,
+                magic,
+                mut bytes,
+                mut chunk_offset,
+            } => {
+                let mut copied = 0;
+                let mut visited = 0;
+                let byte_budget = SELECTED_ETF_WORK_PER_SLICE as usize * 128;
+                while !chunks.is_empty()
+                    && copied < byte_budget
+                    && visited < SELECTED_ETF_WORK_PER_SLICE as usize
+                {
+                    let chunk = chunks.front().expect("nonempty encoded chunk queue");
+                    let take = (chunk.len() - chunk_offset).min(byte_budget - copied);
+                    let end = chunk_offset + take;
+                    bytes.extend_from_slice(&chunk[chunk_offset..end]);
+                    copied += take;
+                    chunk_offset = end;
+                    if chunk_offset == chunk.len() {
+                        chunks.pop_front();
+                        chunk_offset = 0;
+                        visited += 1;
+                    }
                 }
-                self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
-                Ok(YieldingBifStep::Yielded { reductions: 0 })
+                if chunks.is_empty() {
+                    self.runtime = SelectedEtfRuntime::EncodeTerminal { bytes, magic };
+                } else {
+                    self.runtime = SelectedEtfRuntime::EncodeFlatten {
+                        chunks,
+                        magic,
+                        bytes,
+                        chunk_offset,
+                    };
+                }
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(copied, 256, false).max(1),
+                })
             }
             SelectedEtfRuntime::EncodeTerminal { bytes, mut magic } => {
                 if let Some(cursor) = magic.take() {
