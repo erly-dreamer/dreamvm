@@ -144,29 +144,6 @@ pub fn bif_erts_debug_flat_size_1(term: Term) -> Result<Term, Exception> {
 // happened; the fix was to stop.
 
 // ---------------------------------------------------------------------------
-// same/2
-// ---------------------------------------------------------------------------
-
-/// `erts_debug:same/2(A, B)` -- physical (pointer) identity in BEAM.
-///
-/// Like OTP, DREAM compares the arguments' exact tagged words. Equal immediate
-/// values therefore return `true`; heap-backed terms return `true` only when
-/// both arguments refer to the same cell. The borrowed arguments are
-/// intentional: cloning before this comparison would erase the distinction
-/// between argument identity and BIF-local ownership.
-///
-/// OTP source: `erts/emulator/beam/beam_debug.c::erts_debug_same_2`
-/// (`BIF_ARG_1 == BIF_ARG_2` -- raw Eterm word comparison).
-#[bif(module = "erts_debug", name = "same", arity = 2, cost = 1)]
-pub fn bif_erts_debug_same_2(a: &Term, b: &Term) -> Result<Term, Exception> {
-    Ok(if a.has_same_tagged_word(b) {
-        atom_true()
-    } else {
-        atom_false()
-    })
-}
-
-// ---------------------------------------------------------------------------
 // unaligned_bitstring/2
 // ---------------------------------------------------------------------------
 
@@ -676,62 +653,6 @@ mod tests {
         // OTP: a binary over 64 bytes is refc, fixed 8 words (BinRef + SubBits).
         let res = bif_erts_debug_flat_size_1_inner(Term::binary(vec![0u8; 100])).unwrap();
         assert!(matches!(res.view(), ReprView::Int(8)));
-    }
-
-    #[test]
-    fn same_equal_atoms_are_same() {
-        let a = atom("hello");
-        let b = atom("hello");
-        let res = bif_erts_debug_same_2_inner(&a, &b).unwrap();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
-            "expected true atom, got {res:?}"
-        );
-    }
-
-    #[test]
-    fn same_different_atoms_are_not_same() {
-        let a = atom("hello");
-        let b = atom("world");
-        let res = bif_erts_debug_same_2_inner(&a, &b).unwrap();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "expected false atom, got {res:?}"
-        );
-    }
-
-    #[test]
-    fn same_equal_ints_are_same() {
-        let a = Term::int(42);
-        let b = Term::int(42);
-        let res = bif_erts_debug_same_2_inner(&a, &b).unwrap();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
-            "expected true atom, got {res:?}"
-        );
-    }
-
-    #[test]
-    fn same_distinguishes_equal_compound_cells() {
-        let a = Term::tuple(vec![Term::int(1), Term::int(2)]);
-        let b = Term::tuple(vec![Term::int(1), Term::int(2)]);
-        assert_eq!(a, b);
-
-        let res = bif_erts_debug_same_2_inner(&a, &b).unwrap();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "false"),
-            "expected false atom, got {res:?}"
-        );
-    }
-
-    #[test]
-    fn same_recognizes_one_compound_cell() {
-        let term = Term::tuple(vec![Term::int(1), Term::int(2)]);
-        let res = bif_erts_debug_same_2_inner(&term, &term).unwrap();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
-            "expected true atom, got {res:?}"
-        );
     }
 
     #[test]
