@@ -6020,6 +6020,117 @@ mod tests {
 
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
+    fn selected_mixed_trace_port_batch_restores_sources_and_orders_os_output() {
+        use std::time::{Duration, Instant};
+
+        let handle = local_handle();
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let mut config = cat_config();
+        config.packet = crate::port::PacketMode::N1;
+        let os = table
+            .open_port(&config, owner.clone(), &handle)
+            .expect("open packet-framed OS trace sink");
+        let ram = table
+            .register_ram_file(true, owner.clone())
+            .expect("open RAM trace sink");
+        let identity = table
+            .prepare_selected_port_open(
+                crate::ResidentPortOpen::IpTracer {
+                    listen_port: 0,
+                    queue_size: 4,
+                    fill_always: true,
+                    name: "trace_ip_drv 0 4 2".to_string(),
+                },
+                owner,
+            )
+            .expect("reserve IP trace sink");
+        let ip = identity.port().clone();
+        identity
+            .prepare_host(&handle)
+            .expect("bind IP trace sink")
+            .commit();
+
+        let too_large = vec![131; 256];
+        let rejected = vec![
+            (os.clone(), too_large),
+            (os.clone(), vec![131, 97, 1]),
+            (ip.clone(), vec![131, 97, 2]),
+        ];
+        let (error, restored) = match table.prepare_selected_trace_port_batch(rejected.clone()) {
+            Ok(_) => panic!("packet-one output length refuses the complete batch"),
+            Err(failure) => failure,
+        };
+        assert_eq!(error, SelectedTracePortBatchError::InvalidPayload);
+        assert_eq!(
+            restored, rejected,
+            "framed OS and IP sources restore exactly"
+        );
+        assert_eq!(table.get(&os).unwrap().unwrap().queue_size(), 0);
+        assert_eq!(
+            table
+                .ip_tracers
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .queued_record_count(),
+            0
+        );
+
+        let mut batch = table
+            .prepare_selected_trace_port_batch(vec![
+                (os.clone(), vec![131, 97, 3]),
+                (ram.clone(), vec![131, 97, 4]),
+                (ip.clone(), vec![131, 97, 5]),
+                (os.clone(), vec![131, 97, 6]),
+            ])
+            .expect("admit OS, RAM, and IP before any publication");
+        assert_eq!(batch.commit_next(&mut table), Some(true));
+        assert_eq!(batch.commit_next(&mut table), Some(true));
+        assert_eq!(batch.commit_next(&mut table), Some(true));
+        assert_eq!(batch.commit_next(&mut table), Some(true));
+        assert_eq!(batch.commit_next(&mut table), None);
+        assert_eq!(
+            table
+                .ip_tracers
+                .values()
+                .next()
+                .unwrap()
+                .0
+                .queued_record_count(),
+            1
+        );
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut os_output = Vec::new();
+        while os_output.len() < 2 && Instant::now() < deadline {
+            for (port, _, message) in take_test_port_messages(&mut table) {
+                assert_ne!(port, ram, "RAM unknown command replies to no one");
+                if port == os
+                    && let PortMessage::Data(bytes) = message
+                {
+                    os_output.push(bytes);
+                }
+            }
+            if os_output.len() < 2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(os_output, vec![vec![131, 97, 3], vec![131, 97, 6]]);
+
+        for port in [os, ram, ip] {
+            table
+                .close_port(&port, &handle)
+                .expect("local trace sink")
+                .expect("live trace sink")
+                .retire_port_data()
+                .expect("retire selected port data");
+        }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
     fn selected_port_data_conserves_immutable_sources() {
         let mut table = PortTable::new(VmIdentityDomain::new());
         let port = table

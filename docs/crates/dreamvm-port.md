@@ -48,9 +48,9 @@ distinct variants. The open call further distinguishes spawned children,
 inherited descriptors, and RAM files, returning only a port identity or scalar
 `badarg`/`system_limit` disposition. A fully valid reserved
 `trace_ip_drv P Q F` spawn command reserves an IP-tracer slot and binds its
-listener after the lexical port return is prepared. Selected trace-session
-event routing to a port remains an upper trace and scheduler integration
-boundary. Host command
+listener after the lexical port return is prepared. Selected generic trace
+Port admission is source-free and batch-wide; built-in Module tracer routing
+remains an upper scheduler integration boundary. Host command
 options and bytes remain ordinary Rust values; set-data and exit reasons use
 `OwnedTerm`; terminals that return a caller argument retain only its ordinal.
 A send that can park is the exception: its exact message return is detached
@@ -367,6 +367,18 @@ Two OTP linked-in drivers have native DREAM implementations:
   exclusive for the complete send terminal. The selected scheduler encodes
   call, send, and exception events through this terminal; exit fanout remains
   upper integration work. The inverse raw-term trace drain remains inverse-only.
+
+The selected generic trace Port batch accepts complete ETF bytes for live local
+OS, RAM, and IP ports. It prepares every packet header, IP frame, dormant OS
+worker, and queue reservation before any route publishes. A refusal returns
+all original ETF sources in their input order. On commit, an OS trace command
+enters the same per-port write order as ordinary `port_command`; each worker
+waits for its predecessor before touching the descriptor. A command that was
+already busy joins that order when its retry enters the output queue. A RAM
+file sees the ETF version byte as an unknown command and emits no reply, as in
+OTP's `ram_file_drv`. An IP port keeps its bounded drop and framing behavior.
+Closed local ports consume no event. The generic batch is a lower admission
+contract; selected built-in Module event routing remains to be joined above it.
 
 Both drivers use ordinary port identities, ownership, introspection, control,
 close, and owner-exit cleanup even though they do not own OS child processes.
