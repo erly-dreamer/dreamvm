@@ -260,6 +260,8 @@ pub struct ModuleTracer {
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
+    /// Canonical VM identity domain for references minted by selected BIFs.
+    identity_domain: dreamvm_term::VmIdentityDomain,
     /// Weak same-VM recovery authority for canonical counters references.
     pub(crate) counters_magic_references: Arc<crate::counters::CountersMagicReferenceDomain>,
     /// DREAM offloads submitted by this VM and the ceiling declared by its
@@ -825,6 +827,18 @@ pub struct VmRegistries {
 pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
+    /// Mint one magic reference in this VM's canonical identity domain.
+    /// The shared reference counter keeps it distinct from monitor and timer
+    /// references minted elsewhere in the runtime.
+    #[must_use]
+    pub fn mint_magic_ref(&self) -> dreamvm_term::Ref {
+        self.identity_domain
+            .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
+                dreamvm_term::next_ref_counter(),
+            ))
+            .expect("fresh magic-reference words are valid")
+    }
+
     /// Create an empty per-VM registry set.
     pub fn new() -> Self {
         Self::with_spawn_defaults(Arc::new(SpawnDefaultsStore::new()))
@@ -909,6 +923,7 @@ impl VmRegistries {
         let counters_magic_references =
             crate::counters::CountersMagicReferenceDomain::new(identity_domain.clone());
         Self {
+            identity_domain: identity_domain.clone(),
             counters_magic_references,
             blocking_pool: Arc::new(
                 dreamvm_resources::blocking_pool::BlockingPoolAccounting::default(),
