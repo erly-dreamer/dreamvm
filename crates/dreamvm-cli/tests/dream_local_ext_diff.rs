@@ -37,6 +37,17 @@ main(_) ->
     emit("compressed_outer", is_compressed(Compressed)),
     emit("compressed_roundtrip", binary_to_term(Compressed) =:= Term),
 
+    Iovec = term_to_iovec(Term),
+    emit("iovec_default", iolist_to_binary(Iovec) =:= term_to_binary(Term)),
+    CompressedIovec = term_to_iovec(Term, [{compressed, 6}]),
+    emit("iovec_compressed",
+         iolist_to_binary(CompressedIovec) =:=
+             term_to_binary(Term, [{compressed, 6}])),
+    emit("iovec_bad_option",
+         badarg(fun() -> term_to_iovec(Term, [bad_option]) end)),
+    emit("iovec_iovec_option",
+         badarg(fun() -> term_to_iovec(Term, [iovec]) end)),
+
     CorruptHash = corrupt_local_hash(Local),
     emit("corrupt_hash", badarg(fun() -> binary_to_term(CorruptHash) end)),
     emit("local_deterministic",
@@ -92,6 +103,10 @@ fn local_ext_semantics_match_otp() {
             "nested_identity_shapes|true",
             "compressed_outer|true",
             "compressed_roundtrip|true",
+            "iovec_default|true",
+            "iovec_compressed|true",
+            "iovec_bad_option|badarg",
+            "iovec_iovec_option|badarg",
             "corrupt_hash|badarg",
             "local_deterministic|badarg",
             "deterministic_local|badarg",

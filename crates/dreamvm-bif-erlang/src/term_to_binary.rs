@@ -119,11 +119,10 @@ pub(crate) struct T2bOptions {
 ///
 /// Mirrors OTP's `parse_t2b_opts` (`erts/emulator/beam/external.c`): besides
 /// `compressed` / `{compressed, L}` / `{minor_version, V}`, the bare atoms
-/// `deterministic` and `local` (OTP 26+) are valid. The shared parser does NOT
-/// accept `iovec` -- that atom is only valid for `term_to_iovec/2`, handled by
-/// [`parse_t2b_option_iovec`]. The `deterministic && local` mutual-exclusion is
-/// enforced by the caller after the full option list is parsed (matching OTP's
-/// post-loop check).
+/// `deterministic` and `local` (OTP 26+) are valid. The `iovec` atom is not a
+/// `term_to_iovec/2` option: `external.c::term_to_iovec_2` passes a null
+/// `iovecp` to `parse_t2b_opts`. The `deterministic && local` exclusion is
+/// enforced by the caller after parsing (matching OTP's post-loop check).
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 fn parse_t2b_option(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
     if atom_is(opt, "compressed") {
@@ -1590,7 +1589,6 @@ impl SelectedEtfContinuation {
                 "compressed" => self.encode.compression = Some(6),
                 "deterministic" => self.encode.deterministic = true,
                 "local" => self.encode.local = true,
-                "iovec" if self.iovec => {}
                 _ => return Ok(SelectedEtfOptionStep::Badarg),
             }
             return Ok(SelectedEtfOptionStep::Ready);
@@ -2403,8 +2401,8 @@ pub fn bif_term_to_iovec_1_selected<'call>(
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_iovec(false))
 }
 
-/// The options variant also accepts OTP's `iovec` atom while retaining the
-/// selected encoder's bounded traversal and exact output bytes.
+/// The options variant retains the selected encoder's bounded traversal and
+/// exact output bytes. OTP rejects the `iovec` atom in this BIF's options.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -2422,8 +2420,7 @@ pub fn bif_term_to_iovec_2_selected<'call>(
 
 /// `erlang:term_to_iovec/2` -- serialise with options, returning an iovec.
 ///
-/// Accepts the same option set as `term_to_binary/2`. Flattening the result is
-/// byte-identical to that BIF, including `LOCAL_EXT` for `local`.
+/// Accepts the same option set as `term_to_binary/2`.
 /// Unrecognised options raise `badarg`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `term_to_iovec/2` (NIF stub);
@@ -2445,27 +2442,12 @@ pub fn bif_term_to_iovec_2_process(
     let options = proper_list(&opts).ok_or_else(Exception::badarg_no_interner)?;
     let mut parsed = T2bOptions::default();
     for opt in &options {
-        parse_t2b_option_iovec(opt, &mut parsed)?;
+        parse_t2b_option(opt, &mut parsed)?;
     }
     check_t2b_option_combo(&parsed)?;
     let bytes = encode_term(&term, &parsed, Some(table.identity_domain()))?;
     let bin = Term::binary(bytes);
     Ok(Term::cons(bin, Term::nil()))
-}
-
-/// Extended option parser for `term_to_iovec/2`.
-///
-/// Accepts everything [`parse_t2b_option`] accepts (including `deterministic`
-/// and `local`), plus the `iovec` atom -- the OTP option that is only valid
-/// for `term_to_iovec/2` (`external.c::parse_t2b_opts` guards it behind
-/// `iovecp`). DREAM always returns a single-binary iovec, so `iovec` is
-/// accepted-and-validated with no effect.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn parse_t2b_option_iovec(opt: &Term, out: &mut T2bOptions) -> Result<(), Exception> {
-    if atom_is(opt, "iovec") {
-        return Ok(());
-    }
-    parse_t2b_option(opt, out)
 }
 
 /// Extract the byte slice from a binary term, or `badarg`.
