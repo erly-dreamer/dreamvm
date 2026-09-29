@@ -2176,12 +2176,12 @@ pub fn bif_erts_internal_abort_pending_connection(
 // erts_internal ETS observability
 // ---------------------------------------------------------------------------
 //
-// Five BIFs used by `erts_internal:ets_info_binary/1` (an OTP-internal binary-
-// tracking facility) and `erts_debug` to iterate over raw ETS tables.
+// Native leaves used by OTP's BEAM-owned `erts_internal:ets_info_binary/1`
+// and `erts_debug` to iterate over raw ETS tables.
 //
 // In DREAM:
-//   - Binary tracking is not implemented; `ets_lookup_binary_info` and
-//     `ets_info_binary` return `[]`.
+//   - Binary tracking is not implemented; `ets_lookup_binary_info` returns
+//     `[]` where that native leaf is available.
 //   - `ets_super_user` sets a per-process access-bypass flag in C BEAM;
 //     DREAM has no per-process ETS access flags, so this is a no-op
 //     returning `ok`.
@@ -2240,30 +2240,6 @@ pub fn bif_erts_internal_ets_super_user(flag: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     }
     Ok(ok())
-}
-
-/// `erts_internal:ets_info_binary(Tab) -> BinInfo`.
-///
-/// Returns a list of binary-reference info for all objects in `Tab`.
-/// OTP implements this in pure Erlang on top of `ets_super_user/1`,
-/// `ets_raw_first/1`, `ets_raw_next/2`, and `ets_lookup_binary_info/2`.
-/// The Erlang body in `erts_internal.erl` never calls this entry point
-/// as a BIF -- the pure Erlang `ets_info_binary/1` function body
-/// recursively walks the table itself.
-///
-/// The registered compatibility stub returns `[]` because DREAM does not
-/// track ETS binary references.
-///
-/// OTP source: `erts/preloaded/src/erts_internal.erl:947` (pure Erlang);
-/// no C implementation (not a NIF in this form).
-#[dreamvm_bif_macro::bif(
-    module = "erts_internal",
-    name = "ets_info_binary",
-    arity = 1,
-    cost = 1
-)]
-pub fn bif_erts_internal_ets_info_binary(_tab: Term) -> Result<Term, Exception> {
-    Ok(Term::nil())
 }
 
 // ---------------------------------------------------------------------------
@@ -4213,16 +4189,6 @@ mod tests {
             bif_erts_internal_ets_super_user_inner(int(1)).is_err(),
             "ets_super_user must reject integers"
         );
-    }
-
-    /// ets_info_binary returns [] for any table argument.
-    ///
-    /// DREAM does not track ETS binary references.
-    #[test]
-    fn ets_info_binary_returns_nil() {
-        let tab = atom_named("some_table");
-        let r = bif_erts_internal_ets_info_binary_inner(tab).unwrap();
-        assert_eq!(r, Term::nil(), "ets_info_binary must return []");
     }
 
     // NOTE: ets_raw_first/1 and ets_raw_next/2 are implemented in

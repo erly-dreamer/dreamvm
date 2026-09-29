@@ -1422,6 +1422,11 @@ intercept routes. Exact export lookup rejects a missing target before holder or
 registry mutation; a matched route publishes through the scheduler before any
 callee body, stack, or instruction-pointer effect becomes visible.
 
+`erts_internal:ets_info_binary/1` is owned by the pinned OTP BEAM module.
+Its native override is removed so the table walk can execute. That body
+calls `ets_super_user/1`, `ets_lookup_binary_info/2`, and
+`ets:safe_fixtable/2`; their selected native leaves still need completion.
+
 ## Current limitations
 
 - Distribution BIFs can queue connect, disconnect, node-flag,
