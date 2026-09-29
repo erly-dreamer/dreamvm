@@ -267,6 +267,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         erts_internal::bif_erts_internal_no_aux_work_threads_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_dflags_selected_shim as *const (),
         erts_internal::bif_erts_internal_get_creation_selected_shim as *const (),
+        erts_internal::bif_erts_internal_port_call_selected_shim as *const (),
+        lifecycle::bif_is_alive_selected_shim as *const (),
         erts_internal::bif_erts_internal_atomics_new_selected_shim as *const (),
         erts_internal::bif_atomics_get_selected_shim as *const (),
         erts_internal::bif_atomics_put_selected_shim as *const (),

@@ -660,8 +660,15 @@ OTP's file layout exactly:
   this crate does not run EPMD or distribution sockets. The native-child BIF
   detaches its initialization term before handing it to host-runtime and turns
   the returned owned reason directly into `{error, Reason}`.
+  Selected `erlang:is_alive/0` reads this VM's live node name and dynamic-name
+  state and builds its boolean atom in the caller's destination.
   The selected custom distribution-controller entries raise `badarg` for
   every input because this runtime creates no valid controller handle.
+- The selected interpreter owns `erts_internal` port lifecycle, info, command,
+  and control calls through its scheduler port service. Their off-slot raw BIF
+  stubs are inverse-only. `erts_internal:port_call/3` has no supported driver
+  callback in DREAM; its selected lexical row returns the raw `badarg` atom
+  that OTP's preloaded `erlang:port_call` wrapper interprets.
 - The selected `dreamvm_test` clock verbs mutate this VM's virtual clock only
   after their `ok` return is installed. `advance/1` accepts the same
   nonnegative small-integer milliseconds as the inverse veneer.

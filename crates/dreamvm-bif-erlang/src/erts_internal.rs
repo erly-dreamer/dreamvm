@@ -2526,6 +2526,7 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:179` (spec + NIF stub);
 /// `erts/preloaded/src/erlang.erl:7986` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "open_port", arity = 2, cost = 5)]
 pub fn bif_erts_internal_open_port(
     _port_name: Term,
@@ -2550,6 +2551,7 @@ pub fn bif_erts_internal_open_port(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:186` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:11949,12008` (calling wrappers).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_command", arity = 3, cost = 3)]
 pub fn bif_erts_internal_port_command(
     _port: Term,
@@ -2570,6 +2572,7 @@ pub fn bif_erts_internal_port_command(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_connect", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_connect(_port: Term, _pid: Term) -> Result<Term, Exception> {
     // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
@@ -2586,6 +2589,7 @@ pub fn bif_erts_internal_port_connect(_port: Term, _pid: Term) -> Result<Term, E
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:202` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12109` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_close", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
     // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
@@ -2616,6 +2620,7 @@ pub fn bif_erts_internal_port_close(_port: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:234` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12261` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 1, cost = 2)]
 pub fn bif_erts_internal_port_info_1(_port: Term) -> Result<Term, Exception> {
     // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
@@ -2632,6 +2637,7 @@ pub fn bif_erts_internal_port_info_1(_port: Term) -> Result<Term, Exception> {
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:271` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12315` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_info", arity = 2, cost = 2)]
 pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, Exception> {
     // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
@@ -2676,6 +2682,7 @@ pub fn bif_erts_internal_port_info_2(_port: Term, _item: Term) -> Result<Term, E
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:208` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12150` (calling wrapper).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_control", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_control(
     _port: Term,
@@ -2697,6 +2704,7 @@ pub fn bif_erts_internal_port_control(
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:216` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12164,12215` (calling wrappers).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_call", arity = 3, cost = 1)]
 pub fn bif_erts_internal_port_call(
     _port: Term,
@@ -2704,6 +2712,20 @@ pub fn bif_erts_internal_port_call(
     _data: Term,
 ) -> Result<Term, Exception> {
     Ok(atom_named("badarg"))
+}
+
+/// The supported port drivers have no call callback; return OTP's raw
+/// `badarg` sentinel for the preloaded `erlang:port_call` wrapper.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_call", arity = 3, cost = 1)]
+pub fn bif_erts_internal_port_call_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("badarg")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------

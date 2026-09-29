@@ -91,6 +91,8 @@ use std::sync::{Mutex, OnceLock};
 use dreamvm_bif_macro::bif;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_error::{Class, ResumeContext, ResumeDisposition, ResumeFailure, ResumeRecipe};
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
 pub use dreamvm_resources::net_ticktime::{
     NetTicktimeReply, NetTicktimeReq, NetTicktimeSnapshot, NetTicktimeState,
@@ -835,6 +837,7 @@ pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
 /// path that seeds a live node name without also flipping the gate flag would
 /// have made `is_alive/0` disagree with `node/0`, and now cannot. The gate flag
 /// keeps its own job for the front doors.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[bif(module = "erlang", name = "is_alive", arity = 0, cost = 1)]
 pub fn bif_is_alive() -> Result<Term, Exception> {
     let named = live_node_atom().is_some_and(|node| node.as_bytes() != b"nonode@nohost");
@@ -843,6 +846,29 @@ pub fn bif_is_alive() -> Result<Term, Exception> {
     } else {
         Ok(atom(b"false"))
     }
+}
+
+/// Return the VM's live node state through the selected destination owner.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[bif(module = "erlang", name = "is_alive", arity = 0, cost = 1)]
+pub fn bif_is_alive_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let named = live_node_atom().is_some_and(|node| node.as_bytes() != b"nonode@nohost");
+    let value = if named || dynamic_node_name() {
+        "true"
+    } else {
+        "false"
+    };
+    call.return_built(args, &[], move |builder| {
+        let value = builder.atom(erly_symbols::Atom::known(value))?;
+        builder.select(value)
+    })
+    .unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected is_alive result leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------
