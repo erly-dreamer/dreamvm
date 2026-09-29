@@ -2416,142 +2416,22 @@ pub fn bif_binary_longest_common_prefix_1_selected<'call>(
     ))
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_LOOP_FACTOR: usize = 10;
+#[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_REDUCTIONS_PER_SLICE: usize = 4_000;
+#[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_BITS_PER_SLICE: usize = COMMON_LOOP_FACTOR * COMMON_REDUCTIONS_PER_SLICE;
+#[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_STRIDE_BYTES: usize = 64;
 #[cfg(feature = "term-heap-kernel-migration")]
 const COMMON_SETUP_CELLS_PER_SLICE: usize = 64_000;
 
+#[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum CommonDirection {
     Prefix,
     Suffix,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn start_longest_common(
-    bins: Term,
-    direction: CommonDirection,
-) -> Result<NativeOutcome, Exception> {
-    let mut binaries = Vec::new();
-    let mut min_len = usize::MAX;
-    let mut current = &bins;
-    loop {
-        match current.view() {
-            ReprView::Nil => break,
-            ReprView::Cons(head, tail) => {
-                let ReprView::Binary(bytes) = head.view() else {
-                    return Err(Exception::badarg_no_interner());
-                };
-                min_len = min_len.min(bytes.len());
-                binaries.push(head.clone());
-                current = tail;
-            }
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-    if binaries.is_empty() {
-        return Err(Exception::badarg_no_interner());
-    }
-    if binaries.len() == 1 || min_len == 0 {
-        return Ok(NativeOutcome::Return(Term::int(min_len as i64)));
-    }
-
-    let mut continuation = Box::new(LongestCommonContinuation {
-        direction,
-        binaries,
-        min_len,
-        position: 0,
-        binary_index: 1,
-    });
-    match continuation.resume() {
-        YieldingBifStep::Yielded { reductions } => {
-            charge_extra_reductions(reductions);
-            Ok(NativeOutcome::Yielding(continuation))
-        }
-        YieldingBifStep::Complete { result, reductions } => {
-            charge_extra_reductions(reductions);
-            Ok(match result {
-                Ok(value) => NativeOutcome::Return(value),
-                Err(exception) => NativeOutcome::Except(exception),
-            })
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-struct LongestCommonContinuation {
-    direction: CommonDirection,
-    binaries: Vec<Term>,
-    min_len: usize,
-    position: usize,
-    binary_index: usize,
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl LongestCommonContinuation {
-    fn byte_at(&self, binary_index: usize, offset: usize) -> u8 {
-        let ReprView::Binary(bytes) = self.binaries[binary_index].view() else {
-            unreachable!("validated retained binary changed representation");
-        };
-        let index = match self.direction {
-            CommonDirection::Prefix => self.position + offset,
-            CommonDirection::Suffix => bytes.len() - 1 - self.position - offset,
-        };
-        bytes[index]
-    }
-
-    fn complete(&self, consumed_bits: usize) -> YieldingBifStep {
-        YieldingBifStep::Complete {
-            result: Ok(Term::int(self.position as i64)),
-            reductions: (consumed_bits / COMMON_LOOP_FACTOR) as u32,
-        }
-    }
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-impl YieldingBifContinuation for LongestCommonContinuation {
-    fn resume(&mut self) -> YieldingBifStep {
-        let mut remaining_bits = COMMON_BITS_PER_SLICE as isize;
-        while self.position < self.min_len {
-            if remaining_bits < 0 {
-                return YieldingBifStep::Yielded {
-                    reductions: COMMON_REDUCTIONS_PER_SLICE as u32,
-                };
-            }
-
-            // OTP compares one assumed-cache-line stride at a time. It may
-            // cross the nominal budget by one stride before trapping, and a
-            // mismatch charges only the bytes preceding the mismatch.
-            let stride = (self.min_len - self.position).min(COMMON_STRIDE_BYTES);
-            let matched = (0..stride)
-                .find(|&offset| self.byte_at(0, offset) != self.byte_at(self.binary_index, offset))
-                .unwrap_or(stride);
-            if matched != stride {
-                self.min_len = self.position + matched;
-            }
-            remaining_bits -= (matched * 8) as isize;
-            self.binary_index += 1;
-
-            if self.position == self.min_len {
-                break;
-            }
-            if self.binary_index == self.binaries.len() {
-                self.position += matched;
-                self.binary_index = 1;
-            }
-        }
-        self.complete((COMMON_BITS_PER_SLICE as isize - remaining_bits) as usize)
-    }
-
-    fn term_roots_mut(&mut self) -> Box<dyn Iterator<Item = &mut Term> + '_> {
-        Box::new(self.binaries.iter_mut())
-    }
-
-    fn term_root_count(&self) -> usize {
-        self.binaries.len()
-    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -4172,26 +4052,11 @@ pub fn bif_binary_list_to_bin_1_selected<'call>(
 //   trivially its own suffix with itself).
 // - Empty binary in the list: suffix is 0.
 
-/// `binary:longest_common_suffix(Binaries) -> non_neg_integer()`.
-///
-/// Returns the length (in bytes) of the longest common suffix of all binaries
-/// in `Binaries`.
-///
-/// OTP source: `erts/emulator/beam/erl_bif_binary.c`
-/// `binary_longest_common_suffix_1` (~line 2282).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "binary",
-    name = "longest_common_suffix",
-    arity = 1,
-    cost = 1,
-    charge_owner = "continuation"
-)]
-pub fn bif_binary_longest_common_suffix_1(bins: Term) -> Result<NativeOutcome, Exception> {
-    start_longest_common(bins, CommonDirection::Suffix)
-}
-
 /// Selected lexical `binary:longest_common_suffix/1` admission.
+///
+/// Returns the common suffix length in bytes. OTP's
+/// `erl_bif_binary.c::binary_longest_common_suffix_1` calls the same bounded
+/// comparison as the prefix BIF, with reverse-byte order.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "binary",
@@ -4783,74 +4648,5 @@ mod tests {
     #[test]
     fn list_to_bin_bare_binary_is_badarg() {
         assert!(bif_binary_list_to_bin_1_inner(bin(b"abc")).is_err());
-    }
-
-    // -----------------------------------------------------------------------
-    // binary:longest_common_suffix/1
-    // -----------------------------------------------------------------------
-
-    /// `binary:longest_common_suffix([<<"a">>, <<"b">>])` -> `0`.
-    ///
-    /// OTP: no common bytes at the end.
-    #[test]
-    fn longest_common_suffix_no_common() {
-        let l = list_of_bins(&[b"a", b"b"]);
-        let result = finish_native(bif_binary_longest_common_suffix_1_inner(l).unwrap());
-        assert_eq!(result, Term::int(0));
-    }
-
-    /// `binary:longest_common_suffix([<<"xab">>, <<"ab">>, <<"b">>])` -> `1`.
-    ///
-    /// OTP: only `b` is common at the end of all three.
-    #[test]
-    fn longest_common_suffix_one_byte() {
-        let l = list_of_bins(&[b"xab", b"ab", b"b"]);
-        let result = finish_native(bif_binary_longest_common_suffix_1_inner(l).unwrap());
-        assert_eq!(result, Term::int(1));
-    }
-
-    /// `binary:longest_common_suffix([<<"foosuffix">>, <<"barsuffix">>])` -> `6`.
-    ///
-    /// OTP: 6-byte common suffix `"suffix"`.
-    #[test]
-    fn longest_common_suffix_multi_byte() {
-        let l = list_of_bins(&[b"foosuffix", b"barsuffix"]);
-        let result = finish_native(bif_binary_longest_common_suffix_1_inner(l).unwrap());
-        assert_eq!(result, Term::int(6));
-    }
-
-    /// `binary:longest_common_suffix([<<"abc">>, <<"abc">>])` -> `3` (full match).
-    #[test]
-    fn longest_common_suffix_full_match() {
-        let l = list_of_bins(&[b"abc", b"abc"]);
-        let result = finish_native(bif_binary_longest_common_suffix_1_inner(l).unwrap());
-        assert_eq!(result, Term::int(3));
-    }
-
-    /// Empty binary in the list: common suffix is 0.
-    ///
-    /// OTP: the min_len is 0 so the loop never runs.
-    #[test]
-    fn longest_common_suffix_empty_binary_yields_zero() {
-        let l = list_of_bins(&[b"abc", b""]);
-        let result = finish_native(bif_binary_longest_common_suffix_1_inner(l).unwrap());
-        assert_eq!(result, Term::int(0));
-    }
-
-    /// Empty list is badarg (matches `longest_common_prefix([])`).
-    ///
-    /// Probed against OTP 29.0.5: `binary:longest_common_suffix([])` raises
-    /// `** exception error: bad argument`. The earlier "returns 0" note was
-    /// wrong; this regression pins the corrected behaviour.
-    #[test]
-    fn longest_common_suffix_empty_list_is_badarg() {
-        assert!(bif_binary_longest_common_suffix_1_inner(Term::nil()).is_err());
-    }
-
-    /// Non-binary element in list is badarg.
-    #[test]
-    fn longest_common_suffix_non_binary_element_is_badarg() {
-        let l = Term::cons(Term::int(42), Term::nil());
-        assert!(bif_binary_longest_common_suffix_1_inner(l).is_err());
     }
 }

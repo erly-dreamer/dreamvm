@@ -19,8 +19,6 @@
 //!    which preferred the earliest-declared pattern:
 //!    `matches(<<"xaby">>, [<<"a">>,<<"ab">>])` was `[{1,1}]`, OTP is `[{1,2}]`.
 //!    (`matches_tie_break_*`, `match_tie_break_*`)
-//! 2. `binary:longest_common_suffix([])` -- OTP raises `badarg` (same as
-//!    `longest_common_prefix([])`); DREAM returned `0`. (`lcs_empty_is_badarg`)
 //!
 //! Newly implemented (were `undef` / unimplemented on the native surface, now
 //! native + pinned here): `bin_to_list/2,3`, `encode_hex/1,2`, `decode_hex/1`.
@@ -545,49 +543,6 @@ fn erlang_binary_part_negative() {
         &[bin("hello"), int(5), int(-2)],
         bin("lo"),
     );
-}
-
-// ===========================================================================
-// longest_common_suffix (DIVERGENCE 2 on suffix([]), fixed)
-// ===========================================================================
-
-/// OTP: binary:longest_common_suffix([<<"foosuffix">>,<<"barsuffix">>]) -> 6
-#[test]
-fn longest_common_suffix_basic() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "longest_common_suffix",
-        1,
-        &[list(vec![bin("foosuffix"), bin("barsuffix")])],
-        int(6),
-    );
-}
-
-/// Single-element list returns that binary's length.
-///
-/// OTP: binary:longest_common_suffix([<<"abc">>]) -> 3
-#[test]
-fn longest_common_suffix_single_element() {
-    let t = BifTable::new();
-    assert_term(
-        &t,
-        "binary",
-        "longest_common_suffix",
-        1,
-        &[list(vec![bin("abc")])],
-        int(3),
-    );
-}
-
-/// `longest_common_suffix([])` is badarg in OTP. DREAM previously returned `0`.
-///
-/// OTP: binary:longest_common_suffix([]) -> badarg
-#[test]
-fn longest_common_suffix_empty_list_is_badarg() {
-    let t = BifTable::new();
-    assert_badarg(&t, "binary", "longest_common_suffix", 1, &[Term::nil()]);
 }
 
 // ===========================================================================
