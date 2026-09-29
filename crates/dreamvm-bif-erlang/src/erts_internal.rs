@@ -37,13 +37,12 @@
 //! - `new_connection/1`, `abort_pending_connection/2`, and
 //!   `create_dist_channel/3` return compatibility placeholders; actual
 //!   connection driving is owned by the runtime's distribution layer.
-//! - Off-scheduler port lifecycle fallbacks raise `badarg`. The interpreter
-//!   owns the scheduler-aware port path, including the IP trace driver's
-//!   control callback. `port_info/{1,2}` returns OTP's `undefined`, `badarg`,
-//!   or `badtype` sentinel from its lexical off-slot fallback. The flat
-//!   `port_control/3` and `port_call/3` fallbacks return OTP's `badarg`
-//!   sentinel; the public `erlang` wrappers turn error sentinels into
-//!   exceptions.
+//! - The interpreter owns the scheduler-aware port path, including the IP
+//!   trace driver's control callback. The selected off-slot `port_connect/2`
+//!   fallback returns OTP's raw `badarg` sentinel. `port_info/{1,2}` returns
+//!   `undefined`, `badarg`, or `badtype` from its lexical off-slot fallback.
+//!   The flat `port_control/3` and `port_call/3` fallbacks also return raw
+//!   sentinels; the public `erlang` wrappers turn errors into exceptions.
 //!
 //! Function documentation below states each fallback's exact behavior. OTP's
 //! pinned `erts_internal.erl` and ERTS implementation remain the authority for
@@ -1795,13 +1794,11 @@ pub fn bif_erts_internal_set_code_and_literal_cleaner_prio(_prio: Term) -> Resul
 // `erlang:*` and `erts_internal:*` module names to the same
 // `dreamvm_port::ops` implementations.
 //
-// The `#[bif]` entries below are **off-slot stubs**: they ensure the BIF is
-// registered in the inventory (so `erlang:is_builtin/3` returns `true` and
-// `BifTable::resolve_bif` resolves the MFA), but their bodies are never
-// executed in normal operation because `try_intercept_port` fires first.
-// When called *without* a scheduler context (e.g. direct `BifTable::dispatch`
-// in unit tests), these stubs return `badarg` -- the same conservative
-// behaviour the interpreter sees when no port table is wired.
+// The `#[bif]` entries below keep these MFAs registered for built-in queries
+// and BIF resolution. Normal VM calls enter `try_intercept_port` first. The
+// selected `port_connect/2` off-slot body returns OTP's raw `badarg` atom;
+// the remaining inverse-only lifecycle stubs raise `badarg` without a port
+// table.
 //
 // OTP source:
 //   `erts/preloaded/src/erts_internal.erl:183`   (open_port/2)
@@ -1868,15 +1865,22 @@ pub fn bif_erts_internal_port_command(
 /// port ownership to `Pid`.  DREAM routes it to
 /// `dreamvm_port::ops::port_connect` via `try_intercept_port`.
 ///
-/// This off-slot stub raises `badarg` when there is no scheduler context.
+/// A selected off-slot call returns OTP's raw `badarg` sentinel because no
+/// process-owned port table is available. The public `erlang.erl` wrapper
+/// converts that atom to an exception.
 ///
 /// OTP source: `erts/preloaded/src/erts_internal.erl:195` (NIF stub);
 /// `erts/preloaded/src/erlang.erl:12065` (calling wrapper).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erts_internal", name = "port_connect", arity = 2, cost = 2)]
-pub fn bif_erts_internal_port_connect(_port: Term, _pid: Term) -> Result<Term, Exception> {
-    // Off-slot stub: real path is try_intercept_port in dreamvm-interp.
-    Err(Exception::badarg_no_interner())
+pub fn bif_erts_internal_port_connect_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    match call.return_atom(args, Atom::known("badarg")) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 /// `erts_internal:port_close(Port) -> true | Ref | Error`.
@@ -2877,26 +2881,4 @@ mod tests {
     // process table to deliver the debugger event). See `crate::debugger` +
     // `crate::erl_debugger`, and the intercept in
     // `dreamvm-interp/src/dispatch/runtime_erts_internal.rs`.
-
-    /// erts_internal:port_connect/2 off-slot stub returns badarg.
-    ///
-    /// OTP source: `erts/preloaded/src/erts_internal.erl:195`.
-    #[test]
-    fn port_connect_off_slot_stub_returns_badarg() {
-        let fake_erl_port = erly_symbols::Port::new(
-            erly_symbols::Atom::from_utf8(b"nonode@nohost").unwrap(),
-            1,
-            0,
-        );
-        let port_term = Term::port(dreamvm_term::Port::external(fake_erl_port));
-        let n: erly_symbols::Atom = "nonode@nohost".parse().unwrap();
-        let pid_term = Term::pid(dreamvm_term::Pid::external(erly_symbols::Pid::new(
-            n, 1, 0, 0,
-        )));
-        let result = bif_erts_internal_port_connect_inner(port_term, pid_term);
-        assert!(
-            result.is_err(),
-            "erts_internal:port_connect/2 off-slot must return badarg"
-        );
-    }
 }

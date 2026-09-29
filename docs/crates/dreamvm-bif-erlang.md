@@ -828,8 +828,11 @@ OTP's file layout exactly:
   and control calls through its scheduler port service. Selected
   `erts_internal:port_info/{1,2}` returns OTP's raw sentinel atoms off slot;
   the interpreter resolves live ports and returns `undefined` for missing
-  targets before validating an info item. The remaining off-slot raw port
-  stubs are inverse-only. The selected lexical
+  targets before validating an info item. Selected
+  `erts_internal:port_connect/2` returns OTP's raw `badarg` sentinel off slot
+  and for invalid targets or owners. A live local transfer remains owned by
+  the scheduler port transaction. The remaining off-slot raw port stubs are
+  inverse-only. The selected lexical
   `erts_internal:port_control/3` fallback returns the raw `badarg` atom for
   ports without a control callback; `erts_internal:port_call/3` has no
   supported driver callback in DREAM and returns the same sentinel. The pinned

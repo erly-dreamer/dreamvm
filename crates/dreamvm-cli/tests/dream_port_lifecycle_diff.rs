@@ -247,6 +247,40 @@ fn port_info_private_sentinels_match_otp() {
     );
 }
 
+/// The private connect NIF returns a raw `badarg` atom for invalid handles or
+/// owners. A valid call transfers the port's connected process and returns
+/// `true`; the public wrapper raises for the sentinel.
+#[test]
+fn port_connect_private_sentinel_and_transfer_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!(
+            "skip: port_connect_private_sentinel_and_transfer_match_otp requires mise OTP 29.0.5"
+        );
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-connect-private",
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20Catch = fun(F) -> try F() of V -> {ok, V} catch C:R -> {C, R} end end,\n\
+         \x20\x20\x20\x20P = open_port({spawn_executable, \"/bin/cat\"}, [binary, use_stdio]),\n\
+         \x20\x20\x20\x20Child = spawn(fun() -> receive stop -> ok end end),\n\
+         \x20\x20\x20\x20Invalid = [erts_internal:port_connect(0, self()),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_connect(dream_absent_port_93a, self()),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20erts_internal:port_connect(P, 0),\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20Catch(fun() -> erlang:port_connect(0, self()) end)],\n\
+         \x20\x20\x20\x20Connected = erts_internal:port_connect(P, Child),\n\
+         \x20\x20\x20\x20OwnerChanged = erlang:port_info(P, connected) =:= {connected, Child},\n\
+         \x20\x20\x20\x20erlang:port_close(P),\n\
+         \x20\x20\x20\x20Closed = erts_internal:port_connect(P, self()),\n\
+         \x20\x20\x20\x20Child ! stop,\n\
+         \x20\x20\x20\x20io:format(\"port_connect=~p~n\", [{Invalid, Connected, OwnerChanged, Closed}]),\n\
+         \x20\x20\x20\x20halt(0).\n",
+    );
+}
+
 /// Registered port names work across the public and raw command surfaces, and
 /// option errors keep OTP's public-versus-internal result contract.
 #[test]

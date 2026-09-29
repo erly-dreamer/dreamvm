@@ -66549,10 +66549,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ("port_close", 1) => ResidentPortCallRecipe::Close {
                     target: resolve_target(0)?,
                 },
-                ("port_connect", 2) => ResidentPortCallRecipe::Connect {
-                    target: resolve_target(0)?,
-                    new_owner: selected_port_arg_pid(args, 1)?,
-                },
+                ("port_connect", 2) => {
+                    // The private NIF returns the raw badarg sentinel for an
+                    // absent port or invalid new owner. erlang.erl raises it
+                    // at the public boundary. Decode the port first, as OTP
+                    // does in erl_bif_port.c::erts_internal_port_connect_2.
+                    let badarg = || {
+                        ResidentPortCallRecipe::Immediate(
+                            dreamvm_port::ResidentPortSettlementPlan::Atom(Atom::known("badarg")),
+                        )
+                    };
+                    let target = match resolve_target(0) {
+                        Ok(ResidentPortTarget::Port(port)) => port,
+                        Ok(ResidentPortTarget::Registered(name)) => {
+                            let name = dreamvm_term::AtomIndex::pack(name, 0, 0);
+                            match ctx.services.whereis_name(&name) {
+                                Some(dreamvm_process::RegName::Port(port)) => port,
+                                _ => return Ok(badarg()),
+                            }
+                        }
+                        Err(ResidentStatelessBifFailure::Dispatch) => return Ok(badarg()),
+                        Err(error) => return Err(error),
+                    };
+                    match ctx
+                        .port_table
+                        .as_ref()
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?
+                        .is_port_open(&target)
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(dreamvm_port::PortIdentityError::NonLocalPort) => {
+                            return Ok(badarg());
+                        }
+                        Err(dreamvm_port::PortIdentityError::Storage) => {
+                            return Err(ResidentStatelessBifFailure::TerminalInstall);
+                        }
+                        Err(_) => return Err(ResidentStatelessBifFailure::Dispatch),
+                    }
+                    let new_owner = match selected_port_arg_pid(args, 1) {
+                        Ok(pid) if pid.local_parts(ctx.services.identity_domain()).is_some() => pid,
+                        Ok(_) | Err(ResidentStatelessBifFailure::Dispatch) => return Ok(badarg()),
+                        Err(error) => return Err(error),
+                    };
+                    ResidentPortCallRecipe::Connect {
+                        target: ResidentPortTarget::Port(target),
+                        new_owner,
+                    }
+                }
                 ("port_info", 1 | 2) => {
                     // OTP's private port_info NIFs return sentinel atoms for a
                     // non-port target. The public erlang.erl wrappers map them
