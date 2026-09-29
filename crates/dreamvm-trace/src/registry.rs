@@ -899,6 +899,28 @@ pub enum SelectedTraceePublicationRejection {
     Allocation,
 }
 
+/// One already admitted selected tracee mutation.
+#[derive(Debug)]
+#[doc(hidden)]
+pub enum SelectedTraceePublication {
+    /// Install exact effective flags and tracer association.
+    Set {
+        flags: u32,
+        association: SelectedTraceeAssociation,
+    },
+    /// Remove the session's tracee membership.
+    Remove,
+}
+
+/// A refused publication returns its complete source for retirement after the
+/// caller releases the trace registry lock.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct SelectedTraceePublicationFailure {
+    pub rejection: SelectedTraceePublicationRejection,
+    pub publication: SelectedTraceePublication,
+}
+
 impl SessionMap {
     /// Reserve the complete selected tracee transaction before any process
     /// flags or return terminal are published. The caller holds the trace
@@ -934,17 +956,21 @@ impl SessionMap {
 
     /// Publish one selected tracee after its count terminal and process flags
     /// are accepted. `reserve_selected_tracee` must have admitted capacity
-    /// under the same write guard before this call.
+    /// under the same write guard before this call. The displaced association
+    /// is returned for retirement after releasing that guard: detached module
+    /// state may contain resource finalizers that reenter trace teardown.
     #[must_use]
     pub fn publish_selected_tracee(
         &mut self,
         session_id: u64,
         tracee: ErlPid,
-        flags: u32,
-        association: SelectedTraceeAssociation,
-    ) -> bool {
+        publication: SelectedTraceePublication,
+    ) -> Result<Option<(u32, SelectedTraceeAssociation)>, SelectedTraceePublicationFailure> {
         let Some(row) = self.0.get_mut(&session_id) else {
-            return false;
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
         };
         if session_id != SESSION_DEFAULT
             && row
@@ -953,14 +979,23 @@ impl SessionMap {
                 .and_then(Weak::upgrade)
                 .is_none()
         {
-            return false;
+            return Err(SelectedTraceePublicationFailure {
+                rejection: SelectedTraceePublicationRejection::MissingSession,
+                publication,
+            });
         }
-        if flags == 0 {
-            row.selected_tracees.remove(&tracee);
-        } else {
-            row.selected_tracees.insert(tracee, (flags, association));
-        }
-        true
+        Ok(match publication {
+            SelectedTraceePublication::Set { flags, association } => {
+                assert_ne!(flags, 0, "a zero-flag tracee is removed, not installed");
+                assert!(
+                    row.selected_tracees.contains_key(&tracee)
+                        || row.selected_tracees.len() < row.selected_tracees.capacity(),
+                    "selected tracee publication requires reserved capacity"
+                );
+                row.selected_tracees.insert(tracee, (flags, association))
+            }
+            SelectedTraceePublication::Remove => row.selected_tracees.remove(&tracee),
+        })
     }
     /// Borrow the registry for `session_id`, inserting a default entry
     /// if absent (lazy init for the default session and for newly-created
