@@ -281,6 +281,11 @@ pub(crate) fn trace_session_destroy(session_term: &Term) -> Result<bool, Excepti
             decrement_session_counter(&vm.sessions_with_call_memory);
         }
     }
+    let feature_mask = map
+        .0
+        .values()
+        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
+    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
     // Keep destruction and counter retirement in the same critical section.
     // Pattern updates maintain these counters while holding this lock too; if
     // we released it first, a racing update could increment before this path
@@ -4568,40 +4573,22 @@ const SYSMON_BUSY_DIST_PORT: usize = 1 << 5;
 
 /// Common implementation for setting/reading the system monitor.
 ///
-/// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
-///
-/// # Panics
-///
-/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
-/// holder of the lock panicked while holding it.
+/// Called by the legacy system monitor BIFs. The default trace session is the
+/// single owner of the legacy settings.
 pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
     let vm = trace_vm();
-    let mut guard = vm.system_monitor.write().unwrap();
-    let prev = match guard.as_ref() {
-        None => atom_undefined(),
-        Some((p, o)) => Term::tuple(vec![Term::pid(p.clone()), o.as_term().clone()]),
+    let mut sessions = vm.trace.write().unwrap();
+    let current = &mut sessions.get_or_default_mut(SESSION_DEFAULT).system_monitor;
+    let prev = render_system_monitor(current);
+    *current = match pid {
+        Some(pid) => monitor_snapshot_from_opts(pid, &opts),
+        None => SystemMonitorSnapshot::default(),
     };
-    let feature_mask = match pid {
-        None => {
-            *guard = None;
-            0
-        }
-        // Detach off-heap before storing in the per-VM system_monitor slot: the
-        // setter's next major GC frees the arena a raw process-heap term points
-        // into (heap-use-after-free -- exactly what `large_heap` monitoring
-        // provokes, ASan-confirmed), and readers clone the stored opts
-        // concurrently under the RwLock read lock (a non-atomic `Rc` refcount
-        // race). Off-heap is heap-independent + atomic, like ETS /
-        // persistent_term / the timer wheel. No-op-shaped under the Box-RAII flip.
-        Some(p) => {
-            let stored_opts = dreamvm_term::OffHeapTerm::detach(&opts);
-            let feature_mask = system_monitor_feature_mask(stored_opts.as_term());
-            *guard = Some((p, stored_opts));
-            feature_mask
-        }
-    };
-    vm.system_monitor_features
-        .store(feature_mask, Ordering::Relaxed);
+    let feature_mask = sessions
+        .0
+        .values()
+        .fold(0, |mask, session| mask | system_monitor_snapshot_mask(&session.system_monitor));
+    vm.system_monitor_features.store(feature_mask, Ordering::Relaxed);
     prev
 }
 
@@ -4615,20 +4602,13 @@ pub fn set_system_monitor(pid: Option<DreamPid>, opts: Term) -> Term {
 /// function currently always returns `Ok` -- reading back the stored
 /// monitor target never fails.
 ///
-/// # Panics
-///
-/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
-/// holder of the lock panicked while holding it.
 pub fn read_system_monitor() -> Result<Term, Exception> {
     let vm = trace_vm();
-    let guard = vm.system_monitor.read().unwrap();
-    match guard.as_ref() {
-        None => Ok(atom_undefined()),
-        Some((pid, opts)) => Ok(Term::tuple(vec![
-            Term::pid(pid.clone()),
-            opts.as_term().clone(),
-        ])),
-    }
+    let sessions = vm.trace.read().unwrap();
+    Ok(sessions
+        .get(SESSION_DEFAULT)
+        .map(|session| render_system_monitor(&session.system_monitor))
+        .unwrap_or_else(atom_undefined))
 }
 
 /// Read and parse the active system monitor settings into a typed snapshot.
@@ -4636,8 +4616,7 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
 /// Called from `dreamvm-sched` at GC trigger time and after each dispatch
 /// slot to check thresholds without repeated Term traversal.
 ///
-/// The snapshot is consistent within a read lock: all fields reflect the
-/// same atomic write that `set_system_monitor` last performed.
+/// The snapshot is consistent within a read lock on the trace session map.
 ///
 /// OTP: the global scalars (`erts_system_monitor_long_gc` etc.) are set by
 /// `erl_bif_trace.c::set_sysmon_global_limit` inside `erts_internal:system_monitor/3`.
@@ -4654,28 +4633,23 @@ pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
 ///
 /// # Panics
 ///
-/// Panics if `vm.system_monitor`'s `RwLock` is poisoned, i.e. a prior
+/// Panics if `vm.trace`'s `RwLock` is poisoned, i.e. a prior
 /// holder of the lock panicked while holding it.
 pub fn get_system_monitor_snapshot_on(
     vm: &crate::vm_registries::VmRegistries,
 ) -> SystemMonitorSnapshot {
-    let guard = vm.system_monitor.read().unwrap();
-    let (pid, opts) = match guard.as_ref() {
-        None => return SystemMonitorSnapshot::default(),
-        Some((p, o)) => (p.clone(), o.clone()),
-    };
-    drop(guard);
+    vm.trace
+        .read()
+        .unwrap()
+        .get(SESSION_DEFAULT)
+        .map(|session| session.system_monitor.clone())
+        .unwrap_or_default()
+}
 
-    let mut snap = SystemMonitorSnapshot {
-        pid: Some(pid),
-        ..Default::default()
-    };
-
-    // Walk the options list. Entries are either:
-    //   - `{Tag, N}` 2-tuples: large_heap / long_gc / long_schedule thresholds;
-    //   - `{long_message_queue, {Off, On}}`: the watermark pair;
-    //   - bare atoms `busy_port` / `busy_dist_port`: boolean flags.
-    let mut cur = opts.as_term().clone();
+/// Convert already-validated canonical legacy options to a rootless snapshot.
+fn monitor_snapshot_from_opts(pid: DreamPid, opts: &Term) -> SystemMonitorSnapshot {
+    let mut snap = SystemMonitorSnapshot { pid: Some(pid), ..Default::default() };
+    let mut cur = opts.clone();
     while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
         let (head, tail) = (boxed_h, boxed_t);
         match head.view() {
@@ -4716,6 +4690,42 @@ pub fn get_system_monitor_snapshot_on(
         cur = tail.clone();
     }
     snap
+}
+
+fn render_system_monitor(snap: &SystemMonitorSnapshot) -> Term {
+    let Some(pid) = &snap.pid else { return atom_undefined(); };
+    let mut opts = term_nil();
+    if snap.long_msgq_on != 0 {
+        opts = Term::cons(Term::tuple(vec![
+            atom_named("long_message_queue"),
+            Term::tuple(vec![
+                Term::int(snap.long_msgq_off as i64),
+                Term::int(snap.long_msgq_on as i64),
+            ]),
+        ]), opts);
+    }
+    for (name, value) in [
+        ("long_gc", snap.long_gc_ms),
+        ("long_schedule", snap.long_schedule_ms),
+        ("large_heap", snap.large_heap as u64),
+    ] {
+        if value != 0 {
+            opts = Term::cons(Term::tuple(vec![atom_named(name), Term::int(value as i64)]), opts);
+        }
+    }
+    if snap.busy_port { opts = Term::cons(atom_named("busy_port"), opts); }
+    if snap.busy_dist_port { opts = Term::cons(atom_named("busy_dist_port"), opts); }
+    Term::tuple(vec![Term::pid(pid.clone()), opts])
+}
+
+fn system_monitor_snapshot_mask(snap: &SystemMonitorSnapshot) -> usize {
+    if snap.pid.is_none() { return 0; }
+    (if snap.large_heap != 0 { SYSMON_LARGE_HEAP } else { 0 })
+        | (if snap.long_gc_ms != 0 { SYSMON_LONG_GC } else { 0 })
+        | (if snap.long_schedule_ms != 0 { SYSMON_LONG_SCHEDULE } else { 0 })
+        | (if snap.long_msgq_on != 0 { SYSMON_LONG_MSGQ } else { 0 })
+        | (if snap.busy_port { SYSMON_BUSY_PORT } else { 0 })
+        | (if snap.busy_dist_port { SYSMON_BUSY_DIST_PORT } else { 0 })
 }
 
 fn system_monitor_feature_mask(opts: &Term) -> usize {

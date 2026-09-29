@@ -21,6 +21,8 @@ use dreamvm_term::OwnedTerm;
 use dreamvm_term::{ErasedResource, Pid as ErlPid, Port as ErlPort};
 use erly_symbols::Atom;
 
+use crate::message::SystemMonitorSnapshot;
+
 /// One selected trace match program retained by the lower registry.
 ///
 /// The registry owns the exact program `Arc` but does not know the layer-7
@@ -381,6 +383,9 @@ pub struct OnLoadPattern {
 /// The global per-VM trace registry.
 #[derive(Debug, Default)]
 pub struct TraceRegistry {
+    /// Rootless monitor settings for this trace session, including the legacy
+    /// session. OTP keeps these in each `ErtsTraceSession`.
+    pub system_monitor: SystemMonitorSnapshot,
     /// The session name passed to `trace:session_create(Name, Tracer, Opts)`
     /// (OTP 27+), stored as its atom-name string. `None` for the default
     /// session (the legacy `erlang:trace/3` path, which has no user name) and
