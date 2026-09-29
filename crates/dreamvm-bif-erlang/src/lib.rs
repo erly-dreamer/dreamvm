@@ -292,6 +292,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_dt_prepend_vm_tag_data_1_selected_shim as *const (),
         stdlib::bif_dt_append_vm_tag_data_1_selected_shim as *const (),
         erl_debugger::bif_erl_debugger_supported_selected_shim as *const (),
+        io_format::bif_io_printable_range_0_selected_shim as *const (),
         erts_debug::bif_erts_debug_same_2_selected_shim as *const (),
         erts_internal::bif_erts_internal_cmp_term_selected_shim as *const (),
         erts_internal::bif_erts_internal_erase_persistent_terms_selected_shim as *const (),
@@ -547,11 +548,13 @@ pub use phash2::{phash2, phash2_range};
 /// [`dreamvm_etf::binary_to_term_with_opts`] or
 /// [`dreamvm_etf::binary_to_term_used_with_opts`]; BEAM code should call
 /// `erlang:binary_to_term/1,2`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[doc(hidden)]
 pub use term_to_binary::decode_nif_external_term;
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
 pub use term_to_binary::decode_nif_external_term_selected;
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use term_to_binary::{EncodeError, EncodeOptions, term_to_external};
 
 // Boot-time installer for the standard_io / standard_error default encoding

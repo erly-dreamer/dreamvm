@@ -22,6 +22,8 @@ use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
@@ -1800,6 +1802,7 @@ pub fn bif_io_put_chars_1(
 /// DREAM wires the `+pc` flag through the current VM's settings; the BIF reports
 /// it through [`host_printable_range`]. With no `+pc` flag it stays `latin1`, keeping `~p` output
 /// (logs, error reports, crash dumps) byte-for-byte OTP-faithful.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
 pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
     let name: &[u8] = match host_printable_range() {
@@ -1809,6 +1812,26 @@ pub fn bif_io_printable_range_0() -> Result<Term, Exception> {
     Ok(Term::atom(
         erly_symbols::Atom::from_utf8(name).expect("printable_range atom is valid"),
     ))
+}
+
+/// Report the current VM's selected printable range as a caller-owned atom.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "io", name = "printable_range", arity = 0, cost = 1)]
+pub fn bif_io_printable_range_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name = match host_printable_range() {
+        PrintableRange::Unicode => "unicode",
+        PrintableRange::Latin1 => "latin1",
+    };
+    let atom = erly_symbols::Atom::known(name);
+    match call.return_atom(args, atom) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected printable range leaves the exception terminal available"),
+    }
 }
 
 /// `io:put_chars/2` -- write IoData to Device.
