@@ -1,8 +1,8 @@
 //! `re:` module BIFs.
 //!
-//! OTP's `re` is a PCRE2 wrapper. `re.beam` cannot be IR-lowered by DREAM (it
-//! uses `bs_get_float2`, opcode 118), so the user-module bodies are all
-//! `erlang:nif_error(undef)` stubs. Native BIFs are required.
+//! OTP's `re` is a PCRE2 wrapper. Its public NIF entry points in `re.beam`
+//! retain `erlang:nif_error(undef)` stub bodies, so DREAM supplies those
+//! entries through its own native BIFs.
 //!
 //! DREAM backs `re` with the pure-Rust `fancy-regex` crate. `fancy-regex`
 //! delegates the RE2-expressible parts of a pattern to the `regex` crate's
@@ -206,6 +206,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dreamvm_bif_traits::EnvOps;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 use fancy_regex::{Captures, Match, Regex};
@@ -4104,35 +4106,31 @@ pub fn bif_re_internal_run_4(
 // re:version/0
 // ---------------------------------------------------------------------------
 
-/// `re:version/0` -- return the regex-engine version as a binary.
-///
-/// OTP behaviour (OTP 29.0.5): returns the PCRE2 version string, e.g.
-/// `<<"10.47 2025-10-21">>` (a binary, not a charlist).
-///
-/// DREAM uses the Rust `fancy-regex` crate (a backtracking engine over the
-/// `regex` crate, NOT PCRE2).  Returning an OTP PCRE2 version string would
-/// be dishonest: callers that use it to detect PCRE2 capabilities (e.g.
-/// `{pcre2_jit, 1}` presence) would be misled.  The honest shape is a
-/// binary describing the actual backend.
-///
-/// The version string is a static compile-time constant: the `fancy-regex`
-/// crate version plus a short engine label.  The returned binary is valid
-/// UTF-8 ASCII.
-///
-/// Divergence note: DREAM's return differs from OTP's in both content and
-/// structure (no date field, not PCRE2).  Callers that inspect the version
-/// string to branch on PCRE2-specific features will not match.  Known consumers
-/// in OTP stdlib: none found (test-suite only usage per the v0.6 sweep).  If a
-/// real consumer surfaces that must see the PCRE2 format, revisit.
-///
-/// OTP source: `lib/stdlib/src/re.erl` `version/0`; `bif.tab` `re:version/1`
-/// (mapped to `erl_bif_re.c`).
+/// Return a binary naming the selected regex backend. Pinned OTP delegates
+/// `re:version/0` to a PCRE2 NIF and reports its own PCRE2 release. DREAM's
+/// default regex backend is fancy-regex, so this preserves the existing
+/// backend-identifying result. The corpus records the OTP string divergence
+/// until the selected backend can provide PCRE2 parity.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "re", name = "version", arity = 0, cost = 1)]
-pub fn bif_re_version_0() -> Result<Term, Exception> {
-    // `fancy-regex` crate version (from Cargo.lock: 0.18.0).
-    // Keeping it as a literal avoids a build-script dependency.
+pub fn bif_re_version_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     const VERSION_STRING: &[u8] = b"fancy-regex-0.18.0 (PCRE-subset/Rust)";
-    Ok(Term::binary(VERSION_STRING.to_vec()))
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(VERSION_STRING.len()).is_err() {
+        return call
+            .raise(ExceptionSpec::SystemLimit)
+            .expect("one regex version call installs one exception terminal");
+    }
+    bytes.extend_from_slice(VERSION_STRING);
+    match call.return_binary(args, bytes) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("one regex version call installs one exception terminal"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5523,50 +5521,6 @@ mod tests {
         let is_match = matches!(r.view(), ReprView::Tuple(es) if matches!(es[0].view(), ReprView::Atom(a) if a.atom().as_str() == "match"))
             || matches!(r.view(), ReprView::Atom(a) if a.atom().as_str() == "match");
         assert!(is_match, "expected match, got {:?}", r);
-    }
-
-    // -----------------------------------------------------------------------
-    // re:version/0 tests
-    // -----------------------------------------------------------------------
-
-    /// `re:version/0` returns a binary (not undef, not an atom).
-    ///
-    /// OTP probe (OTP 29.0.5): `re:version()` -> `<<"10.47 2025-10-21">>` (binary).
-    /// DREAM returns a binary describing its regex backend -- honesty over OTP
-    /// impersonation. See scope doc for the re:version decision.
-    #[test]
-    fn re_version_returns_binary() {
-        let r = bif_re_version_0_inner().unwrap();
-        assert!(
-            matches!(r.view(), ReprView::Binary(_)),
-            "expected binary from re:version/0, got {:?}",
-            r
-        );
-    }
-
-    /// `re:version/0` returns a non-empty binary.
-    #[test]
-    fn re_version_binary_is_non_empty() {
-        let r = bif_re_version_0_inner().unwrap();
-        match r.view() {
-            ReprView::Binary(b) => assert!(!b.is_empty(), "re:version/0 returned empty binary"),
-            _ => panic!("expected binary"),
-        }
-    }
-
-    /// `re:version/0` binary content is valid UTF-8 (it is a printable version string).
-    #[test]
-    fn re_version_binary_is_valid_utf8() {
-        let r = bif_re_version_0_inner().unwrap();
-        match r.view() {
-            ReprView::Binary(b) => {
-                assert!(
-                    std::str::from_utf8(b).is_ok(),
-                    "re:version/0 returned non-UTF-8 binary"
-                );
-            }
-            _ => panic!("expected binary"),
-        }
     }
 
     // -----------------------------------------------------------------------
