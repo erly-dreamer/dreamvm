@@ -1469,6 +1469,7 @@ fn settle_running_non_send_materialization<'scope>(
             match active_kernel.settle_running_resident_receive_removal(
                 task,
                 &mut heap_scope,
+                &mut slot.io.port_table,
                 pending,
             ) {
                 RunningResidentMaterialization::Installed => {
@@ -6897,6 +6898,7 @@ impl Scheduler {
                         match active_kernel.settle_running_resident_receive_removal(
                             task,
                             &mut heap_scope,
+                            &mut slot.io.port_table,
                             pending,
                         ) {
                             RunningResidentMaterialization::Installed => continue,

@@ -1655,11 +1655,18 @@ owner. The tracer's resident inbox reserves its route, builds the canonical
 heap, and restores every scalar unchanged when destination publication must
 retry.
 
-The IP tracer port branch consumes the same selected call, send, and
+The IP tracer port branch consumes selected call, send, receive, and
 `exception_from` recipes through `ResidentTracePortParts`. This move-only
 projection exposes canonical scalar and identity fields while retaining the
 message, authored target, or exception value as exact detached `OwnedTerm`
 roles. The process crate does not serialize or publish a port frame.
+
+An ordinary selected receive trace detaches the candidate message before the
+mailbox removal. Its receive recipe shares the destination inbox reservation
+and restoration path with send traces, while preserving the four-element
+`{trace, Tracee, 'receive', Message}` shape and its timestamped form. A
+sequential receive label joins the same source cohort, and both detached
+owners survive destination refusal without rereading the mailbox.
 
 `SelectedProcessBifRegistration` is the process-aware lexical BIF inventory.
 Its higher-ranked body

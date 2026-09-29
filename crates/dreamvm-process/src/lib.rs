@@ -219,6 +219,7 @@ pub use inbox::{
     ResidentInboxPublicationCreditRejection, ResidentInboxPublicationInstallFailure,
     ResidentInboxPublicationPreparationError, ResidentInboxPublicationReservationRejection,
     ResidentOwnedSendPayload, ResidentReceiveCandidate, ResidentReceiveCandidateRejection,
+    ResidentReceiveTraceRecipe,
     ResidentSendTraceOperation, ResidentSendTraceRecipe, ResidentSendTraceRecipeFailure,
     ResidentSendTraceTarget, ResidentSeqTraceReceiveRecipe, ResidentSeqTraceReceiveRecipeFailure,
     ResidentSeqTraceSendReceiver, ResidentSeqTraceSendRecipe, ResidentSeqTraceSendRecipeFailure,

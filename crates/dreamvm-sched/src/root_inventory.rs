@@ -4045,9 +4045,11 @@ impl<'roots> RunningRootInventory<'roots> {
         term_lease: &dreamvm_term::SchedulerTermLease,
         request: &dreamvm_interp::ResidentReceiveRemovalRequest,
         identity_domain: &dreamvm_term::VmIdentityDomain,
+        ordinary_trace_needed: bool,
     ) -> Result<
         (
             dreamvm_process::PreparedResidentReceiveRemoval,
+            Option<dreamvm_term::OwnedTerm>,
             Option<(dreamvm_term::OwnedTerm, dreamvm_process::OwnedSeqTraceToken)>,
         ),
         RunningResidentReceivePreparationFailure,
@@ -4086,6 +4088,7 @@ impl<'roots> RunningRootInventory<'roots> {
                     term_lease,
                     candidate,
                     identity_domain,
+                    ordinary_trace_needed,
                 )
             })
             .map_err(RunningResidentReceivePreparationFailure::Candidate)?

@@ -18892,14 +18892,23 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         );
                     }
                 };
-                match route.prepare_send_trace(recipe) {
+                let prepared = if recipe.is_receive() {
+                    route.prepare_receive_trace(
+                        dreamvm_process::ResidentReceiveTraceRecipe::from_message_trace(recipe),
+                    )
+                    .map_err(dreamvm_process::ResidentReceiveTraceRecipe::into_message_trace)
+                } else {
+                    route.prepare_send_trace(recipe)
+                        .map_err(|failure| failure.into_recipe())
+                };
+                match prepared {
                     Ok(delivery) => {
                         RunningOrdinarySendTraceAdvance::Ready(Trace::Ready(delivery), 0)
                     }
                     Err(failure) => RunningOrdinarySendTraceAdvance::Retry(
                         Trace::Recipe {
                             tracer: SelectedTraceDestination::Process(tracer),
-                            recipe: failure.into_recipe(),
+                            recipe: failure,
                         },
                         0,
                     ),
@@ -21614,17 +21623,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        port_table: &mut dreamvm_port::PortTable,
         pending: crate::task::PendingResidentReceiveRemoval,
     ) -> RunningResidentMaterialization<
         crate::task::PendingResidentReceiveRemoval,
         dreamvm_interp::ResidentReceiveFailure,
     > {
-        use crate::task::PendingResidentReceiveRemoval;
+        use crate::task::{PendingResidentOrdinarySendTrace as Ordinary, PendingResidentReceiveRemoval};
         use dreamvm_interp::ResidentReceiveFailure as Failure;
 
         let pid = self.process().pid.clone();
-        let (request, removal, trace) = match pending {
+        let (request, removal, trace, provider_generation, mut ordinary) = match pending {
             PendingResidentReceiveRemoval::Unprepared { request } => {
+                let vm = self
+                    .vm_registries
+                    .expect("an active selected BEAM receive retains exact VM registries");
+                let provider_generation =
+                    dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+                let routes = dreamvm_bif_erlang::trace::snapshot_selected_message_routes(
+                    vm,
+                    &pid,
+                    dreamvm_trace::registry::SelectedMessageTraceClass::Receive,
+                );
+                if routes.iter().any(|route| route.program.is_some() || route.generation != provider_generation) {
+                    task.interp.abort_resident_receive_candidate();
+                    return RunningResidentMaterialization::Fatal(Failure::TracePublication);
+                }
+                let mut ordinary = Vec::new();
+                if ordinary.try_reserve_exact(routes.len()).is_err() {
+                    return RunningResidentMaterialization::Retry(
+                        PendingResidentReceiveRemoval::Unprepared { request },
+                    );
+                }
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
                     RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
@@ -21641,10 +21671,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             term_lease,
                             &request,
                             &identity_domain,
+                            !routes.is_empty(),
                         )
                     },
                 );
-                let (removal, detached_trace) = match detached {
+                let (removal, ordinary_message, detached_trace) = match detached {
                     Ok(Ok(detached)) => detached,
                     Ok(Err(
                         crate::root_inventory::RunningResidentReceivePreparationFailure::Candidate(
@@ -21691,16 +21722,65 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         })
                     }
                 };
-                (request, removal, trace)
+                if let Some(message) = ordinary_message {
+                    for route in routes {
+                        let timestamp = dreamvm_trace::message::snapshot_timestamp(
+                            dreamvm_trace::flags::ts_type(route.flags),
+                        );
+                        ordinary.push(Ordinary::Recipe {
+                            tracer: route.destination,
+                            recipe: dreamvm_process::ResidentReceiveTraceRecipe::new(
+                                message.clone(), pid.clone(), timestamp,
+                            ).into_message_trace(),
+                        });
+                    }
+                }
+                (request, removal, trace, provider_generation, ordinary)
             }
             PendingResidentReceiveRemoval::Prepared {
                 request,
                 removal,
                 trace,
-            } => (request, removal, trace),
+                provider_generation,
+                ordinary,
+            } => (request, removal, trace, provider_generation, ordinary),
         };
 
+        if self.vm_registries.map(dreamvm_bif_erlang::trace::selected_trace_pattern_generation)
+            != Some(provider_generation)
+        {
+            task.interp.abort_resident_receive_candidate();
+            return RunningResidentMaterialization::Fatal(Failure::TracePublication);
+        }
+
+        for index in 0..ordinary.len() {
+            let event = std::mem::replace(&mut ordinary[index], Ordinary::Dropped);
+            match Self::advance_selected_ordinary_send_trace(&mut self.context, event) {
+                RunningOrdinarySendTraceAdvance::Ready(event, _) => ordinary[index] = event,
+                RunningOrdinarySendTraceAdvance::Retry(event, _) => {
+                    ordinary[index] = event;
+                    return RunningResidentMaterialization::Retry(PendingResidentReceiveRemoval::Prepared {
+                        request, removal, trace, provider_generation, ordinary,
+                    });
+                }
+                RunningOrdinarySendTraceAdvance::Unsupported => {
+                    task.interp.abort_resident_receive_candidate();
+                    return RunningResidentMaterialization::Fatal(Failure::TracePublication);
+                }
+            }
+        }
+        if let Err(error) = Self::prepare_selected_send_port_trace_batch(port_table, &mut ordinary) {
+            if matches!(error, dreamvm_port::PortIdentityError::Storage) {
+                return RunningResidentMaterialization::Retry(PendingResidentReceiveRemoval::Prepared {
+                    request, removal, trace, provider_generation, ordinary,
+                });
+            }
+            task.interp.abort_resident_receive_candidate();
+            return RunningResidentMaterialization::Fatal(Failure::TracePublication);
+        }
+
         let mut publication_incident = None;
+        let mut seq_delivery = None;
         if let Some(trace) = trace {
             let (tracer, recipe) = trace.into_parts();
             match self.context.state.prepare_resident_delivery_route(&tracer) {
@@ -21716,16 +21796,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                         tracer,
                                         failure.into_recipe(),
                                     )),
+                                    provider_generation,
+                                    ordinary,
                                 },
                             );
                         }
                     };
-                    publication_incident =
-                        dreamvm_process::commit_prepared_resident_signal_delivery(
-                            &mut self.context,
-                            delivery,
-                        )
-                        .err();
+                    seq_delivery = Some(delivery);
                 }
                 Ok(None) => {
                     publication_incident =
@@ -21740,9 +21817,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             trace: Some(crate::task::PendingResidentReceiveTrace::new(
                                 tracer, recipe,
                             )),
+                            provider_generation,
+                            ordinary,
                         },
                     );
                 }
+            }
+        }
+
+        if let Err(incident) = self.commit_prepared_selected_send_traces(port_table, ordinary, None) {
+            publication_incident = Some(incident);
+        }
+        if let Some(delivery) = seq_delivery {
+            if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
+                &mut self.context, delivery,
+            ) {
+                publication_incident = Some(incident);
             }
         }
 
@@ -33138,6 +33228,22 @@ fn selected_trace4_associations_match(
 ) -> Result<bool, ()> {
     use dreamvm_trace::registry::{SelectedTraceDestination, SelectedTraceeAssociation};
 
+    fn endpoint(
+        destination: SelectedTraceDestination,
+    ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
+        match destination {
+            SelectedTraceDestination::Process(pid) => Ok(Some((Some(pid), None))),
+            SelectedTraceDestination::Port(port) => Ok(Some((None, Some(port)))),
+            SelectedTraceDestination::Module { module, state } => {
+                if module.as_str() != "erl_tracer" {
+                    return Err(());
+                }
+                let endpoint = state.trace_state_endpoint().map_err(|_| ())?;
+                Ok((endpoint.0.is_some() || endpoint.1.is_some()).then_some(endpoint))
+            }
+        }
+    }
+
     if let (SelectedTraceeAssociation::Session(a), SelectedTraceeAssociation::Session(b)) =
         (left, right)
         && std::sync::Weak::ptr_eq(a, b)
@@ -33220,22 +33326,6 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         Err(
                             PreparationFailure::TermDomain(_)
                             | PreparationFailure::Plan(_)
-    fn endpoint(
-        destination: SelectedTraceDestination,
-    ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
-        match destination {
-            SelectedTraceDestination::Process(pid) => Ok(Some((Some(pid), None))),
-            SelectedTraceDestination::Port(port) => Ok(Some((None, Some(port)))),
-            SelectedTraceDestination::Module { module, state } => {
-                if module.as_str() != "erl_tracer" {
-                    return Err(());
-                }
-                let endpoint = state.trace_state_endpoint().map_err(|_| ())?;
-                Ok((endpoint.0.is_some() || endpoint.1.is_some()).then_some(endpoint))
-            }
-        }
-    }
-
                             | PreparationFailure::Pins(_)
                             | PreparationFailure::RootScratchAllocationFailure,
                         ) => return Err(dreamvm_error::YieldingResumeFailure::Build),

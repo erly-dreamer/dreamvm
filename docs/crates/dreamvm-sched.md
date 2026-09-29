@@ -2466,6 +2466,17 @@ then the sequential trace and payload. Rust-host sends use the same batch
 terminal when the scheduler supplies its port table. Module tracer callbacks
 remain a selected trace terminal gap.
 
+Ordinary BEAM receive snapshots the selected per-session route order before
+detaching its matched message under the complete running inventory. Process
+trace deliveries and bounded IP tracer ETF frames prepare before sequential
+receive tracing; the complete port batch admits before any publication. The
+terminal publishes the frozen ordinary routes, then the sequential event,
+then commits the exact mailbox removal and timer transition. A destination
+refusal retains the detached source and rootless removal proof at the same
+instruction. Nonempty receive match programs remain an explicit selected
+failure before mailbox removal until a resident semantic evaluator is wired;
+they are never treated as unconditional routes.
+
 The selected slot drives pending sends in a separate call frame from other
 resident materialization. A local alias can publish a structured message and
 fold its arrival into the running process in the same slot; separating these
