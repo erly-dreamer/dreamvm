@@ -40,8 +40,9 @@ BEAM Port identity. The selected open control prepares a socket without
 publishing it, so a refused caller result drops only the candidate socket.
 The selected SETOPTS descriptor-local fields also commit after the caller
 result, and GETOPTS reads those same fields from the port descriptor. Socket
-NAME reads its local address without changing state. Socket and event options,
-later control and command operations still
+NAME reads its local address without changing state. GETTYPE reads the family
+and actual socket type from the committed OPEN descriptor. Socket and event
+options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
 The descriptor can parse OTP's bind address tags into a source-free request;

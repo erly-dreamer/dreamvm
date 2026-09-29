@@ -57,6 +57,8 @@ unknown complete option returns `einval` while committing its valid prefix.
 order, with OTP's 64 KiB reply bound and full `einval` reply for an invalid ID.
 `INET_REQ_NAME` reads the sole socket's local address into OTP's family, port,
 and address byte grammar; an unopened socket keeps OTP's `ebadf` reply.
+`INET_REQ_GETTYPE` reads the family and actual socket type committed by OPEN.
+Before OPEN it returns `einval`, and request data is ignored.
 Selected `INET_REQ_BIND` first parses an owned address. The scheduler admits
 the exact direct-port trap before the port table binds its sole socket, then
 stores the private reply in the trap recipe. Destination refusal rebuilds

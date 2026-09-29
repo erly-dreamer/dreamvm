@@ -27,6 +27,7 @@ pub struct InetDriverPort {
     binary_mode: bool,
     socket: Option<socket2::Socket>,
     opened_family: Option<u8>,
+    opened_type: Option<u8>,
     socket_generation: u64,
     local_options: InetDriverLocalOptions,
 }
@@ -203,6 +204,7 @@ pub struct PreparedInetDriverOpen<'driver> {
     driver: &'driver mut InetDriverPort,
     socket: socket2::Socket,
     family_tag: u8,
+    type_tag: u8,
     generation: u64,
 }
 
@@ -212,6 +214,7 @@ impl PreparedInetDriverOpen<'_> {
         debug_assert!(self.driver.socket.is_none());
         self.driver.socket = Some(self.socket);
         self.driver.opened_family = Some(self.family_tag);
+        self.driver.opened_type = Some(self.type_tag);
         self.driver.socket_generation = self.generation;
     }
 }
@@ -226,6 +229,7 @@ impl InetDriverPort {
             binary_mode,
             socket: None,
             opened_family: None,
+            opened_type: None,
             socket_generation: 0,
             local_options: InetDriverLocalOptions::default(),
         }
@@ -361,6 +365,22 @@ impl InetDriverPort {
         Ok(reply)
     }
 
+    /// Read OTP's status, family, and socket type for `INET_REQ_GETTYPE`.
+    ///
+    /// Before OPEN, the descriptor has no family or type and the driver
+    /// replies `einval`. The request payload is ignored by pinned OTP.
+    #[must_use]
+    pub fn local_type_reply(&self) -> Option<[u8; 9]> {
+        let family = self.opened_family?;
+        let kind = self.opened_type?;
+        debug_assert!(self.socket.is_some());
+        let mut reply = [0; 9];
+        reply[0] = 1;
+        reply[4] = family;
+        reply[8] = kind;
+        Some(reply)
+    }
+
     /// Prepare the fixed-width descriptor-local subset of `INET_REQ_SETOPTS`.
     ///
     /// `inet_set_opts` consumes whole five-byte records and ignores 1-4
@@ -463,6 +483,7 @@ impl InetDriverPort {
             driver: self,
             socket,
             family_tag: data[0],
+            type_tag: data[1],
             generation,
         })
     }
