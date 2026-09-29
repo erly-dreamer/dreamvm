@@ -3217,6 +3217,32 @@ pub struct PreparedTermBuild {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+impl PreparedTermBuild {
+    /// Rebind a bounded transient-root cohort behind a complete root prefix.
+    ///
+    /// No source word or owner is exposed. All ordinal arithmetic is checked
+    /// before any binding changes, so a refusal retains the original plan.
+    #[doc(hidden)]
+    pub fn prepend_existing_root_prefix(
+        &mut self,
+        prefix: usize,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        for value in &self.values {
+            if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
+                ordinal
+                    .checked_add(prefix)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            }
+        }
+        for value in &mut self.values {
+            if let PreparedTermBuildValue::ExistingRoot(ordinal) = value {
+                *ordinal += prefix;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PreparedActiveWritableAlias {
     direct_offset: usize,
@@ -16981,6 +17007,24 @@ impl PreparedTermBuildPlan {
         builder.prepare()
     }
 
+    /// Whether this sealed plan is a bounded construction of rooted conses.
+    ///
+    /// This permits the selected heap transaction to append into vacant direct
+    /// capacity before requesting a complete moving-root inventory. The same
+    /// semantic builder and existing-value validation remain authoritative.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_bounded_cons_build(&self) -> bool {
+        self.nodes.len() <= 64
+            && self.local_root_count <= 65
+            && self.cold_descriptors == 0
+            && self.young_binary_words == 0
+            && self
+                .nodes
+                .iter()
+                .all(|node| matches!(node, TermBuildNode::Cons { .. }))
+    }
+
     /// Resolve this semantic plan for one exact same-VM process install.
     ///
     /// Every canonical atom and local-root mapping is resolved before the
@@ -22564,9 +22608,10 @@ impl RegionSetOwner {
         // SAFETY: this is the audited coallocated B5 representation boundary.
         // The published descriptor and direct layout prove both word and
         // packed-start extents lie inside the live allocation. Both starts
-        // were checked vacant, and the complete root inventory stays borrowed.
-        // Words and starts become reachable only when the descriptor length
-        // is published last. No allocation or fallible work follows the first
+        // were checked vacant, and the sole owner remains exclusively borrowed.
+        // Root coordinates cannot move during this append. Words and starts
+        // become reachable only when the descriptor length is published last.
+        // No allocation or fallible work follows the first
         // write, and the old owner and all aliases retain their coordinates.
         unsafe {
             let words = base
@@ -22868,6 +22913,231 @@ impl RegionSetOwner {
         commit.rewritten_existing_roots = Some(grown.roots);
         commit.retirement_incident = grown.retirement_incident.is_some();
         Ok(commit)
+    }
+
+    /// Append a bounded sealed cons plan without moving this exact owner.
+    ///
+    /// The supplied roots are the validated transaction-local source cohort.
+    /// `None` requests complete roots for geometric growth and changes nothing.
+    /// Every allocation, dependency, pointer, and vacant start is checked before
+    /// the existing audited cons writer publishes its first word.
+    #[doc(hidden)]
+    pub fn try_install_prepared_cons_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        local_roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        self.validate_bounded_cons_plan(lease, local_roots, plan)?;
+        if !self.has_cons_build_capacity(plan.direct_words)? {
+            return Ok(None);
+        }
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(plan.nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let result = self.resolve_cons_append_pairs(local_roots, plan, &mut pairs)?;
+        Ok(Some(self.commit_cons_append_pairs(
+            pairs,
+            result,
+            binary_vheap_base,
+        )))
+    }
+
+    /// Grow the sole owner geometrically under complete roots, then append.
+    ///
+    /// The complete prefix and bounded transient suffix are rewritten together.
+    /// Scratch and validation precede growth; its successful publication is
+    /// followed only by the infallible existing cons writer. Rejected growth
+    /// restores the original owner and reports no rewritten roots.
+    #[doc(hidden)]
+    pub fn install_prepared_cons_build_growing(
+        &mut self,
+        lease: &SchedulerTermLease,
+        existing_roots: Box<[ExecutionWord]>,
+        plan: &PreparedTermBuild,
+        binary_vheap_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<(RegionSetTermBuildCommit, usize), RegionSetTermBuildRejection> {
+        self.validate_bounded_cons_plan(lease, &existing_roots, plan)?;
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(plan.nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let descriptor = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?
+            .descriptor;
+        let needed = descriptor
+            .young_len
+            .checked_add(plan.direct_words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let capacity = needed
+            .max(descriptor.young_capacity.saturating_add(1))
+            .max(64)
+            .checked_next_power_of_two()
+            .filter(|capacity| u64::try_from(*capacity).is_ok_and(|n| n <= MAX_PROCESS_HEAP_WORDS))
+            .unwrap_or(needed);
+        if capacity <= descriptor.young_capacity {
+            return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+        }
+        let work = existing_roots
+            .len()
+            .saturating_add(descriptor.young_len)
+            .saturating_add(descriptor.old_len)
+            .saturating_add(descriptor.cold_len);
+        let owner = Self {
+            handle: self.handle.take(),
+        };
+        let mut grown = match owner.grow_stopped_inner(
+            Some(lease),
+            existing_roots,
+            B5Growth {
+                young_capacity: capacity,
+                old_capacity: descriptor.old_capacity,
+                cold_capacity: descriptor.cold_capacity,
+            },
+            RelocationFaultSelector::default(),
+        ) {
+            Ok(grown) => grown,
+            Err(mut failure) => {
+                self.handle = failure.owner.handle.take();
+                return Err(map_term_build_relocation_rejection(failure.rejection));
+            }
+        };
+        self.handle = grown.owner.handle.take();
+        let result = self
+            .resolve_cons_append_pairs(&grown.roots, plan, &mut pairs)
+            .expect("validated geometric growth reserves every bounded cons dependency");
+        let mut commit = self.commit_cons_append_pairs(pairs, result, binary_vheap_base);
+        commit.rewritten_existing_roots = Some(grown.roots);
+        commit.retirement_incident = grown.retirement_incident.is_some();
+        Ok((commit, work))
+    }
+
+    fn validate_bounded_cons_plan(
+        &self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        if plan.nodes.len() > 64
+            || plan.cold_descriptors != 0
+            || plan.young_binary_words != 0
+            || plan.direct_words != plan.nodes.len() * 2
+        {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let identity = self
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        for (index, word) in roots.iter().copied().enumerate() {
+            self.shallow_validate_root_word(&identity, word)
+                .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+        }
+        let validate_value = |value: usize, node_limit: usize| match plan.values.get(value) {
+            Some(PreparedTermBuildValue::ExistingRoot(index)) if *index < roots.len() => Ok(()),
+            Some(PreparedTermBuildValue::Inline(_)) => Ok(()),
+            Some(PreparedTermBuildValue::Node(index)) if *index < node_limit => Ok(()),
+            _ => Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        for (index, node) in plan.nodes.iter().enumerate() {
+            let TermBuildNode::Cons { head, tail } = node else {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            };
+            validate_value(*head, index)?;
+            validate_value(*tail, index)?;
+            if !matches!(plan.node_placements.get(index), Some(TermBuildNodePlacement::Direct { offset, kind: DirectKind::Cons }) if *offset == index * 2)
+            {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+        }
+        validate_value(plan.root, plan.nodes.len())
+    }
+
+    fn has_cons_build_capacity(&self, words: usize) -> Result<bool, RegionSetTermBuildRejection> {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let end = source
+            .descriptor
+            .young_len
+            .checked_add(words)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        if end > source.descriptor.young_capacity {
+            return Ok(false);
+        }
+        for index in source.descriptor.young_len..end {
+            if source
+                .start(DirectSpace::Young, index)
+                .map_err(map_term_build_relocation_rejection)?
+                != DirectStartShape::Vacant
+            {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+        }
+        Ok(true)
+    }
+
+    fn resolve_cons_append_pairs(
+        &self,
+        roots: &[ExecutionWord],
+        plan: &PreparedTermBuild,
+        pairs: &mut Vec<(ExecutionWord, ExecutionWord)>,
+    ) -> Result<ExecutionWord, RegionSetTermBuildRejection> {
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let resolve = |value: usize| match plan.values[value] {
+            PreparedTermBuildValue::ExistingRoot(index) => Ok(roots[index]),
+            PreparedTermBuildValue::Inline(word) => Ok(word),
+            PreparedTermBuildValue::Node(index) => {
+                let pointer = destination_direct_pointer(
+                    source.base,
+                    &source.direct,
+                    DirectSpace::Young,
+                    source.descriptor.young_len + index * 2,
+                )
+                .map_err(|rejection| {
+                    map_term_build_relocation_rejection(B5RelocationRejection::from(rejection))
+                })?;
+                ExecutionWord::direct(pointer, DirectKind::Cons)
+                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)
+            }
+            PreparedTermBuildValue::ImportedRole(_) => {
+                Err(RegionSetTermBuildRejection::InvalidBuiltTerm)
+            }
+        };
+        assert!(
+            pairs.capacity() >= plan.nodes.len(),
+            "bounded cons scratch precedes publication"
+        );
+        for node in &plan.nodes {
+            let TermBuildNode::Cons { head, tail } = node else {
+                unreachable!("cons plan validated")
+            };
+            pairs.push((resolve(*head)?, resolve(*tail)?));
+        }
+        resolve(plan.root)
+    }
+
+    fn commit_cons_append_pairs(
+        &mut self,
+        pairs: Vec<(ExecutionWord, ExecutionWord)>,
+        result: ExecutionWord,
+        base: RegionSetFragmentInstallVHeapBase,
+    ) -> RegionSetTermBuildCommit {
+        let count = pairs.len();
+        for (head, tail) in pairs {
+            self.try_append_rooted_snapshot_cons(&[tail], 0, head, base)
+                .expect("the complete bounded cons extent was reserved before publication");
+        }
+        RegionSetTermBuildCommit {
+            rewritten_existing_roots: None,
+            exported_root: result,
+            constructed_objects: count,
+            constructed_words: count * 2,
+            replacement_young_binary_words: base.young_binary_words,
+            replacement_old_binary_words: base.old_binary_words,
+            retirement_incident: false,
+        }
     }
 
     /// Install the value selected for the current GetMapElements pair.
@@ -67119,6 +67389,76 @@ mod tests {
             .terminalize_exhausted();
         assert_eq!(test_lifecycle().exhaustion_terminalizations, 1);
         assert_eq!(test_lifecycle().deallocations, 1);
+    }
+
+    #[test]
+    fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let young = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        let old = owner
+            .direct_execution_word_for_test(DirectSpace::Old, 0, DirectKind::Cons)
+            .unwrap();
+        let plan = PreparedTermBuildPlan::build(2, |builder, roots| {
+            let head = builder.existing(roots.get(0).unwrap())?;
+            let mut tail = builder.existing(roots.get(1).unwrap())?;
+            for _ in 0..8 {
+                tail = builder.cons(head, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap();
+        assert!(plan.is_bounded_cons_build());
+        let plan = plan
+            .prepare_same_vm_process_term_build_with_transient_pins(
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                0,
+                2,
+            )
+            .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 71,
+            old_binary_words: 83,
+        };
+        assert!(
+            owner
+                .try_install_prepared_cons_build(&domain.lease, &[young, old], &plan, base)
+                .unwrap()
+                .is_none()
+        );
+        // The slow caller supplies its complete collector prefix. This case
+        // uses the same roots as the selected cohort, as ordinary source pins
+        // would be appended and rebound by the GC facade.
+        let (grown, work) = owner
+            .install_prepared_cons_build_growing(&domain.lease, Box::new([young, old]), &plan, base)
+            .unwrap();
+        assert!(work > 0);
+        let rewritten = grown.rewritten_existing_roots.unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(owner.shallow_validate_root_word(&identity, young).is_err());
+        let preserved_old = rewritten[1];
+        let first = grown.exported_root;
+        let appended = owner
+            .try_install_prepared_cons_build(&domain.lease, &[rewritten[0], first], &plan, base)
+            .unwrap()
+            .unwrap();
+        assert!(appended.rewritten_existing_roots.is_none());
+        let after = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(identity.same_publication(&after));
+        owner
+            .shallow_validate_root_word(&after, preserved_old)
+            .unwrap();
+        owner.shallow_validate_root_word(&after, first).unwrap();
+        assert_eq!(appended.constructed_objects, 8);
+        assert_eq!(appended.replacement_young_binary_words, 71);
+        owner
+            .with_owner_term_ref(appended.exported_root, |list| {
+                assert_eq!(list.visit_list(32, |_| true).unwrap(), RegionSetListVisit::Proper { elements: 17 });
+            })
+            .unwrap();
+        owner.close();
     }
 
     #[test]
