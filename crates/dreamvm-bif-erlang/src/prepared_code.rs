@@ -149,7 +149,10 @@ impl Drop for PreparedCodeBatchClaim {
         if self.committed {
             return;
         }
-        debug_assert!(entries.images.capacity() >= entries.images.len() + self.owned.len());
+        debug_assert!(
+            entries.images.capacity()
+                >= entries.images.len() + entries.rollback_reserved + self.owned.len()
+        );
         for (handle, prepared) in self.owned.drain(..) {
             let replaced = entries.images.insert(handle, prepared);
             assert!(
@@ -344,6 +347,13 @@ impl PreparedCodeRegistry {
             .rollback_reserved
             .checked_add(unique.len())
             .ok_or(PreparedCodeClaimRejection::Allocation)?;
+        // Deletion can retain tombstones rather than returning every bucket
+        // to usable capacity. Reserve every rollback seat before removal, so
+        // even that case leaves enough insertion capacity for all claims.
+        entries
+            .images
+            .try_reserve(rollback_reserved)
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
         #[cfg(test)]
         if self
             .fail_next_claim_allocation
@@ -352,7 +362,7 @@ impl PreparedCodeRegistry {
             return Err(PreparedCodeClaimRejection::Allocation);
         }
         // All scratch allocations finish before any image is removed. The
-        // existing directory capacity covers images plus all rollback seats.
+        // admitted directory capacity covers images plus all rollback seats.
         for handle in handles {
             let index = unique[handle];
             if index != owned.len() {
@@ -468,14 +478,14 @@ mod tests {
             .claim_many(&[first.clone(), first.clone()])
             .expect("repeated live handles are valid input");
         assert_eq!(repeated.prepared().len(), 2);
-        assert_eq!(repeated.prepared().nth(0).unwrap().0.as_str(), "first");
+        assert_eq!(repeated.prepared().next().unwrap().0.as_str(), "first");
         assert_eq!(repeated.prepared().nth(1).unwrap().0.as_str(), "first");
         assert_eq!(registry.len(), 1);
         drop(repeated);
         assert_eq!(registry.len(), 2);
 
         let batch = registry.claim_many(&[first, second]).expect("valid batch");
-        assert_eq!(batch.prepared().nth(0).unwrap().0.as_str(), "first");
+        assert_eq!(batch.prepared().next().unwrap().0.as_str(), "first");
         assert_eq!(batch.prepared().nth(1).unwrap().0.as_str(), "second");
         batch.commit();
         assert!(registry.is_empty());

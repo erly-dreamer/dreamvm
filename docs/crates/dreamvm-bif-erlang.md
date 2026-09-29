@@ -1044,8 +1044,15 @@ OTP's file layout exactly:
   Its final payload releases an abandoned image. The on-load query rejects
   ordinary and foreign references. Finishing clears the on-load marker; a
   second finish rejects the consumed image. A claim retains the exact payload
-  through retry and consumes its image once. Pinned
-  `erlang.beam` owns the public preparation and decompression wrapper.
+  through retry and consumes its image once. Waiting finish requests retain
+  their capabilities until the existing serialized code service can validate
+  them after the preceding transaction restores or consumes its images.
+  Cancellation also retires a claimed batch before releasing that lane.
+  Claims keep unique images and caller-order indices without copying byte
+  payloads. Scratch allocation rejects with `system_limit` before removal;
+  concurrent preparations reserve the outstanding rollback seats, so restoring
+  a rejected batch allocates no directory storage. Pinned `erlang.beam` owns
+  the public preparation and decompression wrapper.
 
 The inverse-only Rust facade in `dreamvm-native` re-exports owning-term
 services such as `phash2` and external-term encoding. Selected portable hash

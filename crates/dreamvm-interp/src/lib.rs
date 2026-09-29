@@ -22473,61 +22473,79 @@ fn prepared_code_handles(term: &Term) -> Option<Vec<dreamvm_term::Ref>> {
 fn decode_selected_prepared_code_handles(
     context: &dreamvm_process::ProcessTermContext<'_>,
     word: ExecutionWord,
-) -> Result<Vec<dreamvm_term::MagicPayload>, ()> {
-    with_selected_resident_term(context, word, |list| {
-        let mut rejected = false;
-        let measured = list
-            .visit_list(usize::MAX, |item| match item {
-                RegionSetListItem::Element(handle) => match handle.with_magic_ref(|identity, payload| {
-                    payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
-                        .is_some_and(|handle| handle.reference() == identity)
-                }) {
-                    Ok(Some(true)) => true,
-                    Ok(Some(false) | None) | Err(_) => {
-                        rejected = true;
-                        false
-                    }
-                },
-                RegionSetListItem::ImproperTail(_) => {
-                    rejected = true;
-                    false
-                }
-            })
-            .map_err(|_| ())?;
-        let RegionSetListVisit::Proper { elements } = measured else {
-            return Err(());
-        };
-        if rejected {
-            return Err(());
+) -> Result<
+    Vec<dreamvm_term::MagicPayload>,
+    dreamvm_bif_erlang::prepared_code::PreparedCodeClaimRejection,
+> {
+    use dreamvm_bif_erlang::prepared_code::PreparedCodeClaimRejection;
+    let projection_error = |error| match error {
+        dreamvm_term::RegionSetTermProjectionRejection::Allocation => {
+            PreparedCodeClaimRejection::Allocation
         }
-
-        let mut handles = Vec::new();
-        handles.try_reserve_exact(elements).map_err(|_| ())?;
-        let replayed = list
-            .visit_list(usize::MAX, |item| match item {
-                RegionSetListItem::Element(handle) => {
-                    let Some(handle) = handle.with_magic_ref(|identity, payload| {
-                        payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
-                            .filter(|handle| handle.reference() == identity)
-                            .map(|_| payload.clone())
-                    }).ok().flatten().flatten() else {
-                        rejected = true;
-                        return false;
-                    };
-                    handles.push(handle);
-                    true
-                }
-                RegionSetListItem::ImproperTail(_) => {
-                    rejected = true;
+        _ => PreparedCodeClaimRejection::InvalidHandle,
+    };
+    let read = |list: RegionSetTermRef<'_>| {
+        let mut rejected = None;
+        let measured = list.visit_list(usize::MAX, |item| match item {
+            RegionSetListItem::Element(handle) => match handle.with_magic_ref(|identity, payload| {
+                payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
+                    .is_some_and(|handle| handle.reference() == identity)
+            }) {
+                Ok(Some(true)) => true,
+                Ok(Some(false) | None) => {
+                    rejected = Some(PreparedCodeClaimRejection::InvalidHandle);
                     false
                 }
-            })
-            .map_err(|_| ())?;
-        if rejected || !matches!(replayed, RegionSetListVisit::Proper { .. }) {
-            return Err(());
+                Err(error) => {
+                    rejected = Some(projection_error(error));
+                    false
+                }
+            },
+            RegionSetListItem::ImproperTail(_) => {
+                rejected = Some(PreparedCodeClaimRejection::InvalidHandle);
+                false
+            }
+        }).map_err(projection_error)?;
+        if let Some(error) = rejected {
+            return Err(error);
+        }
+        let RegionSetListVisit::Proper { elements } = measured else {
+            return Err(PreparedCodeClaimRejection::InvalidHandle);
+        };
+        let mut handles = Vec::new();
+        handles
+            .try_reserve_exact(elements)
+            .map_err(|_| PreparedCodeClaimRejection::Allocation)?;
+        let replayed = list.visit_list(usize::MAX, |item| match item {
+            RegionSetListItem::Element(handle) => match handle.with_magic_ref(|identity, payload| {
+                payload.downcast_ref::<dreamvm_bif_erlang::prepared_code::SelectedPreparedCodeHandle>()
+                    .filter(|handle| handle.reference() == identity)
+                    .map(|_| payload.clone())
+            }) {
+                Ok(Some(Some(handle))) => { handles.push(handle); true }
+                Ok(_) => { rejected = Some(PreparedCodeClaimRejection::InvalidHandle); false }
+                Err(error) => { rejected = Some(projection_error(error)); false }
+            },
+            RegionSetListItem::ImproperTail(_) => {
+                rejected = Some(PreparedCodeClaimRejection::InvalidHandle);
+                false
+            }
+        }).map_err(projection_error)?;
+        if let Some(error) = rejected {
+            return Err(error);
+        }
+        if !matches!(replayed, RegionSetListVisit::Proper { .. }) {
+            return Err(PreparedCodeClaimRejection::InvalidHandle);
         }
         Ok(handles)
-    })
+    };
+    let mut result = None;
+    context
+        .with_term_ref(word, &mut |list| {
+            result = Some(read(list));
+        })
+        .map_err(|_| PreparedCodeClaimRejection::InvalidHandle)?;
+    result.expect("an admitted loader list read invokes its callback")
 }
 
 /// Detach a binary shell while retaining its immutable byte backing.
@@ -64646,7 +64664,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let handles = match decode_selected_prepared_code_handles(terms, self.process.x_regs[0])
             {
                 Ok(handles) => handles,
-                Err(()) => {
+                Err(dreamvm_bif_erlang::prepared_code::PreparedCodeClaimRejection::Allocation) => {
+                    return Some(Err(self
+                        .process
+                        .request_system_limit_materialization()
+                        .unwrap_or_else(
+                            InterpError::ResidentExceptionMaterializationFailed,
+                        )));
+                }
+                Err(
+                    dreamvm_bif_erlang::prepared_code::PreparedCodeClaimRejection::InvalidHandle,
+                ) => {
                     return Some(Err(self
                         .process
                         .request_bif_badarg_materialization("erlang", "finish_loading", 1)
@@ -64671,29 +64699,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         InterpError::ResidentExceptionMaterializationFailed,
                     )));
             };
-            let Some(claim) = prepared_code.claim_selected_many(handles) else {
-                return Some(Err(self
-                    .process
-                    .request_bif_badarg_materialization("erlang", "finish_loading", 1)
-                    .unwrap_or_else(
-                        InterpError::ResidentExceptionMaterializationFailed,
-                    )));
-            };
-            let inputs = claim
-                .prepared()
-                .iter()
-                .cloned()
-                .map(|(module, bytes)| AtomicLoadInput::Binary {
-                    module,
-                    filename: dreamvm_code_server::LoadedFilename::Atom("preloaded".to_owned()),
-                    bytes,
-                })
-                .collect();
             trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.bif_trap_step(
                 service.submit(
                     caller,
-                    CodeServiceOperation::FinishLoading { inputs, claim },
+                    CodeServiceOperation::FinishLoading {
+                        registry: prepared_code,
+                        handles,
+                    },
                 ),
                 is_tail,
             ));
@@ -64715,7 +64728,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             let inputs = claim
                 .prepared()
-                .iter()
                 .cloned()
                 .map(|(module, bytes)| AtomicLoadInput::Binary {
                     module,

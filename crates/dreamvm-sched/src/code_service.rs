@@ -591,6 +591,8 @@ struct ActiveOperation {
 
 enum ActivePhase {
     Preparing,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    PreparingFinishLoading,
     AwaitingModuleActivation {
         retry: ModuleActivationRetryFuture,
         pending: PendingActivation,
@@ -1864,9 +1866,14 @@ fn prepare_operation(
         CodeServiceOperation::AtomicLoad(inputs) => {
             prepare_atomic_inputs(inputs, &path, &atom_table, &bif_table)
         }
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
         CodeServiceOperation::FinishLoading { inputs, claim } => {
             prepare_finish_loading_inputs(inputs, claim, &atom_table, &bif_table)
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        CodeServiceOperation::FinishLoading { registry, handles } => Ok(
+            prepare_finish_loading_handles(registry, handles, &atom_table, &bif_table),
+        ),
         CodeServiceOperation::FinishAfterOnLoad(module) => {
             Ok(PreparedCodeOperation::FinishAfterOnLoad { module })
         }
@@ -1950,6 +1957,7 @@ fn prepare_atomic_inputs(
     })
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn prepare_finish_loading_inputs(
     inputs: Vec<AtomicLoadInput>,
     claim: dreamvm_bif_erlang::prepared_code::PreparedCodeBatchClaim,
@@ -1985,6 +1993,64 @@ fn prepare_finish_loading_inputs(
         claim,
         reductions,
     })
+}
+
+// This worker runs only after the VM's existing loading lane is acquired.
+// Waiting requests retain capabilities, so a preceding rejection restores the
+// same handles before the next operation validates them.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn prepare_finish_loading_handles(
+    registry: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
+    handles: Vec<dreamvm_term::MagicPayload>,
+    atom_table: &dreamvm_atom_table::AtomTable,
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> PreparedCodeOperation {
+    use dreamvm_bif_erlang::prepared_code::PreparedCodeClaimRejection;
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
+    if candidates.try_reserve_exact(handles.len()).is_err()
+        || errors.try_reserve_exact(handles.len()).is_err()
+    {
+        return PreparedCodeOperation::Reply(code_reply(
+            Err(system_limit_code_service_failure()),
+            0,
+        ));
+    }
+    let claim = match registry.claim_selected_many(handles) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return PreparedCodeOperation::Reply(code_reply(
+                Err(match error {
+                    PreparedCodeClaimRejection::InvalidHandle => badarg_code_service_failure(),
+                    PreparedCodeClaimRejection::Allocation => system_limit_code_service_failure(),
+                }),
+                0,
+            ));
+        }
+    };
+    let mut reductions = 0u32;
+    for (module, bytes) in claim.prepared() {
+        reductions = reductions.saturating_add(1);
+        match prepare_candidate(
+            module.clone(),
+            LoadedFilename::Atom("preloaded".to_owned()),
+            bytes,
+            atom_table,
+            bif_table,
+        ) {
+            Ok(candidate) => candidates.push(candidate),
+            Err(reason) => errors.push((module.clone(), reason)),
+        }
+    }
+    if !errors.is_empty() {
+        drop(claim);
+        return PreparedCodeOperation::Reply(code_reply(Ok(error_list(errors)), reductions));
+    }
+    PreparedCodeOperation::Finish {
+        candidates,
+        claim,
+        reductions,
+    }
 }
 
 pub(crate) struct CodeOperationState {
@@ -2611,12 +2677,20 @@ impl Scheduler {
             return;
         }
         let id = queued.id;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let phase = if matches!(&queued.operation, CodeServiceOperation::FinishLoading { .. }) {
+            ActivePhase::PreparingFinishLoading
+        } else {
+            ActivePhase::Preparing
+        };
+        #[cfg(not(feature = "term-heap-kernel-migration"))]
+        let phase = ActivePhase::Preparing;
         self.code_operations.active = Some(ActiveOperation {
             id,
             reply: Some(queued.reply),
             load_binary_purge: queued.load_binary_purge,
             origin_notify: queued.origin_notify,
-            phase: ActivePhase::Preparing,
+            phase,
             #[cfg(feature = "test-observability")]
             observation: queued.observation,
             #[cfg(feature = "test-observability")]
@@ -2952,7 +3026,11 @@ impl Scheduler {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_cancelled(self.id, prepared.id)
+                || active.reply.as_ref().is_none_or(|reply| reply.is_closed())
             {
+                // Restore any prepared claim before another scheduler takes
+                // the lane and validates its waiting capabilities.
+                drop(prepared.result);
                 self.finish_code_operation_without_reply();
                 continue;
             }
@@ -3852,6 +3930,7 @@ impl Scheduler {
             (pending, sticky, retry, not_purged)
         };
         if !pending.is_empty() {
+            drop(claim);
             self.finish_code_operation(code_reply(
                 Ok(module_exception("pending_on_load", pending)),
                 reductions,
@@ -3859,6 +3938,7 @@ impl Scheduler {
             return;
         }
         if !sticky.is_empty() {
+            drop(claim);
             self.finish_code_operation(code_reply(
                 Ok(module_exception("sticky_directory", sticky)),
                 reductions,
@@ -3870,6 +3950,7 @@ impl Scheduler {
                 .iter()
                 .any(|candidate| candidate.info.on_load.is_some())
         {
+            drop(claim);
             self.finish_code_operation(code_reply(
                 Err(system_limit_code_service_failure()),
                 reductions,
@@ -3878,6 +3959,7 @@ impl Scheduler {
         }
         let duplicates = repeated_modules(candidates.iter().map(|candidate| &candidate.module));
         if !duplicates.is_empty() {
+            drop(claim);
             self.finish_code_operation(code_reply(
                 Ok(module_exception("duplicated", duplicates)),
                 reductions,
@@ -3896,6 +3978,7 @@ impl Scheduler {
             return;
         }
         if !not_purged.is_empty() {
+            drop(claim);
             self.finish_code_operation(code_reply(
                 Ok(module_exception("not_purged", not_purged)),
                 reductions,
@@ -3907,6 +3990,7 @@ impl Scheduler {
             match self.check_code_candidate(&candidate.candidate) {
                 Ok(_) => {}
                 Err(error) => {
+                    drop(claim);
                     self.finish_code_operation(code_reply(
                         Ok(self.native_import_error_term(&error)),
                         reductions,
@@ -3930,6 +4014,7 @@ impl Scheduler {
                 return;
             }
             ModuleActivationAttempt::Rejected(errors) => {
+                drop(claim);
                 self.finish_code_operation(code_reply(
                     finish_loading_stage_errors(errors),
                     reductions,
@@ -3938,6 +4023,7 @@ impl Scheduler {
             }
             #[cfg(all(feature = "term-heap-kernel-migration", target_pointer_width = "64"))]
             ModuleActivationAttempt::Failed(outcome) => {
+                drop(claim);
                 self.finish_code_operation(code_reply(outcome, reductions));
                 return;
             }
@@ -3967,7 +4053,10 @@ impl Scheduler {
                 claim.commit();
                 code_reply(Ok(atom("ok")), reductions)
             }
-            Err(error) => code_reply(Err(code_service_exception(&error)), reductions),
+            Err(error) => {
+                drop(claim);
+                code_reply(Err(code_service_exception(&error)), reductions)
+            }
         };
         self.finish_code_operation(reply);
     }
@@ -4344,6 +4433,12 @@ impl Scheduler {
         if !cancelled {
             return;
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        if matches!(active.phase, ActivePhase::PreparingFinishLoading) {
+            // The worker can own a claim. Its completion must retire that
+            // claim before cancellation releases the VM loading lane.
+            return;
+        }
         if matches!(active.phase, ActivePhase::AwaitingOnLoadCoordinator { .. }) {
             // The caller's reply closes independently. The serialized owner
             // and hidden ordinary process remain live until the exact pending
@@ -4356,11 +4451,12 @@ impl Scheduler {
                 .take();
             return;
         }
-        let active = self
+        let mut active = self
             .code_operations
             .active
             .take()
             .expect("active operation");
+        drop(std::mem::replace(&mut active.phase, ActivePhase::Preparing));
         #[cfg(feature = "test-observability")]
         let (observation, apply_timer) = (active.observation, active.apply_timer);
         self.env
@@ -4385,7 +4481,12 @@ impl Scheduler {
         self.complete_taken_code_operation(active, reply);
     }
 
-    fn complete_taken_code_operation(&mut self, active: ActiveOperation, reply: CodeServiceReply) {
+    fn complete_taken_code_operation(
+        &mut self,
+        mut active: ActiveOperation,
+        reply: CodeServiceReply,
+    ) {
+        drop(std::mem::replace(&mut active.phase, ActivePhase::Preparing));
         #[cfg(feature = "test-observability")]
         let (observation, apply_timer) = (active.observation, active.apply_timer);
         self.env
@@ -4435,11 +4536,12 @@ impl Scheduler {
     }
 
     fn finish_code_operation_without_reply(&mut self) {
-        let active = self
+        let mut active = self
             .code_operations
             .active
             .take()
             .expect("active code operation");
+        drop(std::mem::replace(&mut active.phase, ActivePhase::Preparing));
         #[cfg(feature = "test-observability")]
         let (observation, apply_timer) = (active.observation, active.apply_timer);
         self.env
@@ -4777,6 +4879,153 @@ mod tests {
                 .count(),
             1,
         );
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn waiting_finish_validates_after_rejection_and_both_cancellation_phases() {
+        fn take_finish(scheduler: &mut Scheduler) -> (OperationId, PreparedCodeOperation) {
+            let queued = scheduler
+                .env
+                .code_operations
+                .lock()
+                .unwrap()
+                .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+                .expect("previous transaction has released the loading lane");
+            let id = queued.id;
+            scheduler.code_operations.active = Some(ActiveOperation {
+                id,
+                reply: Some(queued.reply),
+                load_binary_purge: queued.load_binary_purge,
+                origin_notify: queued.origin_notify,
+                phase: ActivePhase::PreparingFinishLoading,
+                #[cfg(feature = "test-observability")]
+                observation: queued.observation,
+                #[cfg(feature = "test-observability")]
+                apply_timer: None,
+            });
+            let CodeServiceOperation::FinishLoading { registry, handles } = queued.operation else {
+                panic!("test submits prepared loading requests");
+            };
+            let prepared = prepare_finish_loading_handles(
+                registry,
+                handles,
+                &scheduler.env.atom_table,
+                &scheduler.env.bifs.bif_table,
+            );
+            assert!(
+                matches!(&prepared, PreparedCodeOperation::Finish { .. }),
+                "a waiting capability remains valid after restoration"
+            );
+            (id, prepared)
+        }
+
+        let mut scheduler = Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
+        let registry = Arc::clone(&scheduler.env.vm_registries.prepared_code);
+        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial").to_vec();
+        let module = dreamvm_loader::parse_beam(&bytes).unwrap().name;
+        let payload = registry
+            .prepare_selected(
+                scheduler.env.vm_registries.mint_magic_ref(),
+                module,
+                bytes,
+                false,
+            )
+            .unwrap();
+        let caller = dreamvm_term::VmIdentityDomain::new()
+            .mint_pid(1, 0)
+            .unwrap();
+        let submit = |handles| {
+            scheduler.code_service.submit(
+                caller.clone(),
+                CodeServiceOperation::FinishLoading {
+                    registry: Arc::clone(&registry),
+                    handles,
+                },
+            )
+        };
+        let first = submit(vec![payload.clone(), payload.clone()]);
+        let second = submit(vec![payload.clone()]);
+        let third = submit(vec![payload.clone()]);
+        let fourth = submit(vec![payload.clone()]);
+        assert_eq!(registry.len(), 1, "waiting requests do not claim images");
+
+        let (_, prepared) = take_finish(&mut scheduler);
+        assert!(scheduler
+            .env
+            .code_operations
+            .lock()
+            .unwrap()
+            .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+            .is_none());
+        scheduler.apply_prepared_code_operation(prepared);
+        assert_eq!(
+            registry.len(),
+            1,
+            "duplicate rejection restores before lane release"
+        );
+        drop(first);
+
+        let (_, prepared) = take_finish(&mut scheduler);
+        let PreparedCodeOperation::Finish {
+            candidates,
+            claim,
+            reductions,
+        } = prepared
+        else {
+            unreachable!();
+        };
+        scheduler.await_module_activation(
+            Box::pin(std::future::pending()),
+            PendingActivation::Finish {
+                candidates,
+                claim,
+                reductions,
+            },
+        );
+        drop(second);
+        scheduler.cancel_code_operation_if_needed();
+        assert_eq!(
+            registry.len(),
+            1,
+            "activation cancellation restores before lane release"
+        );
+
+        let (id, prepared) = take_finish(&mut scheduler);
+        drop(third);
+        scheduler.cancel_code_operation_if_needed();
+        assert!(
+            scheduler.code_operations.is_active(),
+            "preparation cancellation retains the lane until the worker releases its claim"
+        );
+        assert!(scheduler
+            .env
+            .code_operations
+            .lock()
+            .unwrap()
+            .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
+            .is_none());
+        scheduler.io.code_operation_tx.send(CodeOperationPrepared {
+            id,
+            result: Ok(prepared),
+        });
+        scheduler.drain_code_operation_preparations();
+        assert_eq!(
+            registry.len(),
+            1,
+            "cancelled worker result restores before lane release"
+        );
+        assert!(!scheduler.code_operations.is_active());
+
+        let (_, prepared) = take_finish(&mut scheduler);
+        drop(prepared);
+        scheduler.finish_code_operation_without_reply();
+        drop(fourth);
+        drop(payload);
+        assert!(registry.is_empty());
     }
 
     #[cfg(feature = "test-observability")]

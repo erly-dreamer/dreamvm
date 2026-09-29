@@ -958,7 +958,11 @@ impl CodeServiceOperation {
             | Self::LoadAbs { .. }
             | Self::LoadBinary { .. } => 1,
             Self::EnsureModulesLoaded(modules) => modules.len(),
-            Self::AtomicLoad(inputs) | Self::FinishLoading { inputs, .. } => inputs.len(),
+            Self::AtomicLoad(inputs) => inputs.len(),
+            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            Self::FinishLoading { inputs, .. } => inputs.len(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            Self::FinishLoading { handles, .. } => handles.len(),
             Self::FinishAfterOnLoad(_) => 1,
             Self::AllAvailable
             | Self::ModuleStatus(_)

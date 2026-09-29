@@ -594,7 +594,17 @@ pub enum CodeServiceOperation {
     },
     /// `code:atomic_load/1`: prepare and commit a set of modules as one unit.
     AtomicLoad(Vec<AtomicLoadInput>),
-    /// `code:finish_loading/1`: commit modules already prepared.
+    /// `erlang:finish_loading/1`: validate and claim prepared modules after
+    /// preceding code transactions leave the serialized loading lane.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    FinishLoading {
+        /// The same VM registry that minted the loader capabilities.
+        registry: Arc<dreamvm_bif_erlang::prepared_code::PreparedCodeRegistry>,
+        /// Typed capabilities in caller order, retained while waiting.
+        handles: Vec<dreamvm_term::MagicPayload>,
+    },
+    /// Commit detached images already claimed by the legacy interpreter.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     FinishLoading {
         /// Detached images in the caller's exact list order.
         inputs: Vec<AtomicLoadInput>,
