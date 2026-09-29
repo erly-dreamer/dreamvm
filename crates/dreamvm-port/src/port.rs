@@ -764,6 +764,10 @@ pub(crate) struct PortDeliverySignals {
     data_notify: Arc<Notify>,
     pending_messages: Arc<AtomicUsize>,
     io_accounting: Arc<IoAccounting>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    profile_activity: Option<Arc<crate::profile_activity::PortProfileJournal>>,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    profile_active_workers: Arc<AtomicUsize>,
 }
 
 impl PortDeliverySignals {
@@ -776,6 +780,10 @@ impl PortDeliverySignals {
             data_notify,
             pending_messages,
             io_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_activity: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -784,7 +792,40 @@ impl PortDeliverySignals {
             data_notify,
             pending_messages: Arc::new(AtomicUsize::new(0)),
             io_accounting: Arc::new(IoAccounting::new()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_activity: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn with_profile_activity(
+        mut self,
+        journal: Arc<crate::profile_activity::PortProfileJournal>,
+    ) -> Self {
+        self.profile_activity = Some(journal);
+        self
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone)]
+struct PortReaderProfile {
+    journal: Arc<crate::profile_activity::PortProfileJournal>,
+    port: DreamPort,
+    active_workers: Arc<AtomicUsize>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PortReaderProfile {
+    async fn start(&self) -> Option<Arc<crate::profile_activity::PortActivityToken>> {
+        let token = self
+            .journal
+            .reserve_reader(&self.port, &self.active_workers)
+            .await?;
+        token.activate();
+        Some(token)
     }
 }
 
@@ -958,7 +999,10 @@ impl Port {
         &mut self,
         journal: Arc<crate::profile_activity::PortProfileJournal>,
     ) {
-        assert!(self.profile_activity.is_none(), "port activity is bound once");
+        assert!(
+            self.profile_activity.is_none(),
+            "port activity is bound once"
+        );
         self.profile_activity = Some(journal);
     }
 
@@ -1335,6 +1379,16 @@ impl Port {
             let bytes_in_for_task = Arc::clone(&bytes_in);
             let pending_for_task = Arc::clone(&signals.pending_messages);
             let io_accounting_for_task = Arc::clone(&signals.io_accounting);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            let reader_profile =
+                signals
+                    .profile_activity
+                    .as_ref()
+                    .map(|journal| PortReaderProfile {
+                        journal: Arc::clone(journal),
+                        port: id.clone(),
+                        active_workers: Arc::clone(&signals.profile_active_workers),
+                    });
             handle.spawn(async move {
                 let mut read = Box::pin(read_stdout_framed(
                     stdout,
@@ -1344,6 +1398,8 @@ impl Port {
                     &bytes_in_for_task,
                     &pending_for_task,
                     &io_accounting_for_task,
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    reader_profile.as_ref(),
                 ));
                 let deferred = tokio::select! {
                     biased;
@@ -1452,7 +1508,7 @@ impl Port {
                 #[cfg(feature = "term-heap-kernel-migration")]
                 profile_activity: None,
                 #[cfg(feature = "term-heap-kernel-migration")]
-                profile_active_workers: Arc::new(AtomicUsize::new(0)),
+                profile_active_workers: Arc::clone(&signals.profile_active_workers),
             });
         }
 
@@ -1483,7 +1539,7 @@ impl Port {
             #[cfg(feature = "term-heap-kernel-migration")]
             profile_activity: None,
             #[cfg(feature = "term-heap-kernel-migration")]
-            profile_active_workers: Arc::new(AtomicUsize::new(0)),
+            profile_active_workers: Arc::clone(&signals.profile_active_workers),
         })
     }
 
@@ -1588,6 +1644,15 @@ impl Port {
         let bytes_in_for_task = Arc::clone(&bytes_in);
         let pending_for_task = Arc::clone(&signals.pending_messages);
         let io_accounting_for_task = Arc::clone(&signals.io_accounting);
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let reader_profile = signals
+            .profile_activity
+            .as_ref()
+            .map(|journal| PortReaderProfile {
+                journal: Arc::clone(journal),
+                port: id.clone(),
+                active_workers: Arc::clone(&signals.profile_active_workers),
+            });
         handle.spawn(async move {
             let mut read = Box::pin(read_stdout_framed(
                 read,
@@ -1597,6 +1662,8 @@ impl Port {
                 &bytes_in_for_task,
                 &pending_for_task,
                 &io_accounting_for_task,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                reader_profile.as_ref(),
             ));
             let deferred = tokio::select! {
                 biased;
@@ -1661,7 +1728,7 @@ impl Port {
             #[cfg(feature = "term-heap-kernel-migration")]
             profile_activity: None,
             #[cfg(feature = "term-heap-kernel-migration")]
-            profile_active_workers: Arc::new(AtomicUsize::new(0)),
+            profile_active_workers: Arc::clone(&signals.profile_active_workers),
         }
     }
 
@@ -2464,6 +2531,7 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
+    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
 ) -> Option<Vec<PortMessage>> {
     match mode {
         PacketMode::Raw => read_raw(
@@ -2473,6 +2541,8 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile,
         )
         .await
         .then(Vec::new),
@@ -2483,6 +2553,8 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile,
             1,
         )
         .await
@@ -2494,6 +2566,8 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile,
             2,
         )
         .await
@@ -2505,6 +2579,8 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
             bytes_in,
             pending_messages,
             io_accounting,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile,
             4,
         )
         .await
@@ -2517,6 +2593,8 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
                 bytes_in,
                 pending_messages,
                 io_accounting,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                profile,
                 max,
             )
             .await
@@ -2538,10 +2616,21 @@ async fn read_raw<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
+    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
 ) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
-        match stdout.read(&mut buf).await {
+        let read = stdout.read(&mut buf).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _activity = if let Some(profile) = profile {
+            let Some(activity) = profile.start().await else {
+                return false;
+            };
+            Some(activity)
+        } else {
+            None
+        };
+        match read {
             Ok(0) => return true, // EOF
             Ok(n) => {
                 if tx.send(PortMessage::Data(buf[..n].to_vec())).await.is_err() {
@@ -2553,6 +2642,65 @@ async fn read_raw<R: AsyncRead + Unpin>(
             }
             Err(_) => return true, // read error -- treat as EOF
         }
+    }
+}
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_profile_reader_tests {
+    use super::*;
+    use dreamvm_term::VmIdentityDomain;
+    use dreamvm_trace::message::TraceTimestampSnapshot;
+
+    #[tokio::test]
+    async fn selected_raw_reader_records_data_before_owner_delivery() {
+        let domain = VmIdentityDomain::new();
+        let port = domain.mint_port(1).expect("local port");
+        let notify = Arc::new(Notify::new());
+        let journal = crate::profile_activity::PortProfileJournal::new(Arc::clone(&notify));
+        let sequence = Arc::new(AtomicU64::new(0));
+        journal.bind_timestamp(Arc::new(move || {
+            Some((
+                sequence.fetch_add(1, Ordering::Relaxed),
+                TraceTimestampSnapshot::None,
+            ))
+        }));
+        let profile = PortReaderProfile {
+            journal: Arc::clone(&journal),
+            port: port.clone(),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+        };
+        let (mut writer, reader) = tokio::io::duplex(16);
+        let (tx, mut rx) = mpsc::channel(4);
+        let bytes_in = AtomicU64::new(0);
+        let pending = AtomicUsize::new(0);
+        let io = IoAccounting::new();
+        let read = read_raw(
+            reader,
+            &tx,
+            &notify,
+            &bytes_in,
+            &pending,
+            &io,
+            Some(&profile),
+        );
+        let write = async move {
+            writer.write_all(b"x").await.expect("write one byte");
+            drop(writer);
+        };
+        let (complete, ()) = tokio::join!(read, write);
+        assert!(complete);
+        assert!(matches!(rx.recv().await, Some(PortMessage::Data(data)) if data == b"x"));
+        assert!(
+            journal
+                .front()
+                .is_some_and(|edge| edge.port == port && edge.active)
+        );
+        journal.pop();
+        assert!(
+            journal
+                .front()
+                .is_some_and(|edge| edge.port == port && !edge.active)
+        );
     }
 }
 
@@ -2570,16 +2718,29 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
+    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
     loop {
         // Read the length header.
-        match stdout.read_exact(&mut hdr).await {
+        let header = stdout.read_exact(&mut hdr).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _header_activity = if let Some(profile) = profile {
+            let Some(activity) = profile.start().await else {
+                return false;
+            };
+            Some(activity)
+        } else {
+            None
+        };
+        match header {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return true,
             Err(_) => return true,
         }
+        #[cfg(feature = "term-heap-kernel-migration")]
+        drop(_header_activity);
         // Decode big-endian length.
         let len = match prefix_bytes {
             1 => hdr[0] as usize,
@@ -2589,7 +2750,17 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
         };
         // Read exactly `len` data bytes.
         let mut data = vec![0u8; len];
-        match stdout.read_exact(&mut data).await {
+        let payload = stdout.read_exact(&mut data).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _payload_activity = if let Some(profile) = profile {
+            let Some(activity) = profile.start().await else {
+                return false;
+            };
+            Some(activity)
+        } else {
+            None
+        };
+        match payload {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return true,
             Err(_) => return true,
@@ -2632,6 +2803,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
     bytes_in: &AtomicU64,
     pending_messages: &AtomicUsize,
     io_accounting: &IoAccounting,
+    #[cfg(feature = "term-heap-kernel-migration")] profile: Option<&PortReaderProfile>,
     max: usize,
 ) -> Option<Vec<PortMessage>> {
     // `pending` accumulates bytes of the current (not-yet-terminated) line.
@@ -2660,7 +2832,14 @@ async fn read_lines<R: AsyncRead + Unpin>(
     }
 
     loop {
-        let n = match stdout.read(&mut buf).await {
+        let read = stdout.read(&mut buf).await;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let _activity = if let Some(profile) = profile {
+            Some(profile.start().await?)
+        } else {
+            None
+        };
+        let n = match read {
             Ok(0) | Err(_) => {
                 // EOF or read failure. A held CR with no following byte is a
                 // real trailing byte: commit it before the final flush.

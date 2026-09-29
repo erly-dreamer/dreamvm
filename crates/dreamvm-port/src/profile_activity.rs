@@ -41,6 +41,7 @@ pub(crate) struct PortProfileJournal {
     timestamp: OnceLock<Arc<TimestampSource>>,
     cancel: OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
     notify: Arc<Notify>,
+    capacity_notify: Notify,
 }
 
 impl PortProfileJournal {
@@ -56,6 +57,7 @@ impl PortProfileJournal {
             timestamp: OnceLock::new(),
             cancel: OnceLock::new(),
             notify,
+            capacity_notify: Notify::new(),
         })
     }
 
@@ -99,6 +101,33 @@ impl PortProfileJournal {
         }))
     }
 
+    /// Wait for bounded profile storage after a reader has already received
+    /// bytes. The reader keeps those bytes local and performs no mailbox
+    /// publication until its activity token is admitted.
+    pub(crate) async fn reserve_reader(
+        self: &Arc<Self>,
+        port: &Port,
+        active_workers: &Arc<AtomicUsize>,
+    ) -> Option<Arc<PortActivityToken>> {
+        loop {
+            let notified = self.capacity_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Ok(token) = self.reserve(port.clone(), Arc::clone(active_workers)) {
+                return Some(token);
+            }
+            if self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed
+            {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
     fn record(&self, state: &mut JournalState, port: &Port, active: bool) {
         if state.closed {
             return;
@@ -134,6 +163,7 @@ impl PortProfileJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = state.events.pop_front();
+        self.capacity_notify.notify_waiters();
     }
 
     /// Close the only table drain and retire every still-queued ordinal.
@@ -145,6 +175,7 @@ impl PortProfileJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.closed = true;
+        self.capacity_notify.notify_waiters();
         while let Some(edge) = state.events.pop_front() {
             if let Some(cancel) = self.cancel.get() {
                 cancel(edge.sequence);

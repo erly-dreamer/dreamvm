@@ -907,6 +907,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     Arc::clone(&table.pending_messages),
                     Arc::clone(&table.io_accounting),
                 );
+                let signals = signals.with_profile_activity(Arc::clone(&table.profile_activity));
                 let mut port_object = Port::spawn_with_pending_counter(
                     &config,
                     port.clone(),
@@ -929,6 +930,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     Arc::clone(&table.pending_messages),
                     Arc::clone(&table.io_accounting),
                 );
+                let signals = signals.with_profile_activity(Arc::clone(&table.profile_activity));
                 let mut port_object = Port::open_fd_with_pending_counter(
                     input,
                     output,
@@ -2297,6 +2299,8 @@ impl PortTable {
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let signals = signals.with_profile_activity(Arc::clone(&self.profile_activity));
         let port = Port::spawn_with_pending_counter(
             config,
             dream_id.clone(),
@@ -2373,6 +2377,8 @@ impl PortTable {
         let notify = Arc::clone(&self.data_notify);
         let pending = Arc::clone(&self.pending_messages);
         let signals = PortDeliverySignals::shared(notify, pending, Arc::clone(&self.io_accounting));
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let signals = signals.with_profile_activity(Arc::clone(&self.profile_activity));
         let port = Port::open_fd_with_pending_counter(
             in_fd,
             out_fd,

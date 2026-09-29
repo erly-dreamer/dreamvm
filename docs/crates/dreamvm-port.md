@@ -430,6 +430,12 @@ and its source timestamp until the scheduler commits delivery. The producer
 bound is 1024 pending or reserved edges; exhaustion refuses a new command
 before its worker or descriptor effect starts. Scheduler delivery and linked-in
 driver activity are separate joins in the system-profile cut.
+Selected stdout readers reserve an activity token after a completed host read
+and before publishing its data or EOF. A full profile FIFO parks the reader
+with the bytes still private until a scheduler consumes an older edge. The
+reader and command worker share one per-port active-task count, so overlapping
+work yields one active transition and one inactive transition at the actual
+empty/nonempty task boundaries.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read
