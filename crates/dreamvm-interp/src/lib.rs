@@ -12008,6 +12008,8 @@ impl InterpreterExecutionRootRole {
 struct ResidentYieldingRootSlot {
     generation: core::num::NonZeroU64,
     value: Option<ProcessWord>,
+    previous_free: Option<usize>,
+    next_free: Option<usize>,
 }
 
 /// Process-owned stable root storage for one selected yielding continuation.
@@ -12021,6 +12023,12 @@ struct ResidentYieldingRootSlab {
     wrapper_generation: core::num::NonZeroU64,
     slots: Vec<ResidentYieldingRootSlot>,
     occupied: usize,
+    free_head: Option<usize>,
+    // Counts only, never a second word owner. Prefix work is bounded by the
+    // machine index width even when the continuation retains a large slab.
+    occupancy_index: Vec<usize>,
+    #[cfg(test)]
+    fail_next_index_reserve: bool,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -12069,6 +12077,8 @@ impl ResidentYieldingRootSlab {
             slots.push(ResidentYieldingRootSlot {
                 generation: initial_generation,
                 value: Some(value),
+                previous_free: None,
+                next_free: None,
             });
             ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
                 wrapper_generation,
@@ -12085,6 +12095,8 @@ impl ResidentYieldingRootSlab {
             slots.push(ResidentYieldingRootSlot {
                 generation: initial_generation,
                 value: Some(value),
+                previous_free: None,
+                next_free: None,
             });
             argument_ids.push(dreamvm_error::YieldingRootId::from_resident_parts(
                 wrapper_generation,
@@ -12094,14 +12106,103 @@ impl ResidentYieldingRootSlab {
         }
 
         Ok((
-            Self {
-                wrapper_generation,
-                slots,
-                occupied: total_root_count,
-            },
+            Self::from_slots(wrapper_generation, slots)?,
             ids,
             argument_ids.into_boxed_slice(),
         ))
+    }
+
+    fn from_slots(
+        wrapper_generation: core::num::NonZeroU64,
+        slots: Vec<ResidentYieldingRootSlot>,
+    ) -> Result<Self, dreamvm_error::YieldingResumeFailure> {
+        let mut occupancy_index = Vec::new();
+        occupancy_index
+            .try_reserve_exact(slots.len())
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        occupancy_index.extend(slots.iter().map(|slot| usize::from(slot.value.is_some())));
+        for index in 1..=slots.len() {
+            if let Some(parent) = index.checked_add(index & index.wrapping_neg())
+                && parent <= slots.len()
+            {
+                let count = occupancy_index[index - 1];
+                occupancy_index[parent - 1] += count;
+            }
+        }
+        let occupied = slots.iter().filter(|slot| slot.value.is_some()).count();
+        let mut slab = Self {
+            wrapper_generation,
+            slots,
+            occupied,
+            free_head: None,
+            occupancy_index,
+            #[cfg(test)]
+            fail_next_index_reserve: false,
+        };
+        for index in 0..slab.slots.len() {
+            if slab.slots[index].value.is_none() {
+                slab.link_free(index);
+            }
+        }
+        Ok(slab)
+    }
+
+    fn link_free(&mut self, index: usize) {
+        if self.slots[index].generation.get() == u64::MAX {
+            return;
+        }
+        let next = self.free_head;
+        self.slots[index].previous_free = None;
+        self.slots[index].next_free = next;
+        if let Some(next) = next {
+            self.slots[next].previous_free = Some(index);
+        }
+        self.free_head = Some(index);
+    }
+
+    fn unlink_free(&mut self, index: usize) {
+        if self.slots[index].generation.get() == u64::MAX {
+            return;
+        }
+        let previous = self.slots[index].previous_free.take();
+        let next = self.slots[index].next_free.take();
+        if let Some(previous) = previous {
+            self.slots[previous].next_free = next;
+        } else {
+            assert_eq!(
+                self.free_head,
+                Some(index),
+                "a vacant reusable root is indexed"
+            );
+            self.free_head = next;
+        }
+        if let Some(next) = next {
+            self.slots[next].previous_free = previous;
+        }
+    }
+
+    fn prefix_occupied(&self, mut end: usize) -> usize {
+        let mut count = 0;
+        while end != 0 {
+            count += self.occupancy_index[end - 1];
+            end &= end - 1;
+        }
+        count
+    }
+
+    fn update_occupancy(&mut self, index: usize, occupied: bool) {
+        let mut index = index + 1;
+        while index <= self.occupancy_index.len() {
+            if occupied {
+                self.occupancy_index[index - 1] += 1;
+            } else {
+                self.occupancy_index[index - 1] -= 1;
+            }
+            let Some(next) = index.checked_add(index & index.wrapping_neg()) else {
+                break;
+            };
+            index = next;
+        }
     }
 
     fn validate(
@@ -12181,22 +12282,15 @@ impl ResidentYieldingRootSlab {
         &mut self,
         value: ProcessWord,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
-        if let Some((index, generation)) =
-            self.slots.iter().enumerate().find_map(|(index, slot)| {
-                (slot.value.is_none())
-                    .then(|| slot.generation.get().checked_add(1))
-                    .flatten()
-                    .and_then(core::num::NonZeroU64::new)
-                    .map(|generation| (index, generation))
-            })
-        {
+        if let Some(index) = self.free_head {
+            let generation = core::num::NonZeroU64::new(self.slots[index].generation.get() + 1)
+                .expect("the vacancy chain excludes exhausted generations");
+            self.unlink_free(index);
             let slot = &mut self.slots[index];
             slot.generation = generation;
             slot.value = Some(value);
-            self.occupied = self
-                .occupied
-                .checked_add(1)
-                .expect("yielding root occupancy overflowed");
+            self.update_occupancy(index, true);
+            self.occupied += 1;
             return Ok(dreamvm_error::YieldingRootId::from_resident_parts(
                 self.wrapper_generation,
                 index,
@@ -12207,12 +12301,27 @@ impl ResidentYieldingRootSlab {
         self.slots
             .try_reserve(1)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        #[cfg(test)]
+        if core::mem::take(&mut self.fail_next_index_reserve) {
+            return Err(dreamvm_error::YieldingResumeFailure::Allocation);
+        }
+        self.occupancy_index
+            .try_reserve(1)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
         let index = self.slots.len();
+        let end = index
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::Allocation)?;
+        let begin = end - (end & end.wrapping_neg());
+        let count = self.prefix_occupied(index) - self.prefix_occupied(begin) + 1;
         let generation = core::num::NonZeroU64::MIN;
         self.slots.push(ResidentYieldingRootSlot {
             generation,
             value: Some(value),
+            previous_free: None,
+            next_free: None,
         });
+        self.occupancy_index.push(count);
         self.occupied = self
             .occupied
             .checked_add(1)
@@ -12230,6 +12339,8 @@ impl ResidentYieldingRootSlab {
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         let index = self.validate(root)?;
         self.slots[index].value = None;
+        self.update_occupancy(index, false);
+        self.link_free(index);
         self.occupied = self
             .occupied
             .checked_sub(1)
@@ -12246,6 +12357,8 @@ impl ResidentYieldingRootSlab {
             .value
             .take()
             .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        self.update_occupancy(index, false);
+        self.link_free(index);
         self.occupied = self
             .occupied
             .checked_sub(1)
@@ -12269,7 +12382,9 @@ impl ResidentYieldingRootSlab {
         {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
-        slot.value = Some(value);
+        self.unlink_free(index);
+        self.slots[index].value = Some(value);
+        self.update_occupancy(index, true);
         self.occupied = self
             .occupied
             .checked_add(1)
@@ -12302,10 +12417,7 @@ impl ResidentYieldingRootSlab {
         root: dreamvm_error::YieldingRootId,
     ) -> Result<usize, dreamvm_error::YieldingResumeFailure> {
         let index = self.validate(root)?;
-        Ok(self.slots[..index]
-            .iter()
-            .filter(|slot| slot.value.is_some())
-            .count())
+        Ok(self.prefix_occupied(index))
     }
 }
 
@@ -12339,20 +12451,24 @@ mod selected_resident_yielding_root_tests {
         let proof = dreamvm_term::execution_word_proof();
         let value = proof.small(17).unwrap();
         let wrapper = NonZeroU64::new(7).unwrap();
-        let mut slab = ResidentYieldingRootSlab {
-            wrapper_generation: wrapper,
-            slots: vec![
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            wrapper,
+            vec![
                 ResidentYieldingRootSlot {
                     generation: NonZeroU64::MIN,
                     value: Some(value),
+                    previous_free: None,
+                    next_free: None,
                 },
                 ResidentYieldingRootSlot {
                     generation: NonZeroU64::MIN,
                     value: None,
+                    previous_free: None,
+                    next_free: None,
                 },
             ],
-            occupied: 1,
-        };
+        )
+        .unwrap();
         let original = root(7, 0, 1);
         let released = root(7, 1, 1);
         let foreign = root(8, 0, 1);
@@ -12379,14 +12495,16 @@ mod selected_resident_yielding_root_tests {
         let proof = dreamvm_term::execution_word_proof();
         let value = proof.small(31).unwrap();
         let source = root(12, 0, 1);
-        let mut slab = ResidentYieldingRootSlab {
-            wrapper_generation: NonZeroU64::new(12).unwrap(),
-            slots: vec![ResidentYieldingRootSlot {
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(12).unwrap(),
+            vec![ResidentYieldingRootSlot {
                 generation: NonZeroU64::MIN,
                 value: Some(value),
+                previous_free: None,
+                next_free: None,
             }],
-            occupied: 1,
-        };
+        )
+        .unwrap();
 
         assert_eq!(slab.take(source), Ok(value));
         assert_eq!(slab.root_count(), 0);
@@ -12394,6 +12512,93 @@ mod selected_resident_yielding_root_tests {
         slab.restore_taken(source, value).unwrap();
         assert_eq!(slab.word(source), Ok(value));
         assert_eq!(slab.root_count(), 1);
+    }
+
+    fn slot(value: Option<super::ProcessWord>, generation: u64) -> ResidentYieldingRootSlot {
+        ResidentYieldingRootSlot {
+            generation: NonZeroU64::new(generation).unwrap(),
+            value,
+            previous_free: None,
+            next_free: None,
+        }
+    }
+
+    #[test]
+    fn large_slab_ranks_match_complete_collector_order_after_reuse_and_restore() {
+        let proof = dreamvm_term::execution_word_proof();
+        let mut slab =
+            ResidentYieldingRootSlab::from_slots(NonZeroU64::new(21).unwrap(), Vec::new()).unwrap();
+        let mut live = Vec::new();
+        for value in 0..8193 {
+            live.push(Some(slab.insert(proof.small(value).unwrap()).unwrap()));
+        }
+        for index in (1..live.len()).step_by(3) {
+            slab.release(live[index].take().unwrap()).unwrap();
+        }
+        // Rollback removes a vacancy from the middle of the intrusive chain.
+        let restored = live[3000].unwrap();
+        let value = slab.take(restored).unwrap();
+        let other = live[6000].take().unwrap();
+        slab.release(other).unwrap();
+        slab.restore_taken(restored, value).unwrap();
+        let reused = slab.insert(proof.small(9999).unwrap()).unwrap();
+        assert_eq!(reused.resident_parts().1, other.resident_parts().1);
+        assert_eq!(slab.word(other), Err(YieldingResumeFailure::InvalidRoot));
+        live[6000] = Some(reused);
+
+        let mut observed = Vec::new();
+        slab.visit_roots_mut(|word| observed.push(*word));
+        let mut ordinal = 0;
+        for root in live.into_iter().flatten() {
+            assert_eq!(slab.category_ordinal(root).unwrap(), ordinal);
+            assert_eq!(slab.word(root).unwrap(), observed[ordinal]);
+            ordinal += 1;
+        }
+        assert_eq!(ordinal, slab.root_count());
+    }
+
+    #[test]
+    fn failed_new_slot_reservation_keeps_root_identity_and_occupancy() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(41).unwrap();
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(22).unwrap(),
+            vec![slot(Some(value), 1)],
+        )
+        .unwrap();
+        let original = root(22, 0, 1);
+        slab.fail_next_index_reserve = true;
+        assert_eq!(slab.insert(value), Err(YieldingResumeFailure::Allocation));
+        assert_eq!(slab.root_count(), 1);
+        assert_eq!(slab.word(original), Ok(value));
+        assert_eq!(slab.category_ordinal(original), Ok(0));
+        assert_eq!(slab.slots.len(), slab.occupancy_index.len());
+        let inserted = slab.insert(value).unwrap();
+        assert_eq!(inserted, root(22, 1, 1));
+        assert_eq!(slab.category_ordinal(inserted), Ok(1));
+    }
+
+    #[test]
+    fn exhausted_slot_generation_never_reenters_vacancy_chain() {
+        let proof = dreamvm_term::execution_word_proof();
+        let value = proof.small(43).unwrap();
+        let mut slab = ResidentYieldingRootSlab::from_slots(
+            NonZeroU64::new(23).unwrap(),
+            vec![slot(Some(value), u64::MAX)],
+        )
+        .unwrap();
+        let exhausted = root(23, 0, u64::MAX);
+        let taken = slab.take(exhausted).unwrap();
+        slab.restore_taken(exhausted, taken).unwrap();
+        assert_eq!(slab.word(exhausted), Ok(value));
+        slab.release(exhausted).unwrap();
+        let fresh = slab.insert(value).unwrap();
+        assert_eq!(fresh, root(23, 1, 1));
+        assert_eq!(
+            slab.word(exhausted),
+            Err(YieldingResumeFailure::InvalidRoot)
+        );
+        assert_eq!(slab.category_ordinal(fresh), Ok(0));
     }
 
     struct DropProbe(Arc<AtomicBool>);
@@ -12431,14 +12636,16 @@ mod selected_resident_yielding_root_tests {
         });
         let mut wrapper = ResidentYieldingBif {
             continuation: Some(Box::new(DropProbe(Arc::clone(&dropped)))),
-            roots: ResidentYieldingRootSlab {
-                wrapper_generation: NonZeroU64::new(9).unwrap(),
-                slots: vec![ResidentYieldingRootSlot {
+            roots: ResidentYieldingRootSlab::from_slots(
+                NonZeroU64::new(9).unwrap(),
+                vec![ResidentYieldingRootSlot {
                     generation: NonZeroU64::MIN,
                     value: None,
+                    previous_free: None,
+                    next_free: None,
                 }],
-                occupied: 0,
-            },
+            )
+            .unwrap(),
             origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(9).unwrap(),
@@ -12724,24 +12931,30 @@ mod selected_resident_yielding_snapshot_tests {
         let proof = dreamvm_term::execution_word_proof();
         let mut wrapper = ResidentYieldingBif {
             continuation: None,
-            roots: ResidentYieldingRootSlab {
-                wrapper_generation: NonZeroU64::new(7).unwrap(),
-                slots: vec![
+            roots: ResidentYieldingRootSlab::from_slots(
+                NonZeroU64::new(7).unwrap(),
+                vec![
                     ResidentYieldingRootSlot {
                         generation: NonZeroU64::MIN,
                         value: Some(proof.small(10).unwrap()),
+                        previous_free: None,
+                        next_free: None,
                     },
                     ResidentYieldingRootSlot {
                         generation: NonZeroU64::MIN,
                         value: None,
+                        previous_free: None,
+                        next_free: None,
                     },
                     ResidentYieldingRootSlot {
                         generation: NonZeroU64::MIN,
                         value: Some(proof.small(20).unwrap()),
+                        previous_free: None,
+                        next_free: None,
                     },
                 ],
-                occupied: 2,
-            },
+            )
+            .unwrap(),
             origin: None,
             map_snapshots: ResidentYieldingMapSnapshotSlab {
                 wrapper_generation: NonZeroU64::new(7).unwrap(),
