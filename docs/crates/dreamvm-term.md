@@ -79,6 +79,14 @@ the caught panic payload. It cannot promise a destructor retry. A separately
 returned `Arc` remains ordinary Rust ownership. Resource and binary terminal
 paths must still retire each independent role with incident containment.
 
+The private bounded semantic map lookup cursor compares prepared keys across
+backings and hands a found value off as one independently owned result. A
+rejected nested Store projection retains its exact source for retry. ETS
+`SelectedTraceSemanticOperation::MapLookup` supplies an input path and a
+program key node. The interpreter still needs to resolve both to retained
+owners, drive this cursor across reductions, and install its result in the ETS
+semantic reply. Receive `MapLookup` routes remain pending until that join exists.
+
 The narrow audited unsafe representation is confined to the canonical
 execution-word and B5 storage modules selected by ADRs 0013 and 0049. The
 old unsafe arena, cons slab, and owning tagged-word kernels are absent.

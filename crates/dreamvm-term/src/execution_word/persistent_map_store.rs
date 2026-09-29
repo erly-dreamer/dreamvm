@@ -6436,6 +6436,12 @@ enum OwnedSemanticResultProjectionRejection {
     Publish(OwnedTermPublicationRejection),
 }
 
+enum OwnedSemanticMapLookupFinishRejection {
+    Lookup(PersistentMapRejection),
+    Projection(OwnedSemanticResultProjectionRejection),
+    AlreadyFinished,
+}
+
 impl OwnedSemanticRetainedMapValue {
     fn into_owned(
         self,
@@ -6473,6 +6479,8 @@ struct OwnedSemanticMapLookupCursor {
     pair: OwnedSemanticPairCursor<PreparedSemanticObject>,
     found: Option<OwnedSemanticValueLocus<PreparedSemanticObject>>,
     missing: bool,
+    retained: Option<OwnedSemanticRetainedMapValue>,
+    finished: bool,
 }
 
 impl OwnedSemanticMapLookupCursor {
@@ -6487,6 +6495,8 @@ impl OwnedSemanticMapLookupCursor {
             pair: OwnedSemanticPairCursor::new(),
             found: None,
             missing: false,
+            retained: None,
+            finished: false,
         }
     }
 
@@ -6538,12 +6548,60 @@ impl OwnedSemanticMapLookupCursor {
         Ok(Some(retained))
     }
 
+    /// Transfers a completed lookup result once. A failed nested projection
+    /// puts the exact retained Store edge back in this cursor for retry.
+    fn finish_owned(
+        &mut self,
+        map_source: &PreparedSemanticSource<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<Option<OwnedTerm>, OwnedSemanticMapLookupFinishRejection> {
+        if self.finished {
+            return Err(OwnedSemanticMapLookupFinishRejection::AlreadyFinished);
+        }
+        if self.missing {
+            self.finished = true;
+            return Ok(None);
+        }
+        if self.found.is_none() {
+            return Err(OwnedSemanticMapLookupFinishRejection::Lookup(
+                PersistentMapRejection::SemanticContract {
+                    message: "owned semantic map lookup is incomplete",
+                },
+            ));
+        }
+        if self.retained.is_none() {
+            self.retained = self
+                .retain_selected_value(map_source)
+                .map_err(OwnedSemanticMapLookupFinishRejection::Lookup)?;
+        }
+        let retained = self.retained.take().ok_or(
+            OwnedSemanticMapLookupFinishRejection::Lookup(
+                PersistentMapRejection::InvalidFragmentProjection,
+            ),
+        )?;
+        match retained.into_owned(lease) {
+            Ok(owned) => {
+                self.finished = true;
+                Ok(Some(owned))
+            }
+            Err((source, rejection)) => {
+                self.retained = Some(source);
+                Err(OwnedSemanticMapLookupFinishRejection::Projection(rejection))
+            }
+        }
+    }
+
     fn resume(
         &mut self,
         map_source: &PreparedSemanticSource<'_>,
         key_source: &PreparedSemanticSource<'_>,
         work_budget: usize,
     ) -> Result<OwnedSemanticMapLookupProgress, PersistentMapRejection> {
+        if self.finished {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic map lookup already finished",
+            });
+        }
         if work_budget == 0 {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "owned semantic map lookup needs work budget",
@@ -20865,7 +20923,12 @@ mod tests {
 
     #[test]
     fn owned_semantic_pair_retains_independent_fragment_roots() {
+        use super::super::term_domain::TermDomainOwner;
+
         let domains = TestDomains::new();
+        let (_domain, lease) = TermDomainOwner::from_runtime_claim(domains.vm.clone());
+        let (_foreign_domain, foreign_lease) =
+            TermDomainOwner::from_runtime_claim(VmIdentityDomain::new());
         let (left, left_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
         let (right, right_probe) = domains.flat_map_of_small_pairs(&[(1, 10), (2, 20)]);
         let PersistentMapPairRoot::Fragment(left) = left.into_map_pair_root() else {
@@ -21120,13 +21183,53 @@ mod tests {
                 }
             }
             assert!(missing.selected_value().unwrap().is_none());
-            assert!(missing.retain_selected_value(&left).unwrap().is_none());
-            lookup.retain_selected_value(&left).unwrap().unwrap()
+            assert!(matches!(missing.finish_owned(&left, &lease), Ok(None)));
+            assert!(matches!(
+                missing.finish_owned(&left, &lease),
+                Err(OwnedSemanticMapLookupFinishRejection::AlreadyFinished)
+            ));
+            let retained = match lookup.finish_owned(&left, &lease) {
+                Ok(Some(retained)) => retained,
+                _ => panic!("cross-backing map lookup did not retain its value"),
+            };
+            assert!(matches!(
+                lookup.finish_owned(&left, &lease),
+                Err(OwnedSemanticMapLookupFinishRejection::AlreadyFinished)
+            ));
+            let store = Arc::new(
+                PersistentMapStore::from_hamt_pairs_last_wins(
+                    domains.vm.clone(),
+                    vec![(small(1), small(10))],
+                )
+                .unwrap(),
+            );
+            let nested_probe = Arc::downgrade(&store);
+            let mut nested_lookup = OwnedSemanticMapLookupCursor::new(
+                OwnedSemanticValueLocus::Root,
+                OwnedSemanticValueLocus::Root,
+            );
+            nested_lookup.found = Some(OwnedSemanticValueLocus::Root);
+            nested_lookup.retained = Some(OwnedSemanticRetainedMapValue::Nested(
+                PersistentNestedStoreEdge::from_shared(Arc::clone(&store)),
+            ));
+            drop(store);
+            assert!(matches!(
+                nested_lookup.finish_owned(&left, &foreign_lease),
+                Err(OwnedSemanticMapLookupFinishRejection::Projection(
+                    OwnedSemanticResultProjectionRejection::Detach(_)
+                ))
+            ));
+            assert!(nested_lookup.retained.is_some());
+            assert!(nested_probe.upgrade().is_some());
+            let nested_owned = match nested_lookup.finish_owned(&left, &lease) {
+                Ok(Some(owned)) => owned,
+                _ => panic!("retry lost the retained nested Store source"),
+            };
+            drop(nested_owned);
+            assert!(nested_probe.upgrade().is_none());
+            retained
         };
         drop(schedule);
-        let OwnedSemanticRetainedMapValue::Owned(retained) = retained else {
-            panic!("portable map value unexpectedly retained a nested Store");
-        };
         assert_eq!(retained.as_portable_small(), Some(20));
         assert!(left_probe.upgrade().is_none());
         assert!(right_probe.upgrade().is_none());
