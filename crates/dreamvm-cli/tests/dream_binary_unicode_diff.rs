@@ -403,6 +403,7 @@ main(_) ->
     Pr("b7bit_empty",  unicode:bin_is_7bit(<<>>)),
     %% Non-binary: OTP NIF returns false (not badarg) -- pin the quirk.
     Pr("b7bit_atom",   unicode:bin_is_7bit(foo)),
+    Pr("b7bit_window", unicode:bin_is_7bit(<<(binary:copy(<<65>>, 40000))/binary, 128>>)),
 
     %% --- normalization: characters_to_nfc/nfd/nfkc/nfkd binary ---
     %% These are pure-Erlang in unicode.beam using unicode_util tables.

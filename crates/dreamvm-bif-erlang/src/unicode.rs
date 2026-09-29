@@ -18,7 +18,14 @@
 //! `charlist() = maybe_improper_list(char() | unicode_binary() | charlist(),
 //!                 unicode_binary() | [])`.
 
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_bif_traits::{BifArgs, NativeCall, NativeOutcome};
 use dreamvm_error::Exception;
+#[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::{
+    YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
+    YieldingResumeContext, YieldingResumeFailure, YieldingRootId, YieldingRootSeed,
+};
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -577,6 +584,7 @@ pub(crate) fn chardata_to_unicode_utf8(data: &Term) -> Option<Vec<u8>> {
 ///
 /// OTP source: `erts/emulator/beam/erl_unicode.c` `unicode_bin_is_7bit_1`;
 /// `erts/emulator/beam/bif.tab` line 510.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
 pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
     let is_7bit = match data.view() {
@@ -592,6 +600,139 @@ pub fn bif_bin_is_7bit_1(data: Term) -> Result<Term, Exception> {
         Ok(Term::atom(
             erly_symbols::Atom::from_utf8(b"false").expect("false atom"),
         ))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "unicode", name = "bin_is_7bit", arity = 1, cost = 1)]
+pub fn bif_bin_is_7bit_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(BinIs7BitSeed))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinIs7BitSeed;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for BinIs7BitSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(BinIs7BitContinuation {
+            source: *source,
+            length: None,
+            offset: 0,
+            result: true,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct BinIs7BitContinuation {
+    source: YieldingRootId,
+    length: Option<usize>,
+    offset: usize,
+    result: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BinIs7BitContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        const WINDOW: usize = 32_768;
+        let length = match self.length {
+            Some(length) => length,
+            None => {
+                let Some(length) = context.binary_len(self.source)? else {
+                    self.result = false;
+                    self.length = Some(0);
+                    return self.publish(context, 0);
+                };
+                self.length = Some(length);
+                length
+            }
+        };
+        let take = (length - self.offset).min(WINDOW);
+        if take > 0 {
+            let all_7bit = context
+                .with_binary_window(self.source, self.offset, take, |bytes| {
+                    bytes.iter().all(|byte| *byte < 128)
+                })?
+                .ok_or(YieldingResumeFailure::Projection)?;
+            self.offset += take;
+            self.result = all_7bit;
+        }
+        if !self.result || self.offset == length {
+            self.publish(context, take)
+        } else {
+            Ok(YieldingBifStep::Yielded {
+                reductions: u32::try_from(take.div_ceil(32))
+                    .expect("one binary window has bounded length"),
+            })
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl BinIs7BitContinuation {
+    fn publish(
+        &self,
+        context: &mut YieldingResumeContext<'_>,
+        work: usize,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let result = self.result;
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let value = builder.atom(erly_symbols::Atom::known(if result {
+                "true"
+            } else {
+                "false"
+            }))?;
+            builder.select_result(value)
+        })
+        .map_err(|_| YieldingResumeFailure::Build)?;
+        context.return_prepared_term_plan(plan)?;
+        Ok(YieldingBifStep::Complete {
+            reductions: u32::try_from(work.div_ceil(32))
+                .expect("one binary window has bounded length"),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for BinIs7BitContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            result => result,
+        }
     }
 }
 

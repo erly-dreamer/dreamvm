@@ -366,6 +366,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_erlang_posixtime_to_universaltime_1_selected_shim as *const (),
         stdlib::bif_erlang_universaltime_to_localtime_1_selected_shim as *const (),
         term_to_binary::bif_term_to_binary_1_selected_shim as *const (),
+        unicode::bif_bin_is_7bit_1_selected_shim as *const (),
         time_calendar::bif_erlang_is_builtin_3_selected_shim as *const (),
         time_calendar::bif_erlang_date_0_selected_shim as *const (),
         time_calendar::bif_erlang_time_0_selected_shim as *const (),
