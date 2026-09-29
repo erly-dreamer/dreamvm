@@ -1796,48 +1796,82 @@ pub struct RegionSetOwner {
     handle: Option<B5Handle>,
 }
 
-/// Scratch owner for materializing one retained nested Store as a detached
-/// Fragment. The root stays inside this term-owned carrier while the original
-/// Store edge remains with the caller across build rejection.
-pub(in crate::execution_word) struct RegionSetNestedDetachmentSource {
-    owner: RegionSetOwner,
-    root: ExecutionWord,
-}
-
-impl RegionSetNestedDetachmentSource {
-    pub(in crate::execution_word) fn build(
-        lease: &SchedulerTermLease,
-        edge: &PersistentNestedStoreEdge,
-    ) -> Result<Self, B5BuildRejection> {
-        let root = ExecutionWord::external(ExternalKind::Boxed, 1, 0)
-            .map_err(|_| B5BuildRejection::InvalidAllocationLayout)?;
-        let mut hamt_descriptors = Vec::new();
-        hamt_descriptors
-            .try_reserve_exact(1)
-            .map_err(|_| B5BuildRejection::AllocationFailure)?;
-        hamt_descriptors.push(FreshHamtDescriptorInput {
-            slot_index: 0,
-            descriptor: Some(
-                HamtDescriptor::fresh(edge.clone_for_root().into_map_pair_store()).map_err(
-                    |error| B5BuildRejection::PersistentMapStore {
-                        one_based_slot: 1,
-                        error,
-                    },
-                )?,
-            ),
-        });
-        let owner = RegionSetOwner::build(
-            lease,
-            FreshB5Input {
-                young: FreshDirectInput::empty(),
-                old: FreshDirectInput::empty(),
-                resident_descriptors: Box::new([]),
-                hamt_descriptors: hamt_descriptors.into_boxed_slice(),
-                descriptor_capacity: 1,
-            },
-        )?;
-        Ok(Self { owner, root })
-    }
+/// Seal one opaque Store edge as one canonical detached HAMT Fragment root.
+/// The work is fixed: three words, one object, one root, and one manifest edge.
+/// Store entries and transitive Store edges are never traversed. Every failure
+/// leaves the caller's edge intact for retry.
+pub(in crate::execution_word) fn seal_nested_store_owned_fragment(
+    lease: &SchedulerTermLease,
+    edge: &PersistentNestedStoreEdge,
+) -> Result<(SealedUniqueFragment, StructuralFragmentSealReport), RegionSetFragmentDetachRejection>
+{
+    lease
+        .validate_region_set_detach_open()
+        .map_err(RegionSetFragmentDetachRejection::TermDomain)?;
+    let segment = SegmentId::new(1).expect("one is a valid Fragment segment");
+    let zero = WordOffset::new(0).expect("zero is a valid Fragment offset");
+    let manifest_offset = WordOffset::new(2).expect("two is a valid Fragment offset");
+    let mut words = Vec::new();
+    words
+        .try_reserve_exact(3)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    words.push(
+        FragmentStorageWord::from_region_set_header(ObjectKind::HamtMap, 2)
+            .map_err(RegionSetFragmentDetachRejection::Word)?,
+    );
+    words.push(FragmentStorageWord::from_region_set_scalar(
+        super::super::structural_fragment::FRAGMENT_PERSISTENT_MAP_MARKER,
+    ));
+    words.push(FragmentStorageWord::from_region_set_scalar(1));
+    let mut starts = Vec::new();
+    starts
+        .try_reserve_exact(1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    starts.push(FragmentObjectStart::from_region_set_detach(
+        zero,
+        FragmentObjectShape::HamtMap,
+    ));
+    let fragment = StructuralFragmentSegment::from_region_set_detach(
+        segment,
+        WordCount::new(3).expect("three is a valid Fragment word count"),
+        words,
+        starts,
+    );
+    let mut segments = Vec::new();
+    segments
+        .try_reserve_exact(1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    segments.push(fragment);
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    roots.push(FragmentRootLocation::from_region_set_detach(
+        FragmentRootShape::Boxed,
+        segment,
+        zero,
+    ));
+    let roots = finish_exact_box(roots, 1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    let (proof, report) = FragmentStorageSealCandidate::from_region_set_detach(segments, roots)
+        .seal()
+        .map_err(|error| RegionSetFragmentDetachRejection::Structural(error.reason()))?
+        .into_parts();
+    let mut manifest = Vec::new();
+    manifest
+        .try_reserve_exact(1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    manifest.push(RegionSetDetachBinaryManifestEntry::persistent_map(
+        edge.clone_for_root().into_map_pair_store(),
+        segment,
+        manifest_offset,
+    ));
+    let manifest = finish_exact_box(manifest, 1)
+        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+    let detached = lease
+        .seal_region_set_detach(proof, manifest)
+        .map_err(RegionSetFragmentDetachRejection::Fragment)?;
+    Ok((detached, report))
 }
 
 // SAFETY: `RegionSetOwner` is the sole published owner of the allocation named
@@ -18230,7 +18264,7 @@ enum LayoutControlRejection {
 }
 
 #[derive(Debug)]
-pub(in crate::execution_word) enum B5BuildRejection {
+enum B5BuildRejection {
     TermDomain(TermDomainClockRejection),
     DirectStartCount {
         space: DirectSpace,
@@ -74744,23 +74778,40 @@ mod tests {
     }
 
     #[test]
-    fn nested_detach_source_retains_exact_store_after_rejected_build() {
+    fn nested_store_owned_fragment_seal_is_bounded_and_retains_exact_store() {
         let domain = Domain::new();
         let foreign = Domain::new();
         let store = persistent_store(&domain);
         let probe = Arc::downgrade(&store);
         let edge = PersistentNestedStoreEdge::from_shared(Arc::clone(&store));
-        assert!(matches!(
-            RegionSetNestedDetachmentSource::build(&foreign.lease, &edge),
-            Err(B5BuildRejection::ForeignPersistentMapStore { one_based_slot: 1 })
-        ));
-        let source = RegionSetNestedDetachmentSource::build(&domain.lease, &edge).unwrap();
+        assert!(seal_nested_store_owned_fragment(&foreign.lease, &edge).is_err());
+        let (fragment, report) = seal_nested_store_owned_fragment(&domain.lease, &edge).unwrap();
+        assert_eq!(report.published_words_scanned, 3);
+        assert_eq!(report.objects_indexed, 1);
+        assert_eq!(report.roots_checked, 1);
+        let many = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (0..64)
+                    .map(|value| (persistent_small(value), persistent_small(value + 100)))
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let many_edge = PersistentNestedStoreEdge::from_shared(many);
+        let (many_fragment, many_report) =
+            seal_nested_store_owned_fragment(&domain.lease, &many_edge).unwrap();
+        assert_eq!(many_report.published_words_scanned, report.published_words_scanned);
+        assert_eq!(many_report.objects_indexed, report.objects_indexed);
+        assert_eq!(many_report.roots_checked, report.roots_checked);
+        drop(many_fragment);
+        drop(many_edge);
         drop(edge);
         drop(store);
         assert!(probe.upgrade().is_some());
-        let RegionSetNestedDetachmentSource { owner, root } = source;
-        assert_eq!(root, external_word(1));
-        owner.close();
+        let owned = fragment.into_detached_root(0).unwrap().into_owned().unwrap();
+        assert!(probe.upgrade().is_some());
+        drop(owned);
         assert!(probe.upgrade().is_none());
     }
 
