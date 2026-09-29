@@ -1231,12 +1231,243 @@ pub fn bif_binary_match_3_selected<'call>(
 // binary:matches/{2,3}
 // ---------------------------------------------------------------------------
 
+/// Global search keeps only scalar match offsets outside the process heap.
+/// The subject and the growing result list stay in exact resident root slots.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MatchesSeed {
+    lo: usize,
+    hi: usize,
+    compiled: Arc<CompiledPattern>,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for MatchesSeed {
+    fn root_seed_count(&self) -> usize {
+        2
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        match index {
+            0 => Some(YieldingRootSeed::Argument(0)),
+            1 => Some(YieldingRootSeed::Nil),
+            _ => None,
+        }
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [subject, result] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        let MatchesSeed {
+            lo,
+            hi,
+            compiled,
+            scanner,
+        } = *self;
+        Ok(Box::new(MatchesContinuation {
+            subject: *subject,
+            result: *result,
+            cursor: lo,
+            hi,
+            compiled,
+            scanner,
+            found: Vec::new(),
+            building: false,
+            remaining: 0,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct MatchesContinuation {
+    subject: YieldingRootId,
+    result: YieldingRootId,
+    cursor: usize,
+    hi: usize,
+    compiled: Arc<CompiledPattern>,
+    scanner: Box<dyn FnMut(&[u8], usize, bool) -> MatchWindow>,
+    found: Vec<(usize, usize)>,
+    building: bool,
+    remaining: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl MatchesContinuation {
+    fn finish_search(&mut self) {
+        self.building = true;
+        self.remaining = self.found.len();
+    }
+
+    fn build_slice(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        // OTP charges both integer conversion and tuple/cons construction.
+        // Preparing one bounded graph per resume also bounds destination heap
+        // work and leaves the prior root intact on a failed installation.
+        const MATCHES_PER_BUILD_SLICE: usize = 2_000;
+        let start = self.remaining.saturating_sub(MATCHES_PER_BUILD_SLICE);
+        let items = &self.found[start..self.remaining];
+        if !items.is_empty() {
+            context.replace_root(self.result, &[self.result], |builder, roots| {
+                let tail = roots.get(0).expect("one retained result root");
+                let mut list = builder.existing(tail)?;
+                for &(position, length) in items.iter().rev() {
+                    let position = builder
+                        .signed_integer(i64::try_from(position).expect("validated subject size"))?;
+                    let length = builder
+                        .signed_integer(i64::try_from(length).expect("validated subject size"))?;
+                    let tuple = builder.tuple(&[position, length])?;
+                    list = builder.cons(tuple, list)?;
+                }
+                builder.select_result(list)
+            })?;
+            self.remaining = start;
+        }
+        let reductions = u32::try_from(items.len() * 2).expect("bounded build slice");
+        if self.remaining == 0 {
+            context.return_root(self.result)?;
+            Ok(YieldingBifStep::Complete { reductions })
+        } else {
+            Ok(YieldingBifStep::Yielded { reductions })
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for MatchesContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if self.building {
+            return self.build_slice(context);
+        }
+        if self.cursor == self.hi {
+            self.finish_search();
+            return self.build_slice(context);
+        }
+        // Reserve before the scanner advances, so an allocation refusal
+        // cannot consume a match that the next resume would need to replay.
+        self.found
+            .try_reserve(1)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        let count = (self.hi - self.cursor).min(MATCH_BYTES_PER_SLICE);
+        let final_window = self.cursor + count == self.hi;
+        let progress = context
+            .with_binary_window(self.subject, self.cursor, count, |bytes| {
+                (self.scanner)(bytes, self.cursor, final_window)
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        let consumed = match progress {
+            MatchWindow::Continue { consumed } | MatchWindow::Done { consumed, .. } => consumed,
+        };
+        self.cursor += consumed;
+        let reductions = consumed.div_ceil(MATCH_BYTES_PER_REDUCTION) as u32;
+        match progress {
+            MatchWindow::Continue { .. } => Ok(YieldingBifStep::Yielded { reductions }),
+            MatchWindow::Done {
+                found: Some((position, length)),
+                ..
+            } => {
+                self.found.push((position, length));
+                // The NFA can read one lookahead byte to settle a longest
+                // candidate. Revisit that byte when scanning after the
+                // nonoverlapping match instead of silently skipping it.
+                self.cursor = position + length;
+                self.scanner = selected_match_scanner(Arc::clone(&self.compiled))
+                    .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+                if self.cursor == self.hi {
+                    self.finish_search();
+                }
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+            MatchWindow::Done { found: None, .. } => {
+                self.finish_search();
+                Ok(YieldingBifStep::Yielded { reductions })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_matches_body<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    scoped: bool,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let prepared = (|| {
+        let bit_len = args
+            .with_term_ref(0, |subject| subject.bitstring_bit_len())
+            .map_err(crate::arith::selected_access_exception)?
+            .map_err(crate::arith::selected_projection_exception)?
+            .ok_or(ExceptionSpec::Badarg)?;
+        if bit_len % 8 != 0 {
+            return Err(ExceptionSpec::Badarg);
+        }
+        let size = usize::try_from(bit_len / 8).map_err(|_| ExceptionSpec::SystemLimit)?;
+        i64::try_from(size).map_err(|_| ExceptionSpec::SystemLimit)?;
+        let (lo, hi) = if scoped {
+            args.with_term_ref(2, |options| selected_match_scope(options, size))
+                .map_err(crate::arith::selected_access_exception)??
+        } else {
+            (0, size)
+        };
+        let compiled = args
+            .with_term_ref(1, selected_match_pattern)
+            .map_err(crate::arith::selected_access_exception)??;
+        let scanner = selected_match_scanner(Arc::clone(&compiled))?;
+        Ok::<_, ExceptionSpec>(MatchesSeed {
+            lo,
+            hi,
+            compiled,
+            scanner,
+        })
+    })();
+    match prepared {
+        Ok(seed) => {
+            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(seed))
+        }
+        Err(error) => call
+            .raise(error)
+            .expect("matches failure terminal available"),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 2, cost = 1)]
+pub fn bif_binary_matches_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_matches_body(call, args, false)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 3, cost = 1)]
+pub fn bif_binary_matches_3_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    selected_matches_body(call, args, true)
+}
+
 /// `binary:matches(Subject, Pattern) -> [{Start, Length}]`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 2, cost = 1)]
 pub fn bif_binary_matches_2(subject: Term, pattern: Term) -> Result<Term, Exception> {
     matches_inner(&subject, &pattern, &Term::nil())
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "matches", arity = 3, cost = 1)]
 pub fn bif_binary_matches_3(
     subject: Term,
@@ -1246,6 +1477,7 @@ pub fn bif_binary_matches_3(
     matches_inner(&subject, &pattern, &options)
 }
 
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 fn matches_inner(subject: &Term, pattern: &Term, options: &Term) -> Result<Term, Exception> {
     let bytes = match subject.view() {
         ReprView::Binary(b) => b,

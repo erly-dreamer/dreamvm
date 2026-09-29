@@ -858,8 +858,12 @@ rule. A process-owned continuation retains the subject root and NFA state,
 scans at most 40,000 borrowed bytes per resume, and charges one reduction per
 ten bytes examined. It retains a candidate across windows so a longer
 overlapping pattern still wins. The result is built in the destination as
-`{Start, Length}` or the canonical `nomatch` atom. `binary:matches/2,3` and
-compiled-pattern creation remain separate selected boundaries.
+`{Start, Length}` or the canonical `nomatch` atom. Selected
+`binary:matches/2,3` uses the same lexical validation and NFA, then resumes
+after each nonoverlapping match from its end. It retains the subject and a
+growing list as resident roots, scans bounded byte windows, and builds the
+ordered result in bounded, retry-safe list chunks. Compiled-pattern creation
+remains a separate selected boundary.
 
 ### Longest common binaries
 
