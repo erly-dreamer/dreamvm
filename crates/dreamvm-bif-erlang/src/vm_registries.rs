@@ -42,21 +42,31 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
+/// The scalar destination accepted by OTP for emulator error reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemLoggerDestination {
+    /// Resolve the registered `logger` process when delivering a report.
+    Registered,
+    /// Discard emulator reports.
+    Disabled,
+    /// Deliver to one exact local process identity.
+    Pid(dreamvm_term::Pid),
+}
+
 /// Mutable `erlang:system_flag/2` values that belong to one VM.
 ///
-/// Logger destinations are detached from the calling process heap before they
-/// enter this store. That matters for tuple values such as `{file, Path}`:
-/// retaining the caller's boxed term would leave a dangling heap reference
-/// after that process collects.
+/// The system logger retains only a rootless scalar or PID identity. Other
+/// legacy flags still detach their boxed values before entering this store.
 pub struct SystemFlagState {
     error_logger: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
-    system_logger: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
+    system_logger: std::sync::Mutex<SystemLoggerDestination>,
+    identity_domain: dreamvm_term::VmIdentityDomain,
     cpu_topology: std::sync::Mutex<dreamvm_term::OffHeapTerm>,
     outstanding_system_requests_limit: AtomicUsize,
 }
 
 impl SystemFlagState {
-    fn new() -> Self {
+    fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
         let atom = |name: &[u8]| {
             dreamvm_term::Term::atom(
                 erly_symbols::Atom::from_utf8(name).expect("system flag default atom"),
@@ -69,9 +79,8 @@ impl SystemFlagState {
             // atom when `logger_proxy` claims the role.
             // OTP: `erl_trace.c::erts_init_trace` --
             // `erts_atomic_init_nob(&system_logger, am_logger)`.
-            system_logger: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
-                b"logger",
-            ))),
+            system_logger: std::sync::Mutex::new(SystemLoggerDestination::Registered),
+            identity_domain,
             cpu_topology: std::sync::Mutex::new(dreamvm_term::OffHeapTerm::detach(&atom(
                 b"undefined",
             ))),
@@ -103,16 +112,59 @@ impl SystemFlagState {
     ///
     /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
     /// holder of the lock panicked while holding it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn swap_system_logger(&self, value: &dreamvm_term::Term) -> dreamvm_term::Term {
-        let detached = dreamvm_term::OffHeapTerm::detach(value);
+        use dreamvm_term::ReprView;
+        let next = match value.view() {
+            ReprView::Atom(atom) if atom.atom().as_str() == "logger" => {
+                SystemLoggerDestination::Registered
+            }
+            ReprView::Atom(atom) if atom.atom().as_str() == "undefined" => {
+                SystemLoggerDestination::Disabled
+            }
+            ReprView::Pid(pid) if pid.local_parts(&self.identity_domain).is_some() => {
+                SystemLoggerDestination::Pid(pid.clone())
+            }
+            _ => panic!("system_logger was validated before publication"),
+        };
+        self.swap_system_logger_destination(next).into_term()
+    }
+
+    /// Whether one PID belongs to this VM's local identity domain.
+    #[must_use]
+    pub fn accepts_system_logger_pid(&self, pid: &dreamvm_term::Pid) -> bool {
+        pid.local_parts(&self.identity_domain).is_some()
+    }
+
+    /// Render and install the prior value before publishing `next`.
+    /// A rejected result leaves the flag unchanged, and the lock orders
+    /// concurrent setters by their exact previous values.
+    pub fn commit_system_logger_after<R, E>(
+        &self,
+        next: SystemLoggerDestination,
+        render: impl FnOnce(&SystemLoggerDestination) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut current = self
+            .system_logger
+            .lock()
+            .expect("system_logger lock poisoned");
+        let result = render(&current)?;
+        *current = next;
+        Ok(result)
+    }
+
+    /// Atomically replace the destination for the emulator's dead-PID reset.
+    pub fn swap_system_logger_destination(
+        &self,
+        next: SystemLoggerDestination,
+    ) -> SystemLoggerDestination {
         std::mem::replace(
             &mut *self
                 .system_logger
                 .lock()
                 .expect("system_logger lock poisoned"),
-            detached,
+            next,
         )
-        .into_term()
     }
 
     /// The current system-logger destination: `logger`, `undefined`, or a
@@ -128,11 +180,17 @@ impl SystemFlagState {
     ///
     /// Panics if the `system_logger` `Mutex` is poisoned, i.e. a prior
     /// holder of the lock panicked while holding it.
+    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub fn system_logger(&self) -> dreamvm_term::Term {
+        self.system_logger_destination().into_term()
+    }
+
+    /// Capture the exact rootless destination selected for a report or BIF.
+    #[must_use]
+    pub fn system_logger_destination(&self) -> SystemLoggerDestination {
         self.system_logger
             .lock()
             .expect("system_logger lock poisoned")
-            .as_term()
             .clone()
     }
 
@@ -158,6 +216,17 @@ impl SystemFlagState {
     pub fn swap_outstanding_system_requests_limit(&self, value: usize) -> usize {
         self.outstanding_system_requests_limit
             .swap(value, Ordering::AcqRel)
+    }
+}
+
+#[cfg(not(feature = "term-heap-kernel-migration"))]
+impl SystemLoggerDestination {
+    fn into_term(self) -> dreamvm_term::Term {
+        match self {
+            Self::Registered => dreamvm_term::Term::atom(erly_symbols::Atom::known("logger")),
+            Self::Disabled => dreamvm_term::Term::atom(erly_symbols::Atom::known("undefined")),
+            Self::Pid(pid) => dreamvm_term::Term::pid(pid),
+        }
     }
 }
 
@@ -833,7 +902,7 @@ impl VmRegistries {
             prepared_code: Arc::new(crate::prepared_code::PreparedCodeRegistry::new()),
             gc_accounting: Arc::new(dreamvm_gc::GcAccounting::new()),
             runtime_metrics: Arc::new(dreamvm_resources::runtime_metrics::RuntimeMetrics::new()),
-            system_flags: Arc::new(SystemFlagState::new()),
+            system_flags: Arc::new(SystemFlagState::new(identity_domain.clone())),
             spawn_defaults,
             cookies: RwLock::new(CookieStore::default()),
             is_alive: std::sync::atomic::AtomicBool::new(false),

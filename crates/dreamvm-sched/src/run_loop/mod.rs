@@ -629,16 +629,9 @@ pub(crate) struct PendingEmulatorErrorReport {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     system_logger: Term,
     #[cfg(feature = "term-heap-kernel-migration")]
-    system_logger: PendingSelectedSystemLogger,
+    system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
     #[cfg(feature = "term-heap-kernel-migration")]
     recipe: SelectedEncodeRecipe,
-}
-
-#[cfg(feature = "term-heap-kernel-migration")]
-enum PendingSelectedSystemLogger {
-    Registered,
-    Disabled,
-    Pid(DreamPid),
 }
 
 /// Complete selected emulator report source sealed before owner close.
@@ -742,7 +735,7 @@ impl PendingEmulatorErrorReport {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn prepare(
         process: &dreamvm_process::Process,
-        system_logger: &Term,
+        system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
         reason: OwnedTerm,
         distributed: bool,
         timestamp_us: i64,
@@ -752,13 +745,6 @@ impl PendingEmulatorErrorReport {
             .group_leader
             .clone()
             .unwrap_or_else(|| process.pid.clone());
-        let selected_logger = match system_logger.view() {
-            ReprView::Pid(pid) => PendingSelectedSystemLogger::Pid(pid.clone()),
-            ReprView::Atom(atom) if atom.atom().as_str() == "logger" => {
-                PendingSelectedSystemLogger::Registered
-            }
-            _ => PendingSelectedSystemLogger::Disabled,
-        };
         let recipe = match SelectedEncodeRecipe::try_from_owned(SelectedEmulatorErrorReportEncode {
             source: source.clone(),
             group_leader: group_leader.clone(),
@@ -770,7 +756,7 @@ impl PendingEmulatorErrorReport {
             Err(failure) => return Err(failure.source.reason),
         };
         Ok(Self {
-            system_logger: selected_logger,
+            system_logger,
             recipe,
         })
     }
@@ -938,7 +924,11 @@ impl BeamSlotDriver<'_> {
         post_effect: &mut PostBeamSlotEffect,
     ) {
         let log_if_undelivered = matches!(class, ExceptionClass::Error | ExceptionClass::Throw);
-        let system_logger = self.env.vm_registries.system_flags.system_logger();
+        let system_logger = self
+            .env
+            .vm_registries
+            .system_flags
+            .system_logger_destination();
         let distributed = self
             .env
             .vm_registries
@@ -947,7 +937,7 @@ impl BeamSlotDriver<'_> {
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
         let emulator_report = PendingEmulatorErrorReport::prepare(
             active.process(),
-            &system_logger,
+            system_logger,
             caught_reason.clone(),
             distributed,
             timestamp_us,
@@ -2692,7 +2682,7 @@ impl Scheduler {
     #[cfg(feature = "term-heap-kernel-migration")]
     fn resolve_selected_system_logger_destination(
         &mut self,
-        destination: PendingSelectedSystemLogger,
+        destination: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
     ) -> Option<DreamPid> {
         let atom_table = &self.env.atom_table;
         let system_flags = &self.env.vm_registries.system_flags;
@@ -2705,16 +2695,21 @@ impl Scheduler {
                 }
             };
             match destination {
-                PendingSelectedSystemLogger::Pid(pid) if residents.is_alive_observed(&pid) => {
+                dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Pid(pid)
+                    if residents.is_alive_observed(&pid) =>
+                {
                     Some(pid)
                 }
-                PendingSelectedSystemLogger::Pid(_) => {
-                    system_flags
-                        .swap_system_logger(&Term::atom(erly_symbols::Atom::known("logger")));
+                dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Pid(_) => {
+                    system_flags.swap_system_logger_destination(
+                        dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Registered,
+                    );
                     registered_logger(residents)
                 }
-                PendingSelectedSystemLogger::Registered => registered_logger(residents),
-                PendingSelectedSystemLogger::Disabled => None,
+                dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Registered => {
+                    registered_logger(residents)
+                }
+                dreamvm_bif_erlang::vm_registries::SystemLoggerDestination::Disabled => None,
             }
         })
     }
