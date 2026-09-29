@@ -440,6 +440,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         dreamvm_build_info_selected::bif_dreamvm_build_info_0_selected_shim as *const (),
         dreamvm_mod::bif_dreamvm_resource_info_0_selected_shim as *const (),
         dreamvm_mod::bif_dreamvm_resource_info_1_selected_shim as *const (),
+        dreamvm_mod::bif_dreamvm_blocking_pool_info_0_selected_shim as *const (),
         re::bif_re_version_0_selected_shim as *const (),
         zlib_mod::bif_zlib_open_nif_selected_shim as *const (),
         zlib_mod::bif_zlib_close_nif_selected_shim as *const (),

@@ -28,8 +28,6 @@ use dreamvm_error::{
     MailboxAwaitStart, MailboxMessagePath, MailboxMessageResumeContext, MailboxResumeContext,
     MailboxResumeDisposition, MailboxResumeRecipe, ResumeFailure as MailboxResumeFailure,
 };
-#[cfg(all(test, not(feature = "term-heap-kernel-migration")))]
-use dreamvm_process::ProcessTable;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_resources::{ApplicationBuildInfo, NativeCrate, build_info};
 use dreamvm_resources::{resource_info_all, resource_info_one};
@@ -484,33 +482,6 @@ pub fn bif_dreamvm_build_info_0() -> Result<Term, Exception> {
 ///
 /// stability: experimental -- the map is still growing (the `08-observability.md`
 /// wait-profile fields are not in it yet), so the shape is not settled.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "dreamvm",
-    name = "blocking_pool_info",
-    arity = 0,
-    cost = 2,
-    wants_process = true
-)]
-pub fn bif_dreamvm_blocking_pool_info_0(
-    _caller: &Pid,
-    _table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    let accounting = &crate::vm_registries::current_or_fallback().blocking_pool;
-    let in_flight = accounting.in_flight();
-    let pool_size = match accounting.pool_size() {
-        Some(n) => Term::int(n as i64),
-        None => atom("unknown"),
-    };
-    let pairs = vec![
-        (atom("in_flight"), Term::int(in_flight as i64)),
-        (atom("pool_size"), pool_size),
-    ];
-    Ok(Term::map_from_pairs(pairs))
-}
-
-/// Read this VM's blocking pool accounting without constructing an owning
-/// term graph. The selected process row retains the old caller context.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "dreamvm",
@@ -811,134 +782,6 @@ mod tests {
             .block_on(await_native_spawn(spawn))
             .expect("native spawn reply is a value");
         assert_eq!(reply, error_tuple(reason));
-    }
-
-    /// A VM using a host-lent runtime reports an unknown ceiling rather than
-    /// guessing from Tokio's changing worker population.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn blocking_pool_info_reports_unknown_for_an_unspecified_runtime_ceiling() {
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
-
-        crate::set_current_vm(Arc::new(crate::VmRegistries::new()));
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller_key = table.spawn(SpawnOpts::default());
-        let caller = table
-            .resident_pid(&caller_key)
-            .expect("spawned caller is resident");
-
-        let info = bif_dreamvm_blocking_pool_info_0_inner(
-            &caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .expect("blocking_pool_info/0 never raises");
-        assert_eq!(
-            map_get(&info, "in_flight"),
-            Term::int(0),
-            "a quiet blocking pool has no in-flight work"
-        );
-        assert_eq!(
-            map_get(&info, "pool_size"),
-            atom("unknown"),
-            "the VM composition supplied no trustworthy ceiling"
-        );
-        crate::clear_current_vm();
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn blocking_pool_info_does_not_count_an_unrelated_pending_trap() {
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
-
-        let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let caller_key = table.spawn(SpawnOpts::default());
-        let caller = table
-            .resident_pid(&caller_key)
-            .expect("spawned caller is resident");
-        let socket_waiter = table.spawn(SpawnOpts::default());
-        let future: dreamvm_process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
-        assert!(table.install_pending_trap(&socket_waiter, future));
-        assert_eq!(table.pending_trap_count(), 1, "the trap setup is real");
-
-        let info = bif_dreamvm_blocking_pool_info_0_inner(
-            &caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut table, None),
-        )
-        .expect("blocking_pool_info/0 never raises");
-        assert_eq!(
-            map_get(&info, "in_flight"),
-            Term::int(0),
-            "an async pending trap is not blocking-pool work"
-        );
-    }
-
-    /// Two live VMs can alternate on one OS thread and one local pid without
-    /// sharing their runtime ceiling or active-work gauge.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn blocking_pool_info_alternates_between_known_and_unknown_vms() {
-        use dreamvm_atom_table::AtomTable;
-        use dreamvm_process::SpawnOpts;
-        use std::sync::Arc;
-
-        let mut known = crate::VmRegistries::new();
-        known.blocking_pool = Arc::new(
-            dreamvm_resources::blocking_pool::BlockingPoolAccounting::with_known_pool_size(7),
-        );
-        let known = Arc::new(known);
-        let unknown = Arc::new(crate::VmRegistries::new());
-        let unknown_accounting = Arc::clone(&unknown.blocking_pool);
-
-        let mut known_table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let mut unknown_table = ProcessTable::new(Arc::new(AtomTable::default()));
-        let known_key = known_table.spawn(SpawnOpts::default());
-        let known_caller = known_table
-            .resident_pid(&known_key)
-            .expect("known caller is resident");
-        let unknown_key = unknown_table.spawn(SpawnOpts::default());
-        let unknown_caller = unknown_table
-            .resident_pid(&unknown_key)
-            .expect("unknown caller is resident");
-        assert_eq!(
-            known_caller, unknown_caller,
-            "fresh nonode VMs deliberately collide on their first local pid"
-        );
-
-        crate::set_current_vm(Arc::clone(&known));
-        let info = known.blocking_pool.run_tracked(|| {
-            bif_dreamvm_blocking_pool_info_0_inner(
-                &known_caller,
-                &mut dreamvm_process::ResidentOps::bind(&mut known_table, None),
-            )
-            .expect("blocking_pool_info/0 never raises")
-        });
-        assert_eq!(map_get(&info, "pool_size"), Term::int(7));
-        assert_eq!(map_get(&info, "in_flight"), Term::int(1));
-
-        crate::set_current_vm(unknown);
-        let info = unknown_accounting.run_tracked(|| {
-            bif_dreamvm_blocking_pool_info_0_inner(
-                &unknown_caller,
-                &mut dreamvm_process::ResidentOps::bind(&mut unknown_table, None),
-            )
-            .expect("blocking_pool_info/0 never raises")
-        });
-        assert_eq!(map_get(&info, "pool_size"), atom("unknown"));
-        assert_eq!(map_get(&info, "in_flight"), Term::int(1));
-
-        crate::set_current_vm(known);
-        let info = bif_dreamvm_blocking_pool_info_0_inner(
-            &known_caller,
-            &mut dreamvm_process::ResidentOps::bind(&mut known_table, None),
-        )
-        .expect("blocking_pool_info/0 never raises");
-        assert_eq!(map_get(&info, "pool_size"), Term::int(7));
-        assert_eq!(map_get(&info, "in_flight"), Term::int(0));
-        crate::clear_current_vm();
     }
 
     // nextest isolates each test in its own process, so the build-info registry
