@@ -14292,7 +14292,15 @@ impl<'build> TermBuilder<'build> {
         for field in fields.iter().copied() {
             values.push(self.validate_value(field)?);
         }
-        let values = finish_exact_box(values, fields.len())
+        self.tuple_from_prepared_children(values)
+    }
+
+    fn tuple_from_prepared_children(
+        &mut self,
+        values: Vec<usize>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let field_count = values.len();
+        let values = finish_exact_box(values, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -14389,9 +14397,30 @@ impl<'build> TermBuilder<'build> {
             field_names.push(self.validate_value(field_name)?);
             field_values.push(self.validate_value(field_value)?);
         }
-        let field_names = finish_exact_box(field_names, fields.len())
+        self.native_record_from_prepared_children(
+            module,
+            name,
+            is_exported,
+            field_names,
+            field_values,
+        )
+    }
+
+    fn native_record_from_prepared_children(
+        &mut self,
+        module: usize,
+        name: usize,
+        is_exported: bool,
+        field_names: Vec<usize>,
+        field_values: Vec<usize>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        let field_count = field_names.len();
+        if field_values.len() != field_count {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let field_names = finish_exact_box(field_names, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        let fields = finish_exact_box(field_values, fields.len())
+        let fields = finish_exact_box(field_values, field_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         self.nodes
             .try_reserve(1)
@@ -15220,6 +15249,40 @@ pub enum SelectedTermBuildStep<'a> {
 pub struct SelectedTermBuildSession {
     builder: TermBuilder<'static>,
     stack: Vec<BuiltTerm<'static>>,
+    pending: Option<SelectedTermBuildPending>,
+}
+
+enum SelectedTermBuildPending {
+    Tuple {
+        start: usize,
+        next: usize,
+        fields: Vec<usize>,
+    },
+    List {
+        start: usize,
+        next: usize,
+        tail: BuiltTerm<'static>,
+    },
+    Map {
+        start: usize,
+        next: usize,
+        pairs: Vec<(BuiltTerm<'static>, BuiltTerm<'static>)>,
+    },
+    NativeRecord {
+        start: usize,
+        next: usize,
+        module: usize,
+        name: usize,
+        field_names: Vec<usize>,
+        fields: Vec<usize>,
+    },
+}
+
+/// Progress after one bounded selected decoded-child staging slice.
+#[doc(hidden)]
+pub enum SelectedTermBuildProgress {
+    Pending { work: usize },
+    Complete { work: usize },
 }
 
 impl SelectedTermBuildSession {
@@ -15229,7 +15292,269 @@ impl SelectedTermBuildSession {
         Self {
             builder: TermBuilder::new(0),
             stack: Vec::new(),
+            pending: None,
         }
+    }
+
+    /// Advance one postfix instruction, staging at most `budget` wide children.
+    ///
+    /// # Errors
+    ///
+    /// Returns a term build rejection. The caller discards this partial
+    /// session and retries from its retained recipe.
+    pub fn apply_bounded(
+        &mut self,
+        step: SelectedTermBuildStep<'_>,
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let budget = budget.max(1);
+        match step {
+            SelectedTermBuildStep::Tuple(count) => self.resume_tuple(count, budget),
+            SelectedTermBuildStep::List(count) => self.resume_list(count, budget),
+            SelectedTermBuildStep::Map {
+                pair_count,
+                budget: map_budget,
+            } => self.resume_map(pair_count, map_budget, budget),
+            SelectedTermBuildStep::NativeRecord {
+                module,
+                name,
+                is_exported,
+                field_names,
+            } => self.resume_native_record(module, name, is_exported, field_names, budget),
+            step => {
+                if self.pending.is_some() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                self.apply_simple(step)?;
+                Ok(SelectedTermBuildProgress::Complete { work: 1 })
+            }
+        }
+    }
+
+    fn finish_stack_step(
+        &mut self,
+        start: usize,
+        value: BuiltTerm<'static>,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        if start == self.stack.len() {
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        }
+        self.stack.truncate(start);
+        self.stack.push(value);
+        Ok(())
+    }
+
+    fn resume_tuple(
+        &mut self,
+        count: usize,
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let (start, mut next, mut fields) = match self.pending.take() {
+            Some(SelectedTermBuildPending::Tuple {
+                start,
+                next,
+                fields,
+            }) if fields.capacity() == count && fields.len() == next && next <= count => {
+                (start, next, fields)
+            }
+            None => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_capacity(&fields, count) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                (start, 0, fields)
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        let mut work = 0;
+        while next < count && work < budget {
+            fields.push(self.builder.validate_value(self.stack[start + next])?);
+            next += 1;
+            work += 1;
+        }
+        if next < count {
+            self.pending = Some(SelectedTermBuildPending::Tuple {
+                start,
+                next,
+                fields,
+            });
+            return Ok(SelectedTermBuildProgress::Pending { work });
+        }
+        let value = self.builder.tuple_from_prepared_children(fields)?;
+        self.finish_stack_step(start, value)?;
+        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
+    }
+
+    fn resume_list(
+        &mut self,
+        count: usize,
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let (start, mut next, mut tail) = match self.pending.take() {
+            Some(SelectedTermBuildPending::List { start, next, tail }) if next <= count => {
+                (start, next, tail)
+            }
+            None => {
+                let tail_index = self
+                    .stack
+                    .len()
+                    .checked_sub(1)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let start = tail_index
+                    .checked_sub(count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                (start, count, self.stack[tail_index])
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        let mut work = 0;
+        while next != 0 && work < budget {
+            tail = self.builder.cons(self.stack[start + next - 1], tail)?;
+            next -= 1;
+            work += 1;
+        }
+        if next != 0 {
+            self.pending = Some(SelectedTermBuildPending::List { start, next, tail });
+            return Ok(SelectedTermBuildProgress::Pending { work });
+        }
+        self.finish_stack_step(start, tail)?;
+        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
+    }
+
+    fn resume_map(
+        &mut self,
+        pair_count: usize,
+        map_budget: CanonicalMapBuildBudget,
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let child_count = pair_count
+            .checked_mul(2)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let (start, mut next, mut pairs) = match self.pending.take() {
+            Some(SelectedTermBuildPending::Map { start, next, pairs })
+                if next <= pair_count && pairs.len() == next =>
+            {
+                (start, next, pairs)
+            }
+            None => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(child_count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let mut pairs = Vec::new();
+                pairs
+                    .try_reserve_exact(pair_count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                (start, 0, pairs)
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        let mut work = 0;
+        while next < pair_count && work < budget {
+            let index = start + next * 2;
+            pairs.push((self.stack[index], self.stack[index + 1]));
+            next += 1;
+            work += 1;
+        }
+        if next < pair_count {
+            self.pending = Some(SelectedTermBuildPending::Map { start, next, pairs });
+            return Ok(SelectedTermBuildProgress::Pending { work });
+        }
+        let value = self.builder.canonical_map(&pairs, map_budget)?;
+        self.finish_stack_step(start, value)?;
+        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
+    }
+
+    fn resume_native_record(
+        &mut self,
+        module_atom: &Atom,
+        name_atom: &Atom,
+        is_exported: bool,
+        source_names: &[Atom],
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let count = source_names.len();
+        let (start, mut next, module, name, mut field_names, mut fields) = match self.pending.take()
+        {
+            Some(SelectedTermBuildPending::NativeRecord {
+                start,
+                next,
+                module,
+                name,
+                field_names,
+                fields,
+            }) if field_names.capacity() == count
+                && fields.capacity() == count
+                && field_names.len() == next
+                && fields.len() == next
+                && next <= count =>
+            {
+                (start, next, module, name, field_names, fields)
+            }
+            None => {
+                let start = self
+                    .stack
+                    .len()
+                    .checked_sub(count)
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let module = self.builder.atom(module_atom.clone())?;
+                let module = self.builder.validate_value(module)?;
+                let name = self.builder.atom(name_atom.clone())?;
+                let name = self.builder.validate_value(name)?;
+                let mut field_names = Vec::new();
+                let mut fields = Vec::new();
+                field_names
+                    .try_reserve_exact(count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                fields
+                    .try_reserve_exact(count)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                if !has_exact_capacity(&field_names, count) || !has_exact_capacity(&fields, count) {
+                    return Err(RegionSetTermBuildRejection::Allocation);
+                }
+                (start, 0, module, name, field_names, fields)
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        let mut work = 0;
+        while next < count && work < budget {
+            let field_name = self.builder.atom(source_names[next].clone())?;
+            field_names.push(self.builder.validate_value(field_name)?);
+            fields.push(self.builder.validate_value(self.stack[start + next])?);
+            next += 1;
+            work += 1;
+        }
+        if next < count {
+            self.pending = Some(SelectedTermBuildPending::NativeRecord {
+                start,
+                next,
+                module,
+                name,
+                field_names,
+                fields,
+            });
+            return Ok(SelectedTermBuildProgress::Pending { work });
+        }
+        let value = self.builder.native_record_from_prepared_children(
+            module,
+            name,
+            is_exported,
+            field_names,
+            fields,
+        )?;
+        self.finish_stack_step(start, value)?;
+        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
     }
 
     /// Apply one portable postfix instruction without publishing a word.
@@ -15238,7 +15563,7 @@ impl SelectedTermBuildSession {
     ///
     /// Returns a plan rejection. The caller must discard this holder on
     /// rejection and retry from its retained immutable source.
-    pub fn apply(
+    fn apply_simple(
         &mut self,
         step: SelectedTermBuildStep<'_>,
     ) -> Result<(), RegionSetTermBuildRejection> {
@@ -15275,73 +15600,11 @@ impl SelectedTermBuildSession {
             SelectedTermBuildStep::MagicReference { reference, payload } => self
                 .builder
                 .magic_reference(reference.clone(), payload.clone())?,
-            SelectedTermBuildStep::Tuple(count) => {
-                let start = self
-                    .stack
-                    .len()
-                    .checked_sub(count)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                consumed = count;
-                self.builder.tuple(&self.stack[start..])?
-            }
-            SelectedTermBuildStep::List(count) => {
-                let tail_index = self
-                    .stack
-                    .len()
-                    .checked_sub(1)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let start = tail_index
-                    .checked_sub(count)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let mut tail = self.stack[tail_index];
-                for head in self.stack[start..tail_index].iter().copied().rev() {
-                    tail = self.builder.cons(head, tail)?;
-                }
-                consumed = count + 1;
-                tail
-            }
-            SelectedTermBuildStep::Map { pair_count, budget } => {
-                let child_count = pair_count
-                    .checked_mul(2)
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let start = self
-                    .stack
-                    .len()
-                    .checked_sub(child_count)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let mut pairs = Vec::new();
-                pairs
-                    .try_reserve_exact(pair_count)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for pair in self.stack[start..].chunks_exact(2) {
-                    pairs.push((pair[0], pair[1]));
-                }
-                consumed = child_count;
-                self.builder.canonical_map(&pairs, budget)?
-            }
-            SelectedTermBuildStep::NativeRecord {
-                module,
-                name,
-                is_exported,
-                field_names,
-            } => {
-                let start = self
-                    .stack
-                    .len()
-                    .checked_sub(field_names.len())
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                let module = self.builder.atom(module.clone())?;
-                let name = self.builder.atom(name.clone())?;
-                let mut fields = Vec::new();
-                fields
-                    .try_reserve_exact(field_names.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                for (field_name, field_value) in field_names.iter().zip(&self.stack[start..]) {
-                    fields.push((self.builder.atom(field_name.clone())?, *field_value));
-                }
-                consumed = field_names.len();
-                self.builder
-                    .native_record(module, name, is_exported, &fields)?
+            SelectedTermBuildStep::Tuple(_)
+            | SelectedTermBuildStep::List(_)
+            | SelectedTermBuildStep::Map { .. }
+            | SelectedTermBuildStep::NativeRecord { .. } => {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             SelectedTermBuildStep::ExternalFun {
                 module,
@@ -15393,7 +15656,7 @@ impl SelectedTermBuildSession {
     /// Returns the term builder's reachability, capacity, or allocation
     /// rejection; the caller retains its recipe for a complete retry.
     pub fn finish(mut self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
-        if self.stack.len() != 1 {
+        if self.pending.is_some() || self.stack.len() != 1 {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         self.builder.select_result(self.stack[0])?;

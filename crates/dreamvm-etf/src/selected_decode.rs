@@ -5,8 +5,8 @@ use std::fmt;
 use dreamvm_term::{
     BuiltTerm, CanonicalMapBuildBudget, IdentityClassificationError, OwnedBinaryBytes,
     OwnedBitstringBytes, PreparedTermBuildPlan, RegionSetTermBuildRejection,
-    SelectedTermBuildSession, SelectedTermBuildStep, TermBuilder, VmIdentityDomain,
-    VmIdentityError,
+    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildStep, TermBuilder,
+    VmIdentityDomain, VmIdentityError,
 };
 use erly_etf::{Sign, Term};
 use erly_symbols::{Atom, ConstructionError, Pid as ErlPid, Port as ErlPort, Ref as ErlRef};
@@ -1716,7 +1716,8 @@ impl SelectedEtfTermBuildRecipe {
         max_ops: usize,
     ) -> Result<(Option<PreparedTermBuildPlan>, usize), RegionSetTermBuildRejection> {
         let mut work = 0;
-        while session.next < self.ops.len() && work < max_ops.max(1) {
+        let budget = max_ops.max(1);
+        while session.next < self.ops.len() && work < budget {
             let term = session
                 .term
                 .as_mut()
@@ -1726,12 +1727,18 @@ impl SelectedEtfTermBuildRecipe {
                 BuildOp::Small(value) => SelectedTermBuildStep::Small(*value),
                 BuildOp::BigInt(sign, digits) => {
                     let limbs = build_magnitude_limbs(digits)?;
-                    term.apply(SelectedTermBuildStep::IntegerMagnitude {
-                        negative: *sign == Sign::Negative,
-                        limbs: &limbs,
-                    })?;
+                    let progress = term.apply_bounded(
+                        SelectedTermBuildStep::IntegerMagnitude {
+                            negative: *sign == Sign::Negative,
+                            limbs: &limbs,
+                        },
+                        budget - work,
+                    )?;
+                    let SelectedTermBuildProgress::Complete { work: charged } = progress else {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    };
                     session.next += 1;
-                    work += 1;
+                    work += charged;
                     continue;
                 }
                 BuildOp::Float(value) => SelectedTermBuildStep::Float(*value),
@@ -1793,9 +1800,16 @@ impl SelectedEtfTermBuildRecipe {
                     environment_count: *environment_count,
                 },
             };
-            term.apply(step)?;
-            session.next += 1;
-            work += 1;
+            match term.apply_bounded(step, budget - work)? {
+                SelectedTermBuildProgress::Pending { work: charged } => {
+                    work += charged;
+                    break;
+                }
+                SelectedTermBuildProgress::Complete { work: charged } => {
+                    session.next += 1;
+                    work += charged;
+                }
+            }
         }
         if session.next != self.ops.len() {
             return Ok((None, work));
@@ -3079,6 +3093,53 @@ mod tests {
                     .unwrap(),
                 expected,
             );
+        }
+    }
+
+    #[test]
+    fn selected_plan_session_yields_within_wide_child_operations() {
+        let count = 40;
+        let tuple = (0..count)
+            .map(|value| BuildOp::Small(value as i64))
+            .chain([BuildOp::Tuple(count)])
+            .collect::<Vec<_>>();
+        let list = (0..count)
+            .map(|value| BuildOp::Small(value as i64))
+            .chain([BuildOp::Nil, BuildOp::List(count)])
+            .collect::<Vec<_>>();
+        let map = (0..count)
+            .flat_map(|value| [BuildOp::Small(value as i64), BuildOp::Small(1)])
+            .chain([BuildOp::Map(count)])
+            .collect::<Vec<_>>();
+        let native_record = (0..count)
+            .map(|value| BuildOp::Small(value as i64))
+            .chain([BuildOp::NativeRecord {
+                module: Atom::known("fixture"),
+                name: Atom::known("record"),
+                is_exported: true,
+                field_names: vec![Atom::known("field"); count].into_boxed_slice(),
+            }])
+            .collect::<Vec<_>>();
+        for ops in [tuple, list, map, native_record] {
+            let recipe = SelectedEtfTermBuildRecipe {
+                ops: ops.into_boxed_slice(),
+                atoms: Box::new([]),
+                semantic_work: 1_000,
+                scalar_bytes: 0,
+            };
+            let mut session = recipe.start_plan_session();
+            let mut paused_inside_op = false;
+            loop {
+                let before = session.next;
+                let (plan, work) = recipe.resume_plan_session(&mut session, 7).unwrap();
+                assert!((1..=7).contains(&work));
+                paused_inside_op |= plan.is_none() && session.next == before;
+                if plan.is_some() {
+                    break;
+                }
+            }
+            assert!(paused_inside_op);
+            assert!(recipe.prepare_plan().is_ok());
         }
     }
 

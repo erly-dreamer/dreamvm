@@ -198,9 +198,9 @@ pub use region_set::{
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermRef,
     RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags,
-    SelectedTermBuildSession, SelectedTermBuildStep, TermBuildAtomResolver,
-    TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort, TermBuildRootMap,
-    TermBuildRootMapRejection, TermBuilder,
+    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildStep,
+    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use region_set::{
     RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,
