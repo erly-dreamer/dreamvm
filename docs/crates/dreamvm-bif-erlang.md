@@ -441,11 +441,17 @@ exercises invalid calls. The selected mutation-admission probe checks that a
 refused result cannot update a cell. Raw callbacks and their specialized JIT
 helper are retired. Direct ETF encode and VM-bound decode recover equal identity
 and shared state only while the original allocation remains live; expired or
-foreign shells remain ordinary references. The four selected ETF MFAs are
+foreign shells remain ordinary references. The selected ETF MFAs are
 ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+Selected `erlang:external_size/{1,2}` uses that rooted encoder stream to
+measure the complete uncompressed ETF output without building a result
+binary or saving MagicRef state. Its two-argument form validates the same
+options as `term_to_binary/2`, including compression levels, but compression
+does not change the returned size. The pinned OTP differential covers the
+minor-version, local, and bad-option cases.
 Selected `erlang:binary_to_term/{1,2}` are the sole BEAM decode routes.
 Their inverse owning-term callbacks are retired; `/2` parses `safe`, `used`,
 and capability-gated DREAM limits through its selected lexical continuation.
