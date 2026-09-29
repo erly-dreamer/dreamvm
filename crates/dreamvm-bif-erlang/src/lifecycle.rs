@@ -15,12 +15,9 @@
 //!
 //! DREAM honours flush by routing the flush=true integer-status path through
 //! the scheduler's halt-drain (the same `SchedulerIo::pending_halt` channel
-//! `init:stop` uses, but without the application-shutdown walk). The intercept
-//! lives in `dreamvm-interp`'s `dispatch_erlang_runtime_bif` because only the
-//! interpreter holds the `ProcessBifCtx::halt_request` handle to the scheduler.
-//! These BIF bodies remain the immediate-exit fallthrough: they are reached for
-//! `flush=false`, `abort`, the slogan form, and any off-slot caller (e.g. the
-//! daemon) that has no scheduler drain to arm.
+//! `init:stop` uses, but without the application-shutdown walk). The selected
+//! interpreter intercept owns `halt/2`: it uses that drain or calls the
+//! immediate exit helper for `flush=false`, `abort`, and the slogan form.
 //!
 //! ## disconnect_node
 //!
@@ -457,12 +454,9 @@ pub fn drain_node_flag_changes_on(
 /// Separates *validation* from *execution* so unit tests can exercise the
 /// argument-parsing logic without terminating the process.
 ///
-/// Produced by [`parse_halt_status`]; consumed by the BIF bodies.
-///
-/// `pub` so the interpreter's `erlang:halt` intercept (layer 7) can reuse the
-/// same OTP-faithful argument validation before deciding whether to route the
-/// halt through the scheduler's halt-drain (flush=true) or exit immediately
-/// (flush=false / `abort` / slogan).
+/// Produced by the halt status parsers and consumed by the interpreter's
+/// `erlang:halt` intercept. The selected interpreter chooses scheduler drain
+/// for a flushing integer status and immediate exit for the other forms.
 #[derive(Debug, PartialEq)]
 pub enum HaltAction {
     /// Exit the OS process. Code is already masked to the `i32` range.
@@ -834,151 +828,6 @@ pub fn execute_selected_halt_immediate(action: HaltAction, flush: bool) -> ! {
                 slogan = %slogan,
                 "erlang:halt/2 requested a crash dump slogan; DREAM exits without a dump"
             );
-            flush_std_io();
-            dreamvm_resources::process_exit::exit(1)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:halt/0
-// ---------------------------------------------------------------------------
-
-/// `erlang:halt/0` -- terminate the VM with exit code 0.
-///
-/// Equivalent to `erlang:halt(0, [])` per OTP `erlang.erl:3357`. The default
-/// is `flush=true`: the interpreter's `erlang:halt` intercept routes this
-/// through the scheduler halt-drain so pending io reaches the tty before the
-/// VM exits. This BIF body is the immediate-exit fallthrough (off-slot
-/// callers); it flushes buffered stdio then exits, bypassing all catch frames.
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `halt/0`.
-/// Real BIF in ERTS: `halt_2(0, [])` (flush=1 default) ->
-/// `erts_halt(0, -1 /* flush_timeout: -1 == infinity */)`.
-// #[interp_override_ok]
-// The interp's dispatch_erlang_runtime_bif intercept routes the flush=true
-// integer path through the scheduler halt-drain; this BIF body is the
-// immediate-exit fallthrough for off-slot callers.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "halt", arity = 0, cost = 1)]
-pub fn bif_halt_0() -> Result<Term, Exception> {
-    crate::prim_tty::force_restore_tty();
-    flush_std_io();
-    dreamvm_resources::process_exit::exit(0)
-}
-
-// ---------------------------------------------------------------------------
-// erlang:halt/1
-// ---------------------------------------------------------------------------
-
-/// `erlang:halt/1` -- terminate the VM.
-///
-/// Accepts:
-/// - A non-negative integer status code: exits with `(status & i32::MAX)`.
-///   OTP does not restrict to 0-255; the OS truncates high bits at the
-///   platform level (OTP `bif.c:4340`: `(int)(code & INT_MAX)`).
-/// - The atom `abort`: produces a core dump via `std::process::abort()`.
-/// - A charlist of valid Unicode scalar values: "crash dump slogan".
-///   DREAM has no crash dump writer; the slogan is logged and exit code 1
-///   is used, matching OTP's `ERTS_DUMP_EXIT` path (`bif.c:4376`).
-/// - Empty list `[]`: valid empty slogan; exits with code 1.
-///
-/// Raises `badarg` for negative integers, invalid charlists, or any other
-/// term type (including binaries -- OTP does not accept them here).
-///
-/// OTP source: `erts/preloaded/src/erlang.erl` `halt/1` (tail-calls
-/// `halt/2`); real ERTS BIF is `halt_2` in `erts/emulator/beam/bif.c`.
-// #[interp_override_ok]
-// The interp intercept routes flush=true integer status through the scheduler
-// halt-drain; this body handles the immediate exit (abort / slogan / off-slot)
-// fallthrough.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "halt", arity = 1, cost = 1)]
-pub fn bif_halt_1(status: Term) -> Result<Term, Exception> {
-    match parse_halt_status(&status)? {
-        HaltAction::ExitCode(code) => {
-            // Restore the terminal to cooked mode (our `sys_tty_reset`) before
-            // the destructor-skipping `process::exit`, then flush stdio.
-            crate::prim_tty::force_restore_tty();
-            // Integer status defaults to flush=true; flush stdio before exit.
-            flush_std_io();
-            dreamvm_resources::process_exit::exit(code)
-        }
-        // `abort` exits via abort() (OTP ERTS_ABORT_EXIT -> abort()); no flush.
-        HaltAction::Abort => {
-            crate::prim_tty::force_restore_tty();
-            dreamvm_resources::process_exit::abort()
-        }
-        HaltAction::SloganExit(slogan) => {
-            tracing::warn!(
-                slogan = %slogan,
-                "erlang:halt/1 called with crash dump slogan -- \
-                 DREAM does not write erl_crash.dump; exiting with code 1"
-            );
-            crate::prim_tty::force_restore_tty();
-            flush_std_io();
-            dreamvm_resources::process_exit::exit(1)
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// erlang:halt/2
-// ---------------------------------------------------------------------------
-
-/// `erlang:halt/2` -- terminate the VM with options.
-///
-/// Status forms are the same as `halt/1`. Options is a proplist that may
-/// contain:
-/// - `{flush, true | false}`: when `true` (the default), pending io is
-///   drained before exit; when `false`, the VM exits immediately. The drain
-///   for the flush=true integer-status case is performed by the interpreter's
-///   `erlang:halt` intercept via the scheduler halt-drain; this BIF body
-///   honours flush for the immediate-exit fallthrough by flushing buffered
-///   stdio when `flush=true`.
-/// - `{flush_timeout, T}`: flush timeout (0..2147483647 or `infinity`).
-///   Validated for OTP compat; DREAM's halt-drain uses a fixed slot budget
-///   rather than a wall-clock timeout.
-///
-/// Unknown keys or malformed values raise `badarg`, matching OTP's
-/// `bad_options` label in `bif.c:4299`.
-///
-/// OTP source: `erts/emulator/beam/bif.c` `halt_2` (`flush ? erts_halt(...) :
-/// erts_exit(...)`).
-// #[interp_override_ok]
-// The interp intercept routes the flush=true integer path through the
-// scheduler halt-drain; this body handles flush=false / abort / slogan /
-// off-slot immediate exits.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "halt", arity = 2, cost = 1)]
-pub fn bif_halt_2(status: Term, options: Term) -> Result<Term, Exception> {
-    // Validate options before dispatching on status (OTP order). The returned
-    // flag decides whether to flush buffered stdio before the immediate exit.
-    let flush = parse_halt_options(&options)?;
-    match parse_halt_status(&status)? {
-        HaltAction::ExitCode(code) => {
-            // Restore cooked tty before the destructor-skipping exit (our
-            // `sys_tty_reset`). Independent of `flush`: the terminal must be
-            // returned to cooked mode regardless of the io-drain flag.
-            crate::prim_tty::force_restore_tty();
-            if flush {
-                flush_std_io();
-            }
-            dreamvm_resources::process_exit::exit(code)
-        }
-        // `abort` always aborts (OTP ERTS_ABORT_EXIT -> abort()); flush N/A.
-        HaltAction::Abort => {
-            crate::prim_tty::force_restore_tty();
-            dreamvm_resources::process_exit::abort()
-        }
-        HaltAction::SloganExit(slogan) => {
-            tracing::warn!(
-                slogan = %slogan,
-                "erlang:halt/2 called with crash dump slogan -- \
-                 DREAM does not write erl_crash.dump; exiting with code 1"
-            );
-            crate::prim_tty::force_restore_tty();
-            // Slogan form is the crash-dump path; OTP still flushes on exit.
             flush_std_io();
             dreamvm_resources::process_exit::exit(1)
         }
