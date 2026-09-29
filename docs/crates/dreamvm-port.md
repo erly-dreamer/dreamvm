@@ -446,6 +446,9 @@ callback and `inactive` when that callback completes. An abandoned preparation
 records neither edge. The scheduler brackets this immediate callback with the
 caller's `inactive` and `active` edges when `exclusive` and `runnable_procs`
 are both enabled, then drains the VM-wide event order before more BEAM work.
+The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
+reservation and caller bracket, including private error replies. The
+descriptor's active count stays with its sole PortTable slot across controls.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read

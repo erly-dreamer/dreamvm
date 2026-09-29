@@ -22,6 +22,8 @@ pub enum InetDriverProtocol {
 /// socket only after its reply has a committed caller destination. Until then,
 /// dropping it has no host socket effect.
 pub struct InetDriverPort {
+    /// Shared runnable-task count for immediate controls on this descriptor.
+    profile_active_workers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     protocol: InetDriverProtocol,
     name: String,
     binary_mode: bool,
@@ -275,6 +277,7 @@ impl InetDriverPort {
     #[must_use]
     pub fn new(protocol: InetDriverProtocol, name: String, binary_mode: bool) -> Self {
         Self {
+            profile_active_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             protocol,
             name,
             binary_mode,
@@ -285,6 +288,13 @@ impl InetDriverPort {
             state: InetDriverState::Unopened,
             local_options: InetDriverLocalOptions::default(),
         }
+    }
+
+    /// Share the exact port's immediate-control activity count with PortTable.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn profile_active_workers(&self) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        std::sync::Arc::clone(&self.profile_active_workers)
     }
 
     /// Driver protocol selected by the OTP linked-driver lookup.

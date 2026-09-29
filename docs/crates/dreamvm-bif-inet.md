@@ -46,6 +46,12 @@ descriptor state set by OPEN and LISTEN. Socket and event
 options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
+The linked descriptor shares a runnable-port activity count with its prepared
+ordinary control guard. That guard reserves a bounded active/inactive pair
+after preparing its exact reply and effect, then records the pair around the
+committed callback. A rejected result leaves the descriptor and profile stream
+unchanged. The scheduler adds the caller pair for `exclusive` profiling and
+drains the VM-wide order before further BEAM dispatch.
 System-profile ETF output to a linked inet Port follows OTP's ordinary driver
 command callback. The selected descriptor currently reaches only Unopened,
 Open, and Listening, where that output has no connected send effect. The Port

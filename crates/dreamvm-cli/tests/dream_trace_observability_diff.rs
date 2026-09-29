@@ -209,6 +209,25 @@ const PROBE_BODY: &str = r#"
     erlang:system_profile(undefined, []),
     erlang:port_close(RamProfilePort),
 
+    %% prim_inet adds the linked-driver control magic to GETTYPE (15).
+    %% Even the unopened descriptor's error reply is one driver callback.
+    InetProfilePort = erlang:open_port({spawn_driver, "tcp_inet"}, [binary]),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    InetProfileReply = erlang:port_control(InetProfilePort, 16#03f1a30f, []),
+    InetDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                   F(N, Acc) ->
+                       receive
+                           {profile, InetProfilePort, Activity, 0, _Stamp} ->
+                               F(N - 1, [Activity | Acc])
+                       after 30 -> lists:reverse(Acc)
+                       end
+                end,
+    InetProfileEdges = InetDrain(4, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_inet_reply", InetProfileReply),
+    Pr("sp_inet_edges", InetProfileEdges),
+    erlang:port_close(InetProfilePort),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -335,6 +354,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_ram_exclusive_order=true\n"),
         "OTP sanity: exclusive immediate RAM callback must bracket port activity; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_inet_reply=[0,101,105,110,118,97,108]\nsp_inet_edges=[active,inactive]\n"),
+        "OTP sanity: linked inet GETTYPE error is a profiled driver callback; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

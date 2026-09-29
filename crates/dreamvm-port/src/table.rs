@@ -486,6 +486,7 @@ pub struct PreparedPortRamCommand<'table, 'command> {
 pub struct PreparedInetPortControl<'table> {
     reply: Vec<u8>,
     effect: PreparedInetPortControlEffect<'table>,
+    profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -504,12 +505,18 @@ impl PreparedInetPortControl<'_> {
     }
 
     /// Publish the previously prepared socket after destination installation.
-    pub fn commit(self) {
+    /// Returns whether this callback captured a runnable-port profile edge.
+    pub fn commit(self) -> bool {
+        let captured = self
+            .profile_activity
+            .as_ref()
+            .is_some_and(|activity| activity.activate());
         match self.effect {
             PreparedInetPortControlEffect::None => {}
             PreparedInetPortControlEffect::Open(open) => open.commit(),
             PreparedInetPortControlEffect::Setopts(options) => options.commit(),
         }
+        captured
     }
 }
 
@@ -3519,8 +3526,9 @@ impl PortTable {
         let Some((driver, _, _)) = self.inet_drivers.get_mut(&port_id) else {
             return Ok(None);
         };
+        let active_workers = driver.profile_active_workers();
         let command = operation.checked_sub(INET_CONTROL_MAGIC);
-        match command {
+        let prepared = match command {
             Some(INET_REQ_GETSTATUS) => {
                 let reply = driver.local_status_reply();
                 let mut owned = Vec::new();
@@ -3531,6 +3539,7 @@ impl PortTable {
                 Ok(Some(PreparedInetPortControl {
                     reply: owned,
                     effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
                 }))
             }
             Some(INET_REQ_GETTYPE) => {
@@ -3547,6 +3556,7 @@ impl PortTable {
                 Ok(Some(PreparedInetPortControl {
                     reply: owned,
                     effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
                 }))
             }
             Some(INET_REQ_NAME) => {
@@ -3574,6 +3584,7 @@ impl PortTable {
                 Ok(Some(PreparedInetPortControl {
                     reply,
                     effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
                 }))
             }
             Some(INET_REQ_GETOPTS) => {
@@ -3592,6 +3603,7 @@ impl PortTable {
                 Ok(Some(PreparedInetPortControl {
                     reply,
                     effect: PreparedInetPortControlEffect::None,
+                    profile_activity: None,
                 }))
             }
             Some(INET_REQ_SETOPTS) => {
@@ -3602,6 +3614,7 @@ impl PortTable {
                 Ok(Some(PreparedInetPortControl {
                     reply: selected_inet_control_reply(error)?,
                     effect: PreparedInetPortControlEffect::Setopts(options),
+                    profile_activity: None,
                 }))
             }
             Some(INET_REQ_OPEN) => {
@@ -3618,10 +3631,18 @@ impl PortTable {
                         PreparedInetPortControlEffect::None,
                         PreparedInetPortControlEffect::Open,
                     ),
+                    profile_activity: None,
                 }))
             }
             _ => Err(crate::ResidentPortControlError::Badarg),
-        }
+        }?;
+        let mut prepared = prepared.expect("one supported inet control has a prepared reply");
+        let activity = self
+            .profile_activity
+            .reserve(port.clone(), active_workers)
+            .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
+        prepared.profile_activity = Some(activity);
+        Ok(Some(prepared))
     }
 
     /// Parse one linked inet bind request without mutating the host socket.
@@ -6837,7 +6858,20 @@ mod tests {
     #[cfg(feature = "term-heap-kernel-migration")]
     #[test]
     fn selected_inet_open_control_commits_only_after_reply_installation() {
+        use std::sync::atomic::AtomicU64;
+
         let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let journal = Arc::clone(&table.profile_activity);
         let owner = make_pid(&table, 1);
         let identity = table
             .prepare_selected_port_open(
@@ -6866,7 +6900,17 @@ mod tests {
             .expect("prepare unopened status")
             .expect("inet control");
         assert_eq!(unopened_status.reply_bytes(), &[1, 0, 0, 0, 0]);
-        unopened_status.commit();
+        assert!(journal.front().is_none());
+        assert!(unopened_status.commit());
+        let active = table.selected_port_profile_front().expect("active edge");
+        assert_eq!(active.port, port);
+        assert!(active.active);
+        table.selected_port_profile_pop();
+        let inactive = table.selected_port_profile_front().expect("inactive edge");
+        assert_eq!(inactive.port, port);
+        assert!(!inactive.active);
+        assert!(active.sequence < inactive.sequence);
+        table.selected_port_profile_pop();
 
         let unopened_type = table
             .prepare_inet_driver_control(&port, gettype, &[255])
