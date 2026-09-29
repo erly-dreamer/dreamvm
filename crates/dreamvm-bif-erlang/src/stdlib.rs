@@ -8534,19 +8534,46 @@ fn current_environment() -> std::sync::Arc<dreamvm_resources::env_store::EnvStor
 /// [`dreamvm_resources::env_store::EnvStore`]. VM construction seeds that
 /// table, and child processes spawned by `os:cmd` or ports inherit a snapshot.
 /// Neither reads nor writes go through the host C `environ` after construction.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "env", arity = 0, cost = 10)]
-pub fn bif_os_env_0() -> Result<Term, Exception> {
-    let mut list = Term::nil();
-    // Collect from the VM env table in reverse so the final list preserves
-    // the table's key-sorted iteration order.
+pub fn bif_os_env_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // Release the environment lock before building the result. Each pair in
+    // the snapshot remains stable if another process updates the store.
     let pairs = current_environment().snapshot();
-    for (key, val) in pairs.into_iter().rev() {
-        let key_cl = native_string_to_charlist(&key);
-        let val_cl = native_string_to_charlist(&val);
-        let pair = Term::tuple(vec![key_cl, val_cl]);
-        list = Term::cons(pair, list);
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for (key, value) in pairs.into_iter().rev() {
+            let key = build_native_env_charlist(builder, key.as_os_str())?;
+            let value = build_native_env_charlist(builder, value.as_os_str())?;
+            let pair = builder.tuple(&[key, value])?;
+            list = builder.cons(pair, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => {
+            selected_os_result_exception(call, crate::arith::selected_install_exception(rejection))
+        }
     }
-    Ok(list)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn build_native_env_charlist<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    value: &std::ffi::OsStr,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        build_cmd_charlist(builder, value.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        build_cmd_charlist(builder, value.to_string_lossy().as_bytes())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8651,34 +8678,6 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
         list = Term::cons(codepoint, list);
     }
     list
-}
-
-/// Convert one native environment string to the charlist shape used by OTP.
-///
-/// On Unix, OTP decodes a valid UTF-8 native string as Unicode. If the bytes
-/// are not valid UTF-8 it falls back to one list integer per byte. Keeping that
-/// fallback matters for `os:env/0`: the VM imports every entry from `environ`,
-/// including entries that Rust cannot represent as `String`.
-fn native_string_to_charlist(s: &std::ffi::OsStr) -> Term {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-
-        let bytes = s.as_bytes();
-        match std::str::from_utf8(bytes) {
-            Ok(text) => string_to_charlist(text),
-            Err(_) => {
-                let mut list = Term::nil();
-                for byte in bytes.iter().rev() {
-                    list = Term::cons(Term::int(i64::from(*byte)), list);
-                }
-                list
-            }
-        }
-    }
-
-    #[cfg(not(unix))]
-    string_to_charlist(&s.to_string_lossy())
 }
 
 /// `os:getenv/1` -- look up an environment variable by name.

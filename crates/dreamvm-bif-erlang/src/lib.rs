@@ -278,6 +278,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         cmp::bif_eq_selected_shim as *const (),
         stdlib::bif_xor_selected_shim as *const (),
         stdlib::bif_os_type_0_selected_shim as *const (),
+        stdlib::bif_os_env_0_selected_shim as *const (),
         stdlib::bif_os_version_0_selected_shim as *const (),
         stdlib::bif_os_timestamp_0_selected_shim as *const (),
         stdlib::bif_os_getpid_0_selected_shim as *const (),

@@ -1387,6 +1387,11 @@ the destination and retains no resident argument or result owner.
 `os:getenv/2` uses the pinned OTP `os.erl` wrapper around that BIF, including
 its default return and `badarg_with_info` error mapping.
 
+Selected `os:env/0` snapshots the same VM store and builds its sorted list of
+`{Key, Value}` charlist pairs in the caller's destination. On Unix, invalid
+UTF-8 native keys or values become byte charlists. The pinned `os.erl`
+`getenv/0` body consumes this NIF result to construct `"Key=Value"` strings.
+
 Selected `os:type/0` and `os:version/0` return the host classification and
 kernel version through lexical BIFs, building their tuples in the caller's
 destination. OTP's `os.erl` bodies delegate to `erlang:system_info(os_type)`
