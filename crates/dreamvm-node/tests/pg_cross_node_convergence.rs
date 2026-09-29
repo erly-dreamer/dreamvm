@@ -2,11 +2,10 @@
 //!
 //! # What this proves (the closed loop C7 could not)
 //!
-//! The inbound wiring test proves that a REG_SEND to the scope name reaches
-//! `handle_peer_message`, but only a live cluster proves the scope's own
-//! `discover`, `local_data`, and `update` sends enter DREAM's ordinary remote
-//! registered-name queue. This test drives that exact `HostOp::Send` route,
-//! including the scheduler outbox and node distribution FIFO.
+//! A live cluster proves that REG_SEND to the scope name reaches the pg host
+//! and that its `discover`, `local_data`, and `update` sends enter DREAM's
+//! remote registered-name queue. This test drives the `HostOp::Send` route
+//! through the scheduler outbox and node distribution FIFO.
 //!
 //! This test runs TWO real `DreamNode`s against a real private `epmd` over real
 //! dist, each hosting a real `erly-pg-host-tokio` `PgHost` (no mocking). It

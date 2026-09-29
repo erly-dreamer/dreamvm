@@ -75,7 +75,6 @@ fn selected_public_integration_replacements_are_not_file_gated() {
     for retired in [
         include_str!("daemon_busy_dist_drain.rs"),
         include_str!("daemon_busy_dist_live_suspend.rs"),
-        include_str!("pg_host_wiring.rs"),
     ] {
         assert!(retired.starts_with("#![cfg(not(feature = \"term-heap-kernel-migration\"))]"));
     }
