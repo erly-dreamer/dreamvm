@@ -22,7 +22,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_distribution::DistTlsConfig;
 use dreamvm_fiber::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, selected_normal_completion};
-use dreamvm_node::{DreamNode, PendingDistSendBatch};
+use dreamvm_node::DreamNode;
 use dreamvm_process::{MonitorNodesOpts, SpawnOpts};
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::fiber::spawn_fiber;
@@ -197,15 +197,10 @@ impl MeshNode {
         .expect("fanout fiber allocates");
         let _sender = spawn_fiber(&mut self.scheduler, fiber);
         for _ in 0..64 {
-            let _ = self.scheduler.run_one();
-            let batch = PendingDistSendBatch::take_from(&mut self.scheduler);
-            if !batch.is_empty() {
-                self.node.flush_dist_send_batch(batch).await;
-            }
+            // The node claims later batches only after its durable FIFO head
+            // finishes. A send acknowledgement alone does not prove that the
+            // selected encoder and transport have delivered that batch.
             self.drive().await;
-            if sent.load(Ordering::Acquire) == 2 {
-                break;
-            }
         }
         assert_eq!(
             sent.load(Ordering::Acquire),
