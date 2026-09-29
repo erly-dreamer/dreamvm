@@ -365,17 +365,6 @@ pub fn bif_erlang_date_0_selected<'call>(
 ///
 /// OTP source: `bif.c` `time_0` (NIF stub in `erlang.erl:5095`). Uses the
 /// host's timezone via `chrono::Local`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
-pub fn bif_erlang_time_0() -> Result<Term, Exception> {
-    let dt = Local::now();
-    Ok(time_tuple(
-        dt.hour() as i64,
-        dt.minute() as i64,
-        dt.second() as i64,
-    ))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time", arity = 0, cost = 1)]
 pub fn bif_erlang_time_0_selected<'call>(
@@ -1036,29 +1025,6 @@ mod tests {
             mega * 1_000_000_000_000 + secs * 1_000_000 + us
         }
         assert!(to_us(&t2) > to_us(&t1), "now/0 must be strictly increasing");
-    }
-
-    // -- time/0 --
-
-    #[test]
-    fn time_returns_time_triple() {
-        let t = bif_erlang_time_0_inner().expect("time ok");
-        let ReprView::Tuple(elems) = t.view() else {
-            panic!("expected tuple")
-        };
-        assert_eq!(elems.len(), 3, "time/0 must return a 3-tuple");
-        let ReprView::Int(h) = elems[0].view() else {
-            panic!("hour")
-        };
-        let ReprView::Int(mi) = elems[1].view() else {
-            panic!("minute")
-        };
-        let ReprView::Int(s) = elems[2].view() else {
-            panic!("second")
-        };
-        assert!((0..=23).contains(&h), "hour in 0-23");
-        assert!((0..=59).contains(&mi), "minute in 0-59");
-        assert!((0..=59).contains(&s), "second in 0-59");
     }
 
     // -- localtime/0 --
