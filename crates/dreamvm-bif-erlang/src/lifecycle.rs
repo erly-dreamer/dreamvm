@@ -435,14 +435,6 @@ impl Default for NodeFlags {
     }
 }
 
-/// Drain standalone-test node-flag changes without constructing a scheduler.
-/// Runtime distribution loops use [`drain_node_flag_changes_on`] with their
-/// explicit VM handle.
-#[cfg(test)]
-fn drain_node_flag_changes() -> Vec<NodeFlagChange> {
-    drain_node_flag_changes_on(&current_or_fallback())
-}
-
 /// Per-VM variant for the daemon's off-slot drain. See
 /// [`update_node_pool_on`] for why the daemon passes the scheduler's explicit
 /// `Arc<VmRegistries>` rather than going through `current_or_fallback`.
@@ -2166,7 +2158,7 @@ fn selected_disconnect_node_reply<'call>(
 // erlang:set_node_flag/2 + erlang:get_node_flag/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:set_node_flag(Flag, Value)` -- set a distribution node flag.
+/// `erlang:set_node_flag(Flag, Value)` sets a distribution node flag.
 ///
 /// Stores the flag change and queues it for the daemon's event loop to apply
 /// to the live `DreamNode`. Returns the previous value of the flag.
@@ -2192,61 +2184,6 @@ fn selected_disconnect_node_reply<'call>(
 /// # Errors
 ///
 /// Raises `badarg` for an unrecognised flag or a non-boolean value.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "set_node_flag", arity = 2, cost = 2)]
-pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
-    let flag_name = match flag.view() {
-        ReprView::Atom(a) => a.atom().as_str(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let bool_val = match value.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "true" => true,
-            "false" => false,
-            _ => return Err(Exception::badarg_no_interner()),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    let vm = current_or_fallback();
-    let prev = match flag_name {
-        "hidden" => {
-            let prev = vm.node_flags.read().map(|f| f.hidden).unwrap_or(false);
-            if let Ok(mut flags) = vm.node_flags.write() {
-                flags.hidden = bool_val;
-            }
-            if let Ok(mut q) = vm.node_flag_queue.lock() {
-                q.push(NodeFlagChange::Hidden(bool_val));
-            }
-            prev
-        }
-        "listen" => {
-            let prev = vm.node_flags.read().map(|f| f.listen).unwrap_or(true);
-            if let Ok(mut flags) = vm.node_flags.write() {
-                flags.listen = bool_val;
-                // OTP net_kernel.erl:984: dist_listen=false implies hidden=true.
-                if !bool_val {
-                    flags.hidden = true;
-                }
-            }
-            if let Ok(mut q) = vm.node_flag_queue.lock() {
-                q.push(NodeFlagChange::Listen(bool_val));
-                if !bool_val {
-                    q.push(NodeFlagChange::Hidden(true));
-                }
-            }
-            prev
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    if prev {
-        Ok(atom_true())
-    } else {
-        Ok(atom(b"false"))
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedNodeFlag {
@@ -2368,7 +2305,7 @@ pub fn bif_set_node_flag_2_selected<'call>(
     }))
 }
 
-/// `erlang:get_node_flag(Flag)` -- read a distribution node flag.
+/// `erlang:get_node_flag(Flag)` reads a distribution node flag.
 ///
 /// Returns the current value of the named flag as a boolean atom.
 ///
@@ -2386,27 +2323,6 @@ pub fn bif_set_node_flag_2_selected<'call>(
 /// # Errors
 ///
 /// Raises `badarg` for an unrecognised flag.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
-pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
-    let flag_name = match flag.view() {
-        ReprView::Atom(a) => a.atom().as_str(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let vm = current_or_fallback();
-    match flag_name {
-        "hidden" => {
-            let v = vm.node_flags.read().map(|f| f.hidden).unwrap_or(false);
-            Ok(if v { atom_true() } else { atom(b"false") })
-        }
-        "listen" => {
-            let v = vm.node_flags.read().map(|f| f.listen).unwrap_or(true);
-            Ok(if v { atom_true() } else { atom(b"false") })
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 /// Read one DREAM distribution flag through the selected lexical argument.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[bif(module = "erlang", name = "get_node_flag", arity = 1, cost = 1)]
@@ -3195,103 +3111,6 @@ mod tests {
     #[test]
     fn parse_halt_options_rejects_non_list() {
         assert!(parse_halt_options(&atom_term("flush")).is_err());
-    }
-
-    // ---- set_node_flag/2 + get_node_flag/1 ----
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn set_node_flag_hidden_returns_prev_and_stores() {
-        with_test_vm(|| {
-            // Reset flag to known state (false) before the test.
-            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
-            let _ = drain_node_flag_changes();
-
-            // Set hidden = true; previous value should be false.
-            let prev = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("true")).unwrap();
-            match prev.view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "false"),
-                other => panic!("expected false atom, got {other:?}"),
-            }
-
-            // Read back via get_node_flag.
-            let got = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
-            match got.view() {
-                ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "true"),
-                other => panic!("expected true atom, got {other:?}"),
-            }
-
-            // Change should be queued.
-            let changes = drain_node_flag_changes();
-            assert!(
-                changes
-                    .iter()
-                    .any(|c| matches!(c, NodeFlagChange::Hidden(true))),
-                "hidden=true change should be queued"
-            );
-
-            // Restore.
-            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
-            let _ = drain_node_flag_changes();
-        });
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn set_node_flag_listen_false_implies_hidden_true() {
-        with_test_vm(|| {
-            // Reset flags.
-            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
-            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("true"));
-            let _ = drain_node_flag_changes();
-
-            // Set listen=false; should also set hidden=true (OTP net_kernel.erl:984).
-            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("false")).unwrap();
-
-            // hidden should now be true.
-            let hidden = bif_get_node_flag_1_inner(atom_term("hidden")).unwrap();
-            match hidden.view() {
-                ReprView::Atom(a) => assert_eq!(
-                    a.atom().as_str(),
-                    "true",
-                    "listen=false should imply hidden=true"
-                ),
-                other => panic!("expected true, got {other:?}"),
-            }
-
-            // Restore.
-            let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
-            let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("true"));
-            let _ = drain_node_flag_changes();
-        });
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn set_node_flag_rejects_unknown_flag() {
-        let result = bif_set_node_flag_2_inner(atom_term("unknown_flag"), atom_term("true"));
-        assert!(result.is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn set_node_flag_rejects_non_atom_flag() {
-        let result = bif_set_node_flag_2_inner(Term::from(42i64), atom_term("true"));
-        assert!(result.is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn set_node_flag_rejects_non_boolean_value() {
-        let result = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("yes"));
-        assert!(result.is_err());
-    }
-
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
-    #[test]
-    fn get_node_flag_rejects_unknown_flag() {
-        let result = bif_get_node_flag_1_inner(atom_term("not_a_flag"));
-        assert!(result.is_err());
     }
 
     // ---- setnode/2 ----
