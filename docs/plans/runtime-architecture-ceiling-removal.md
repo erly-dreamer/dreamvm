@@ -648,6 +648,18 @@ RegionSet convergence uses these review boundaries:
   boundary. CodeServer publication, generation lifetime, and complete literal
   holder conversion remain open, so the portable image is not yet a completed
   runtime activation path.
+
+  The selected module-literal import currently copies the Fragment graph into
+  the process RegionSet and retires its source. That copy loses the distinction
+  OTP needs for `erts_debug:size_shared/1`: `copy.c` excludes live literal
+  storage from the shared count, while `flat_size/1` counts its graph. Preserve
+  an owner-qualified literal origin through collection and transfer, backed by
+  a code-server generation lease. Before purge retires that generation, a
+  scheduler transaction must materialize matching process roots, as OTP's
+  `erts_copy_literals_gc` does. A permanent marker on the copied object would
+  report the wrong size after purge. The selected heap also needs an OTP-shaped
+  physical map-node account before either sizing BIF can report exact words;
+  its current logical HAMT event stream does not establish C BEAM node layout.
 - [ ] Account for descriptor registries and children; persistent HAMT nodes,
   roots, Fragment backings, caches, snapshots, and `Arc` operations; queued
   detached carriers; resume recipes; large nested HAMTs; and deep signal and
