@@ -43547,6 +43547,71 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Reproject a retained binary root into one exact source-relative part.
+    ///
+    /// The source keeps its typed backing lease until the scheduler's complete
+    /// root build has installed the piece. Match-context cursors remain part
+    /// of the view, so byte offsets start at the current cursor rather than
+    /// at the underlying binary's first bit.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn resident_yielding_binary_part_source(
+        &mut self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        subject: dreamvm_error::YieldingRootId,
+        byte_start: u64,
+        byte_len: u64,
+    ) -> Result<
+        Option<(
+            dreamvm_term::PreparedResidentBinaryMatchSource,
+            dreamvm_term::PreparedResidentBinaryMatchValue,
+        )>,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        let word = self
+            .yielding_bif
+            .as_ref()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?
+            .roots
+            .word(subject)?;
+        scope
+            .with_term_ref(
+                word,
+                |term| -> Result<_, dreamvm_term::RegionSetTermProjectionRejection> {
+                    let Some(source) = term.prepare_binary_match_source()? else {
+                        return Ok(None);
+                    };
+                    if !source.bits_remaining().is_multiple_of(8) {
+                        return Ok(None);
+                    }
+                    let Some(start_offset) = byte_start.checked_mul(8) else {
+                        return Ok(None);
+                    };
+                    let Some(bit_len) = byte_len.checked_mul(8) else {
+                        return Ok(None);
+                    };
+                    let Some(bit_start) = source.bit_position().checked_add(start_offset) else {
+                        return Ok(None);
+                    };
+                    if bit_start
+                        .checked_add(bit_len)
+                        .is_none_or(|end| end > source.bit_end())
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some((
+                        source,
+                        dreamvm_term::PreparedResidentBinaryMatchValue::Binary {
+                            bit_start,
+                            bit_len,
+                        },
+                    )))
+                },
+            )
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Copy one exact retained binary window into bounded host scratch.
     #[cfg(feature = "term-heap-kernel-migration")]
     #[doc(hidden)]
