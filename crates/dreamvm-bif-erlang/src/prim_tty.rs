@@ -16,9 +16,10 @@
 //! - `setlocale/1` - probes LC_CTYPE for UTF-8
 //! - `tty_select/2` - registers reader interest and arms a
 //!   one-shot readability watcher (tokio task awaiting
-//!   `AsyncFd::readable()`) that delivers `{select, TTY, Ref,
+//!   `AsyncFd::readable()`) that delivers `{select, TTY, Token,
 //!   ready_input}` to the reader process via `native_message_inbox`, the
-//!   `enif_select(ERL_NIF_SELECT_READ)` equivalent.
+//!   `enif_select(ERL_NIF_SELECT_READ)` equivalent. `Token` is the exact
+//!   second argument, including non-reference terms.
 //! - `write_nif/2` - iovec write to the TTY fd
 //! - `read_nif/3` - one dirty I/O read of at most 1024 bytes. Data and
 //!   EAGAIN/EINTR return `{ok, Binary}` and re-arm the select watcher;
@@ -32,40 +33,13 @@
 //! - `wcwidth/1` - single-codepoint terminal width
 //! - `wcswidth/1` - native-wchar byte iolist terminal width
 //!
-//! Terminfo NIFs backed by the pure-Rust `terminfo` crate:
+//! The old `Term`-based terminfo NIF family remains outside the selected
+//! production table. It needs one process-wide ncurses state owner for
+//! `setupterm`, capability lookups, expansion, and capability metadata.
 //!
-//! - `setupterm_nif/0` - loads the system terminfo entry for the `TERM`
-//!   env var into a process-global `OnceLock`. Returns `ok` on success,
-//!   `{error, {no_term, _}}` when `TERM` is unset or the entry cannot be
-//!   found or parsed.
-//! - `tigetnum_nif/1` - numeric capability lookup by short name (e.g.
-//!   `"co\0"` -> `{ok, 80}`); returns `{error, undefined}` if the
-//!   capability is not present or terminfo not loaded.
-//! - `tigetflag_nif/1` - boolean capability lookup; returns `true` /
-//!   `false`.
-//! - `tigetstr_nif/1` - string capability lookup; returns `{ok, Binary}`
-//!   on hit, `false` on miss (matches OTP's NULL-return semantics).
-//! - `tinfo_nif/0` - metadata map; structurally valid but bool/num/str
-//!   lists are empty (no consumer on the boot path needs the contents,
-//!   only the introspection example in `io_ansi:tinfo/0` doc).
-//! - `tputs_nif/2` - expand a terminfo parameterised string via
-//!   `terminfo::expand` with up to 9 numeric parameters. Returns
-//!   `{ok, Binary}`.
-//!
-//! These NIFs unblock `prim_tty:init_term/1` (`lib/kernel/src/prim_tty.erl`
-//! line 240+): `init/{State, {unix,_}}` requires `have_termcap = true`,
-//! then calls `tigetnum("co")` and `tigetflag("xn")` to seed the
-//! `#state{}` columns and `xn` fields. With these populated, `user_drv`
-//! can run to a shell-prompt boot.
-//!
-//! ## Boot integration
-//!
-//! Phase 1 ships the NIFs only. Boot still injects
-//! `-user dreamvm_user_io` in `init_get_argument_answer`
-//! (`crates/dreamvm-interp/src/lib.rs`), so `user_drv` is not started by
-//! `user_sup`. Phase 2 introduces an interactive-shell flag that suppresses
-//! the `-user` injection and lets `user_drv:start/0` fire, which then drives
-//! these NIFs from `prim_tty:init/1`. See the design doc for the staging.
+//! OTP `prim_tty:init_term/1` uses `setupterm`, `tigetnum("co")`, and
+//! `tigetflag("xn")` to initialize interactive terminal state. The selected
+//! terminfo family is required before that path can use the native NIFs.
 //!
 //! ## Termios save/restore invariant
 //!
@@ -135,12 +109,6 @@ fn atom_true() -> Term {
 }
 fn atom_false() -> Term {
     cached_atom!(FALSE, b"false")
-}
-fn atom_utf8() -> Term {
-    cached_atom!(UTF8, b"utf8")
-}
-fn atom_enotsup() -> Term {
-    cached_atom!(ENOTSUP, b"enotsup")
 }
 fn badarg() -> Exception {
     Exception::badarg_no_interner()
@@ -500,67 +468,8 @@ impl Drop for ShellState {
 }
 
 // ---------------------------------------------------------------------------
-// Typed downcast
-// ---------------------------------------------------------------------------
-
-fn with_state<F, R>(term: &Term, f: F) -> Result<R, Exception>
-where
-    F: FnOnce(&ShellState) -> Result<R, Exception>,
-{
-    let ReprView::Resource(r) = term.view() else {
-        return Err(badarg());
-    };
-    if r.type_name() != std::any::type_name::<ShellState>() {
-        return Err(badarg());
-    }
-    let state = r
-        .as_erased_any()
-        .downcast_ref::<ShellState>()
-        .ok_or_else(badarg)?;
-    f(state)
-}
-
-// ---------------------------------------------------------------------------
-// fd-atom dispatch (stdin / stdout / stderr)
-// ---------------------------------------------------------------------------
-
-/// Map the OTP fd atom (`stdin` | `stdout` | `stderr`) to the input and
-/// output standard streams a handle on it uses.
-///
-/// `prim_tty:tty_create/1` is called with one of these atoms by
-/// `prim_tty:init/1` (`{ofd, stdout}` in the options map).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn fd_atom_to_streams(t: &Term) -> Option<(StdStream, StdStream)> {
-    match t.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "stdin" => Some((StdStream::In, StdStream::Out)),
-            "stdout" => Some((StdStream::In, StdStream::Out)),
-            "stderr" => Some((StdStream::In, StdStream::Err)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // tty_create/1
 // ---------------------------------------------------------------------------
-
-/// `prim_tty:tty_create(OutFd) -> {ok, tty()} | {error, Reason}`.
-///
-/// OTP source: `erts/emulator/nifs/common/prim_tty_nif.c::tty_create_nif`.
-///
-/// Allocates a `ShellState` resource bound to the given output fd. The
-/// resource is opaque to Erlang; `tty_init/2` is the next step.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_create", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tty_create(ofd: Term) -> Result<Term, Exception> {
-    let Some((fd_in, fd_out)) = fd_atom_to_streams(&ofd) else {
-        return Ok(err_tuple(atom_enotsup()));
-    };
-    let state = ShellState::on_std(fd_in, fd_out).into_resource_ref();
-    Ok(ok_tuple(Term::resource(state)))
-}
 
 /// Build the Unix TTY resource at the selected caller destination.
 ///
@@ -1004,45 +913,6 @@ impl dreamvm_error::ResumeRecipe for TtyInitResumeRecipe {
 /// `tty_get_fd` (prim_tty_nif.c:228-239) which maps the atom to a raw
 /// fd via `atom_stdin -> fileno(stdin)` etc.  `stdin` maps to `fd_in`;
 /// `stdout` and `stderr` map to `fd_out`. Any other value is `badarg`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
-pub fn bif_prim_tty_tty_is_open(tty: Term, fd: Term) -> Result<Term, Exception> {
-    use rustix::event::{poll, PollFd, PollFlags, Timespec};
-
-    // Resolve atom fd name to fd_in (stdin) vs fd_out (stdout/stderr),
-    // matching OTP's `tty_get_fd` atom dispatch (prim_tty_nif.c:228-239).
-    let use_fd_in = match fd.view() {
-        ReprView::Atom(a) => match a.atom().as_str() {
-            "stdin" => true,
-            "stdout" | "stderr" => false,
-            _ => return Err(badarg()),
-        },
-        _ => return Err(badarg()),
-    };
-
-    with_state(&tty, |state| {
-        let borrowed = if use_fd_in {
-            state.fd_in()
-        } else {
-            state.fd_out()
-        };
-        let mut pollfds = [PollFd::new(&borrowed, PollFlags::HUP)];
-        // 0s timeout = "did the hang-up bit get set right now". A non-tty
-        // fd (CI sandbox) returns no events -- treat that as open, since a
-        // real hang-up requires the kernel to surface POLLHUP.
-        let zero = Timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        let _ = poll(&mut pollfds, Some(&zero));
-        if pollfds[0].revents().contains(PollFlags::HUP) {
-            Ok(atom_false())
-        } else {
-            Ok(atom_true())
-        }
-    })
-}
-
 /// Poll the named standard fd, as pinned `tty_is_open` does on Unix.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_is_open", arity = 2, cost = 1)]
@@ -1128,37 +998,6 @@ pub fn bif_prim_tty_tty_is_open_selected<'call>(
 /// listings still render. Returning `{ok, {0, 0}}` instead breaks the
 /// fallback and `edlin_expand:format_matches/2` is handed `Width = 0`,
 /// collapsing the multi-column listing to an empty `"\n"`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_window_size", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tty_window_size(tty: Term) -> Result<Term, Exception> {
-    with_state(&tty, |state| {
-        // Seed at -1; adopt a dimension only when the ioctl reports it
-        // strictly positive. Try the input fd first, then fall back to
-        // the output fd -- mirroring prim_tty_nif.c::tty_window_size_nif.
-        let mut width: i64 = -1;
-        let mut height: i64 = -1;
-        for fd in [state.fd_in(), state.fd_out()] {
-            if let Ok(ws) = termios::tcgetwinsize(fd) {
-                if ws.ws_col > 0 {
-                    width = ws.ws_col as i64;
-                }
-                if ws.ws_row > 0 {
-                    height = ws.ws_row as i64;
-                }
-                // The C NIF stops after the first ioctl that succeeds.
-                break;
-            }
-        }
-        if width == -1 && height == -1 {
-            return Ok(err_tuple(atom_enotsup()));
-        }
-        Ok(ok_tuple(Term::tuple(vec![
-            Term::int(width),
-            Term::int(height),
-        ])))
-    })
-}
-
 /// Read terminal dimensions from the input fd, then the output fd if the
 /// first ioctl fails. A successful zero-by-zero response becomes `enotsup`.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -1223,12 +1062,6 @@ pub fn bif_prim_tty_tty_window_size_selected<'call>(
 /// DREAM is UTF-8 internally; we report `utf8` unconditionally. The
 /// `setlocale/1` NIF additionally validates the host's LC_CTYPE -- if
 /// it disagrees, the `prim_tty.erl` code falls back via its own logic.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]
-pub fn bif_prim_tty_tty_encoding(tty: Term) -> Result<Term, Exception> {
-    with_state(&tty, |_state| Ok(atom_utf8()))
-}
-
 /// The pinned Unix NIF returns `utf8` without inspecting its argument.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tty_encoding", arity = 1, cost = 1)]

@@ -1264,10 +1264,20 @@ steps, groups complete native-endian `wchar_t` words, and calls host libc
 does, but still validates every input byte after a NUL wide character.
 
 Under the selected heap, the readiness watcher carries only the exact TTY
-resource and reader reference. It publishes a preserve-token
+resource and reader token. It publishes a preserve-token
 `OwnedMessageEnvelope`; the scheduler constructs
-`{select, TTY, Ref, ready_input}` inside the destination mailbox transaction
+`{select, TTY, Token, ready_input}` inside the destination mailbox transaction
 and applies the ordinary FIFO and wake rules.
+
+The terminfo NIF family still requires one selected host-state cut. Pinned OTP
+`setupterm_nif/0` replaces the process-wide ncurses `cur_term`; subsequent
+`tigetnum_nif/1`, `tigetflag_nif/1`, `tigetstr_nif/1`, and `tputs_nif/2` read
+that state. `tinfo_nif/0` exposes the ncurses capability-name tables. The old
+Rust `OnceLock` database retains the first result instead of replacing the
+terminal, collapses invalid string-capability names with absent capabilities,
+and returns empty introspection lists. Its `tputs` expansion also does not
+apply ncurses padding. These callbacks remain outside the selected production
+table until the shared state and result semantics are replaced together.
 
 The selected process-pole exit path remains pending at its argument boundary
 and is not admitted by the selected process table. Its future lexical row must
