@@ -28,9 +28,9 @@
 //! ### `erlang` time BIFs (shape + invariants for variable; exact for deterministic)
 //! - `erlang:now/0`: triple shape, field ranges, and strict increase.
 //! - `erlang:timestamp/0`: `{MegaSec, Sec, MicroSec}` shape, ranges.
-//! - `erlang:monotonic_time/{0,1}`: non-decreasing across calls.
-//! - `erlang:system_time/{0,1}`: plausible value range.
-//! - `erlang:time_offset/{0,1}`: non-zero, large, consistent across units.
+//! - `erlang:monotonic_time/{0,1}`: non-decreasing, large integer unit, badarg.
+//! - `erlang:system_time/{0,1}`: plausible range, large integer unit, badarg.
+//! - `erlang:time_offset/{0,1}`: non-zero, unit scaling, large unit, badarg.
 //! - `erlang:convert_time_unit/3`: exact OTP-pinned values for all flavours
 //!   (positives, negatives, floor-vs-truncate, deprecated aliases,
 //!   custom-Hz, identity, bignum result).
@@ -41,7 +41,7 @@
 //! - `erlang:system_info(os_monotonic_time_source)`: list shape.
 //!
 //! ### `os` module (mixed -- shape/invariants for variable, exact for deterministic)
-//! - `os:system_time/{0,1}`: integer, plausible.
+//! - `os:system_time/{0,1}`: integer, plausible, large unit, badarg.
 //! - `os:timestamp/0`: `{MegaSec,Sec,MicroSec}` shape and ranges.
 //! - `os:perf_counter/{0,1}`: positive integer.
 //! - `os:getenv/{1,2}`: PATH hit, miss -> false, default.
@@ -320,6 +320,7 @@ calendar_deterministic() ->
 %% 2. erlang time BIFs -- shape/invariant probes
 %% -------------------------------------------------------------------------
 erlang_time_shapes() ->
+    BigHz = 1000000000000000000000000000000,
     %% erlang:now/0 must advance strictly between successive calls.
     {NM,NS,NU} = erlang:now(),
     {NM2,NS2,NU2} = erlang:now(),
@@ -344,18 +345,24 @@ erlang_time_shapes() ->
     p("erl_mono_nondec",          norm_bool(MT2 >= MT1)),
     p("erl_mono_ns_is_int",       norm_int(erlang:monotonic_time(nanosecond))),
     p("erl_mono_ms_is_int",       norm_int(erlang:monotonic_time(millisecond))),
+    p("erl_mono_big_hz",          norm_int(erlang:monotonic_time(BigHz))),
+    p("erl_mono_bad_unit",        try erlang:monotonic_time(0) catch error:badarg -> badarg end),
 
     %% erlang:system_time/0,1
     ST0 = erlang:system_time(),
     p("erl_sysT_is_int",          norm_int(ST0)),
     ST1 = erlang:system_time(second),
     p("erl_sysT_sec_gt_1700e9",   norm_bool(ST1 > 1700000000)),
+    p("erl_sysT_big_hz",          norm_int(erlang:system_time(BigHz))),
+    p("erl_sysT_bad_unit",        try erlang:system_time(unknown_unit) catch error:badarg -> badarg end),
 
     %% erlang:time_offset/0,1 -- must be a large positive value
     TO0 = erlang:time_offset(),
     p("erl_offset_pos_int",       norm_pos_int(TO0)),
     p("erl_offset_ns_pos_int",    norm_pos_int(erlang:time_offset(nanosecond))),
-    p("erl_offset_sec_pos_int",   norm_pos_int(erlang:time_offset(second))).
+    p("erl_offset_sec_pos_int",   norm_pos_int(erlang:time_offset(second))),
+    p("erl_offset_big_hz",        norm_int(erlang:time_offset(BigHz))),
+    p("erl_offset_bad_unit",      try erlang:time_offset(-1) catch error:badarg -> badarg end).
 
 %% -------------------------------------------------------------------------
 %% 3. erlang:convert_time_unit/3 -- exact, OTP-pinned
@@ -435,9 +442,12 @@ erlang_datetime_shapes() ->
 %% 6. os time shapes
 %% -------------------------------------------------------------------------
 os_time_shapes() ->
+    BigHz = 1000000000000000000000000000000,
     %% os:system_time/0,1
     p("os_sysT_is_int",     norm_int(os:system_time())),
     p("os_sysT_sec_gt",     norm_bool(os:system_time(second) > 1700000000)),
+    p("os_sysT_big_hz",     norm_int(os:system_time(BigHz))),
+    p("os_sysT_bad_unit",   try os:system_time(1.0) catch error:badarg -> badarg end),
     %% os:timestamp/0
     {M,Sec,U} = os:timestamp(),
     p("os_ts_shape",   {is_integer(M), is_integer(Sec), is_integer(U)}),
