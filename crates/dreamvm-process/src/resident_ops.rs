@@ -7310,6 +7310,21 @@ impl<'a> ResidentOps<'a> {
         })
     }
 
+    /// Publish the OR of every selected trace-session membership for one
+    /// resident process. The session registry owns each tracer association;
+    /// this PCB field is only the aggregate event/JIT gate. The previous word
+    /// is returned so a refused enclosing settlement can restore it through
+    /// the same process-owner method before releasing its publication guard.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn set_selected_trace_aggregate(&mut self, pid: &Pid, flags: u32) -> Option<u32> {
+        self.write_process(pid, |process| {
+            let process = process?;
+            let previous = process.flags.trace_flags;
+            process.flags.trace_flags = flags;
+            Some(previous)
+        })
+    }
+
     /// Whether tracing or saved-call recording requires interpreted execution.
     #[must_use]
     pub fn jit_observability(&self, pid: &Pid) -> Option<(u32, Option<usize>)> {

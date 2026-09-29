@@ -21454,6 +21454,247 @@ fn decode_selected_process_trace_flags(
     .map_err(|_| SelectedProcessTraceFlagsRejection::Badarg)?
 }
 
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTrace4RootItem {
+    Flag(u32),
+    CpuTimestamp,
+    Tracer(dreamvm_trace::registry::SelectedTraceDestination),
+    Module(Atom),
+    BadOption,
+}
+
+/// Lend one tuple child from the canonical yielding root slab and release its
+/// temporary slot on every result, including a rejected projection.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn with_selected_trace4_tuple_child<R>(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    tuple: dreamvm_error::YieldingRootId,
+    index: usize,
+    use_child: impl FnOnce(
+        &mut dreamvm_error::YieldingResumeContext<'_>,
+        dreamvm_error::YieldingRootId,
+    ) -> Result<R, dreamvm_error::YieldingResumeFailure>,
+) -> Result<R, dreamvm_error::YieldingResumeFailure> {
+    let child = context.retain_tuple_element(tuple, index)?;
+    let result = use_child(context, child);
+    context.release_root(child)?;
+    result
+}
+
+/// Classify one rooted item using OTP's `erts_trace_flags` tuple forms. One
+/// call touches only a fixed number of roots, so the list holder can yield
+/// between elements and keep a module State root until detached ownership is
+/// ready.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn classify_selected_trace4_root_item(
+    context: &mut dreamvm_error::YieldingResumeContext<'_>,
+    head: dreamvm_error::YieldingRootId,
+    session_has_tracer: bool,
+) -> Result<SelectedTrace4RootItem, dreamvm_error::YieldingResumeFailure> {
+    if let Some(atom) = context.atom_identity(head)? {
+        return Ok(if atom.as_str() == "cpu_timestamp" {
+            SelectedTrace4RootItem::CpuTimestamp
+        } else {
+            dreamvm_trace::flags::flag_from_atom(atom.as_str()).map_or(
+                SelectedTrace4RootItem::BadOption,
+                SelectedTrace4RootItem::Flag,
+            )
+        });
+    }
+    if session_has_tracer {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    }
+    let Some(arity) = context.tuple_arity(head)? else {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    };
+    if !matches!(arity, 2 | 3)
+        || !with_selected_trace4_tuple_child(context, head, 0, |context, tag| {
+            Ok(context
+                .atom_identity(tag)?
+                .is_some_and(|atom| atom.as_str() == "tracer"))
+        })?
+    {
+        return Ok(SelectedTrace4RootItem::BadOption);
+    }
+    if arity == 3 {
+        return Ok(with_selected_trace4_tuple_child(
+            context,
+            head,
+            1,
+            |context, module| {
+                Ok(context.atom_identity(module)?.map_or(
+                    SelectedTrace4RootItem::BadOption,
+                    SelectedTrace4RootItem::Module,
+                ))
+            },
+        )?);
+    }
+    with_selected_trace4_tuple_child(context, head, 1, |context, target| {
+        Ok(match context.etf_identity(target)? {
+            Some(dreamvm_error::YieldingEtfIdentity::Pid(pid)) => SelectedTrace4RootItem::Tracer(
+                dreamvm_trace::registry::SelectedTraceDestination::Process(pid),
+            ),
+            Some(dreamvm_error::YieldingEtfIdentity::Port(port)) => SelectedTrace4RootItem::Tracer(
+                dreamvm_trace::registry::SelectedTraceDestination::Port(port),
+            ),
+            _ => SelectedTrace4RootItem::BadOption,
+        })
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4ParsedFlags {
+    flags: u32,
+    cpu_timestamp: bool,
+    explicit_tracer: Option<dreamvm_trace::registry::SelectedTraceDestination>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedTrace4ParseStep {
+    Pending { elements: u32 },
+    BadOption,
+    Ready(SelectedTrace4ParsedFlags),
+}
+
+/// Same-IP process-owned parser for the private trace/4 flag list. The list
+/// cursor and any unfinished module State stay in yielding root slots across
+/// GC and scheduler slices. Only canonical identity and detached `OwnedTerm`
+/// state can leave this holder after a complete proper list is observed.
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedTrace4FlagParser {
+    list_root: dreamvm_error::YieldingRootId,
+    pending_head: Option<dreamvm_error::YieldingRootId>,
+    pending_module_state: Option<(Atom, dreamvm_error::YieldingRootId)>,
+    session_has_tracer: bool,
+    flags: u32,
+    cpu_timestamp: bool,
+    explicit_tracer: Option<dreamvm_trace::registry::SelectedTraceDestination>,
+    terminal: bool,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedTrace4FlagParser {
+    fn new(list_root: dreamvm_error::YieldingRootId, session_has_tracer: bool) -> Self {
+        Self {
+            list_root,
+            pending_head: None,
+            pending_module_state: None,
+            session_has_tracer,
+            flags: 0,
+            cpu_timestamp: false,
+            explicit_tracer: None,
+            terminal: false,
+        }
+    }
+
+    fn retryable(error: dreamvm_error::YieldingResumeFailure) -> bool {
+        matches!(
+            error,
+            dreamvm_error::YieldingResumeFailure::Allocation
+                | dreamvm_error::YieldingResumeFailure::Build
+                | dreamvm_error::YieldingResumeFailure::RootInventory
+        )
+    }
+
+    fn advance(
+        &mut self,
+        context: &mut dreamvm_error::YieldingResumeContext<'_>,
+        work_budget: u32,
+    ) -> Result<SelectedTrace4ParseStep, dreamvm_error::YieldingResumeFailure> {
+        use dreamvm_error::{YieldingListCell, YieldingResumeFailure};
+        if self.terminal {
+            return Err(YieldingResumeFailure::AlreadyTerminal);
+        }
+        let mut elements = 0_u32;
+        let work_budget = work_budget.clamp(1, 64);
+        while elements < work_budget {
+            if let Some((module, state_root)) = self.pending_module_state.as_ref() {
+                let mut detached = match context.take_owned_roots(&[*state_root]) {
+                    Ok(detached) => detached,
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                };
+                let state = detached
+                    .pop()
+                    .ok_or(YieldingResumeFailure::BackendInvariant)?;
+                let destination = dreamvm_trace::registry::SelectedTraceDestination::Module {
+                    module: module.clone(),
+                    state,
+                };
+                self.pending_module_state = None;
+                self.explicit_tracer = Some(destination);
+                let head = self
+                    .pending_head
+                    .take()
+                    .ok_or(YieldingResumeFailure::InvalidRoot)?;
+                context.release_root(head)?;
+                elements += 1;
+                continue;
+            }
+            if self.pending_head.is_none() {
+                match context.pop_list_root(self.list_root) {
+                    Ok(YieldingListCell::Cons { head }) => self.pending_head = Some(head),
+                    Ok(YieldingListCell::Nil) => {
+                        context.release_root(self.list_root)?;
+                        self.terminal = true;
+                        return Ok(SelectedTrace4ParseStep::Ready(SelectedTrace4ParsedFlags {
+                            flags: self.flags,
+                            cpu_timestamp: self.cpu_timestamp,
+                            explicit_tracer: self.explicit_tracer.take(),
+                        }));
+                    }
+                    Ok(YieldingListCell::Improper) => {
+                        self.terminal = true;
+                        return Ok(SelectedTrace4ParseStep::BadOption);
+                    }
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let head = self
+                .pending_head
+                .ok_or(YieldingResumeFailure::InvalidRoot)?;
+            let item =
+                match classify_selected_trace4_root_item(context, head, self.session_has_tracer) {
+                    Ok(item) => item,
+                    Err(error) if Self::retryable(error) => {
+                        return Ok(SelectedTrace4ParseStep::Pending { elements });
+                    }
+                    Err(error) => return Err(error),
+                };
+            match item {
+                SelectedTrace4RootItem::Flag(flag) => self.flags |= flag,
+                SelectedTrace4RootItem::CpuTimestamp => self.cpu_timestamp = true,
+                SelectedTrace4RootItem::Tracer(destination) => {
+                    self.explicit_tracer = Some(destination);
+                }
+                SelectedTrace4RootItem::Module(module) => {
+                    match context.retain_tuple_element(head, 2) {
+                        Ok(state_root) => self.pending_module_state = Some((module, state_root)),
+                        Err(error) if Self::retryable(error) => {
+                            return Ok(SelectedTrace4ParseStep::Pending { elements });
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
+                SelectedTrace4RootItem::BadOption => {
+                    self.terminal = true;
+                    return Ok(SelectedTrace4ParseStep::BadOption);
+                }
+            }
+            context.release_root(head)?;
+            self.pending_head = None;
+            elements += 1;
+        }
+        Ok(SelectedTrace4ParseStep::Pending { elements })
+    }
+}
+
 #[cfg(all(test, feature = "term-heap-kernel-migration"))]
 mod selected_process_trace_flag_tests {
     use super::{
@@ -37882,8 +38123,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             dreamvm_process::ResidentCallTraceRecipe,
         ),
         SelectedCallTraceEmissionFailure,
-    >
-    {
+    > {
         self.validate_selected_call_trace_request(request)?;
         if self
             .selected_call_trace
@@ -63362,7 +63602,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(Err(self
                     .process
                     .request_bif_badopt_materialization("erlang", "system_flag", 2)
-                    .unwrap_or_else(InterpError::ResidentExceptionMaterializationFailed)));
+                    .unwrap_or_else(
+                        InterpError::ResidentExceptionMaterializationFailed,
+                    )));
             }
             if let Some(result) = self.try_intercept_selected_system_logger_swap(site, dest_arity) {
                 return Some(result);
@@ -64150,19 +64392,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .trace
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(rejection) = sessions.reserve_selected_tracee(
-            dreamvm_trace::registry::SESSION_DEFAULT,
-            1,
-        ) {
-            drop(sessions);
-            return Err(InterpError::SelectedTraceSemanticService {
-                resume_ip: self.process.ip,
-                allocation_retry: matches!(
-                    rejection,
-                    dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation
-                ),
-            });
-        }
+        let reservation =
+            match sessions.reserve_selected_tracee(dreamvm_trace::registry::SESSION_DEFAULT, 1) {
+                Ok(reservation) => reservation,
+                Err(rejection) => {
+                    drop(sessions);
+                    return Err(InterpError::SelectedTraceSemanticService {
+                        resume_ip: self.process.ip,
+                        allocation_retry: matches!(
+                            rejection,
+                            dreamvm_trace::registry::SelectedTraceePublicationRejection::Allocation
+                        ),
+                    });
+                }
+            };
         let mutation = self
             .proc_ctx
             .as_deref_mut()
@@ -64171,6 +64414,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .update_process_trace(&target, parsed.flags, parsed.tracer.clone(), enable);
         if mutation.is_none() {
             drop(sessions);
+            drop(reservation);
             return Err(self.selected_trace_badarg());
         }
         let Some((effective_flags, effective_tracer)) = self
@@ -64181,6 +64425,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .raw_process_trace_pair(&target)
         else {
             drop(sessions);
+            drop(reservation);
             return Err(self.selected_trace_badarg());
         };
         let effective_tracer = effective_tracer.unwrap_or_else(|| parsed.tracer.clone());
@@ -64194,12 +64439,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 ),
             }
         };
-        let publication = sessions.publish_selected_tracee(
-            dreamvm_trace::registry::SESSION_DEFAULT,
-            target.clone(),
-            publication,
-        );
+        let publication =
+            sessions.publish_selected_tracee(&reservation, target.clone(), publication);
         drop(sessions);
+        drop(reservation);
         let displaced = match publication {
             Ok(displaced) => displaced,
             Err(failure) => {
