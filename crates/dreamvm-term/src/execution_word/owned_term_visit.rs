@@ -1822,6 +1822,58 @@ impl OwnedTermVisitCursor {
 }
 
 impl OwnedTerm {
+    /// Project only a root PID or Port from an immutable owned term.
+    ///
+    /// The pair is mutually exclusive. Other root shapes return two `None`
+    /// values without descending into their graph, so even an arbitrarily
+    /// large tracer-module State takes bounded work. This is the exact root
+    /// probe used by OTP's built-in `erl_tracer:enabled/3` callback.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a malformed retained root or an identity whose sealed
+    /// Fragment shape disagrees with its joined owner.
+    pub fn trace_state_endpoint(
+        &self,
+    ) -> Result<(Option<Pid>, Option<Port>), OwnedTermVisitFailure<()>> {
+        let OwnedTermStorage::FragmentRoot(owner) = &self.storage else {
+            return Ok((None, None));
+        };
+        let (backing, resolved) = owner.projection().map_err(projection)?;
+        let shape = resolved.shape();
+        if !matches!(shape, FragmentObjectShape::Pid | FragmentObjectShape::Port) {
+            return Ok((None, None));
+        }
+        let identity = if let Some(external) = owner
+            .clone_external_identity_for_portable(resolved)
+            .map_err(projection)?
+        {
+            match external {
+                B5ExternalIdentityHandoff::Pid(pid) => (Some(pid), None),
+                B5ExternalIdentityHandoff::Port(port) => (None, Some(port)),
+                B5ExternalIdentityHandoff::Ref(_) => {
+                    return Err(OwnedTermVisitFailure::Projection);
+                }
+            }
+        } else {
+            match backing
+                .identity_projection(resolved)
+                .map_err(projection)?
+                .materialize(owner.vm())
+            {
+                LocalIdentityMaterialization::Pid(pid) => (Some(pid), None),
+                LocalIdentityMaterialization::Port(port) => (None, Some(port)),
+                LocalIdentityMaterialization::Ref(_) => {
+                    return Err(OwnedTermVisitFailure::Projection);
+                }
+            }
+        };
+        if matches!(shape, FragmentObjectShape::Pid) != identity.0.is_some() {
+            return Err(OwnedTermVisitFailure::Projection);
+        }
+        Ok(identity)
+    }
+
     /// Select one allocation-complete ordered role batch from this exact
     /// immutable source.
     ///

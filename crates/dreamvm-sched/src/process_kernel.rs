@@ -33145,23 +33145,15 @@ fn selected_trace4_associations_match(
         return Ok(true);
     }
     match (left.destination(), right.destination()) {
-        (Some(SelectedTraceDestination::Process(a)), Some(SelectedTraceDestination::Process(b))) => {
-            Ok(a == b)
-        }
-        (Some(SelectedTraceDestination::Port(a)), Some(SelectedTraceDestination::Port(b))) => {
-            Ok(a == b)
-        }
-        (
-            Some(SelectedTraceDestination::Module { module: a, .. }),
-            Some(SelectedTraceDestination::Module { module: b, .. }),
-        ) => {
-            if a != b {
-                Ok(false)
-            } else {
-                // OTP compares the complete State term with EQ. The selected
-                // detached owner has no bounded pair semantic relation yet.
-                Err(())
-            }
+        // Direct PID/Port tracers and explicit {erl_tracer, State} endpoints
+        // are the same OTP tracer identity. A non-endpoint old State is
+        // disabled by erl_tracer:enabled(trace_status, ...) regardless of its
+        // structural equality with the new State, so it cannot cause an
+        // already_traced rejection.
+        (Some(left), Some(right)) => {
+            let old = endpoint(left)?;
+            let new = endpoint(right)?;
+            Ok(old.is_some() && old == new)
         }
         (None, None) => Ok(true),
         _ => Ok(false),
@@ -33228,6 +33220,22 @@ impl RunningYieldingResumeDestination<'_, '_> {
                         Err(
                             PreparationFailure::TermDomain(_)
                             | PreparationFailure::Plan(_)
+    fn endpoint(
+        destination: SelectedTraceDestination,
+    ) -> Result<Option<(Option<DreamPid>, Option<dreamvm_term::Port>)>, ()> {
+        match destination {
+            SelectedTraceDestination::Process(pid) => Ok(Some((Some(pid), None))),
+            SelectedTraceDestination::Port(port) => Ok(Some((None, Some(port)))),
+            SelectedTraceDestination::Module { module, state } => {
+                if module.as_str() != "erl_tracer" {
+                    return Err(());
+                }
+                let endpoint = state.trace_state_endpoint().map_err(|_| ())?;
+                Ok((endpoint.0.is_some() || endpoint.1.is_some()).then_some(endpoint))
+            }
+        }
+    }
+
                             | PreparationFailure::Pins(_)
                             | PreparationFailure::RootScratchAllocationFailure,
                         ) => return Err(dreamvm_error::YieldingResumeFailure::Build),
@@ -33523,9 +33531,22 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         Ok(ops.is_alive_observed(&pid))
                     }
                     Some(SelectedTraceDestination::Port(port)) => {
-                        port_table.is_port_open(&port).map_err(|_| ())
+                        Ok(port_table.is_port_open(&port).unwrap_or(false))
                     }
-                    Some(SelectedTraceDestination::Module { .. }) => Err(()),
+                    Some(SelectedTraceDestination::Module { module, state }) => {
+                        if module.as_str() != "erl_tracer" {
+                            return Err(());
+                        }
+                        let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
+                        match (pid, port) {
+                            (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
+                            (None, Some(port)) => {
+                                Ok(port_table.is_port_open(&port).unwrap_or(false))
+                            }
+                            (None, None) => Ok(false),
+                            (Some(_), Some(_)) => Err(()),
+                        }
+                    }
                 },
             )
         });
