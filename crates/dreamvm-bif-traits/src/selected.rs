@@ -740,6 +740,16 @@ impl<'view> TermRef<'view> {
         self.joined.bitstring_bit_len()
     }
 
+    /// Return OTP's referenced allocation size for one bitstring.
+    ///
+    /// Inline values report complete bytes in their visible bit extent;
+    /// leased windows report their retained allocation, without exposing it.
+    pub fn bitstring_referenced_byte_size(
+        self,
+    ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        self.joined.bitstring_referenced_byte_size()
+    }
+
     /// Prepare one checked whole-byte binary range for a destination build.
     ///
     /// The byte extent is validated before the lower match source is

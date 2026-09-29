@@ -3566,9 +3566,8 @@ pub fn bif_binary_longest_common_suffix_1_selected<'call>(
 //   Non-bitstring argument: badarg. Although the public Erlang type spec says
 //   `binary()`, the BIF intentionally accepts partial-byte bitstrings too.
 //
-// DREAM retains the same distinction with a private window over `Arc<[u8]>`:
-// small extracted values own their bytes, while large sub-binaries retain the
-// root allocation.
+// The selected resident owner validates the binary window and reports its
+// retained lease charge, or the complete-byte count of an inline bitstring.
 
 /// `binary:referenced_byte_size(Bitstring) -> non_neg_integer()`.
 ///
@@ -3581,12 +3580,56 @@ pub fn bif_binary_longest_common_suffix_1_selected<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_binary.c`
 /// `binary_referenced_byte_size_1` (~line 2508).
 ///
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
 pub fn bif_binary_referenced_byte_size_1(binary: Term) -> Result<Term, Exception> {
     binary
         .bitstring_referenced_byte_size()
         .map(|size| Term::int(size as i64))
         .ok_or_else(Exception::badarg_no_interner)
+}
+
+/// Return the exact retained allocation size without borrowing binary bytes.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "binary", name = "referenced_byte_size", arity = 1, cost = 1)]
+pub fn bif_binary_referenced_byte_size_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let size = match args.with_term_ref(0, |binary| binary.bitstring_referenced_byte_size()) {
+        Ok(Ok(Some(size))) => match i64::try_from(size) {
+            Ok(size) => size,
+            Err(_) => {
+                return call
+                    .raise(ExceptionSpec::SystemLimit)
+                    .expect("oversized binary projection leaves the exception terminal available");
+            }
+        },
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("non-bitstring leaves the exception terminal available");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("rejected binary projection leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("rejected binary argument leaves the exception terminal available");
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.signed_integer(size)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected binary size return leaves the exception terminal available"),
+    }
 }
 
 // ---------------------------------------------------------------------------

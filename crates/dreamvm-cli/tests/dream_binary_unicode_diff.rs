@@ -26,7 +26,7 @@
 //! - `longest_common_prefix/1`, `longest_common_suffix/1` (incl. empty-list
 //!   badarg).
 //! - `first/1`, `last/1`, `at/2` -- valid and out-of-range badarg.
-//! - `referenced_byte_size/1`.
+//! - `referenced_byte_size/1`: inline partial bits and retained subbinary roots.
 //! - `list_to_bin/1` (iolist).
 //! - `compile_pattern/1`: shape tags `bm`/`ac` (the Resource is opaque --
 //!   shape-asserted, not printed).
@@ -286,6 +286,14 @@ main(_) ->
     Pr("rbs_basic",   binary:referenced_byte_size(<<"hello">>)),
     Pr("rbs_empty",   binary:referenced_byte_size(<<>>)),
     Pr("rbs_badarg",  Bg(fun() -> binary:referenced_byte_size(not_a_bin) end)),
+    Backing = binary:copy(<<42>>, 256),
+    Sub = binary:part(Backing, 8, 128),
+    Pr("rbs_sub_backing", binary:referenced_byte_size(Sub)),
+    SmallBits = binary:copy(<<1>>, 2),
+    <<Partial:9/bitstring, _:7>> = SmallBits,
+    Pr("rbs_partial_inline", binary:referenced_byte_size(Partial)),
+    <<_:1, RetainedPartial/bitstring>> = Backing,
+    Pr("rbs_partial_backing", binary:referenced_byte_size(RetainedPartial)),
 
     %% --- binary:list_to_bin/1 ---
     Pr("l2b_basic",   binary:list_to_bin([97, 98, 99])),

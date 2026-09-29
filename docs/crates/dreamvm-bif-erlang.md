@@ -873,6 +873,12 @@ enforces `index < ERTS_UINT_MAX / 8` and the subject length. Partial-byte
 subjects, empty subjects, and invalid positions raise `badarg`. The old
 owning-term callbacks are confined to the inverse profile.
 
+Selected `binary:referenced_byte_size/1` reads the resident owner's validated
+bitstring metadata. An inline partial bitstring reports its complete-byte
+count; a leased subbinary reports its original retained allocation size. The
+provider builds the integer in the destination without copying the binary or
+retaining a second backing owner. A non-bitstring raises `badarg`.
+
 Selected `binary:match/2,3` searches the borrowed subject through the same
 leftmost-longest pattern core as the existing binary operations. A lexical
 pattern may be a nonempty binary, a proper nonempty binary list, or a tagged

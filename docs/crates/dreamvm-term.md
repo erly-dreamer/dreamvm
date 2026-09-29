@@ -93,6 +93,9 @@ only a validated prefix or projected scalar into a reserved buffer, then hand
 that buffer to the owner transaction. Writable binary growth and pinning are
 owned by the selected descriptor and `BinaryOwnerLease`, with a distinct
 semantic system limit and recoverable host allocation failure.
+The lexical referenced-size projection reports complete bytes for inline
+bitstrings and the retained allocation charge for leased windows, including
+subbinaries and active writable binaries. It does not lend the backing.
 
 Identity types retain canonical `erly-symbols` equality. `AtomIndex` keeps a
 process-wide registry index for immediate encoding, but equality follows its

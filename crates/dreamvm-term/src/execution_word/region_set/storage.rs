@@ -11765,6 +11765,106 @@ impl RegionSetTermRef<'_> {
         lexical_binary_bit_len(&source).map_err(map_live_semantic_rejection)
     }
 
+    /// Return the byte size of the allocation referenced by a bitstring.
+    ///
+    /// OTP reports the retained BinRef allocation for a leased window, even
+    /// when its visible slice is shorter. An inline bitstring has no BinRef,
+    /// so its complete-byte count excludes a partial final byte. The result
+    /// carries no lease or owner coordinate outside this lexical borrow.
+    pub fn bitstring_referenced_byte_size(
+        &self,
+    ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
+        let source = LiveB5Source::open(self.owner)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let mut source_word = self.word;
+        if let DecodedExecutionWord::External(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference(slot)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor(qualified)
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(None);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            source_word = context.source;
+        }
+        let DecodedExecutionWord::Direct(reference) = source_word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Ok(None);
+        };
+        let (space, object_start, kind) = source
+            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if kind != DirectKind::Boxed {
+            return Ok(None);
+        }
+        let header = match source
+            .word(space, object_start)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            .decode_control()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        {
+            ObjectStorageControl::Header(header)
+                if matches!(header.kind(), ObjectKind::Binary | ObjectKind::BitBinary) =>
+            {
+                header
+            }
+            ObjectStorageControl::Header(_) => return Ok(None),
+            _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+        };
+        let window = source
+            .validate_binary_window(space, object_start, header)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let Some(lease) = window.lease else {
+            return Ok(Some(window.bit_len / 8));
+        };
+        let slot = u32::try_from(lease.slot_index)
+            .ok()
+            .and_then(|slot| slot.checked_add(1))
+            .and_then(NonZeroU32::new)
+            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let qualified = self
+            .owner
+            .descriptor_reference(slot)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        if qualified.generation != lease.slot_generation
+            || qualified.kind != DescriptorRecordKind::ResidentBinaryLease
+        {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let ResidentDescriptorView::BinaryLease(descriptor) = self
+            .owner
+            .project_descriptor(qualified)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+        else {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        };
+        if descriptor.generation != lease.generation
+            || descriptor.retained_words() != lease.retained_words
+        {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        u64::try_from(descriptor.owner.retained_byte_charge())
+            .map(Some)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
+    }
+
     /// Stream one selected resident bitstring prefix into reserved tail bytes.
     pub fn push_bitstring_into(
         &self,
@@ -66355,6 +66455,25 @@ mod tests {
             .unwrap();
         let callbacks = Cell::new(0_usize);
 
+        for (word, expected) in [
+            (leased, 67),
+            (unaligned, 67),
+            (empty, 0),
+            (one, 1),
+            (many, 64),
+            (partial, 1),
+            (match_context, 67),
+        ] {
+            owner
+                .with_owner_term_ref(word, |bitstring| {
+                    assert_eq!(
+                        bitstring.bitstring_referenced_byte_size().unwrap(),
+                        Some(expected)
+                    );
+                })
+                .unwrap();
+        }
+
         for (word, expected) in [(leased, 520), (partial, 9), (match_context, 516)] {
             owner
                 .with_owner_term_ref(word, |bitstring| {
@@ -66435,9 +66554,14 @@ mod tests {
         owner
             .with_owner_term_ref(aligned_match_context, |binary| {
                 assert_eq!(binary.bitstring_bit_len().unwrap(), Some(512));
-                assert_eq!(binary.as_binary_bytes().unwrap(), Some(payload[2..66].to_vec()));
                 assert_eq!(
-                    binary.with_binary_window(1, 2, |bytes| bytes.to_vec()).unwrap(),
+                    binary.as_binary_bytes().unwrap(),
+                    Some(payload[2..66].to_vec())
+                );
+                assert_eq!(
+                    binary
+                        .with_binary_window(1, 2, |bytes| bytes.to_vec())
+                        .unwrap(),
                     Some(payload[3..5].to_vec())
                 );
             })
@@ -67140,6 +67264,11 @@ mod tests {
         assert!(descriptor.owner.is_active_writable_storage());
         assert_eq!(descriptor.owner.accessible_bytes(), &[] as &[u8]);
         assert_eq!(descriptor.owner.retained_byte_charge(), 257);
+        owner
+            .with_owner_term_ref(commit.exported_root, |binary| {
+                assert_eq!(binary.bitstring_referenced_byte_size().unwrap(), Some(257));
+            })
+            .unwrap();
 
         let assert_original_is_current = |owner: &RegionSetOwner| {
             let source = LiveB5Source::open(owner).unwrap();
