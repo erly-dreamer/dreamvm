@@ -713,15 +713,22 @@ pub fn bif_erts_internal_map_to_tuple_keys(map: Term) -> Result<Term, Exception>
 /// BTreeMap); return an empty list so callers don't crash.
 ///
 /// OTP source: `erts/emulator/beam/erl_map.c` `map_hashmap_children_1`.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
     module = "erts_internal",
     name = "map_hashmap_children",
     arity = 1,
     cost = 1
 )]
-pub fn bif_erts_internal_map_hashmap_children(_node: Term) -> Result<Term, Exception> {
+pub fn bif_erts_internal_map_hashmap_children_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
     // DREAM has no hashmap variant; return [] so callers (erts_debug) don't crash.
-    Ok(Term::nil())
+    match call.return_nil(args) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_scalar_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------
