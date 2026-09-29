@@ -72,6 +72,18 @@ pub fn wcwidth(cp: i32) -> i32 {
     unsafe { c_wcwidth(cp as libc::wchar_t) }
 }
 
+/// Host libc byte printability under the same locale as OTP's terminal NIF.
+///
+/// OTP narrows an `enif_get_int` value to `char` before calling `isprint`.
+/// Passing the resulting byte as an unsigned value keeps the C call defined
+/// for high bytes while retaining the active locale's classification table.
+pub fn isprint_byte(value: i32) -> bool {
+    ensure_locale();
+    // SAFETY: libc `isprint` accepts EOF or a value representable as an
+    // unsigned char. This cast produces the latter for every input.
+    unsafe { libc::isprint(i32::from(value as u8)) != 0 }
+}
+
 /// Whether the active `LC_CTYPE` codeset is UTF-8 (after [`ensure_locale`]).
 ///
 /// Mirrors OTP `setlocale_nif`'s `strcmp(nl_langinfo(CODESET), "UTF-8") == 0`

@@ -1173,6 +1173,8 @@ actually holds. `prim_tty:isatty/1` reports the syscall's three outcomes
 and raises `badarg` for an argument that names no stream at all.
 The selected `isatty/1` leaf keeps that three-way result. Selected
 `prim_tty:sizeof_wchar/0` installs the host C `wchar_t` width as a scalar.
+Selected `prim_tty:isprint/1` reads the host libc byte classification in the
+same locale that the terminal NIF uses for width calculations.
 
 Under the selected heap, the readiness watcher carries only the exact TTY
 resource and reader reference. It publishes a preserve-token

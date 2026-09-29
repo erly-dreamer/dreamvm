@@ -99,6 +99,8 @@ use std::sync::{Arc, Mutex};
 use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::Exception;
 #[cfg(feature = "term-heap-kernel-migration")]
+use dreamvm_error::ExceptionSpec;
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_resources::{OwnedMessageBuildRecipe, OwnedMessageEnvelope, StagedToken};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::OffHeapTerm;
@@ -1119,26 +1121,51 @@ pub fn bif_prim_tty_sizeof_wchar_selected<'call>(
 
 /// `prim_tty:isprint(Codepoint) -> boolean()`.
 ///
-/// OTP source: `prim_tty_nif.c::isprint_nif`. The C NIF wraps POSIX
-/// `iswprint(wc)`. We approximate with Rust's `char::is_alphanumeric()`
-/// OR `char::is_ascii_graphic()` OR space-or-printable -- the goal is
-/// the union of "would render visibly" cases.
+/// OTP source: `prim_tty_nif.c::isprint_nif`. The C NIF narrows the integer
+/// to a `char` and calls the host libc `isprint` in its active locale.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
 pub fn bif_prim_tty_isprint(cp: Term) -> Result<Term, Exception> {
     let ReprView::Int(n) = cp.view() else {
         return Err(badarg());
     };
-    let printable = u32::try_from(n)
-        .ok()
-        .and_then(char::from_u32)
-        .is_some_and(|c| {
-            // POSIX isprint: printable characters including space.
-            // Rust does not have a direct equivalent, but the union of
-            // ASCII graphic, ASCII space, and Unicode alphanumeric +
-            // punctuation classes is a close approximation.
-            !c.is_control()
-        });
+    let i = i32::try_from(n).map_err(|_| badarg())?;
+    let printable = crate::wcwidth_ffi::isprint_byte(i);
     Ok(if printable { atom_true() } else { atom_false() })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "isprint", arity = 1, cost = 1)]
+pub fn bif_prim_tty_isprint_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let i = match args.with_term_ref(0, |value| {
+        value.as_small().and_then(|n| i32::try_from(n).ok())
+    }) {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("invalid isprint input leaves a terminal");
+        }
+        Err(_) => {
+            return call
+                .raise(ExceptionSpec::RustPanic)
+                .expect("isprint projection failure leaves a terminal");
+        }
+    };
+    let atom = if crate::wcwidth_ffi::isprint_byte(i) {
+        "true"
+    } else {
+        "false"
+    };
+    match call.return_atom(args, erly_symbols::Atom::known(atom)) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("rejected isprint result leaves a terminal"),
+    }
 }
 
 // ---------------------------------------------------------------------------
