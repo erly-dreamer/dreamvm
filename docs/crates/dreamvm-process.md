@@ -1576,8 +1576,12 @@ relationships that were already established.
 
 A linked or monitored distributed spawn can still reply after its requester
 exits or abandons the request. Sibling kernels share one bounded cleanup
-registry for that interval. Existing entries are never evicted or expired. If
-the VM-wide `DistributedSpawnCleanupLimit` is full, the registry quarantines
+registry for that interval. Existing entries are never evicted or expired.
+When the requester abandons a sent request, the selected process resident
+consumes its pending reply state and records any late relationship cleanup in
+the same registry. An unsent request is canceled before distribution
+publication. If the VM-wide `DistributedSpawnCleanupLimit` is full, the
+registry quarantines
 the peer which owns the new relationship; the connection driver tears it down,
 and ordinary node-down processing resolves the remote link or monitor. The
 default budget is 4,096 entries and runtime assembly may select a smaller

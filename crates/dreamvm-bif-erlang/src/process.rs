@@ -8544,7 +8544,7 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
 /// (~11451 doc, 11497 stub); `erts/emulator/beam/dist.c`
 /// `spawn_request_abandon_1` removing the pending `ERTS_MON_TYPE_DIST_PROC`
 /// monitor.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
+#[cfg(feature = "term-heap-kernel-migration")]
 #[bif(
     module = "erlang",
     name = "spawn_request_abandon",
@@ -8552,48 +8552,44 @@ impl YieldingBifContinuation for SelectedDistSpawnContinuation {
     cost = 2,
     wants_process = true
 )]
-fn bif_spawn_request_abandon_1(
+fn bif_spawn_request_abandon_1_selected<'call>(
     caller: &Pid,
-    reqid_term: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Must be a reference, else badarg (OTP: "fail with a badarg exception if
-    // ReqId is not a reference").
-    let req_ref = match reqid_term.view() {
-        ReprView::Ref(r) => match local_ref_key(r, table) {
-            Ok(reference) => reference,
-            Err(_) => return Ok(cached_atom!("false")),
-        },
-        _ => return Err(Exception::badarg_no_interner()),
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    process: &mut ProcessBifContext<'_>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let reference = match args.with_term_ref(0, |value| value.with_ordinary_ref(Clone::clone)) {
+        Ok(Ok(Some(reference))) => reference,
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("a non-reference leaves the exception terminal available");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("a rejected reference leaves the exception terminal available");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("a rejected argument leaves the exception terminal available");
+        }
     };
-
-    // OTP accepts only its process-owned monitor while SPAWN_PENDING remains
-    // set. Once a reply consumed that state, even an established origin monitor
-    // with the same ref is no longer abandonable.
-    let Some(reply_state) = table.take_dist_spawn_reply_state(caller, &req_ref) else {
-        return Ok(cached_atom!("false"));
-    };
-
-    let had_pending = table.cancel_queued_dist_spawn_request(caller, &req_ref);
-
-    // If the request never left the scheduler queue, removing it guarantees no
-    // reply. Once sent, successful link/monitor setup needs a transport cleanup
-    // even though a second abandon call must now return false. Move that cold
-    // state out of the live process and into the VM-shared cleanup registry.
-    if !had_pending && (reply_state.link || reply_state.monitor) {
-        table.record_dist_spawn_cleanup(
-            caller.clone(),
-            req_ref,
-            dreamvm_process::DistSpawnCleanupState {
-                peer_node: reply_state.peer_node,
-                link: reply_state.link,
-                monitor: reply_state.monitor,
-                abandoned: true,
-                exit_reason: None,
-            },
-        );
+    if process.current_pid() != Some(caller) {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("one process BIF call has one current resident");
     }
-    Ok(cached_atom!("true"))
+    let Some(abandoned) = process.abandon_dist_spawn_request(&reference) else {
+        return call
+            .raise(ExceptionSpec::RustPanic)
+            .expect("one process BIF call has one current resident");
+    };
+    call.return_bool(args, abandoned).unwrap_or_else(|_| {
+        call.raise(ExceptionSpec::SystemLimit)
+            .expect("a rejected boolean leaves the exception terminal available")
+    })
 }
 
 // ---------------------------------------------------------------------------

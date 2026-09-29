@@ -629,6 +629,8 @@ trait SelectedProcessBifResidents {
     fn group_leader(&self, pid: &Pid) -> Option<Pid>;
     fn whereis_name(&self, name: &erly_symbols::Atom) -> Option<crate::RegName>;
     fn monitor_active(&self, reference: &dreamvm_term::Ref) -> bool;
+    fn abandon_dist_spawn_request(&mut self, requester: &Pid, reference: &dreamvm_term::Ref)
+        -> bool;
     fn current_module_exports(
         &self,
         module: &erly_symbols::Atom,
@@ -691,6 +693,38 @@ impl SelectedProcessBifResidents for ResidentOps<'_> {
         ResidentOps::current_pid(self).is_some_and(|caller| {
             ResidentOps::outgoing_monitor_target(self, caller, reference).is_some()
         })
+    }
+
+    fn abandon_dist_spawn_request(
+        &mut self,
+        requester: &Pid,
+        reference: &dreamvm_term::Ref,
+    ) -> bool {
+        if reference.local_parts(ResidentOps::identity_domain(self)).is_none() {
+            return false;
+        }
+        let Some(reply_state) = ResidentOps::take_dist_spawn_reply_state(self, requester, reference)
+        else {
+            return false;
+        };
+        let unsent = ResidentOps::cancel_queued_dist_spawn_request(self, requester, reference);
+        if !unsent && (reply_state.link || reply_state.monitor) {
+            // A saturated cleanup registry quarantines the peer and closes it
+            // through the transport owner. The old callback uses this policy.
+            ResidentOps::record_dist_spawn_cleanup(
+                self,
+                requester.clone(),
+                reference.clone(),
+                crate::DistSpawnCleanupState {
+                    peer_node: reply_state.peer_node,
+                    link: reply_state.link,
+                    monitor: reply_state.monitor,
+                    abandoned: true,
+                    exit_reason: None,
+                },
+            );
+        }
+        true
     }
 
     fn current_module_exports(
@@ -931,6 +965,16 @@ impl<'resident> ProcessBifContext<'resident> {
             ack,
         });
         ProcessBifLiveness::Await(wait)
+    }
+
+    /// Abandon one outstanding distributed spawn request owned by this caller.
+    /// A foreign or stale reference is a valid reference with no outstanding
+    /// request. Late link and monitor cleanup remains in the VM registry after
+    /// the process-owned reply state is consumed.
+    #[must_use]
+    pub fn abandon_dist_spawn_request(&mut self, reference: &dreamvm_term::Ref) -> Option<bool> {
+        let requester = self.residents.current_pid()?.clone();
+        Some(self.residents.abandon_dist_spawn_request(&requester, reference))
     }
 
     /// Stage one ordered selected process-introspection request.
@@ -1417,6 +1461,14 @@ mod selected_atom_intern_tests {
         }
 
         fn monitor_active(&self, _reference: &dreamvm_term::Ref) -> bool {
+            false
+        }
+
+        fn abandon_dist_spawn_request(
+            &mut self,
+            _requester: &Pid,
+            _reference: &dreamvm_term::Ref,
+        ) -> bool {
             false
         }
 

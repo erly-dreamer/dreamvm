@@ -61,6 +61,13 @@ main(_) ->
               [{node(Stale) =:= node(), Alive(Stale),
                 node(Remote) =/= node(), Alive(Remote)}]),
 
+    Abandon = fun(Request) ->
+        try spawn_request_abandon(Request)
+        catch error:badarg -> badarg end
+    end,
+    io:format("spawn_request_abandon_unknown|~p~n",
+              [{Abandon(make_ref()), Abandon(not_a_reference)}]),
+
     DefaultInfo = process_info(self()),
     DefaultKeys = [Key || {Key, _} <- DefaultInfo],
     false = lists:keymember(registered_name, 1, DefaultInfo),

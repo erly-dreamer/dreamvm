@@ -811,6 +811,10 @@ OTP's file layout exactly:
   that driver. Its displaced owning-Term callback and callback-only tests are
   removed. The two-node spawn option and monitor differentials exercise the
   selected path against pinned OTP.
+  `spawn_request_abandon/1` consumes the caller's pending distributed spawn
+  reply state through the selected process resident. It cancels an unsent
+  request and retains late link or monitor cleanup for a sent request. An
+  unknown local reference returns `false`; a non-reference raises `badarg`.
 - `lifecycle`, `dist_ctrl`, and `dreamvm_mod` expose the BIF-facing node and VM
   lifecycle seams. They queue distribution work for the owning runtime driver;
   this crate does not run EPMD or distribution sockets. The native-child BIF
