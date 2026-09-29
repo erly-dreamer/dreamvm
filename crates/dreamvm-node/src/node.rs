@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -42,7 +42,7 @@ use dreamvm_resources::{
 use dreamvm_term::OwnedTerm;
 use dreamvm_term::{
     NodeIdentityReservation, Pid as DreamPid, Ref as DreamRef, VmIdentityDomain,
-    VmIdentityIncarnationToken, VmIdentityRuntimeOwner,
+    VmIdentityIncarnationToken, VmIdentityRuntimeOwner, VmNodeConnectionLease, VmNodeVisibility,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{OffHeapTerm, Term};
@@ -268,34 +268,6 @@ fn local_monitor_events(
         .collect()
 }
 
-/// Monotonic counter for `connection_id` tracking.
-///
-/// Incremented (by 1, wrapping on overflow) every time a new peer is
-/// folded into the pool. Zero is deliberately never issued as a real
-/// ID: OTP translates `~((Uint32) 0)` to `undefined` for the self-entry;
-/// DREAM reserves 0 as the "not yet assigned" sentinel so BIF code can
-/// tell the difference between an established peer and the local node.
-///
-/// # OTP citation
-///
-/// `erlang:nodes/2` reads `{connection_id, ConnId}` from the dist entry's
-/// `connection_id` field, a monotonically-increasing `Uint32` that
-/// `erts_find_or_insert_dist_entry` increments on each new physical connection.
-static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
-
-fn alloc_connection_id() -> u64 {
-    // fetch_add wraps on overflow -- a live node cycling through 2^64
-    // connections is not a realistic concern, but the semantics are
-    // well-defined (wrapping u64 arithmetic).
-    let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-    // Skip 0 on the first wrap (astronomically unlikely in practice).
-    if id == 0 {
-        NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
-    } else {
-        id
-    }
-}
-
 /// Normalise a configured `epmd_module` name to the coordinator's internal
 /// representation: `None` for the default, `Some(module)` for a custom module.
 ///
@@ -340,19 +312,14 @@ struct PooledPeer {
     conn: PeerConnection,
     /// Whether DREAM dialed this peer (`Outbound`) or accepted it (`Inbound`).
     direction: PeerDirection,
-    /// Monotonically-increasing connection ID for this peer slot.
-    ///
-    /// Assigned from [`alloc_connection_id`] each time a new physical
-    /// connection is folded in (including reconnects). Matches the
-    /// `connection_id` field OTP's dist entry carries and exposes via
-    /// `erlang:nodes/2` with `#{connection_id => true}`.
-    ///
-    /// # OTP citation
-    ///
-    /// `erts_find_or_insert_dist_entry`: increments a VM-global `ErtsDynWarmup`
-    /// slot each time a dist entry is created for a new physical connection,
-    /// storing the result as `dep->connection_id`.
-    connection_id: u64,
+    /// The canonical directory's exact connected-controller lifetime.
+    node_entry: VmNodeConnectionLease,
+}
+
+impl PooledPeer {
+    fn connection_id(&self) -> u64 {
+        u64::from(self.node_entry.metadata().connection_id)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2135,7 +2102,7 @@ impl DreamNode {
 
         self.adopt_dynamic_identity(&mut conn, incarnation)?;
 
-        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
+        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound)? {
             self.notify_pg_peer_connected(peer_node);
         }
         Ok(())
@@ -2257,7 +2224,7 @@ impl DreamNode {
         // The acceptor/listener &mut borrows end here; `fold_peer` + the pg-host
         // hook borrow `&mut self`/`&self`, so they run after the match borrows
         // are released. `fold_peer` applies the simultaneous-connect tiebreak.
-        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound)? {
             self.notify_pg_peer_connected(&node);
         }
         Ok(node)
@@ -2322,7 +2289,7 @@ impl DreamNode {
                     // `fold_peer` applies the simultaneous-connect tiebreak (it
                     // returns false if the pooled connection won, in which case
                     // we skip the pg hook but still record the accepted name).
-                    if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+                    if self.fold_peer(node.clone(), conn, PeerDirection::Inbound)? {
                         self.notify_pg_peer_connected(&node);
                     }
                     accepted.push(node);
@@ -2588,8 +2555,8 @@ impl DreamNode {
     ///
     /// # Errors
     ///
-    /// This method is currently infallible. The result preserves the uniform
-    /// node-coordination error channel used by the detached listener task.
+    /// Returns node-entry or peer-storage refusal before replacing any
+    /// incumbent connection.
     ///
     /// Applies the simultaneous-connect tiebreak: in a seeded mesh A-dials-B races
     /// B-dials-A, so both an inbound and an outbound connection to the same peer
@@ -2601,7 +2568,7 @@ impl DreamNode {
         node: NodeName,
         conn: PeerConnection,
     ) -> Result<(), NodeCoordError> {
-        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound) {
+        if self.fold_peer(node.clone(), conn, PeerDirection::Inbound)? {
             self.notify_pg_peer_connected(&node);
         }
         Ok(())
@@ -2630,8 +2597,8 @@ impl DreamNode {
     /// physical connection and the loser is the one *both* ends discard -- the
     /// close is never observed on a surviving connection, so no nodedown fires.
     ///
-    /// This mirrors that at fold time (DREAM has no `pending` state -- handshakes
-    /// complete before insert): when a connection to `node` already exists with
+    /// This applies the tiebreak at fold time, after handshake completion:
+    /// when a connection to `node` already exists with
     /// the *opposite* direction, keep the one whose dialer is the greater-named
     /// node and drop the other. A same-direction collision is a stale-socket
     /// reconnect (the old one is dead); the incoming replaces it. The dropped
@@ -2649,7 +2616,7 @@ impl DreamNode {
         node: NodeName,
         mut conn: PeerConnection,
         incoming: PeerDirection,
-    ) -> bool {
+    ) -> Result<bool, NodeCoordError> {
         let was_present = self.pool.contains_key(&node);
         if let Some(existing) = self.pool.get(&node) {
             // Same direction = stale-socket reconnect: the old connection is dead,
@@ -2659,9 +2626,39 @@ impl DreamNode {
                 // Lost the tiebreak: keep the pooled connection, drop the
                 // incoming `conn` here (its socket closes on drop -- the peer is
                 // discarding the same physical link, so no nodedown).
-                return false;
+                return Ok(false);
             }
         }
+
+        // Reserve pool bookkeeping before publishing the controller or
+        // retiring any relationship owned by the incumbent connection.
+        self.pool
+            .try_reserve(1)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        self.peer_creations
+            .try_reserve(1)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        self.pending_restart_fanouts
+            .try_reserve(1)
+            .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        if !was_present {
+            self.pending_nodeups
+                .try_reserve(1)
+                .map_err(|_| NodeCoordError::PeerStorageCapacity)?;
+        }
+        let visibility = if conn
+            .negotiated_flags
+            .contains(erly_erldist_tokio::DFlag::Published)
+        {
+            VmNodeVisibility::Visible
+        } else {
+            VmNodeVisibility::Hidden
+        };
+        let node_entry = self
+            .identity_domain
+            .prepare_node_entry(node.as_atom().clone())?
+            .commit_pending()
+            .publish_connection(conn.peer_creation, visibility)?;
 
         // --- Cross-node creation tracking (peer-restart detection) ---
         //
@@ -2682,18 +2679,12 @@ impl DreamNode {
         conn.set_net_ticktime(self.net_ticktime)
             .expect("node-rounded ticktime is valid for a newly established transport");
 
-        // Every call to fold_peer that actually inserts (whether it's a brand-new
-        // connection or a stale-socket reconnect replacing an old entry) gets a
-        // fresh connection_id. OTP increments its dist-entry counter on each new
-        // physical connection (`erts_find_or_insert_dist_entry`); a stale-socket
-        // replace IS a new physical connection.
-        let connection_id = alloc_connection_id();
         self.pool.insert(
             node.clone(),
             PooledPeer {
                 conn,
                 direction: incoming,
-                connection_id,
+                node_entry,
             },
         );
         // First-time pool entry: queue a `{nodeup, NodeAtom}` delivery
@@ -2704,7 +2695,7 @@ impl DreamNode {
         if !was_present {
             self.pending_nodeups.push_back(node);
         }
-        true
+        Ok(true)
     }
 
     /// Record the last-seen creation and queue cleanup for a replaced connection.
@@ -2772,7 +2763,7 @@ impl DreamNode {
                         .contains(erly_erldist_tokio::DFlag::Published)
                 })
                 .unwrap_or(false);
-            let connection_id = replacement.map(|peer| peer.connection_id);
+            let connection_id = replacement.map(|peer| peer.connection_id());
             inbox.push(DistEvent::NodeDown {
                 node: node.clone(),
                 cause: DistInboxNodeDownCause::ConnectionClosed,
@@ -2846,6 +2837,12 @@ impl DreamNode {
     /// `dist_util`'s `handshake_we_started/1`: initiator side of the dist
     /// handshake.
     pub async fn connect(&mut self, peer_node: &NodeName) -> Result<(), NodeCoordError> {
+        // This exact entry remains pending through resolution, handshake, and
+        // cancellation. The established peer takes its own controller lease.
+        let _pending = self
+            .identity_domain
+            .prepare_node_entry(peer_node.as_atom().clone())?
+            .commit_pending();
         let incarnation = if self.dynamic_name && self.identity_incarnation.is_none() {
             Some(self.identity_domain.begin_distribution_incarnation()?)
         } else {
@@ -2920,7 +2917,7 @@ impl DreamNode {
 
         self.adopt_dynamic_identity(&mut conn, incarnation)?;
 
-        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound) {
+        if self.fold_peer(peer_node.clone(), conn, PeerDirection::Outbound)? {
             self.notify_pg_peer_connected(peer_node);
         }
         Ok(())
@@ -3874,10 +3871,8 @@ impl DreamNode {
     /// Visible peers with their `connection_id`s.
     ///
     /// Returns `(node_name, connection_id)` pairs for every visible peer
-    /// (same filter as [`nodes`](Self::nodes)). A runtime uses these values to
-    /// populate the BIF layer's node snapshot so that
-    /// `erlang:nodes/2` with `#{connection_id => true}` returns the actual
-    /// counter rather than the placeholder `0`.
+    /// (same filter as [`nodes`](Self::nodes)). Each identifier comes from the
+    /// canonical directory controller retained by that physical connection.
     pub fn nodes_with_ids(&self) -> Vec<(NodeName, u64)> {
         self.pool
             .iter()
@@ -3886,7 +3881,7 @@ impl DreamNode {
                     .negotiated_flags
                     .contains(erly_erldist_tokio::DFlag::Published)
             })
-            .map(|(name, p)| (name.clone(), p.connection_id))
+            .map(|(name, p)| (name.clone(), p.connection_id()))
             .collect()
     }
 
@@ -3904,7 +3899,7 @@ impl DreamNode {
                     .negotiated_flags
                     .contains(erly_erldist_tokio::DFlag::Published)
             })
-            .map(|(name, peer)| (name.clone(), peer.connection_id, peer.conn.peer_creation))
+            .map(|(name, peer)| (name.clone(), peer.connection_id(), peer.conn.peer_creation))
             .collect()
     }
 
@@ -3920,7 +3915,7 @@ impl DreamNode {
                     .negotiated_flags
                     .contains(erly_erldist_tokio::DFlag::Published)
             })
-            .map(|(name, p)| (name.clone(), p.connection_id))
+            .map(|(name, p)| (name.clone(), p.connection_id()))
             .collect()
     }
 
@@ -3937,7 +3932,7 @@ impl DreamNode {
                     .negotiated_flags
                     .contains(erly_erldist_tokio::DFlag::Published)
             })
-            .map(|(name, peer)| (name.clone(), peer.connection_id, peer.conn.peer_creation))
+            .map(|(name, peer)| (name.clone(), peer.connection_id(), peer.conn.peer_creation))
             .collect()
     }
 
@@ -4732,6 +4727,7 @@ impl DreamNode {
         read_window: Duration,
     ) -> Result<usize, NodeCoordError> {
         let atom_table = Arc::clone(&self.atom_table);
+        self.identity_domain.retire_node_entries(64);
 
         // --- Phase 0: drain pending nodeups and peer-restart cleanup into the inbox. ---
         // `fold_peer` queues a peer name on first pool entry; drain it here
@@ -4745,7 +4741,7 @@ impl DreamNode {
             // (OTP 29's `global_name_server` requires `#{connection_id :=
             // CId}`). `None` if the peer already left the pool between
             // queue-time and drain-time -> the drain emits `undefined`.
-            let connection_id = self.pool.get(&node_name).map(|p| p.connection_id);
+            let connection_id = self.pool.get(&node_name).map(|p| p.connection_id());
             // The peer's visibility: hidden iff it did NOT negotiate
             // DFLAG_PUBLISHED. Drives the `monitor_nodes` `node_type` filter +
             // reported Info value. Defaults to visible if the peer already left
@@ -5539,7 +5535,7 @@ mod tests {
         creation: u32,
     ) -> (NodeName, erly_erldist_tokio::DistConnection) {
         use erly_erldist_tokio::{
-            AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole, bind_without_epmd,
+            bind_without_epmd, AcceptOptions, DFlags, HandshakeIdentity, HandshakeRole,
         };
 
         let peer = node_name(peer);
@@ -5563,8 +5559,46 @@ mod tests {
             node.dialer.connect_peer_at(&peer, address),
         );
         let connection = connected.expect("connect selected node test peer");
-        assert!(node.fold_peer(peer.clone(), connection, PeerDirection::Outbound));
+        assert!(node
+            .fold_peer(peer.clone(), connection, PeerDirection::Outbound)
+            .unwrap());
         (peer, accepted.expect("accept selected node test peer"))
+    }
+
+    #[tokio::test]
+    async fn pooled_peer_directory_retains_external_identity_after_disconnect() {
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        node.identity_domain.set_node_table_gc_delay(Some(0));
+        let (peer, accepted) = attach_test_peer(&mut node, "retained-peer@localhost", 37).await;
+        let metadata = node
+            .identity_domain
+            .connected_node_entry(peer.as_atom())
+            .unwrap();
+        assert_eq!(metadata.creation, 37);
+        assert_eq!(
+            node.pool.get(&peer).unwrap().connection_id(),
+            u64::from(metadata.connection_id)
+        );
+        let retained = DreamPid::external(ErlPid::new(peer.as_atom().clone(), 43, 0, 37))
+            .retained_in(&node.identity_domain)
+            .unwrap();
+        node.disconnect(&peer).await;
+        assert!(node
+            .identity_domain
+            .connected_node_entry(peer.as_atom())
+            .is_none());
+        let known = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].node, *peer.as_atom());
+        assert!(known[0].connected.is_none());
+        drop(retained);
+        assert!(node
+            .identity_domain
+            .snapshot_node_entries(|_| {})
+            .unwrap()
+            .is_empty());
+        drop(accepted);
     }
 
     #[cfg(feature = "test-observability")]
@@ -6912,19 +6946,6 @@ mod tests {
             );
             assert!(node.nodes_with_ids_and_creations().is_empty());
             assert!(node.nodes_hidden_with_ids_and_creations().is_empty());
-        }
-
-        /// The connection-ID allocator never issues 0 (0 is reserved for the
-        /// `undefined` self-entry in `nodes/2`).
-        #[test]
-        fn connection_id_allocator_never_zero() {
-            for _ in 0..16 {
-                assert_ne!(
-                    crate::node::alloc_connection_id(),
-                    0,
-                    "connection_id 0 is reserved; alloc must skip it"
-                );
-            }
         }
 
         /// `accept_one` before `listen` is a typed `NotListening`, not a panic --

@@ -691,8 +691,15 @@ listener to an accept loop.
 
 Visible peers are those that negotiated `DFLAG_PUBLISHED`. `nodes()` returns
 visible peers, `nodes_hidden()` returns hidden peers, and `nodes_connected()`
-returns both. Connection IDs change for each new physical connection and are
-available through the `*_with_ids` accessors for `erlang:nodes/2` metadata.
+returns both. Every pooled connection retains a controller lease in the VM's canonical
+node-entry directory. Connection IDs advance per node entry through OTP's
+24-bit mask when setup enters pending, including replacement of a physical
+connection; zero is valid. The `*_with_ids` accessors project that exact
+controller's metadata. Outbound setup retains a pending lease across address
+resolution, handshake, and cancellation. Peer removal drops only its own
+controller, so a displaced connection cannot clear a replacement. Existing
+poll cycles retire a bounded batch of idle entries; retained external
+identities and in-flight setup keep their names known after disconnect.
 
 OTP compatibility is tested with live private-EPMD and pinned-OTP round trips.
 There is no static oracle for nonces, sockets, and assigned ports.

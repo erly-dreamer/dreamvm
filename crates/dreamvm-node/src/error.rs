@@ -131,6 +131,14 @@ pub enum NodeCoordError {
     #[error("distribution identity lifecycle rejected the operation: {0}")]
     IdentityLifecycle(#[from] dreamvm_term::VmIdentityLifecycleError),
 
+    /// Node-entry retention or controller publication refused storage.
+    #[error("node-entry admission rejected the operation: {0}")]
+    NodeEntry(#[from] dreamvm_term::IdentityClassificationError),
+
+    /// Peer-pool bookkeeping could not be reserved before publication.
+    #[error("peer-pool bookkeeping storage could not be reserved")]
+    PeerStorageCapacity,
+
     /// A pg host was attached to a VM identity or distribution incarnation it
     /// does not belong to, or its task stopped while attachment was being
     /// established.
