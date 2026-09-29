@@ -46,8 +46,11 @@ and `udp_inet` descriptors from `dreamvm-bif-inet`. A descriptor has no host
 socket at open time; OTP opens it on the later `INET_REQ_OPEN` control command.
 The table includes these descriptors in `ports/0`, info, connect, monitor,
 close, owner-exit, and shutdown bookkeeping under the same VM-owned Port
-identity. The selected control and command protocol is still a required
-producer before pure BEAM `prim_inet` can use these slots end to end.
+identity. The selected control boundary prepares an unpublished socket and
+exact reply bytes for `INET_REQ_OPEN`, then installs the socket only after the
+caller result is committed. Empty `INET_REQ_SETOPTS` returns OTP's success byte
+without an effect. Nonempty options, later control commands, and port commands
+remain required before pure BEAM `prim_inet` can use these slots end to end.
 
 The selected lexical boundary represents each live operation with a
 purpose-specific `ResidentPortCall`: listing, open, command, control, close,

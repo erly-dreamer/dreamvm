@@ -142,8 +142,8 @@ pub use selected::{
 #[doc(hidden)]
 pub use table::{
     GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
-    PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet, PreparedPortDemonitor,
-    PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
+    PreparedInetPortControl, PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet,
+    PreparedPortDemonitor, PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
     PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
     PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
     SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,

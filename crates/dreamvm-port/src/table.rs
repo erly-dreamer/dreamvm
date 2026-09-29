@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
-use dreamvm_bif_inet::InetDriverPort;
+use dreamvm_bif_inet::{InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -451,6 +451,100 @@ pub struct PreparedPortRamCommand<'table, 'command> {
     io_accounting: Arc<IoAccounting>,
     pending_messages: Arc<AtomicUsize>,
     payload_len: usize,
+}
+
+/// Source-free reply and optional unpublished effect for an inet control.
+///
+/// The scheduler must build and arm the reply before calling `commit`. A
+/// dropped transaction closes any candidate socket and leaves the linked
+/// driver unopened, so a refused destination build can retry this call.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "install the reply before committing its driver effect"]
+pub struct PreparedInetPortControl<'table> {
+    reply: Vec<u8>,
+    open: Option<PreparedInetDriverOpen<'table>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedInetPortControl<'_> {
+    /// Exact `port_control/3` reply bytes, including the OTP status byte.
+    #[must_use]
+    pub fn reply_bytes(&self) -> &[u8] {
+        &self.reply
+    }
+
+    /// Publish the previously prepared socket after destination installation.
+    pub fn commit(self) {
+        if let Some(open) = self.open {
+            open.commit();
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_inet_control_reply(
+    error: Option<InetDriverOpenError>,
+) -> Result<Vec<u8>, crate::ResidentPortControlError> {
+    let name = match &error {
+        None => None,
+        Some(InetDriverOpenError::BadSequence) => Some("exbadseq"),
+        Some(InetDriverOpenError::Invalid) => Some("einval"),
+        Some(InetDriverOpenError::UnsupportedFamily) => Some("eafnosupport"),
+        Some(InetDriverOpenError::UnsupportedProtocol) => Some("eprotonosupport"),
+        Some(InetDriverOpenError::Host(error)) => {
+            error.raw_os_error().and_then(crate::errno::errno_name)
+        }
+    };
+    let fallback = match &error {
+        Some(InetDriverOpenError::Host(error)) if name.is_none() => error.raw_os_error(),
+        _ => None,
+    };
+    let mut digits = [0u8; 11];
+    let mut digit_start = digits.len();
+    if let Some(code) = fallback {
+        let mut magnitude = code.unsigned_abs();
+        loop {
+            digit_start -= 1;
+            digits[digit_start] = b'0' + (magnitude % 10) as u8;
+            magnitude /= 10;
+            if magnitude == 0 {
+                break;
+            }
+        }
+        if code < 0 {
+            digit_start -= 1;
+            digits[digit_start] = b'-';
+        }
+    }
+    let suffix_len = if error.is_none() {
+        0
+    } else {
+        name.map_or_else(
+            || {
+                if fallback.is_some() {
+                    6 + digits.len() - digit_start
+                } else {
+                    3
+                }
+            },
+            str::len,
+        )
+    };
+    let mut reply = Vec::new();
+    reply
+        .try_reserve_exact(1 + suffix_len)
+        .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+    reply.push(if error.is_some() { 0 } else { 1 });
+    if let Some(name) = name {
+        reply.extend_from_slice(name.as_bytes());
+    } else if fallback.is_some() {
+        reply.extend_from_slice(b"errno_");
+        reply.extend_from_slice(&digits[digit_start..]);
+    } else if error.is_some() {
+        reply.extend_from_slice(b"eio");
+    }
+    Ok(reply)
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3132,6 +3226,54 @@ impl PortTable {
             pending_messages,
             payload_len: data.len(),
         }))
+    }
+
+    /// Prepare a linked inet control reply without publishing socket state.
+    ///
+    /// `Ok(None)` means the port belongs to another driver. An inet command
+    /// whose protocol is pending returns `Badarg`; this remains an explicit
+    /// integration dependency for the full `prim_inet` protocol. The initial
+    /// cut covers `INET_REQ_OPEN` and the empty `INET_REQ_SETOPTS` sent by
+    /// `prim_inet:open/6` when its option list is empty.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_inet_driver_control(
+        &mut self,
+        port: &DreamPort,
+        operation: u32,
+        data: &[u8],
+    ) -> Result<Option<PreparedInetPortControl<'_>>, crate::ResidentPortControlError> {
+        const INET_CONTROL_MAGIC: u32 = 0x03f1_a300;
+        const INET_REQ_OPEN: u32 = 1;
+        const INET_REQ_SETOPTS: u32 = 7;
+
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        let Some((driver, _, _)) = self.inet_drivers.get_mut(&port_id) else {
+            return Ok(None);
+        };
+        let command = operation.checked_sub(INET_CONTROL_MAGIC);
+        match command {
+            Some(INET_REQ_SETOPTS) if data.is_empty() => Ok(Some(PreparedInetPortControl {
+                reply: selected_inet_control_reply(None)?,
+                open: None,
+            })),
+            Some(INET_REQ_OPEN) => {
+                let (open, error) = match driver.prepare_open(data) {
+                    Ok(open) => (Some(open), None),
+                    Err(error) => (None, Some(error)),
+                };
+                Ok(Some(PreparedInetPortControl {
+                    reply: selected_inet_control_reply(error)?,
+                    open,
+                }))
+            }
+            _ => Err(crate::ResidentPortControlError::Badarg),
+        }
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -6169,6 +6311,68 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].port, port);
         assert!(!table.is_port_open(&port).expect("local port"));
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_inet_open_control_commits_only_after_reply_installation() {
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let owner = make_pid(&table, 1);
+        let identity = table
+            .prepare_selected_port_open(
+                crate::ResidentPortOpen::InetDriver {
+                    protocol: dreamvm_bif_inet::InetDriverProtocol::Tcp,
+                    binary_mode: true,
+                    name: "tcp_inet".to_owned(),
+                },
+                owner,
+            )
+            .expect("reserve linked driver");
+        let port = identity.port().clone();
+        identity
+            .prepare_host(&local_handle())
+            .expect("start unopened descriptor")
+            .commit();
+        let port_id = table.require_local_port(&port).expect("local port");
+        let open = 0x03f1_a300 + 1;
+        let setopts = 0x03f1_a300 + 7;
+
+        let malformed = table
+            .prepare_inet_driver_control(&port, open, &[1])
+            .expect("prepare malformed reply")
+            .expect("inet control");
+        assert_eq!(malformed.reply_bytes(), b"\0einval");
+        malformed.commit();
+        assert!(!table.inet_drivers[&port_id].0.has_socket());
+
+        let dropped = table
+            .prepare_inet_driver_control(&port, open, &[1, 1, 1])
+            .expect("prepare socket")
+            .expect("inet control");
+        assert_eq!(dropped.reply_bytes(), &[1]);
+        drop(dropped);
+        assert!(!table.inet_drivers[&port_id].0.has_socket());
+
+        let prepared = table
+            .prepare_inet_driver_control(&port, open, &[1, 1, 1])
+            .expect("retry socket")
+            .expect("inet control");
+        assert_eq!(prepared.reply_bytes(), &[1]);
+        prepared.commit();
+        assert!(table.inet_drivers[&port_id].0.has_socket());
+
+        let repeated = table
+            .prepare_inet_driver_control(&port, open, &[1, 1, 1])
+            .expect("prepare repeated-open reply")
+            .expect("inet control");
+        assert_eq!(repeated.reply_bytes(), b"\0exbadseq");
+        repeated.commit();
+        let empty_options = table
+            .prepare_inet_driver_control(&port, setopts, &[])
+            .expect("prepare empty options")
+            .expect("inet control");
+        assert_eq!(empty_options.reply_bytes(), &[1]);
+        empty_options.commit();
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

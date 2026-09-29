@@ -140,7 +140,9 @@ pub(crate) mod udp;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
 #[cfg(feature = "term-heap-kernel-migration")]
-pub use inet_driver_selected::{InetDriverPort, InetDriverProtocol};
+pub use inet_driver_selected::{
+    InetDriverOpenError, InetDriverPort, InetDriverProtocol, PreparedInetDriverOpen,
+};
 #[cfg(feature = "test-observability")]
 pub use list_observability::{
     SocketListConstructionCounts, reset_socket_list_construction_counts,

@@ -36,8 +36,11 @@ drivers: pure BEAM `prim_inet` calls `open_port({spawn_driver, Drv}, [binary])`
 before sending its byte control protocol. The descriptor starts without a host
 socket, following pinned `inet_drv.c::tcp_inet_start` and `udp_inet_start`;
 `INET_REQ_OPEN` opens the socket later. `dreamvm-port` retains it under the
-BEAM Port identity. The control, command, and reply protocol still needs its
-selected producer and scheduler terminal before that route has public parity.
+BEAM Port identity. The selected open control prepares a socket without
+publishing it, so a refused caller result drops only the candidate socket.
+The nonempty option, later control, command, and reply protocol still needs
+its selected producer and scheduler terminal before that route has public
+parity.
 Existing Rust-native public socket entry points remain their current owners
 until the linked protocol can replace their complete consumer path.
 
