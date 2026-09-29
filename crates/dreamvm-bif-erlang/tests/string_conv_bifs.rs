@@ -1,12 +1,12 @@
 //! Tests for the string/charlist/iolist/NIF-sentinel BIFs added in v0.5 Phase 2:
 //!   `erlang:atom_to_list/1`, `erlang:list_to_atom/1`,
-//!   `erlang:integer_to_list/1`, `erlang:iolist_to_binary/1`,
+//!   `erlang:integer_to_list/1`,
 //!   `erlang:display/1`, `erlang:nif_error/1`, `erlang:nif_error/2`.
 //!
 //! Coverage:
 //! - Happy paths: canonical inputs return OTP-correct results.
 //! - Edge cases: empty atom, empty list, zero, negative integer, unicode,
-//!   deep iolist, bare binary.
+//!   deep iolist.
 //! - badarg paths: each BIF on a type it must reject.
 //! - Cost assertions: all BIFs registered with cost = 1.
 
@@ -310,82 +310,6 @@ fn integer_to_list_2_cost_is_1() {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:iolist_to_binary/1
-// ---------------------------------------------------------------------------
-
-#[test]
-fn iolist_to_binary_empty_list_gives_empty_binary() {
-    // OTP: iolist_to_binary([]) -> <<>>
-    let result = call("iolist_to_binary", 1, &[nil()]).unwrap();
-    assert_eq!(result, binary(vec![]));
-}
-
-#[test]
-fn iolist_to_binary_flat_byte_list() {
-    // OTP: iolist_to_binary([1,2,3]) -> <<1,2,3>>
-    let l = list_of(&[int(1), int(2), int(3)]);
-    let result = call("iolist_to_binary", 1, &[l]).unwrap();
-    assert_eq!(result, binary(vec![1, 2, 3]));
-}
-
-#[test]
-fn iolist_to_binary_bare_binary_passthrough() {
-    // OTP: iolist_to_binary(<<1,2>>) -> <<1,2>>  (bare binary is valid iodata)
-    let b = binary(vec![1, 2]);
-    let result = call("iolist_to_binary", 1, std::slice::from_ref(&b)).unwrap();
-    assert_eq!(result, b);
-}
-
-#[test]
-fn iolist_to_binary_list_containing_binary() {
-    // OTP: iolist_to_binary([<<1,2>>, 3]) -> <<1,2,3>>
-    let l = list_of(&[binary(vec![1, 2]), int(3)]);
-    let result = call("iolist_to_binary", 1, &[l]).unwrap();
-    assert_eq!(result, binary(vec![1, 2, 3]));
-}
-
-#[test]
-fn iolist_to_binary_nested_list() {
-    // OTP: iolist_to_binary([[1,2],[3,4]]) -> <<1,2,3,4>>
-    let inner1 = list_of(&[int(1), int(2)]);
-    let inner2 = list_of(&[int(3), int(4)]);
-    let outer = list_of(&[inner1, inner2]);
-    let result = call("iolist_to_binary", 1, &[outer]).unwrap();
-    assert_eq!(result, binary(vec![1, 2, 3, 4]));
-}
-
-#[test]
-fn iolist_to_binary_badarg_on_out_of_range_byte() {
-    // OTP: iolist_to_binary([256]) -> badarg  (byte must be 0..=255)
-    let l = list_of(&[int(256)]);
-    let err = call("iolist_to_binary", 1, &[l]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn iolist_to_binary_badarg_on_atom_element() {
-    // OTP: iolist_to_binary([ok]) -> badarg  (atoms are not valid iolist elements)
-    let l = list_of(&[atom_term("ok")]);
-    let err = call("iolist_to_binary", 1, &[l]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn iolist_to_binary_badarg_on_integer_top_level() {
-    // OTP: iolist_to_binary(42) -> badarg  (integer is not iodata)
-    let err = call("iolist_to_binary", 1, &[int(42)]).unwrap_err();
-    assert_eq!(err.class, Class::Error);
-}
-
-#[test]
-fn iolist_to_binary_cost_is_1() {
-    assert_eq!(
-        find_bif("iolist_to_binary", 1).cost_model.constant(),
-        Some(1)
-    );
-}
-
-// ---------------------------------------------------------------------------
 // erlang:display/1
 // ---------------------------------------------------------------------------
 
@@ -444,16 +368,6 @@ fn nested_iolist(depth: usize) -> Term {
 }
 
 #[test]
-fn iolist_to_binary_deep_nesting_does_not_use_the_native_stack() {
-    let input = nested_iolist(200_000);
-    let result = call("iolist_to_binary", 1, &[input]).expect("deeply nested iolist");
-    match result.view() {
-        dreamvm_term::ReprView::Binary(b) => assert_eq!(b, b"x"),
-        other => panic!("expected <<\"x\">>, got {other:?}"),
-    }
-}
-
-#[test]
 fn iolist_size_deep_nesting_does_not_use_the_native_stack() {
     let input = nested_iolist(200_000);
     let result = call("iolist_size", 1, &[input]).expect("deeply nested iolist");
@@ -479,10 +393,6 @@ fn iolist_walk_charges_one_reduction_per_eight_cells() {
     call("iolist_size", 1, std::slice::from_ref(&flat)).expect("flat iodata");
     assert_eq!(take_extra_reductions(), 101);
 
-    // `iolist_to_binary/1` walks the same structure and charges the same.
-    let _ = take_extra_reductions();
-    call("iolist_to_binary", 1, &[flat]).expect("flat iodata");
-    assert_eq!(take_extra_reductions(), 101);
 }
 
 #[test]

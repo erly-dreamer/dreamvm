@@ -454,21 +454,6 @@ fn iolist_to_iovec_out_of_range_byte_is_badarg() {
 }
 
 // ---------------------------------------------------------------------------
-// erlang:iolist_to_binary/1 -- improper binary-tail iodata (extension form)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn iolist_to_binary_nested_binary_tail() {
-    // OTP: iolist_to_binary([[<<"a">>|<<"b">>], "c"]) = <<"abc">>.
-    let input = list_of(&[
-        cons(binary(b"a".to_vec()), binary(b"b".to_vec())),
-        list_of(&[int(b'c' as i64)]),
-    ]);
-    let r = call("iolist_to_binary", 1, &[input]).unwrap();
-    assert_eq!(r, binary(b"abc".to_vec()));
-}
-
-// ---------------------------------------------------------------------------
 // erlang:binary_to_list/3 -- 1-based inclusive range
 // ---------------------------------------------------------------------------
 

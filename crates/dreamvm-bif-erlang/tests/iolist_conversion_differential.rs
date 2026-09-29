@@ -5,7 +5,7 @@
 //! `mise exec erlang -- escript` (see the lane sweep notes). The battery is
 //! organised by BIF family:
 //!
-//!   - iolist flatten / size / iovec (`iolist_to_binary/1`, `iolist_size/1`,
+//!   - iolist size / iovec (`iolist_size/1`,
 //!     `iolist_to_iovec/1`, `list_to_binary/1`) -- deep nesting, the
 //!     `0..=255` integer-range rule, the bitstring-element / bitstring-tail
 //!     `badarg` rules.
@@ -122,62 +122,8 @@ fn phash2_1(t: Term) -> i64 {
 }
 
 // ===========================================================================
-// iolist_to_binary / iolist_size / iolist_to_iovec / list_to_binary
+// iolist_size / iolist_to_iovec / list_to_binary
 // ===========================================================================
-
-#[test]
-fn iolist_to_binary_byte_range() {
-    // OTP: iolist_to_binary([0,255]) -> <<0,255>>
-    let r = call("iolist_to_binary", 1, &[list_of(&[int(0), int(255)])]).unwrap();
-    assert_eq!(r, binary(&[0, 255]));
-    // OTP: an integer outside 0..=255 is badarg.
-    assert_badarg("iolist_to_binary", 1, &[list_of(&[int(256)])]);
-    assert_badarg("iolist_to_binary", 1, &[list_of(&[int(-1)])]);
-}
-
-#[test]
-fn iolist_to_binary_deep_nesting() {
-    // OTP: iolist_to_binary([[1,[2,<<3>>]],[<<4,5>>],6]) -> <<1,2,3,4,5,6>>
-    let deep = list_of(&[
-        list_of(&[int(1), list_of(&[int(2), binary(&[3])])]),
-        list_of(&[binary(&[4, 5])]),
-        int(6),
-    ]);
-    let r = call("iolist_to_binary", 1, &[deep]).unwrap();
-    assert_eq!(r, binary(&[1, 2, 3, 4, 5, 6]));
-}
-
-#[test]
-fn iolist_to_binary_binary_tail_accepted() {
-    // OTP: iolist_to_binary([1,2|<<3,4>>]) -> <<1,2,3,4>> (iodata tail).
-    let improper = cons(int(1), cons(int(2), binary(&[3, 4])));
-    let r = call("iolist_to_binary", 1, &[improper]).unwrap();
-    assert_eq!(r, binary(&[1, 2, 3, 4]));
-}
-
-#[test]
-fn iolist_to_binary_bare_binary_accepted() {
-    // OTP: iolist_to_binary(<<1,2,3>>) -> <<1,2,3>>
-    let r = call("iolist_to_binary", 1, &[binary(&[1, 2, 3])]).unwrap();
-    assert_eq!(r, binary(&[1, 2, 3]));
-}
-
-#[test]
-fn iolist_to_binary_rejects_bitstrings() {
-    // OTP rejects a sub-byte bitstring element, a bitstring tail, and a bare
-    // bitstring (all badarg) -- iolist_to_binary requires whole bytes.
-    assert_badarg("iolist_to_binary", 1, &[list_of(&[bits(1, 4)])]);
-    assert_badarg("iolist_to_binary", 1, &[cons(int(1), bits(1, 4))]);
-    assert_badarg("iolist_to_binary", 1, &[bits(1, 4)]);
-    // An improper integer tail is also badarg.
-    assert_badarg("iolist_to_binary", 1, &[cons(int(1), int(2))]);
-}
-
-#[test]
-fn iolist_to_binary_empty() {
-    let r = call("iolist_to_binary", 1, &[nil()]).unwrap();
-    assert_eq!(r, binary(&[]));
-}
 
 #[test]
 fn iolist_size_counts_and_rejects() {

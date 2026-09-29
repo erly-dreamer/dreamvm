@@ -1033,22 +1033,26 @@ whole-byte-only.
 
 ### Iolist walks
 
-`erlang:iolist_to_binary/1` and `erlang:iolist_size/1` walk with explicit
-frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf` and
+Selected `erlang:iolist_to_binary/1` shares the bounded list-to-binary
+traversal for iolists. A whole-byte top-level bitstring returns its exact
+root; a partial-bit value raises `badarg` as in OTP.
+
+The selected binary conversion and current `erlang:iolist_size/1` walk with
+explicit frames, mirroring the `ESTACK` in OTP's `erts_iolist_to_buf` and
 `erts_iolist_size`. OTP imposes no nesting limit there, so neither can DREAM:
 carrying the input's nesting on the scheduler thread's stack would reject
 input OTP accepts, and would do it by aborting the OS process rather than
 raising something a BEAM program can catch.
 
-Both report the cons cells they visited and charge OTP's
-`ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` (eight cells per reduction, floor of
-one), including on the exit that found a bad element, because that walk
-happened. The count comes from the body because a `len(argN)` descriptor sees
-neither shape that matters: only the top-level spine of a nested iolist, and a
-binary argument's bytes where OTP visits one element.
+The current `iolist_size/1` reports the cons cells it visited and charges
+OTP's `ERTS_IOLIST_SIZE_YIELDS_COUNT_PER_RED` (eight cells per reduction,
+floor of one), including the exit that found a bad element. A `len(argN)`
+descriptor sees only the top-level spine of a nested iolist and cannot supply
+that count.
 
-Selected `erlang:list_to_binary/1` and `binary:list_to_bin/1` share a bounded
-two-pass walk over retained roots. The first pass validates and sizes nested
+Selected `erlang:iolist_to_binary/1`, `list_to_binary/1`, and
+`binary:list_to_bin/1` share a bounded two-pass walk over retained roots. The
+first pass validates and sizes nested
 iolists, including a binary improper tail; the second copies bytes into a
 destination build. A singleton binary list returns its exact head, retaining
 its backing. Publication refusal leaves the traversal and roots available for

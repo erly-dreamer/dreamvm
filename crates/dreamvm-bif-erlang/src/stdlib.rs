@@ -6659,13 +6659,12 @@ pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
 
 /// `erlang:iolist_to_binary/1` -- flatten an iolist into a single binary.
 ///
-/// An iolist is a (possibly deep) proper list whose elements may be:
+/// An iolist is a (possibly deep) list whose elements may be:
 ///   - a byte integer in the range 0..=255,
-///   - a binary (`Repr::Binary`),
+///   - a whole-byte binary,
 ///   - a nested iolist (recursively valid).
 ///
-/// A bare binary (not wrapped in a list) is also accepted per OTP: if the
-/// top-level argument is already a `Repr::Binary`, it is returned directly.
+/// A bare whole-byte bitstring is also accepted and returned unchanged.
 ///
 /// Raises `error:badarg` on:
 ///   - a non-iolist / non-binary argument at the top level,
@@ -6678,16 +6677,13 @@ pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
 /// passes through a bare bitstring if byte-aligned, otherwise delegates to
 /// `list_to_bitstring_bif` (which walks the iolist recursively via
 /// `erts_iolist_to_buf`).
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "iolist_to_binary", arity = 1, cost = 1)]
-pub fn bif_iolist_to_binary(iolist: Term) -> Result<Term, Exception> {
-    let mut buf: Vec<u8> = Vec::new();
-    let mut cells = 0;
-    let walked = collect_iolist_counted(&iolist, &mut buf, &mut cells);
-    // OTP's `L_return` bumps reductions on the type-error exit too: the walk
-    // that discovered the bad element still happened.
-    charge_iolist_walk(cells);
-    walked?;
-    Ok(Term::binary(buf))
+pub fn bif_iolist_to_binary_1_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_iolist_to_binary_selected())
 }
 
 // ---------------------------------------------------------------------------
@@ -6774,12 +6770,21 @@ pub fn bif_bump_reductions_1(reductions: Term) -> Result<Term, Exception> {
 ///
 /// The selected traversal charges bounded work and yields across nested
 /// iodata before installing the destination binary.
-// OTP's binary:list_to_bin/1 and erlang:list_to_binary/1 both enter
-// list_to_bitstring_bif with Unit=8 (erl_iolist.c:903-913). Keep one selected
-// traversal and one destination terminal for the two lexical registrations.
+// OTP's binary:list_to_bin/1, erlang:list_to_binary/1, and the list arm of
+// erlang:iolist_to_binary/1 enter list_to_bitstring_bif with Unit=8. Keep one
+// selected traversal and one destination terminal for these registrations.
 #[cfg(feature = "term-heap-kernel-migration")]
 pub(crate) fn start_list_to_binary_selected() -> YieldingBifStart {
-    YieldingBifStart::new(ListToBinarySeed)
+    YieldingBifStart::new(ListToBinarySeed {
+        top_form: IolistTopForm::ListOnly,
+    })
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn start_iolist_to_binary_selected() -> YieldingBifStart {
+    YieldingBifStart::new(ListToBinarySeed {
+        top_form: IolistTopForm::Iodata,
+    })
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -6792,7 +6797,16 @@ pub fn bif_list_to_binary_1_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-struct ListToBinarySeed;
+struct ListToBinarySeed {
+    top_form: IolistTopForm,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IolistTopForm {
+    ListOnly,
+    Iodata,
+}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 impl YieldingBifSeed for ListToBinarySeed {
@@ -6817,6 +6831,7 @@ impl YieldingBifSeed for ListToBinarySeed {
         }
         Ok(Box::new(ListToBinaryContinuation {
             source: *source,
+            top_form: self.top_form,
             phase: ListToBinaryPhase::Size,
             stack: Vec::new(),
             top_cursor: None,
@@ -6859,6 +6874,7 @@ struct IolistFrame {
 #[cfg(feature = "term-heap-kernel-migration")]
 struct ListToBinaryContinuation {
     source: YieldingRootId,
+    top_form: IolistTopForm,
     phase: ListToBinaryPhase,
     stack: Vec<IolistFrame>,
     top_cursor: Option<YieldingRootId>,
@@ -6947,6 +6963,16 @@ impl ListToBinaryContinuation {
     ) -> Result<YieldingBifStep, YieldingResumeFailure> {
         let mut work = 0usize;
         if self.top_cursor.is_none() {
+            if self.top_form == IolistTopForm::Iodata
+                && context.binary_len(self.source)?.is_some()
+            {
+                // OTP returns an already whole-byte bitstring directly.
+                // Publication refusal leaves the retained source for retry.
+                context.return_root(self.source)?;
+                return Ok(YieldingBifStep::Complete {
+                    reductions: Self::reductions(1),
+                });
+            }
             self.start_cursor(context)?;
         }
         loop {

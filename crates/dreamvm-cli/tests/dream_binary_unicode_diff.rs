@@ -27,7 +27,7 @@
 //!   badarg).
 //! - `first/1`, `last/1`, `at/2` -- valid and out-of-range badarg.
 //! - `referenced_byte_size/1`: inline partial bits and retained subbinary roots.
-//! - `list_to_bin/1` (iolist).
+//! - `list_to_bin/1` and `erlang:iolist_to_binary/1` (iodata).
 //! - `compile_pattern/1`: shape tags `bm`/`ac` (the Resource is opaque --
 //!   shape-asserted, not printed).
 //! - `size/1`, `byte_size/1`, `bit_size/1`: partial-bit floor, ceiling, and
@@ -329,6 +329,11 @@ main(_) ->
     Pr("erl_l2b_bare", Bg(fun() -> erlang:list_to_binary(Sub) end)),
     Pr("erl_l2b_partial", Bg(fun() -> erlang:list_to_binary([Partial]) end)),
     Pr("erl_l2b_single_same", erts_debug:same(Sub, erlang:list_to_binary([Sub]))),
+    Pr("erl_i2b_bare", erlang:iolist_to_binary(<<"abc">>)),
+    Pr("erl_i2b_bare_same", erts_debug:same(Sub, erlang:iolist_to_binary(Sub))),
+    Pr("erl_i2b_nested", erlang:iolist_to_binary([97, [98, <<"c">>]])),
+    Pr("erl_i2b_tail", erlang:iolist_to_binary([1|<<2>>])),
+    Pr("erl_i2b_partial", Bg(fun() -> erlang:iolist_to_binary([Partial]) end)),
 
     %% --- binary:compile_pattern/1: shape only (tag atom, resource is opaque) ---
     {bm, _} = binary:compile_pattern(<<"rain">>),
