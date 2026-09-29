@@ -305,3 +305,119 @@ impl NameRegistry {
             .collect()
     }
 }
+
+#[cfg(all(test, feature = "term-heap-kernel-migration"))]
+mod selected_tests {
+    use super::*;
+    use dreamvm_bif_traits::RegisterCause;
+    use dreamvm_term::VmIdentityDomain;
+    use erly_symbols::Atom;
+
+    #[test]
+    fn selected_name_transaction_refusal_and_unwind_preserve_both_indexes() {
+        let domain = VmIdentityDomain::new();
+        let pid = domain.mint_pid(23, 0).expect("local identity");
+        let target = crate::RegName::Pid(pid.clone());
+        let name = AtomIndex::pack(Atom::known("selected_transaction_name"), 0, 0);
+        let mut registry = NameRegistry::default();
+        assert!(
+            !registry.selected_register(name.clone(), target.clone(), true, &mut |decision| {
+                assert_eq!(decision, Ok(target.clone()));
+                false
+            })
+        );
+        assert!(registry.whereis(&name).is_none());
+        assert!(registry.name_of(&RegisteredId::Pid(pid.clone())).is_none());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry.selected_register(name.clone(), target.clone(), true, &mut |_| {
+                    panic!("terminal preparation unwinds")
+                });
+            }))
+            .is_err()
+        );
+        assert!(registry.whereis(&name).is_none());
+        assert!(registry.name_of(&RegisteredId::Pid(pid.clone())).is_none());
+        assert!(registry.selected_register(name.clone(), target.clone(), true, &mut |_| true));
+        assert!(!registry.selected_unregister(&name, &mut |decision| {
+            assert_eq!(decision, Ok(target.clone()));
+            false
+        }));
+        assert_eq!(
+            registry.whereis(&name),
+            Some(RegisteredId::Pid(pid.clone()))
+        );
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                registry
+                    .selected_unregister(&name, &mut |_| panic!("terminal preparation unwinds"));
+            }))
+            .is_err()
+        );
+        assert_eq!(
+            registry.name_of(&RegisteredId::Pid(pid.clone())),
+            Some(name.clone())
+        );
+        assert!(registry.selected_unregister(&name, &mut |_| true));
+        assert!(registry.whereis(&name).is_none());
+        assert!(registry.name_of(&RegisteredId::Pid(pid)).is_none());
+    }
+
+    #[test]
+    fn selected_registration_cause_checks_liveness_then_target_then_name() {
+        let domain = VmIdentityDomain::new();
+        let first = domain.mint_pid(24, 0).expect("first local identity");
+        let second = domain.mint_pid(25, 0).expect("second local identity");
+        let first_name = AtomIndex::pack(Atom::known("selected_first_name"), 0, 0);
+        let second_name = AtomIndex::pack(Atom::known("selected_second_name"), 0, 0);
+        let mut registry = NameRegistry::default();
+        assert!(registry.selected_register(
+            first_name.clone(),
+            crate::RegName::Pid(first.clone()),
+            true,
+            &mut |_| true
+        ));
+        assert!(registry.selected_register(
+            second_name,
+            crate::RegName::Pid(second.clone()),
+            true,
+            &mut |_| true
+        ));
+        let mut observations = Vec::new();
+        assert!(!registry.selected_register(
+            first_name.clone(),
+            crate::RegName::Pid(second.clone()),
+            true,
+            &mut |decision| {
+                observations.push(decision);
+                true
+            }
+        ));
+        assert_eq!(
+            observations,
+            [Err(SelectedNameRegistryRejection::Cause(
+                RegisterCause::RegisteredName
+            ))]
+        );
+        observations.clear();
+        assert!(!registry.selected_register(
+            first_name.clone(),
+            crate::RegName::Pid(second),
+            false,
+            &mut |decision| {
+                observations.push(decision);
+                true
+            }
+        ));
+        assert_eq!(
+            observations,
+            [Err(SelectedNameRegistryRejection::Cause(
+                RegisterCause::NotAlive
+            ))]
+        );
+        assert_eq!(
+            registry.whereis(&first_name),
+            Some(RegisteredId::Pid(first))
+        );
+    }
+}
