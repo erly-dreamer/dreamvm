@@ -277,6 +277,12 @@ while `list_to_atom/1` raises `system_limit`. An absent name also raises
 `badarg` without admitting an atom. The former raw misroute stub is removed.
 The existing real BEAM atom differential
 covers present, absent, and before/after admission cases.
+Selected `erlang:binary_to_existing_atom/{1,2}` uses the same read-only
+process capability. It copies at most the 255-character UTF-8 byte bound from
+the resident binary, decodes `utf8`/`unicode` or `latin1`, and raises `badarg`
+for an invalid encoding, absent name, or overlong name. The former raw
+misroute stubs are removed. The real BEAM atom differential covers both
+encodings and the canonical name shared by their byte representations.
 
 Selected `erlang:is_number/1` classifies one borrowed lexical term without
 copying its value. Integer and float classes return `true`; every other class
