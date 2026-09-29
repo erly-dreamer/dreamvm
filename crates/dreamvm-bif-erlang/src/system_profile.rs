@@ -396,6 +396,15 @@ pub fn selected_runnable_port_event(
     })
 }
 
+/// Snapshot one selected port activity edge at the Port worker source.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[must_use]
+pub fn selected_runnable_port_timestamp(
+    vm: &VmRegistries,
+) -> Option<dreamvm_trace::message::TraceTimestampSnapshot> {
+    selected_timestamp_for(vm, |config| config.runnable_ports)
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_timestamp_for(
     vm: &VmRegistries,

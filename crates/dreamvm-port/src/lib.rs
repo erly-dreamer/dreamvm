@@ -97,6 +97,11 @@ pub mod ip_tracer;
 pub mod ops;
 mod port;
 mod port_id;
+#[cfg(feature = "term-heap-kernel-migration")]
+mod profile_activity;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub use profile_activity::PortProfileEdge;
 pub mod ram_file;
 #[cfg(feature = "term-heap-kernel-migration")]
 mod selected;

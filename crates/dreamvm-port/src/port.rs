@@ -235,6 +235,7 @@ pub(crate) struct PreparedSelectedPortWrite {
     already_busy: bool,
     order: Arc<SelectedPortWriteOrder>,
     turn: PreparedSelectedPortWriteTurn,
+    profile_activity: Option<Arc<crate::profile_activity::PortActivityToken>>,
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -275,6 +276,9 @@ impl PreparedSelectedPortWrite {
             .start
             .take()
             .expect("one prepared selected write releases its worker once");
+        if let Some(activity) = &self.profile_activity {
+            activity.activate();
+        }
         let turn = if self.already_busy {
             SelectedPortWriteStart::Deferred(self.turn, self.order)
         } else {
@@ -939,9 +943,25 @@ pub struct Port {
     /// Admission order for selected OS commands and trace Port events.
     #[cfg(feature = "term-heap-kernel-migration")]
     selected_write_order: Arc<SelectedPortWriteOrder>,
+    /// Shared source queue for selected OS worker runnable transitions.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    profile_activity: Option<Arc<crate::profile_activity::PortProfileJournal>>,
+    /// Count of admitted OS write workers on this exact port.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    profile_active_workers: Arc<AtomicUsize>,
 }
 
 impl Port {
+    /// Bind this selected OS port to its table's retained activity source.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) fn bind_profile_activity(
+        &mut self,
+        journal: Arc<crate::profile_activity::PortProfileJournal>,
+    ) {
+        assert!(self.profile_activity.is_none(), "port activity is bound once");
+        self.profile_activity = Some(journal);
+    }
+
     /// Prepare a generic local OS port as one `enif_port_command` trace sink.
     /// No process attribution or lexical trap is needed for this NIF command.
     /// The host worker stays behind a private start latch until the complete
@@ -1429,6 +1449,10 @@ impl Port {
                 command_closed,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
+                #[cfg(feature = "term-heap-kernel-migration")]
+                profile_activity: None,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                profile_active_workers: Arc::new(AtomicUsize::new(0)),
             });
         }
 
@@ -1456,6 +1480,10 @@ impl Port {
             command_closed,
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_activity: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1630,6 +1658,10 @@ impl Port {
             command_closed: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "term-heap-kernel-migration")]
             selected_write_order: Arc::new(SelectedPortWriteOrder::default()),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_activity: None,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1846,8 +1878,20 @@ impl Port {
         let turn = PreparedSelectedPortWriteTurn::new();
         let busy_notify = Arc::clone(&self.busy_notify);
         let command_closed = Arc::clone(&self.command_closed);
+        let profile_activity = self
+            .profile_activity
+            .as_ref()
+            .map(|journal| {
+                journal.reserve(self.id.clone(), Arc::clone(&self.profile_active_workers))
+            })
+            .transpose()
+            .map_err(|()| SelectedPortWriteError::SystemLimit)?;
+        let worker_profile_activity = profile_activity.clone();
         let (start, ready) = oneshot::channel::<SelectedPortWriteStart>();
         let future = async move {
+            // The admitted event slots remain owned until this worker either
+            // completes or is cancelled, including busy-port waiting.
+            let _profile_activity = worker_profile_activity;
             let Ok(turn) = ready.await else {
                 return PortWriteCompletion::Error;
             };
@@ -1937,6 +1981,7 @@ impl Port {
             already_busy,
             order,
             turn,
+            profile_activity,
         })
     }
 

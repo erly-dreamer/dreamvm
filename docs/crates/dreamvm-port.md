@@ -422,6 +422,15 @@ additional capacity is reserved. A scheduler retry leaves the uncommitted
 suffix in that same FIFO and order; it never tries to reinsert bytes into a
 Tokio receiver or a linked-in driver's reply queue.
 
+Selected OS command workers reserve both possible runnable-port profile edges
+before their dormant trap is admitted. Queue publication records `active` when
+the first worker enters the port's output task set and `inactive` when the last
+worker finishes or is cancelled. A table-wide bounded FIFO retains each edge
+and its source timestamp until the scheduler commits delivery. The producer
+bound is 1024 pending or reserved edges; exhaustion refuses a new command
+before its worker or descriptor effect starts. Scheduler delivery and linked-in
+driver activity are separate joins in the system-profile cut.
+
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read
 permission first, then rejects a readable command whose size word is truncated

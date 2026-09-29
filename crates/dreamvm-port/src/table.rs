@@ -907,7 +907,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     Arc::clone(&table.pending_messages),
                     Arc::clone(&table.io_accounting),
                 );
-                let port_object = Port::spawn_with_pending_counter(
+                let mut port_object = Port::spawn_with_pending_counter(
                     &config,
                     port.clone(),
                     owner.clone(),
@@ -916,6 +916,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     &table.environment,
                 )
                 .map_err(Self::map_open_io)?;
+                port_object.bind_profile_activity(Arc::clone(&table.profile_activity));
                 PreparedPortOpenSlot::Os(port_object)
             }
             FileDescriptor {
@@ -928,7 +929,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     Arc::clone(&table.pending_messages),
                     Arc::clone(&table.io_accounting),
                 );
-                let port_object = Port::open_fd_with_pending_counter(
+                let mut port_object = Port::open_fd_with_pending_counter(
                     input,
                     output,
                     &config,
@@ -938,6 +939,7 @@ impl<'table> PreparedPortOpenIdentity<'table> {
                     signals,
                 )
                 .map_err(Self::map_open_io)?;
+                port_object.bind_profile_activity(Arc::clone(&table.profile_activity));
                 PreparedPortOpenSlot::Os(port_object)
             }
             RamFile { binary_mode, name } => {
@@ -1313,6 +1315,9 @@ pub struct PortTable {
     /// Selected linked TCP and UDP driver descriptors keyed by BEAM Port ID.
     #[cfg(feature = "term-heap-kernel-migration")]
     inet_drivers: HashMap<u64, (InetDriverPort, DreamPort, DreamPid)>,
+    /// Retained selected port-worker edges, shared with admitted OS workers.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    profile_activity: Arc<crate::profile_activity::PortProfileJournal>,
     /// Per-port opaque data slot (`erlang:port_set_data/2` /
     /// `erlang:port_get_data/1`).
     ///
@@ -1884,6 +1889,7 @@ impl PortTable {
         id_gen: PortIdGenerator,
         identity_domain: VmIdentityDomain,
     ) -> Self {
+        let data_notify = Arc::new(Notify::new());
         Self {
             identity_domain,
             environment,
@@ -1893,11 +1899,15 @@ impl PortTable {
             ram_files: HashMap::new(),
             #[cfg(feature = "term-heap-kernel-migration")]
             inet_drivers: HashMap::new(),
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_activity: crate::profile_activity::PortProfileJournal::new(Arc::clone(
+                &data_notify,
+            )),
             port_data: HashMap::new(),
             owner_unlinked: HashSet::new(),
             id_gen,
             pending_messages: Arc::new(AtomicUsize::new(0)),
-            data_notify: Arc::new(Notify::new()),
+            data_notify,
             max_ports: Self::DEFAULT_MAX_PORTS,
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             busy_suspends: Vec::new(),
@@ -2199,6 +2209,33 @@ impl PortTable {
         &self.data_notify
     }
 
+    /// Bind the selected source clock before any port worker is admitted.
+    /// The callback returns `None` when runnable-port profiling is disabled.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn bind_selected_port_profile_timestamp(
+        &self,
+        source: Arc<
+            dyn Fn() -> Option<dreamvm_trace::message::TraceTimestampSnapshot> + Send + Sync,
+        >,
+    ) {
+        self.profile_activity.bind_timestamp(source);
+    }
+
+    /// Borrow the oldest selected OS-port activity edge without withdrawing it.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_port_profile_front(&self) -> Option<crate::PortProfileEdge> {
+        self.profile_activity.front()
+    }
+
+    /// Commit delivery of the current selected OS-port activity edge.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn selected_port_profile_pop(&self) {
+        self.profile_activity.pop();
+    }
+
     /// Open a new port from the given config.
     ///
     /// Issues a fresh VM-owned port ID, spawns the OS process, and
@@ -2265,6 +2302,10 @@ impl PortTable {
             signals,
             &self.environment,
         )?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut port = port;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        port.bind_profile_activity(Arc::clone(&self.profile_activity));
         let key = dream_id
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");
@@ -2338,6 +2379,10 @@ impl PortTable {
             handle,
             signals,
         )?;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        let mut port = port;
+        #[cfg(feature = "term-heap-kernel-migration")]
+        port.bind_profile_activity(Arc::clone(&self.profile_activity));
         let key = dream_id
             .local_parts(&self.identity_domain)
             .expect("newly minted port belongs to this table");

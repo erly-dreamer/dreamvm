@@ -1988,6 +1988,15 @@ impl Scheduler {
             })
         });
         #[cfg(feature = "term-heap-kernel-migration")]
+        io.port_table.bind_selected_port_profile_timestamp({
+            let vm_registries = Arc::downgrade(&env.vm_registries);
+            Arc::new(move || {
+                vm_registries.upgrade().and_then(|vm| {
+                    dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+                })
+            })
+        });
+        #[cfg(feature = "term-heap-kernel-migration")]
         io.port_table.id_generator().bind_selected_port_close_observer({
             let vm_registries = Arc::downgrade(&env.vm_registries);
             let domain = kernel.state().identity_domain().clone();
@@ -2237,6 +2246,15 @@ impl Scheduler {
             port_id_generator,
             identity_domain,
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        io.port_table.bind_selected_port_profile_timestamp({
+            let vm_registries = Arc::downgrade(&env.vm_registries);
+            Arc::new(move || {
+                vm_registries.upgrade().and_then(|vm| {
+                    dreamvm_bif_erlang::system_profile::selected_runnable_port_timestamp(&vm)
+                })
+            })
+        });
         let native_resource_domain = Arc::clone(&self.native_resource_domain);
         let native_resource_scheduler =
             native_resource_domain.attach_scheduler(false, Arc::clone(&io.sched_inbox_notify));
