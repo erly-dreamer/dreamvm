@@ -482,6 +482,33 @@ pub struct PreparedPortRamCommand<'table, 'command> {
     payload_len: usize,
 }
 
+/// Read-only IP tracer control with its callback activity already reserved.
+///
+/// The driver borrow keeps the exact live Port in place until the caller
+/// installs the binary reply and commits the immediate callback.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+#[must_use = "install the reply before committing its driver callback"]
+pub struct PreparedIpTracerPortControl<'table> {
+    _tracer: &'table IpTracerPort,
+    reply: [u8; 3],
+    profile_activity: Arc<crate::profile_activity::PortActivityToken>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PreparedIpTracerPortControl<'_> {
+    /// OTP's `<<0, ListenPort:16>>` reply for `$p`.
+    #[must_use]
+    pub fn reply_bytes(&self) -> &[u8; 3] {
+        &self.reply
+    }
+
+    /// Record the immediate driver callback after reply installation.
+    pub fn commit(self) -> bool {
+        self.profile_activity.activate()
+    }
+}
+
 /// Source-free reply and optional unpublished effect for an inet control.
 ///
 /// The scheduler must build and arm the reply before calling `commit`. A
@@ -2747,6 +2774,41 @@ impl PortTable {
             .ip_tracers
             .get(&port_id)
             .and_then(|(tracer, _, _, _)| tracer.local_port().ok()))
+    }
+
+    /// Prepare the IP tracer's `$p` callback without publishing profile edges.
+    ///
+    /// `Ok(None)` means this live local Port belongs to a different driver.
+    /// An IP tracer rejects every other operation with `badarg`.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_ip_tracer_control(
+        &mut self,
+        port: &DreamPort,
+        operation: u32,
+    ) -> Result<Option<PreparedIpTracerPortControl<'_>>, crate::ResidentPortControlError> {
+        let id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        let Some((tracer, _, _, _)) = self.ip_tracers.get(&id) else {
+            return Ok(None);
+        };
+        if operation != u32::from(b'p') {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        let listen_port = tracer
+            .local_port()
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        let profile_activity = self
+            .profile_activity
+            .reserve(port.clone(), Arc::clone(&tracer.profile_active_workers))
+            .map_err(|()| crate::ResidentPortControlError::SystemLimit)?;
+        let [high, low] = listen_port.to_be_bytes();
+        Ok(Some(PreparedIpTracerPortControl {
+            _tracer: tracer,
+            reply: [0, high, low],
+            profile_activity,
+        }))
     }
 
     /// Flush every IP-tracer port's queued frames to its socket.
@@ -7244,6 +7306,66 @@ mod tests {
         assert_eq!(closed_owner, owner);
         assert!(data.is_none());
         assert!(table.is_empty());
+    }
+
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[test]
+    fn selected_ip_tracer_control_profiles_only_installed_reply() {
+        use std::sync::atomic::AtomicU64;
+
+        let mut table = PortTable::new(VmIdentityDomain::new());
+        let sequence = Arc::new(AtomicU64::new(0));
+        table.bind_selected_port_profile_timestamp(
+            Arc::new(move || {
+                Some((
+                    sequence.fetch_add(1, Ordering::Relaxed),
+                    dreamvm_trace::message::TraceTimestampSnapshot::None,
+                ))
+            }),
+            Arc::new(|_| {}),
+        );
+        let owner = make_pid(&table, 1);
+        let identity = table
+            .prepare_selected_port_open(
+                crate::ResidentPortOpen::IpTracer {
+                    listen_port: 0,
+                    queue_size: 1,
+                    fill_always: true,
+                    name: "trace_ip_drv 0 1 2".to_owned(),
+                },
+                owner,
+            )
+            .expect("reserve selected tracer");
+        let port = identity.port().clone();
+        identity
+            .prepare_host(&local_handle())
+            .expect("bind selected listener")
+            .commit();
+
+        let rejected = table
+            .prepare_ip_tracer_control(&port, u32::from(b'p'))
+            .expect("prepare live tracer")
+            .expect("IP tracer control");
+        assert_eq!(rejected.reply_bytes()[0], 0);
+        drop(rejected);
+        assert!(table.selected_port_profile_front().is_none());
+
+        let prepared = table
+            .prepare_ip_tracer_control(&port, u32::from(b'p'))
+            .expect("prepare live tracer")
+            .expect("IP tracer control");
+        assert_eq!(prepared.reply_bytes().len(), 3);
+        assert!(prepared.commit());
+        let active = table.selected_port_profile_front().expect("active edge");
+        assert_eq!(active.port, port);
+        assert!(active.active);
+        table.selected_port_profile_pop();
+        let inactive = table.selected_port_profile_front().expect("inactive edge");
+        assert_eq!(inactive.port, port);
+        assert!(!inactive.active);
+        assert!(active.sequence < inactive.sequence);
+        table.selected_port_profile_pop();
+        assert!(table.selected_port_profile_front().is_none());
     }
 
     #[cfg(feature = "term-heap-kernel-migration")]

@@ -447,11 +447,13 @@ records neither edge. A generic trace ETF batch reserves the same activity
 edges for each RAM route before the whole fanout admits. Its committed unknown
 command records the pair around the callback even though it sends no reply.
 The scheduler brackets this immediate callback with the caller's `inactive`
-and `active` edges when `exclusive` and `runnable_procs`
-are both enabled, then drains the VM-wide event order before more BEAM work.
+and `active` edges when `exclusive` and `runnable_procs` are both enabled,
+then drains the VM-wide event order before more BEAM work.
 The selected ordinary `tcp_inet` and `udp_inet` control guard uses the same
 reservation and caller bracket, including private error replies. The
 descriptor's active count stays with its sole PortTable slot across controls.
+The IP tracer's `$p` control holds the live tracer, reserves the same pair,
+and returns its binary listen-port reply before publishing callback activity.
 
 `ram_file.erl` emits a complete four-byte size word for every read command.
 Raw `port_command/2` callers can bypass that wrapper. DREAM checks read

@@ -62,6 +62,10 @@
 use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::Arc;
+#[cfg(feature = "term-heap-kernel-migration")]
+use std::sync::atomic::AtomicUsize;
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::Term;
@@ -327,6 +331,8 @@ pub struct IpTracerPort {
     /// validates this before construction.
     queue_limit: usize,
     fill_always: bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub(crate) profile_active_workers: Arc<AtomicUsize>,
 }
 
 /// Source-free selected IP trace held before its queue mutation.
@@ -385,6 +391,8 @@ impl IpTracerPort {
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
             fill_always: true,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -411,6 +419,8 @@ impl IpTracerPort {
             queue: VecDeque::new(),
             queue_limit: queue_limit.max(1),
             fill_always: true,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            profile_active_workers: Arc::new(AtomicUsize::new(0)),
         })
     }
 

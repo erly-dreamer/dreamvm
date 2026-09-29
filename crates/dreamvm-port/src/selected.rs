@@ -1239,11 +1239,6 @@ pub enum ResidentPortCall {
         policy: ResidentPortCommandPolicy,
         return_role: ResidentPortReturnRole,
     },
-    Control {
-        port: Port,
-        operation: u32,
-        data: Vec<u8>,
-    },
     Close {
         port: Port,
     },
@@ -1298,8 +1293,6 @@ impl ResidentPortCall {
 pub enum ResidentPortBuildPlan {
     /// Unordered live-port identity list for `ports/0`.
     Ports(Vec<Port>),
-    /// Binary bytes returned by `port_control/3`.
-    Control(Vec<u8>),
     /// Complete or item-specific metadata for a live port.
     Info {
         snapshot: Option<ResidentPortInfoSnapshot>,
@@ -1440,16 +1433,6 @@ pub fn invoke_resident_port_call(
                 }
             }
         }
-        ResidentPortCall::Control {
-            port,
-            operation,
-            data,
-        } => crate::port_control_identity(&port, operation, data, table)
-            .map(|bytes| ResidentPortSettlementPlan::Build(ResidentPortBuildPlan::Control(bytes)))
-            .map_err(|error| match error {
-                ResidentPortControlError::Badarg => ResidentPortCallError::Badarg,
-                ResidentPortControlError::SystemLimit => ResidentPortCallError::SystemLimit,
-            }),
         ResidentPortCall::Info {
             port,
             item,

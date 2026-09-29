@@ -476,7 +476,13 @@ struct RunningResidentStatelessBuild {
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 struct RunningSelectedPortControlBuild<'table> {
     result: RunningResidentStatelessBuild,
-    inet_control: Option<dreamvm_port::PreparedInetPortControl<'table>>,
+    control_effect: RunningSelectedPortControlEffect<'table>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+enum RunningSelectedPortControlEffect<'table> {
+    Ip(dreamvm_port::PreparedIpTracerPortControl<'table>),
+    Inet(dreamvm_port::PreparedInetPortControl<'table>),
 }
 
 /// One private inet control reply retained after a host socket effect.
@@ -27274,15 +27280,24 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::TerminalInstall);
                     }
                 };
-                let (output, inet_control) = if operation == u32::from(b'p') {
-                    let reply = dreamvm_port::port_control_identity(&port, operation, data, port_table)
+                let (output, control_effect, binary_reply) = if operation == u32::from(b'p') {
+                    let control = port_table
+                        .prepare_ip_tracer_control(&port, operation)
                         .map_err(|failure| match failure {
-                            ResidentPortControlError::Badarg => ResidentStatelessBifFailure::Dispatch,
+                            ResidentPortControlError::Badarg => {
+                                ResidentStatelessBifFailure::Dispatch
+                            }
                             ResidentPortControlError::SystemLimit => {
                                 ResidentStatelessBifFailure::TerminalInstall
                             }
-                        })?;
-                    (reply, None)
+                        })?
+                        .ok_or(ResidentStatelessBifFailure::Dispatch)?;
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(control.reply_bytes().len())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    reply.extend_from_slice(control.reply_bytes());
+                    (reply, RunningSelectedPortControlEffect::Ip(control), true)
                 } else {
                     let control = port_table
                         .prepare_inet_driver_control(&port, operation, &data)
@@ -27300,12 +27315,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         .try_reserve_exact(control.reply_bytes().len())
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                     reply.extend_from_slice(control.reply_bytes());
-                    (reply, Some(control))
+                    (reply, RunningSelectedPortControlEffect::Inet(control), false)
                 };
                 // inet_drv leaves PORT_CONTROL_FLAG_BINARY clear, so its
                 // private `prim_inet:ctl_cmd/3` protocol consumes a byte list.
                 // trace_ip_drv sets that flag and keeps the binary shape.
-                let binary_reply = inet_control.is_none();
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                     if !roots.is_empty() {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -27361,7 +27375,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         built,
                         retirement_incident,
                     },
-                    inet_control,
+                    control_effect,
                 })
             },
         )
@@ -30703,7 +30717,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             built,
                             retirement_incident,
                         },
-                    inet_control,
+                    control_effect,
                 } = self.build_running_selected_port_control(
                     task,
                     heap_scope,
@@ -30729,31 +30743,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
                 task.interp.finish_direct_port_return_build(armed, built);
                 let mut profiled = false;
-                if let Some(control) = inet_control {
-                    let caller = self.process().pid.clone();
-                    if let Some(event) =
-                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
-                            vm,
-                            caller.clone(),
-                            false,
-                            profile_mfa.clone(),
-                        )
-                    {
-                        profile_events.push(event);
-                        profiled = true;
-                    }
-                    profiled |= control.commit();
-                    if let Some(event) =
-                        dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
-                            vm,
-                            caller,
-                            true,
-                            profile_mfa,
-                        )
-                    {
-                        profile_events.push(event);
-                        profiled = true;
-                    }
+                let caller = self.process().pid.clone();
+                if let Some(event) =
+                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                        vm,
+                        caller.clone(),
+                        false,
+                        profile_mfa.clone(),
+                    )
+                {
+                    profile_events.push(event);
+                    profiled = true;
+                }
+                profiled |= match control_effect {
+                    RunningSelectedPortControlEffect::Ip(control) => control.commit(),
+                    RunningSelectedPortControlEffect::Inet(control) => control.commit(),
+                };
+                if let Some(event) =
+                    dreamvm_bif_erlang::system_profile::selected_exclusive_process_event(
+                        vm,
+                        caller,
+                        true,
+                        profile_mfa,
+                    )
+                {
+                    profile_events.push(event);
+                    profiled = true;
                 }
                 report_running_resident_stateless_build_retirement(
                     retirement_incident,

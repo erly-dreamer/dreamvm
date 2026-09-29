@@ -118,8 +118,7 @@ pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
 pub use ops::{
     PreparedOwnedPortExit, PreparedPortLinkExit, SelectedCommittedPortExit,
     SelectedPortExitPreparation, SelectedPortExitRejection, open_port_selected,
-    port_command_owned_policy, port_control_identity, port_unlink_identity,
-    prepare_port_exit_owned,
+    port_command_owned_policy, port_unlink_identity, prepare_port_exit_owned,
 };
 pub use port::{
     BusyLimits, Direction, PacketMode, Port, PortConfig, PortMessage, PortWrite, SpawnIo,
@@ -147,12 +146,13 @@ pub use selected::{
 #[doc(hidden)]
 pub use table::{
     GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
-    PreparedInetPortControl, PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet,
-    PreparedPortDemonitor, PreparedPortMonitor, PreparedPortMonitorNoproc, PreparedPortOpenCommit,
-    PreparedPortOpenIdentity, PreparedPortOwnerClose, PreparedPortRamCommand, PreparedPortUnlink,
-    PreparedSelectedIpTrace, PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch,
-    SelectedClosedPort, SelectedPortCommandPreparation, SelectedPortDataPreparation,
-    SelectedPortDataSet, SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
+    PreparedInetPortControl, PreparedIpTracerPortControl, PreparedPortCommand, PreparedPortConnect,
+    PreparedPortDataSet, PreparedPortDemonitor, PreparedPortMonitor, PreparedPortMonitorNoproc,
+    PreparedPortOpenCommit, PreparedPortOpenIdentity, PreparedPortOwnerClose,
+    PreparedPortRamCommand, PreparedPortUnlink, PreparedSelectedIpTrace,
+    PreparedSelectedIpTraceBatch, PreparedSelectedTracePortBatch, SelectedClosedPort,
+    SelectedPortCommandPreparation, SelectedPortDataPreparation, SelectedPortDataSet,
+    SelectedPortDataSnapshot, SelectedPortDataUpdate, SelectedPortDelivery,
     SelectedPortOwnerCloseCommit, SelectedPortRemoval, SelectedTracePortBatchError,
 };
 pub use table::{

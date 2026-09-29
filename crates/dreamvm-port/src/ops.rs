@@ -1128,42 +1128,6 @@ pub fn port_control(
     Err(badarg())
 }
 
-/// Run one selected identity-and-byte port control operation.
-///
-/// The lexical caller validates and flattens the operation arguments before
-/// entering this lower table view. The returned bytes are a destination build
-/// input, not a process-local binary term.
-///
-/// # Errors
-///
-/// Returns `badarg` when the port is foreign, dead, or does not implement the
-/// requested operation. Returns `system_limit` when the exact host reply
-/// cannot be reserved before publication.
-#[cfg(feature = "term-heap-kernel-migration")]
-#[doc(hidden)]
-pub fn port_control_identity(
-    port: &DreamPort,
-    operation: u32,
-    _data: Vec<u8>,
-    table: &PortTable,
-) -> Result<Vec<u8>, crate::ResidentPortControlError> {
-    if operation == u32::from(b'p') {
-        let listen_port = table
-            .ip_tracer_local_port(port)
-            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
-        if let Some(listen_port) = listen_port {
-            let mut reply = Vec::new();
-            reply
-                .try_reserve_exact(3)
-                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
-            reply.push(0);
-            reply.extend_from_slice(&listen_port.to_be_bytes());
-            return Ok(reply);
-        }
-    }
-    Err(crate::ResidentPortControlError::Badarg)
-}
-
 // ---------------------------------------------------------------------------
 // port_close/1
 // ---------------------------------------------------------------------------

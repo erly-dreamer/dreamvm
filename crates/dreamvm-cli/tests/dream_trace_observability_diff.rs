@@ -228,6 +228,26 @@ const PROBE_BODY: &str = r#"
     Pr("sp_inet_edges", InetProfileEdges),
     erlang:port_close(InetProfilePort),
 
+    %% trace_ip_drv's $p callback retains a binary reply and records the
+    %% same immediate active/inactive pair after successful reply admission.
+    IpProfilePort = (dbg:trace_port(ip, 0))(),
+    erlang:system_profile(self(), [runnable_ports, monotonic_timestamp]),
+    IpProfileReply = erlang:port_control(IpProfilePort, $p, []),
+    IpDrain = fun F(0, Acc) -> lists:reverse(Acc);
+                 F(N, Acc) ->
+                     receive
+                         {profile, IpProfilePort, Activity, 0, _Stamp} ->
+                             F(N - 1, [Activity | Acc])
+                     after 30 -> lists:reverse(Acc)
+                     end
+              end,
+    IpProfileEdges = IpDrain(4, []),
+    erlang:system_profile(undefined, []),
+    Pr("sp_ip_reply_shape", case IpProfileReply of <<0, _:16>> -> true;
+                                               _ -> false end),
+    Pr("sp_ip_edges", IpProfileEdges),
+    erlang:port_close(IpProfilePort),
+
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
     %% serial {0,0}) before the materialised token, never []. Serial values are
@@ -358,6 +378,10 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_inet_reply=[0,101,105,110,118,97,108]\nsp_inet_edges=[active,inactive]\n"),
         "OTP sanity: linked inet GETTYPE error is a profiled driver callback; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_ip_reply_shape=true\nsp_ip_edges=[active,inactive]\n"),
+        "OTP sanity: IP tracer control retains its binary reply and profile edges; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),
