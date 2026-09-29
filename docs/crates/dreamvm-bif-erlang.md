@@ -502,8 +502,8 @@ lookup and reconstructs no legacy `Term` or `OffHeapTerm` value.
 
 Selected async routes whose worker already returns one complete `OwnedTerm`
 use `dreamvm-error`'s consuming owned-return adapter. The shared
-`owned_trap_reply` seam is the first consumer. Destination-specific geometry,
-sibling acknowledgement, and process-pole argument recipes remain explicit
+`owned_trap_reply` seam is the first consumer. Sibling acknowledgement and
+process-pole argument recipes remain explicit
 until their complete producer and consumer boundaries migrate.
 The pinned OTP `io.beam` body owns `io:rows/{0,1}` and
 `io:columns/{0,1}`. Their native geometry overrides are removed; the BEAM
