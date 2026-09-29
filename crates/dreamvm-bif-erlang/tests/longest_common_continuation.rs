@@ -1,4 +1,4 @@
-//! Bounded `binary:longest_common_prefix/1` and suffix continuation contract.
+//! Bounded `binary:longest_common_suffix/1` continuation contract.
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::{NativeOutcome, YieldingBifStep, extra_reductions::take_extra_reductions};
@@ -45,40 +45,6 @@ fn finish(mut outcome: NativeOutcome) -> (Term, u32) {
             _ => panic!("unexpected longest-common outcome"),
         }
     }
-}
-
-#[test]
-fn prefix_yields_after_otp_common_loop_budget() {
-    let _ = take_extra_reductions();
-    assert!(matches!(
-        dispatch(
-            "longest_common_prefix",
-            binary_list(vec![vec![b'x'; 5_056], vec![b'x'; 5_056]])
-        ),
-        NativeOutcome::Return(_)
-    ));
-    let _ = take_extra_reductions();
-
-    assert!(matches!(
-        dispatch(
-            "longest_common_prefix",
-            binary_list(vec![vec![b'x'; 5_057], vec![b'x'; 5_057]])
-        ),
-        NativeOutcome::Yielding(_)
-    ));
-    let _ = take_extra_reductions();
-}
-
-#[test]
-fn prefix_retains_binary_roots_and_charges_bit_work() {
-    let _ = take_extra_reductions();
-    let outcome = dispatch(
-        "longest_common_prefix",
-        binary_list(vec![vec![b'x'; 5_001], vec![b'x'; 5_001]]),
-    );
-    let (result, reductions) = finish(outcome);
-    assert_eq!(result, Term::int(5_001));
-    assert_eq!(reductions, 4_000);
 }
 
 #[test]

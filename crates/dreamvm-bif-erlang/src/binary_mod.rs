@@ -2398,19 +2398,6 @@ pub fn bif_binary_at_2_selected<'call>(
 // binary:longest_common_prefix/1
 // ---------------------------------------------------------------------------
 
-/// `binary:longest_common_prefix(Bins) -> non_neg_integer()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(
-    module = "binary",
-    name = "longest_common_prefix",
-    arity = 1,
-    cost = 1,
-    charge_owner = "continuation"
-)]
-pub fn bif_binary_longest_common_prefix_1(bins: Term) -> Result<NativeOutcome, Exception> {
-    start_longest_common(bins, CommonDirection::Prefix)
-}
-
 /// Selected lexical `binary:longest_common_prefix/1` admission.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(
