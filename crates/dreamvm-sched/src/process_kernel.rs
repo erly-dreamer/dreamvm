@@ -474,6 +474,12 @@ struct RunningResidentStatelessBuild {
 }
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
+struct RunningSelectedPortControlBuild<'table> {
+    result: RunningResidentStatelessBuild,
+    inet_control: Option<dreamvm_port::PreparedInetPortControl<'table>>,
+}
+
+#[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn report_running_resident_stateless_build_retirement(
     retirement_incident: bool,
     consumer: &'static str,
@@ -27148,16 +27154,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// Detach, decode, invoke, and build one selected `port_control/3`
     /// transaction under the running slot's single root inventory.
     #[cfg(feature = "term-heap-kernel-migration")]
-    fn build_running_selected_port_control(
+    fn build_running_selected_port_control<'table>(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         request: &dreamvm_interp::ResidentPortSettlementRequest,
-        port_table: &dreamvm_port::PortTable,
+        port_table: &'table mut dreamvm_port::PortTable,
         port: dreamvm_term::Port,
         operation: u32,
         data_argument: usize,
-    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
+    ) -> Result<RunningSelectedPortControlBuild<'table>, dreamvm_interp::ResidentStatelessBifFailure> {
         use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_interp::ResidentStatelessBifFailure;
         use dreamvm_port::{ResidentPortCallError, ResidentPortControlError};
@@ -27191,7 +27197,22 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         return Err(ResidentStatelessBifFailure::TerminalInstall);
                     }
                 };
-                let output =
+                let inet_control = port_table
+                    .prepare_inet_driver_control(&port, operation, &data)
+                    .map_err(|failure| match failure {
+                        ResidentPortControlError::Badarg => ResidentStatelessBifFailure::Dispatch,
+                        ResidentPortControlError::SystemLimit => {
+                            ResidentStatelessBifFailure::TerminalInstall
+                        }
+                    })?;
+                let output = if let Some(control) = inet_control.as_ref() {
+                    let mut reply = Vec::new();
+                    reply
+                        .try_reserve_exact(control.reply_bytes().len())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    reply.extend_from_slice(control.reply_bytes());
+                    reply
+                } else {
                     dreamvm_port::port_control_identity(&port, operation, data, port_table)
                         .map_err(|failure| match failure {
                             ResidentPortControlError::Badarg => {
@@ -27200,7 +27221,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             ResidentPortControlError::SystemLimit => {
                                 ResidentStatelessBifFailure::TerminalInstall
                             }
-                        })?;
+                        })?
+                };
                 let plan = PreparedTermBuildPlan::build(0, move |builder, roots| {
                     if !roots.is_empty() {
                         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -27242,9 +27264,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                 let (built, _objects, _words, retirement_incident) = commit.into_parts();
                 drop(retained_zero_roots);
-                Ok(RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident,
+                Ok(RunningSelectedPortControlBuild {
+                    result: RunningResidentStatelessBuild {
+                        built,
+                        retirement_incident,
+                    },
+                    inet_control,
                 })
             },
         )
@@ -30282,9 +30307,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         port
                     }
                 };
-                let RunningResidentStatelessBuild {
-                    built,
-                    retirement_incident,
+                let RunningSelectedPortControlBuild {
+                    result:
+                        RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        },
+                    inet_control,
                 } = self.build_running_selected_port_control(
                     task,
                     heap_scope,
@@ -30309,6 +30338,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 task.interp.finish_direct_port_return_build(armed, built);
+                if let Some(control) = inet_control {
+                    control.commit();
+                }
                 report_running_resident_stateless_build_retirement(
                     retirement_incident,
                     "direct-port-control",
