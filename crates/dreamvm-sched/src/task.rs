@@ -2090,6 +2090,7 @@ impl PendingSelectedPortTrace {
     pub(crate) fn role(&self, index: usize) -> Option<&dreamvm_term::OwnedTerm> {
         use dreamvm_process::inbox::{ResidentTracePortParts, ResidentTracePortTarget};
         match (&self.parts, index) {
+            (ResidentTracePortParts::Exit { reason, .. }, 0) => Some(reason),
             (ResidentTracePortParts::ExceptionFrom { value, .. }, 0) => Some(value),
             (ResidentTracePortParts::Send { message, .. }, 0) => Some(message),
             (
@@ -2257,6 +2258,9 @@ impl PendingSelectedPortTrace {
 
         let mut segments = Vec::new();
         let (tracee, timestamp, arity, operation) = match &self.parts {
+            Parts::Exit {
+                tracee, timestamp, ..
+            } => (tracee, *timestamp, 4, "exit"),
             Parts::Call {
                 tracee, timestamp, ..
             } => (tracee, *timestamp, 4, "call"),
@@ -2314,10 +2318,13 @@ impl PendingSelectedPortTrace {
                 push_port_trace_scalar(&mut segments, Event::Atom(function.clone()))?;
                 push_port_trace_scalar(&mut segments, Event::Small(i64::from(*arity)))?;
             }
-            Parts::Send { .. } => {}
+            Parts::Exit { .. } | Parts::Send { .. } => {}
         }
         match &self.parts {
             Parts::Call { .. } => {}
+            Parts::Exit { .. } => {
+                push_port_trace_owned(&mut segments, self.first.as_ref(), false)?;
+            }
             Parts::ExceptionFrom { class, .. } => {
                 push_port_trace_tuple(&mut segments, 2)?;
                 push_port_trace_scalar(

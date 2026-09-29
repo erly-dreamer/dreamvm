@@ -1128,6 +1128,12 @@ pub struct ResidentSendTraceRecipe {
 #[doc(hidden)]
 #[must_use = "port trace parts must encode, publish, or retire"]
 pub enum ResidentTracePortParts {
+    /// `{trace, Tracee, exit, Reason}` and its timestamped form.
+    Exit {
+        tracee: dreamvm_term::Pid,
+        reason: OwnedTerm,
+        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
+    },
     /// `{trace, Tracee, call, MFA}` and its timestamped form.
     Call {
         tracee: dreamvm_term::Pid,
