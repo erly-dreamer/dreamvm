@@ -1108,8 +1108,8 @@ Selected `binary:first/1`, `last/1`, and `at/2` read exactly one borrowed byte
 from a whole-byte, nonempty bitstring window and return a destination small
 integer. `at/2` accepts OTP's nonnegative `term_to_Uint` index domain, then
 enforces `index < ERTS_UINT_MAX / 8` and the subject length. Partial-byte
-subjects, empty subjects, and invalid positions raise `badarg`. The old
-owning-term callbacks are confined to the inverse profile.
+subjects, empty subjects, and invalid positions raise `badarg`. These selected
+lexical providers are the only native callbacks for the operations.
 
 Selected `binary:referenced_byte_size/1` reads the resident owner's validated
 bitstring metadata. An inline partial bitstring reports its complete-byte

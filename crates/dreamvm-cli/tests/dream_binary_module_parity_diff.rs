@@ -167,9 +167,21 @@ referenced_sizes() ->
                 binary:referenced_byte_size(Boundary),
                 binary:referenced_byte_size(Large)}]).
 
+byte_access_windows() ->
+    Parent = binary:copy(<<16#12,16#34,16#56>>, 100),
+    <<_:3, Unaligned:16/bitstring, _/bitstring>> = Parent,
+    <<_:3, Partial:15/bitstring, _/bitstring>> = Parent,
+    Badarg = fun(F) -> try F() catch error:Reason -> {error, class(Reason)} end end,
+    io:format("byte_windows -> ~p~n",
+              [{binary:first(Unaligned), binary:last(Unaligned),
+                binary:at(Unaligned, 1),
+                Badarg(fun() -> binary:first(Partial) end),
+                Badarg(fun() -> binary:last(Partial) end)}]).
+
 main() ->
     compiled_pattern_tags(),
     referenced_sizes(),
+    byte_access_windows(),
     [render(F, Args) || {F, Args} <- error_info_cases()],
     io:format("done~n"),
     halt(0).
@@ -248,6 +260,7 @@ fn dream_binary_module_validation_and_error_info_match_otp() {
         "matches_mismatch -> {error,badarg}",
         "bm_holds_ms -> {error,badarg}",
         "referenced_sizes -> {63,64,1024}",
+        "byte_windows -> {145,162,162,{error,badarg},{error,badarg}}",
         "*** argument 1: not a binary",
         "*** argument 4: invalid options",
     ] {

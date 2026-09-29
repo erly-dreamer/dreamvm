@@ -2348,38 +2348,6 @@ fn bin_to_list_range(subject: &Term, pos: i64, len: i64) -> Result<Term, Excepti
 // binary:first/1, binary:last/1, binary:at/2
 // ---------------------------------------------------------------------------
 
-/// `binary:first(Subject) -> byte()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "first", arity = 1, cost = 1)]
-pub fn bif_binary_first_1(subject: Term) -> Result<Term, Exception> {
-    match subject.view() {
-        ReprView::Binary(b) if !b.is_empty() => Ok(Term::int(b[0] as i64)),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// `binary:last(Subject) -> byte()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "last", arity = 1, cost = 1)]
-pub fn bif_binary_last_1(subject: Term) -> Result<Term, Exception> {
-    match subject.view() {
-        ReprView::Binary(b) if !b.is_empty() => Ok(Term::int(b[b.len() - 1] as i64)),
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
-/// `binary:at(Subject, Pos) -> byte()`. Pos is 0-based.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "binary", name = "at", arity = 2, cost = 1)]
-pub fn bif_binary_at_2(subject: Term, pos: Term) -> Result<Term, Exception> {
-    match (subject.view(), pos.view()) {
-        (ReprView::Binary(b), ReprView::Int(i)) if i >= 0 && (i as usize) < b.len() => {
-            Ok(Term::int(b[i as usize] as i64))
-        }
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Clone, Copy)]
 enum SelectedByteIndex {

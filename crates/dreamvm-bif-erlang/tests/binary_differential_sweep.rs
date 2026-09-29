@@ -899,23 +899,15 @@ fn unsigned_codec() {
 }
 
 // ===========================================================================
-// copy / first / last / at
+// copy
 // ===========================================================================
 
 /// OTP:
 ///   binary:copy(<<"ab">>, 3) -> <<"ababab">>
 ///   binary:copy(<<"ab">>, 0) -> <<>>
-///   binary:first(<<"abc">>) -> 97
-///   binary:last(<<"abc">>) -> 99
-///   binary:at(<<"abc">>, 1) -> 98
-///   binary:at(<<"abc">>, 5) -> badarg
 #[test]
-fn small_accessors() {
+fn copy_cases() {
     let t = BifTable::new();
     assert_term(&t, "binary", "copy", 2, &[bin("ab"), int(3)], bin("ababab"));
     assert_term(&t, "binary", "copy", 2, &[bin("ab"), int(0)], bin(""));
-    assert_term(&t, "binary", "first", 1, &[bin("abc")], int(97));
-    assert_term(&t, "binary", "last", 1, &[bin("abc")], int(99));
-    assert_term(&t, "binary", "at", 2, &[bin("abc"), int(1)], int(98));
-    assert_badarg(&t, "binary", "at", 2, &[bin("abc"), int(5)]);
 }
