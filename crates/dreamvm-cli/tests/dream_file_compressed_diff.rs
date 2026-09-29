@@ -227,6 +227,7 @@ fn safe_inflate_drains_buffered_input_matches_otp() {
 
 /// Auto-detect mode must wait for a complete wrapper header, keep accepting
 /// empty drain calls while it waits, and choose the wrapper again after reset.
+/// Reset before initialization raises `not_initialized`.
 /// This exercises both formats accepted by zlib's `window_bits + 32` mode on
 /// the same stream instead of assuming that auto-detect means zlib framing.
 #[test]
@@ -247,6 +248,9 @@ fn inflate_auto_detect_streaming_and_reset_matches_otp() {
          \x20\x20Gzip = zlib:gzip(Data),\n\
          \x20\x20Zlib = zlib:compress(Data),\n\
          \x20\x20Z = zlib:open(),\n\
+         \x20\x20NoInit = try zlib:inflateReset(Z) of\n\
+         \x20\x20\x20\x20_ -> unexpected_return\n\
+         \x20\x20catch error:not_initialized -> not_initialized end,\n\
          \x20\x20ok = zlib:inflateInit(Z, 47, cut),\n\
          \x20\x20GzipResult = fragmented(Z, Gzip),\n\
          \x20\x20ok = zlib:inflateReset(Z),\n\
@@ -254,7 +258,7 @@ fn inflate_auto_detect_streaming_and_reset_matches_otp() {
          \x20\x20ok = zlib:inflateReset(Z),\n\
          \x20\x20GzipAgain = fragmented(Z, Gzip),\n\
          \x20\x20ok = zlib:close(Z),\n\
-         \x20\x20io:format(\"~p~n\", [{GzipResult, ZlibResult, GzipAgain}]).\n\
+         \x20\x20io:format(\"~p~n\", [{NoInit, GzipResult, ZlibResult, GzipAgain}]).\n\
          fragmented(Z, <<HeaderByte, Rest/binary>>) ->\n\
          \x20\x20{finished, []} = zlib:safeInflate(Z, <<HeaderByte>>),\n\
          \x20\x20{finished, []} = zlib:safeInflate(Z, <<>>),\n\

@@ -778,18 +778,17 @@ fn multi_chunk_deflate_inflate_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// 10. deflateReset / inflateReset produce independent streams
+// 10. deflateReset produces an independent stream
 // ---------------------------------------------------------------------------
 
 /// `deflateReset` followed by a new `deflate(finish)` produces a valid
 /// independent stream that inflates independently of the pre-reset data.
 ///
-/// `inflateReset` similarly resets without needing to call `inflateEnd` and
-/// `inflateInit` again -- the follow-up inflate recovers a different stream.
-///
-/// OTP 29.0.5 probe: both calls return `ok`.
+/// OTP 29.0.5 probe: `deflateReset` returns `ok`. The selected
+/// `inflateReset/1` path runs through preloaded `zlib.beam` in
+/// `dream_file_compressed_diff`.
 #[test]
-fn deflate_reset_and_inflate_reset_produce_independent_streams() {
+fn deflate_reset_produces_independent_stream() {
     let bif = BifTable::new();
     let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
     let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
@@ -807,9 +806,6 @@ fn deflate_reset_and_inflate_reset_produce_independent_streams() {
         .lookup("zlib", "inflateInit", 1)
         .expect("zlib:inflateInit/1");
     let inflate_ref = bif.lookup("zlib", "inflate", 2).expect("zlib:inflate/2");
-    let inflate_reset_ref = bif
-        .lookup("zlib", "inflateReset", 1)
-        .expect("zlib:inflateReset/1");
     let inflate_end_ref = bif
         .lookup("zlib", "inflateEnd", 1)
         .expect("zlib:inflateEnd/1");
@@ -857,62 +853,8 @@ fn deflate_reset_and_inflate_reset_produce_independent_streams() {
         "post-deflateReset stream must inflate independently"
     );
 
-    // inflateReset test: compress two independent payloads, inflate each after reset.
-    let z3 = ok_term(bif.dispatch(open_ref, &[]));
-    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z3)));
-    let ca = as_binary(&ok_term(bif.dispatch(
-        deflate_ref,
-        &[
-            z3.clone(),
-            Term::binary(b"payload A".to_vec()),
-            atom_term("finish"),
-        ],
-    )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z3)));
-    ok_term(bif.dispatch(deflate_init_ref, std::slice::from_ref(&z3)));
-    let cb = as_binary(&ok_term(bif.dispatch(
-        deflate_ref,
-        &[
-            z3.clone(),
-            Term::binary(b"payload B".to_vec()),
-            atom_term("finish"),
-        ],
-    )));
-    ok_term(bif.dispatch(deflate_end_ref, std::slice::from_ref(&z3)));
-    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z3)));
-
-    // Inflate A, then inflateReset, then inflate B. `z2` is still inflating
-    // from the previous block, and `inflateInit` on a live stream raises
-    // `already_initialized` (`zlib_nif.c` line 788), so end that stream first
-    // -- it reached `Z_STREAM_END`, which is what makes `inflateEnd` return
-    // `ok` rather than `data_error`.
-    ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
-    ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z2)));
-    let outa = as_binary(&ok_term(
-        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(ca)]),
-    ));
-    let reset_result2 = ok_term(bif.dispatch(inflate_reset_ref, std::slice::from_ref(&z2)));
-    assert!(
-        matches!(reset_result2.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
-        "inflateReset must return ok"
-    );
-    let outb = as_binary(&ok_term(
-        bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(cb)]),
-    ));
-
     ok_term(bif.dispatch(inflate_end_ref, std::slice::from_ref(&z2)));
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
-
-    assert_eq!(
-        outa,
-        b"payload A".as_ref(),
-        "inflate A must recover payload A"
-    );
-    assert_eq!(
-        outb,
-        b"payload B".as_ref(),
-        "inflate B after inflateReset must recover payload B"
-    );
 }
 
 // ---------------------------------------------------------------------------
