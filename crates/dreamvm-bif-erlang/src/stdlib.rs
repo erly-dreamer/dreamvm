@@ -5760,6 +5760,7 @@ fn selected_bit_size_exception<'call>(
 /// OTP source: `erts/emulator/beam/bif.c:3176` (`atom_to_list_1`): reads the
 /// UTF-8 atom name via `erts_atom_get_name` and converts via
 /// `erts_utf8_to_list`, producing one integer per Unicode codepoint.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
 pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
     let name = match atom.view() {
@@ -5773,6 +5774,56 @@ pub fn bif_atom_to_list(atom: Term) -> Result<Term, Exception> {
         list = Term::cons(codepoint, list);
     }
     Ok(list)
+}
+
+/// Selected `erlang:atom_to_list/1` projects canonical atom identity under
+/// the lexical argument loan and constructs Unicode codepoints in the caller's
+/// destination. OTP's `bif.c::atom_to_list_1` uses the same UTF-8 decoding.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "atom_to_list", arity = 1, cost = 1)]
+pub fn bif_atom_to_list_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let atom = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom,
+        Ok(Ok(None)) => return selected_atom_conversion_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(rejection)) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_projection_exception(rejection),
+            );
+        }
+        Err(rejection) => {
+            return selected_atom_conversion_exception(
+                call,
+                crate::arith::selected_access_exception(rejection),
+            );
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for character in atom.as_str().chars().rev() {
+            let codepoint = builder.small(i64::from(u32::from(character)))?;
+            list = builder.cons(codepoint, list)?;
+        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_atom_conversion_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_atom_conversion_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected atom conversion leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
