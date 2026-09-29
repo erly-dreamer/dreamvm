@@ -359,6 +359,10 @@ Selected `erlang:make_tuple/2` accepts only a small nonnegative arity within
 OTP's 24-bit tuple limit. It repeats the borrowed initial-value root in one
 destination tuple build, so a nested value stays under the caller's term
 owner and allocation refusal leaves no partial return.
+Selected `erlang:append_element/2` pins each existing tuple field in order,
+then appends the second argument under one destination build. A non-tuple or
+result beyond OTP's tuple arity limit raises `badarg`; pin or build storage
+refusal raises `system_limit` before installation.
 
 The complete selected local `counters` BIF surface uses that lexical boundary
 for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned

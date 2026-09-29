@@ -933,6 +933,7 @@ pub fn bif_insert_element(index: Term, tuple: Term, term: Term) -> Result<Term, 
 /// OTP source: `erts/emulator/beam/bif.c` `append_element_2` (line 3073):
 /// `if (is_not_tuple(BIF_ARG_1)) BIF_ERROR(BIF_P, BADARG);` then copies the
 /// tuple's elements and writes `BIF_ARG_2` as the final element.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "append_element", arity = 2, cost = 1)]
 pub fn bif_append_element(tuple: Term, term: Term) -> Result<Term, Exception> {
     match tuple.view() {
@@ -949,6 +950,111 @@ pub fn bif_append_element(tuple: Term, term: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedAppendElementRejection {
+    Badarg,
+    SystemLimit,
+    Install(NativeCallInstallRejection),
+    Invariant,
+}
+
+/// Copy a resident tuple's fields in order and append the second argument
+/// under one destination-owned return transaction.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "append_element", arity = 2, cost = 1)]
+pub fn bif_append_element_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let pins = args.with_term_ref(0, |tuple| {
+        let arity = match tuple.tuple_arity() {
+            Ok(Some(arity)) if arity < ERTS_MAX_TUPLE_SIZE as usize => arity,
+            Ok(Some(_) | None) => return Err(SelectedAppendElementRejection::Badarg),
+            Err(RegionSetTermProjectionRejection::Allocation) => {
+                return Err(SelectedAppendElementRejection::SystemLimit);
+            }
+            Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+        };
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(arity)
+            .map_err(|_| SelectedAppendElementRejection::SystemLimit)?;
+        for index in 0..arity {
+            match tuple.with_tuple_element(index, |child| call.pin(child)) {
+                Ok(Some(Ok(pin))) => pins.push(pin),
+                Ok(Some(Err(failure))) => {
+                    return Err(SelectedAppendElementRejection::Install(failure));
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    return Err(SelectedAppendElementRejection::SystemLimit);
+                }
+                Ok(None) | Err(_) => return Err(SelectedAppendElementRejection::Invariant),
+            }
+        }
+        Ok(pins)
+    });
+    let pins = match pins {
+        Ok(Ok(pins)) => pins,
+        Ok(Err(SelectedAppendElementRejection::Badarg)) => {
+            return selected_append_element_exception(call, ExceptionSpec::Badarg);
+        }
+        Ok(Err(SelectedAppendElementRejection::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_append_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedAppendElementRejection::Install(failure))) => {
+            return selected_append_element_install_failure(call, failure);
+        }
+        Ok(Err(SelectedAppendElementRejection::Invariant)) | Err(_) => {
+            return selected_append_element_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+
+    let outcome = call.return_built_with_pins(args, &[1], &pins, |builder| {
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(pins.len() + 1)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for ordinal in 0..pins.len() {
+            fields.push(builder.pinned(ordinal)?);
+        }
+        fields.push(builder.argument(0)?);
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_append_element_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_append_element_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_append_element_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_append_element_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected append_element terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
