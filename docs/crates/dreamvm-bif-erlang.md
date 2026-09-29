@@ -363,6 +363,10 @@ Selected `erlang:append_element/2` pins each existing tuple field in order,
 then appends the second argument under one destination build. A non-tuple or
 result beyond OTP's tuple arity limit raises `badarg`; pin or build storage
 refusal raises `system_limit` before installation.
+Selected `erlang:delete_element/2` checks the tuple and small one-based index,
+then pins all surviving fields for one destination tuple build. Deleting the
+only field yields `{}`; invalid bounds raise `badarg` before any source field
+is retained.
 
 The complete selected local `counters` BIF surface uses that lexical boundary
 for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned

@@ -858,6 +858,7 @@ fn selected_tuple_size_exception<'call>(
 ///
 /// OTP source: `bif.c` `delete_element_2` (line 3134).
 /// Deleting the only element returns the empty tuple `{}`.
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
 pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
     let n = match index.view() {
@@ -877,6 +878,127 @@ pub fn bif_delete_element(index: Term, tuple: Term) -> Result<Term, Exception> {
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum SelectedDeleteElementRejection {
+    SystemLimit,
+    Install(NativeCallInstallRejection),
+    Invariant,
+}
+
+/// Retain every field except the one-based selected index, then build one
+/// destination tuple. OTP accepts only a small index within a nonempty tuple.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "delete_element", arity = 2, cost = 1)]
+pub fn bif_delete_element_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let arity = match args.with_term_ref(1, |tuple| tuple.tuple_arity()) {
+        Ok(Ok(Some(arity))) => arity,
+        Ok(Ok(None)) => return selected_delete_element_exception(call, ExceptionSpec::Badarg),
+        Ok(Err(RegionSetTermProjectionRejection::Allocation))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_delete_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(_)) | Err(_) => {
+            return selected_delete_element_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+    let index = match args.with_term_ref(0, |index| index.as_small()) {
+        Ok(Some(index)) if index >= 1 => match usize::try_from(index - 1) {
+            Ok(index) => index,
+            Err(_) => return selected_delete_element_exception(call, ExceptionSpec::Badarg),
+        },
+        Ok(Some(_) | None) => return selected_delete_element_exception(call, ExceptionSpec::Badarg),
+        Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_delete_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Err(_) => return selected_delete_element_exception(call, ExceptionSpec::RustPanic),
+    };
+    if index >= arity {
+        return selected_delete_element_exception(call, ExceptionSpec::Badarg);
+    }
+
+    let pins = args.with_term_ref(1, |tuple| {
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(arity - 1)
+            .map_err(|_| SelectedDeleteElementRejection::SystemLimit)?;
+        for ordinal in 0..arity {
+            if ordinal == index {
+                continue;
+            }
+            match tuple.with_tuple_element(ordinal, |child| call.pin(child)) {
+                Ok(Some(Ok(pin))) => pins.push(pin),
+                Ok(Some(Err(failure))) => {
+                    return Err(SelectedDeleteElementRejection::Install(failure));
+                }
+                Err(RegionSetTermProjectionRejection::Allocation) => {
+                    return Err(SelectedDeleteElementRejection::SystemLimit);
+                }
+                Ok(None) | Err(_) => return Err(SelectedDeleteElementRejection::Invariant),
+            }
+        }
+        Ok(pins)
+    });
+    let pins = match pins {
+        Ok(Ok(pins)) => pins,
+        Ok(Err(SelectedDeleteElementRejection::SystemLimit))
+        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
+            return selected_delete_element_exception(call, ExceptionSpec::SystemLimit);
+        }
+        Ok(Err(SelectedDeleteElementRejection::Install(failure))) => {
+            return selected_delete_element_install_failure(call, failure);
+        }
+        Ok(Err(SelectedDeleteElementRejection::Invariant)) | Err(_) => {
+            return selected_delete_element_exception(call, ExceptionSpec::RustPanic);
+        }
+    };
+
+    let outcome = call.return_built_with_pins(args, &[], &pins, |builder| {
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(pins.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for ordinal in 0..pins.len() {
+            fields.push(builder.pinned(ordinal)?);
+        }
+        let tuple = builder.tuple(&fields)?;
+        builder.select(tuple)
+    });
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(failure) => selected_delete_element_install_failure(call, failure),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_delete_element_install_failure<'call>(
+    call: &mut NativeCall<'call>,
+    failure: NativeCallInstallRejection,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let exception = match failure {
+        NativeCallInstallRejection::Allocation
+        | NativeCallInstallRejection::Build(
+            RegionSetTermBuildRejection::Allocation | RegionSetTermBuildRejection::Capacity,
+        ) => ExceptionSpec::SystemLimit,
+        NativeCallInstallRejection::ForeignCall
+        | NativeCallInstallRejection::ArgumentOutOfRange
+        | NativeCallInstallRejection::TerminalAlreadyInstalled
+        | NativeCallInstallRejection::BackendInvariant
+        | NativeCallInstallRejection::Build(_) => ExceptionSpec::RustPanic,
+    };
+    selected_delete_element_exception(call, exception)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_delete_element_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected delete_element terminal leaves the exception terminal available")
 }
 
 // ---------------------------------------------------------------------------
