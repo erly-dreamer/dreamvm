@@ -2478,8 +2478,314 @@ impl dreamvm_error::ResumeRecipe for SetuptermResumeRecipe {
     }
 }
 
+/// All three capability lookups receive an iolist from the pinned BEAM
+/// wrappers. Retain that source and flatten it in bounded slices before
+/// entering ncurses on a blocking worker. The terminal retries only a saved
+/// source-free reply.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum TermcapLookupKind {
+    Number,
+    Flag,
+    String,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tigetnum_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TermcapLookupSeed(
+        TermcapLookupKind::Number,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetflag_nif", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tigetflag_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TermcapLookupSeed(
+        TermcapLookupKind::Flag,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetstr_nif", arity = 1, cost = 1)]
+pub fn bif_prim_tty_tigetstr_nif_selected<'call>(
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(TermcapLookupSeed(
+        TermcapLookupKind::String,
+    )))
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+const TERMCAP_INPUT_SLICE: usize = 32 * 1024;
+#[cfg(feature = "term-heap-kernel-migration")]
+const TERMCAP_INPUT_LIMIT: usize = 32 * 1024 * 1024;
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TermcapLookupSeed(TermcapLookupKind);
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for TermcapLookupSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [source] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(TermcapLookupContinuation {
+            kind: self.0,
+            source: *source,
+            stack: Vec::new(),
+            started: false,
+            bytes: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TermcapLookupContinuation {
+    kind: TermcapLookupKind,
+    source: YieldingRootId,
+    stack: Vec<WcsFrame>,
+    started: bool,
+    bytes: Vec<u8>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl TermcapLookupContinuation {
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        if !self.started {
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            let root = context.retain_root(self.source)?;
+            self.stack.push(WcsFrame {
+                root,
+                role: WcsFrameRole::Top,
+                binary: None,
+            });
+            self.started = true;
+        }
+        let mut work = 0;
+        while !self.stack.is_empty() && work < TERMCAP_INPUT_SLICE {
+            let index = self.stack.len() - 1;
+            let frame = self.stack[index];
+            if let Some((len, offset)) = frame.binary {
+                if offset == len {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 1;
+                    continue;
+                }
+                let take = (len - offset).min(TERMCAP_INPUT_SLICE - work);
+                if take > TERMCAP_INPUT_LIMIT - self.bytes.len() {
+                    context.raise_system_limit()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                self.bytes
+                    .try_reserve(take)
+                    .map_err(|_| YieldingResumeFailure::Allocation)?;
+                let before = self.bytes.len();
+                match context.with_binary_window(frame.root, offset, take, |window| {
+                    self.bytes.extend_from_slice(window);
+                }) {
+                    Ok(Some(())) => self.stack[index].binary = Some((len, offset + take)),
+                    Ok(None) => {
+                        self.bytes.truncate(before);
+                        return Err(YieldingResumeFailure::Projection);
+                    }
+                    Err(error) => {
+                        self.bytes.truncate(before);
+                        return Err(error);
+                    }
+                }
+                work += take;
+                continue;
+            }
+            if let Some(len) = context.binary_len(frame.root)? {
+                self.stack[index].binary = Some((len, 0));
+                work += 1;
+                continue;
+            }
+            if frame.role == WcsFrameRole::Head {
+                if let Some(byte) = context.small_integer(frame.root)? {
+                    if !(0..=255).contains(&byte) {
+                        context.raise_badarg()?;
+                        return Ok(YieldingBifStep::Complete { reductions: 1 });
+                    }
+                    if self.bytes.len() == TERMCAP_INPUT_LIMIT {
+                        context.raise_system_limit()?;
+                        return Ok(YieldingBifStep::Complete { reductions: 1 });
+                    }
+                    self.bytes
+                        .try_reserve(1)
+                        .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    self.bytes.push(byte as u8);
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                    work += 1;
+                    continue;
+                }
+            }
+            self.stack
+                .try_reserve(1)
+                .map_err(|_| YieldingResumeFailure::Allocation)?;
+            match context.pop_list_root(frame.root)? {
+                YieldingListCell::Nil => {
+                    context.release_root(frame.root)?;
+                    self.stack.pop();
+                }
+                YieldingListCell::Improper => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+                YieldingListCell::Cons { head } => {
+                    self.stack[index].role = WcsFrameRole::Tail;
+                    self.stack.push(WcsFrame {
+                        root: head,
+                        role: WcsFrameRole::Head,
+                        binary: None,
+                    });
+                }
+            }
+            work += 1;
+        }
+        if !self.stack.is_empty() {
+            return Ok(YieldingBifStep::Yielded {
+                reductions: (work.div_ceil(32) as u32).max(1),
+            });
+        }
+        let kind = self.kind;
+        let bytes = std::mem::take(&mut self.bytes);
+        let future = Box::pin(async move {
+            let reply = tokio::task::spawn_blocking(move || match kind {
+                TermcapLookupKind::Number => crate::termcap_ffi::number(&bytes)
+                    .map(TermcapLookupReply::Number),
+                TermcapLookupKind::Flag => crate::termcap_ffi::flag(&bytes)
+                    .map(TermcapLookupReply::Flag),
+                TermcapLookupKind::String => crate::termcap_ffi::string(&bytes)
+                    .map(TermcapLookupReply::String),
+            })
+            .await
+            .unwrap_or(Err(crate::termcap_ffi::TermcapFailure::Limit));
+            dreamvm_error::TrapCompletion::Resume(Box::new(TermcapLookupResumeRecipe {
+                reply: Arc::new(reply),
+            }))
+        });
+        Ok(YieldingBifStep::Trap {
+            future,
+            reductions: (work.div_ceil(32) as u32).max(1),
+        })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for TermcapLookupContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => {
+                Ok(YieldingBifStep::Yielded { reductions: 0 })
+            }
+            step => step,
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+enum TermcapLookupReply {
+    Number(i32),
+    Flag(bool),
+    String(crate::termcap_ffi::StringCapability),
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct TermcapLookupResumeRecipe {
+    reply: Arc<Result<TermcapLookupReply, crate::termcap_ffi::TermcapFailure>>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl dreamvm_error::ResumeRecipe for TermcapLookupResumeRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut dreamvm_error::ResumeContext<'_>,
+    ) -> Result<dreamvm_error::ResumeDisposition, dreamvm_error::ResumeFailure> {
+        use crate::termcap_ffi::{StringCapability, TermcapFailure};
+        let reply = Arc::clone(&self.reply);
+        match reply.as_ref() {
+            Ok(TermcapLookupReply::String(StringCapability::Invalid)) => context
+                .raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let badarg = builder.atom(erly_symbols::Atom::known("badarg"))?;
+                    builder.select_result(badarg)
+                }),
+            Err(TermcapFailure::Limit | TermcapFailure::HostTable | TermcapFailure::Host(_)) => {
+                context.raise_term_or_retry(dreamvm_error::Class::Error, self, |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let limit = builder.atom(erly_symbols::Atom::known("system_limit"))?;
+                    builder.select_result(limit)
+                })
+            }
+            Ok(_) => context.return_term_or_retry(self, move |builder, roots| {
+                debug_assert!(roots.is_empty());
+                let result = match reply.as_ref() {
+                    Ok(TermcapLookupReply::Number(value)) => {
+                        builder.signed_integer(i64::from(*value))?
+                    }
+                    Ok(TermcapLookupReply::Flag(value)) => builder.atom(erly_symbols::Atom::known(
+                        if *value { "true" } else { "false" },
+                    ))?,
+                    Ok(TermcapLookupReply::String(StringCapability::Missing)) => {
+                        builder.atom(erly_symbols::Atom::known("false"))?
+                    }
+                    Ok(TermcapLookupReply::String(StringCapability::Value(value))) => {
+                        let mut bytes = Vec::new();
+                        bytes
+                            .try_reserve_exact(value.len())
+                            .map_err(|_| dreamvm_term::RegionSetTermBuildRejection::Allocation)?;
+                        bytes.extend_from_slice(value);
+                        let ok = builder.atom(erly_symbols::Atom::known("ok"))?;
+                        let binary =
+                            builder.binary(dreamvm_term::OwnedBinaryBytes::from_vec(bytes))?;
+                        builder.tuple(&[ok, binary])?
+                    }
+                    _ => unreachable!("nonvalue replies handled above"),
+                };
+                builder.select_result(result)
+            }),
+        }
+    }
+}
+
 // The remaining raw terminfo callbacks below are retired as their selected
-// capability lookup and output continuations are installed.
+// output and introspection continuations are installed.
 //
 // The `terminfo` crate (pure Rust) reads the same compiled binary
 // terminfo entries that `ncurses` reads (e.g. `/usr/share/terminfo/x/
@@ -2578,6 +2884,7 @@ fn tigetnum_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
 /// bare-int return always hits `_` (using the default width). Now corrected
 /// to match the C NIF.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetnum_nif", arity = 1, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_tty_tigetnum_nif(name: Term) -> Result<Term, Exception> {
     let cap = cap_name_from_iolist(&name)?;
     Ok(tigetnum_with(
@@ -2604,6 +2911,7 @@ fn tigetflag_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
 /// false" -- ncurses treats absent flags as false, and `prim_tty.erl`'s
 /// `xn = tigetflag("xn")` consumer expects a plain boolean.
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetflag_nif", arity = 1, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_tty_tigetflag_nif(name: Term) -> Result<Term, Exception> {
     let cap = cap_name_from_iolist(&name)?;
     Ok(tigetflag_with(
@@ -2629,6 +2937,7 @@ fn tigetstr_with(db: Option<&terminfo::Database>, cap: &str) -> Term {
 /// matching how OTP callers gate the result (`io_ansi.erl:2170`:
 /// `prim_tty:tigetstr("sgr0") =/= false`).
 #[dreamvm_bif_macro::bif(module = "prim_tty", name = "tigetstr_nif", arity = 1, cost = 1)]
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn bif_prim_tty_tigetstr_nif(name: Term) -> Result<Term, Exception> {
     let cap = cap_name_from_iolist(&name)?;
     Ok(tigetstr_with(
