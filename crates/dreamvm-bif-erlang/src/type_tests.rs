@@ -4,23 +4,15 @@
 //! The arity and range forms validate their control operands before returning
 //! the same Boolean result.
 //!
-//! ## Single source of truth
-//!
-//! Default owning-term bodies delegate to `Term::is_*` helpers and the exact
-//! `Term::as_boolean` projection in `dreamvm-term`. Migrated selected bodies
-//! use the corresponding borrow-only [`dreamvm_bif_traits::TermRef`] scalar
-//! projections, avoiding an owning compatibility conversion while preserving
-//! the same BEAM-visible classification as guard opcodes.
+//! Selected bodies use borrow-only lexical term projections and return one
+//! Boolean in the caller destination. Guard opcode classification shares the
+//! same BEAM-visible term families.
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
     NativeOutcome, TermRef,
 };
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_error::Exception;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-use dreamvm_term::Term;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::{
     LexicalFunctionArityArgument, LexicalTermClass, RegionSetTermBuildRejection,
@@ -34,15 +26,6 @@ use erly_symbols::Atom;
 // ---------------------------------------------------------------------------
 
 /// Return the process-wide cached atom `true` or `false`.
-#[inline]
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn bool_term(v: bool) -> Term {
-    if v {
-        Term::cached_true()
-    } else {
-        Term::cached_false()
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_class_test<'call>(
@@ -92,11 +75,6 @@ fn selected_class_test_exception<'call>(
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_integer_1`:
 /// `if (is_integer(BIF_ARG_1)) BIF_RET(am_true);` where `is_integer` macro
 /// covers both `is_small` and `is_big` (bignum header check).
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 1, cost = 1)]
-pub fn bif_is_integer(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_integer()))
-}
 
 /// Selected lexical `erlang:is_integer/1` implementation.
 ///
@@ -173,11 +151,6 @@ fn selected_is_integer_exception<'call>(
 /// Never raises. Discriminant-match only.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_atom_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_atom", arity = 1, cost = 1)]
-pub fn bif_is_atom(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_atom()))
-}
 
 /// Selected lexical `erlang:is_atom/1` implementation.
 ///
@@ -268,11 +241,6 @@ fn selected_is_atom_exception<'call>(
 /// improper lists, and `false` for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_list_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_list", arity = 1, cost = 1)]
-pub fn bif_is_list(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_list()))
-}
 
 /// Selected lexical `erlang:is_list/1` implementation.
 ///
@@ -345,11 +313,6 @@ fn selected_is_list_exception<'call>(
 /// for every other term family, including OTP native records.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_tuple_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_tuple", arity = 1, cost = 1)]
-pub fn bif_is_tuple(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_tuple()))
-}
 
 /// Selected lexical `erlang:is_tuple/1` implementation.
 ///
@@ -422,11 +385,6 @@ fn selected_is_tuple_exception<'call>(
 /// whole number of bytes and `false` for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_binary_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_binary", arity = 1, cost = 1)]
-pub fn bif_is_binary(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_binary()))
-}
 
 /// Selected lexical `erlang:is_binary/1` implementation.
 ///
@@ -496,12 +454,6 @@ fn selected_is_binary_exception<'call>(
         .expect("a rejected is_binary terminal leaves the exception terminal available")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
-pub fn bif_is_pid(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_pid()))
-}
-
 /// Selected lexical `erlang:is_pid/1` implementation.
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_pid", arity = 1, cost = 1)]
@@ -527,11 +479,6 @@ pub fn bif_is_pid_selected<'call>(
 /// resource shell has the same BEAM-visible reference classification.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_reference_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_reference", arity = 1, cost = 1)]
-pub fn bif_is_reference(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_reference()))
-}
 
 /// Classify a selected lexical reference without materializing an owning term.
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -590,12 +537,6 @@ fn selected_is_reference_exception<'call>(
         .expect("a rejected is_reference terminal leaves the exception terminal available")
 }
 
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]
-pub fn bif_is_port(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_port()))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_port", arity = 1, cost = 1)]
 pub fn bif_is_port_selected<'call>(
@@ -603,12 +544,6 @@ pub fn bif_is_port_selected<'call>(
     args: BifArgs<'call>,
 ) -> NativeOutcome<'call> {
     selected_class_test(call, args, |class| class == LexicalTermClass::Port)
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 1, cost = 1)]
-pub fn bif_is_function(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_function()))
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -634,26 +569,6 @@ pub fn bif_is_function_selected<'call>(
 /// `is_small(arg2)` with `signed_val < 0` -> badarg; a positive bignum is
 /// "OK, but can't possibly match" (`arity = -1`); everything else (incl.
 /// negative bignum) -> badarg.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_function", arity = 2, cost = 1)]
-pub fn bif_is_function_2(term: Term, arity: Term) -> Result<Term, Exception> {
-    use dreamvm_term::ReprView;
-    use num_traits::Signed;
-    // OTP accepts any non-negative integer; a positive bignum is valid but
-    // can never match a real fun arity (sentinel `want_arity = None`).
-    let want_arity: Option<u32> = match arity.view() {
-        ReprView::Int(n) if (0..=i64::from(u32::MAX)).contains(&n) => Some(n as u32),
-        ReprView::Int(n) if n >= 0 => None,
-        ReprView::Int(_) => return Err(Exception::badarg_no_interner()),
-        ReprView::BigInt(b) if !b.is_negative() => None,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let matched = match (term.view(), want_arity) {
-        (ReprView::Fun(c), Some(want)) => c.callable_arity() == want,
-        _ => false,
-    };
-    Ok(bool_term(matched))
-}
 
 /// Selected lexical `erlang:is_function/2` implementation.
 ///
@@ -769,11 +684,6 @@ fn selected_is_function_2_exception<'call>(
 /// for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_map_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_map", arity = 1, cost = 1)]
-pub fn bif_is_map(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_map()))
-}
 
 /// Classify a selected lexical map without projecting or copying its pairs.
 /// The value-producing BIF and the interpreter's `IsMap` guard test use the
@@ -838,11 +748,6 @@ fn selected_is_map_exception<'call>(
 /// for every other term.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_number_1`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_number", arity = 1, cost = 1)]
-pub fn bif_is_number(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_number()))
-}
 
 /// Selected lexical `erlang:is_number/1` implementation.
 ///
@@ -910,12 +815,6 @@ fn selected_is_number_exception<'call>(
 ) -> NativeOutcome<'call> {
     call.raise(exception)
         .expect("a rejected is_number terminal leaves the exception terminal available")
-}
-
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_float", arity = 1, cost = 1)]
-pub fn bif_is_float(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_float()))
 }
 
 /// Selected lexical `erlang:is_float/1` implementation.
@@ -988,11 +887,6 @@ fn selected_is_float_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_boolean_1`. Exact
 /// boolean-atom identity check; never raises.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_boolean", arity = 1, cost = 1)]
-pub fn bif_is_boolean(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.as_boolean().is_some()))
-}
 
 /// Selected lexical `erlang:is_boolean/1` implementation.
 ///
@@ -1073,11 +967,6 @@ fn selected_is_boolean_exception<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_bitstring_1` (line 209).
 /// Probed on OTP 29.0.5: `is_bitstring(<<5:3>>) = true`, `is_binary(<<5:3>>) = false`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
-pub fn bif_is_bitstring(term: Term) -> Result<Term, Exception> {
-    Ok(bool_term(term.is_bitstring()))
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_bitstring", arity = 1, cost = 1)]
@@ -1103,34 +992,6 @@ pub fn bif_is_bitstring_selected<'call>(
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_guard.c::is_integer_3` (OTP 29.0).
 /// OTP spec: `is_integer(Term, LB, UB) -> boolean() when LB, UB :: integer()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_integer", arity = 3, cost = 2)]
-pub fn bif_is_integer_3(term: Term, lb: Term, ub: Term) -> Result<Term, Exception> {
-    // LB and UB must be integers; raise badarg if not.
-    if !lb.is_integer() || !ub.is_integer() {
-        static BADARG: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
-        let atom = BADARG
-            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badarg").expect("valid atom"))
-            .clone();
-        return Err(Exception::error(Term::atom(atom)));
-    }
-    // If Term is not an integer, return false immediately.
-    if !term.is_integer() {
-        return Ok(bool_term(false));
-    }
-    // Compare using OTP-compatible ordering: Term >= LB && Term <= UB.
-    // Both bignums and small ints are handled by dreamvm_term::Term::cmp.
-    use std::cmp::Ordering;
-    let ge_lb = matches!(
-        compare_terms_for_range(&term, &lb),
-        Ordering::Greater | Ordering::Equal
-    );
-    let le_ub = matches!(
-        compare_terms_for_range(&term, &ub),
-        Ordering::Less | Ordering::Equal
-    );
-    Ok(bool_term(ge_lb && le_ub))
-}
 
 /// Selected lexical `erlang:is_integer/3` implementation.
 ///
@@ -1307,44 +1168,6 @@ fn selected_is_integer_3_exception<'call>(
 ///
 /// Both `a` and `b` are guaranteed to be integers (Int or BigInt) by the
 /// caller. The Repr::BigInt path uses `num_bigint::BigInt` ordering.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
-    use dreamvm_term::ReprView;
-    match (a.view(), b.view()) {
-        (ReprView::Int(x), ReprView::Int(y)) => x.cmp(&y),
-        (ReprView::BigInt(x), ReprView::BigInt(y)) => x.cmp(y),
-        (ReprView::Int(x), ReprView::BigInt(y)) => {
-            use num_traits::ToPrimitive;
-            match y.to_i64() {
-                Some(yv) => x.cmp(&yv),
-                // y > i64::MAX or y < i64::MIN: x (i64) is always smaller/larger.
-                None => {
-                    use num_bigint::Sign;
-                    if y.sign() == Sign::Plus {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                }
-            }
-        }
-        (ReprView::BigInt(x), ReprView::Int(y)) => {
-            use num_traits::ToPrimitive;
-            match x.to_i64() {
-                Some(xv) => xv.cmp(&y),
-                None => {
-                    use num_bigint::Sign;
-                    if x.sign() == Sign::Plus {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Less
-                    }
-                }
-            }
-        }
-        _ => std::cmp::Ordering::Equal, // unreachable: caller ensures integers
-    }
-}
 
 // ---------------------------------------------------------------------------
 // erlang:is_record/1  (OTP 29.0+)
@@ -1368,12 +1191,6 @@ const OTP_SMALL_MAX: i64 = (1_i64 << 59) - 1;
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_op.c::is_record_1`.
 /// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
-pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
-    // `true` iff `term` is a native record (OTP 29 typed records).
-    Ok(bool_term(term.is_native_record()))
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
@@ -1406,24 +1223,6 @@ pub fn bif_is_record_1_selected<'call>(
 /// Verified against OTP 29.0.5 via `apply(erlang, is_record, [...])`:
 ///   {foo,1,2}/foo -> true; {foo}/foo -> true; {bar,1}/foo -> false;
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
-pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
-    use dreamvm_term::ReprView;
-    if !tag.is_atom() {
-        return Err(Exception::badarg_no_interner());
-    }
-    // Tuple record (arity >= 1, elem[0] == Tag), OR a native record whose
-    // definition name == Tag. OTP source: `erl_bif_op.c` `is_record_2`.
-    if term.is_tuple_record(&tag) {
-        return Ok(bool_term(true));
-    }
-    let native_match = match (term.as_native_record(), tag.view()) {
-        (Some(rec), ReprView::Atom(t)) => rec.name == *t,
-        _ => false,
-    };
-    Ok(bool_term(native_match))
-}
 
 /// Selected lexical `erlang:is_record/2` implementation.
 ///
@@ -1478,34 +1277,6 @@ pub fn bif_is_record_2_selected<'call>(
 ///   {foo,1}/foo/some_atom -> false; {foo,1}/foo/-1 -> false;
 ///   {foo,1}/foo/1.0 -> badarg; {foo,1}/foo/<bignum> -> badarg;
 ///   Tag=42 (with valid size) -> badarg.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 3, cost = 1)]
-pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Term, Exception> {
-    use dreamvm_term::ReprView;
-    if !tag.is_atom() {
-        return Err(Exception::badarg_no_interner());
-    }
-    match size_or_module.view() {
-        // Native-record arm (OTP 29): `Arg3` (here `size_or_module`) is the
-        // record NAME and `Arg2` (`tag`) is the MODULE. `true` iff `term` is a
-        // native record whose module and name match. OTP source:
-        // `erl_bif_op.c` `is_record_3` -> `erl_is_native_record(A1, A2, A3)`.
-        ReprView::Atom(want_name) => {
-            let is_match = match (term.as_native_record(), tag.view()) {
-                (Some(rec), ReprView::Atom(want_module)) => {
-                    rec.module == *want_module && rec.name == *want_name
-                }
-                _ => false,
-            };
-            Ok(bool_term(is_match))
-        }
-        ReprView::Int(size) if (OTP_SMALL_MIN..=OTP_SMALL_MAX).contains(&size) => {
-            Ok(bool_term(term.is_tuple_record_with_arity(&tag, size)))
-        }
-        // OTP's `is_small` rejects bignums (and everything else) with badarg.
-        _ => Err(Exception::badarg_no_interner()),
-    }
-}
 
 #[cfg(feature = "term-heap-kernel-migration")]
 enum SelectedRecordThirdArgument {
@@ -1652,125 +1423,4 @@ fn selected_is_record_exception<'call>(
 ) -> NativeOutcome<'call> {
     call.raise(exception)
         .expect("a rejected is_record terminal leaves the exception terminal available")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use dreamvm_term::{FunClosure, FunKind, ReprOwned, ReprView, Term};
-    use num_bigint::BigInt;
-
-    /// Build a local fun of the given user-visible arity (env-free).
-    fn fun_of_arity(arity: u32) -> Term {
-        use dreamvm_term::AtomIndex;
-        Term::fun(FunClosure {
-            module: AtomIndex::pack(erly_symbols::Atom::from_utf8(b"mod").unwrap(), 0, 0),
-            function: AtomIndex::pack(erly_symbols::Atom::from_utf8(b"f").unwrap(), 0, 0),
-            arity,
-            fun_label: 0,
-            env: Vec::new(),
-            index: 0,
-            old_index: 0,
-            old_uniq: 0,
-            new_uniq: None,
-            kind: FunKind::Local,
-            creator: None,
-        })
-    }
-
-    fn is_true(t: &Term) -> bool {
-        matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
-    }
-
-    // --- erlang:is_function/2 arity argument semantics ---
-    //
-    // OTP `erl_bif_op.c::erl_is_function`: arity must be >= 0. Any
-    // non-negative small integer or positive bignum is accepted; it just
-    // cannot match a real fun arity. Only a negative integer (small or
-    // bignum) raises badarg. DREAM previously capped at 0..=255, wrongly
-    // raising badarg for 256+ and any positive bignum.
-
-    #[test]
-    fn is_function_2_matching_arity_is_true() {
-        assert!(is_true(
-            &bif_is_function_2_inner(fun_of_arity(1), Term::int(1)).unwrap()
-        ));
-    }
-
-    #[test]
-    fn is_function_2_nonmatching_arity_is_false() {
-        // OTP 29.0.5: is_function(F/1, 0) -> false.
-        assert!(!is_true(
-            &bif_is_function_2_inner(fun_of_arity(1), Term::int(0)).unwrap()
-        ));
-    }
-
-    #[test]
-    fn is_function_2_arity_256_is_false_not_badarg() {
-        // OTP 29.0.5: is_function(F/0, 256) -> false (NOT badarg). 256 is a
-        // valid non-negative arity argument; it just exceeds the fun-arity
-        // ceiling so nothing matches.
-        let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(256)).unwrap();
-        assert!(!is_true(&r));
-    }
-
-    #[test]
-    fn is_function_2_external_etf_arity_256_has_callable_arity_zero() {
-        let mut external = fun_of_arity(256);
-        let ReprOwned::Fun(mut closure) = external.into_repr_owned() else {
-            unreachable!("fixture is a fun")
-        };
-        closure.kind = FunKind::External;
-        external = Term::fun(closure);
-
-        assert!(is_true(
-            &bif_is_function_2_inner(external.clone(), Term::int(0)).unwrap()
-        ));
-        assert!(!is_true(
-            &bif_is_function_2_inner(external, Term::int(256)).unwrap()
-        ));
-    }
-
-    #[test]
-    fn is_function_2_int_above_u32_is_valid_but_never_wraps_to_match() {
-        let r = bif_is_function_2_inner(fun_of_arity(0), Term::int(1_i64 << 32)).unwrap();
-        assert!(!is_true(&r));
-    }
-
-    #[test]
-    fn is_function_2_positive_bignum_is_false_not_badarg() {
-        // OTP 29.0.5: is_function(F/0, <positive bignum>) -> false. A
-        // positive bignum is "OK, but can't possibly match".
-        let huge = Term::bigint(BigInt::from(1u64) << 100);
-        let r = bif_is_function_2_inner(fun_of_arity(0), huge).unwrap();
-        assert!(!is_true(&r));
-    }
-
-    #[test]
-    fn is_function_2_negative_arity_is_badarg() {
-        // OTP 29.0.5: is_function(F/0, -1) -> badarg.
-        assert!(bif_is_function_2_inner(fun_of_arity(0), Term::int(-1)).is_err());
-    }
-
-    #[test]
-    fn is_function_2_negative_bignum_is_badarg() {
-        // OTP 29.0.5: a negative bignum -> badarg.
-        let neg = Term::bigint(-(BigInt::from(1u64) << 100i32));
-        assert!(bif_is_function_2_inner(fun_of_arity(0), neg).is_err());
-    }
-
-    #[test]
-    fn is_function_2_non_integer_arity_is_badarg() {
-        // OTP 29.0.5: is_function(F/0, a) -> badarg.
-        let a = Term::atom(erly_symbols::Atom::from_utf8(b"a").unwrap());
-        assert!(bif_is_function_2_inner(fun_of_arity(0), a).is_err());
-    }
-
-    #[test]
-    fn is_function_2_non_fun_first_arg_is_false() {
-        // OTP 29.0.5: is_function(x, 0) -> false.
-        let x = Term::atom(erly_symbols::Atom::from_utf8(b"x").unwrap());
-        let r = bif_is_function_2_inner(x, Term::int(0)).unwrap();
-        assert!(!is_true(&r));
-    }
 }
