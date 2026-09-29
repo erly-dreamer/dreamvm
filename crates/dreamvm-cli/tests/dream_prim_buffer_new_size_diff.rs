@@ -76,6 +76,11 @@ main(_) ->
     io:format("try_lock_first|~p~n", [guard(fun() -> prim_buffer:try_lock(Advisory) end)]),
     io:format("try_lock_second|~p~n", [guard(fun() -> prim_buffer:try_lock(Advisory) end)]),
     io:format("try_lock_wrong_ref|~p~n", [guard(fun() -> prim_buffer:try_lock(make_ref()) end)]),
+    io:format("unlock_held|~p~n", [guard(fun() -> prim_buffer:unlock(Advisory) end)]),
+    io:format("try_lock_again|~p~n", [guard(fun() -> prim_buffer:try_lock(Advisory) end)]),
+    io:format("unlock_again|~p~n", [guard(fun() -> prim_buffer:unlock(Advisory) end)]),
+    io:format("unlock_unheld|~p~n", [guard(fun() -> prim_buffer:unlock(Advisory) end)]),
+    io:format("unlock_wrong_ref|~p~n", [guard(fun() -> prim_buffer:unlock(make_ref()) end)]),
     halt(0).
 
 guard(Fun) ->
@@ -141,6 +146,11 @@ fn prim_buffer_new_size_skip_write_read_and_wrong_resource_match_otp() {
             "try_lock_first|{return,acquired}",
             "try_lock_second|{return,busy}",
             "try_lock_wrong_ref|{exception,error,badarg}",
+            "unlock_held|{return,ok}",
+            "try_lock_again|{return,acquired}",
+            "unlock_again|{return,ok}",
+            "unlock_unheld|{exception,error,lock_order_violation}",
+            "unlock_wrong_ref|{exception,error,badarg}",
         ],
         "OTP prim_buffer oracle changed: {otp}"
     );

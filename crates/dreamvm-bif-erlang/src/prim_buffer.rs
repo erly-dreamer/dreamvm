@@ -1737,6 +1737,7 @@ impl PrimBufferTryLockContinuation {
 /// OTP source: `prim_buffer_nif.c` `unlock_nif` --
 /// CAS(`external_lock`, 1 -> 0); raises `lock_order_violation` when the
 /// CAS fails (old value was 0, meaning the lock was already released).
+#[cfg(not(feature = "term-heap-kernel-migration"))]
 #[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
 pub fn bif_prim_buffer_unlock(buf: Term) -> Result<Term, Exception> {
     let res = as_prim_buffer(&buf)?;
@@ -1748,5 +1749,41 @@ pub fn bif_prim_buffer_unlock(buf: Term) -> Result<Term, Exception> {
     {
         Ok(_) => Ok(atom_ok()),
         Err(_) => Err(exception_lock_order_violation()),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "prim_buffer", name = "unlock", arity = 1, cost = 1)]
+pub fn bif_prim_buffer_unlock_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let result = args.with_term_ref(0, |value| {
+        value.with_resource(|resource| {
+            resource.with_downcast::<PrimBufferResource, _>(|resource| {
+                let _state = resource
+                    .selected
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if !resource.external_lock.load(Ordering::Relaxed) {
+                    return Err(ExceptionSpec::ErrorName("lock_order_violation"));
+                }
+                let outcome = call
+                    .return_prepared_atom(args, erly_symbols::Atom::known("ok"))
+                    .map_err(selected_install_error)?;
+                resource.external_lock.store(false, Ordering::Relaxed);
+                Ok(outcome)
+            })
+        })
+    });
+    match result {
+        Ok(Ok(Some(Some(Ok(outcome))))) => outcome,
+        Ok(Ok(Some(Some(Err(reason))))) => selected_raise(call, reason),
+        Ok(Ok(Some(None))) | Ok(Ok(None)) => selected_raise(call, ExceptionSpec::Badarg),
+        Ok(Err(dreamvm_term::RegionSetTermProjectionRejection::Allocation)) => {
+            selected_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Ok(Err(_)) => selected_raise(call, ExceptionSpec::RustPanic),
+        Err(rejection) => selected_raise(call, selected_access_error(rejection)),
     }
 }

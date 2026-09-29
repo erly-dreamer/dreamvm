@@ -1288,6 +1288,7 @@ impl BifTable {
         } else if (entry.module == "counters"
             && entry.arity == 3
             && matches!(entry.function, "add" | "sub" | "put"))
+            || (entry.module == "prim_buffer" && entry.function == "unlock" && entry.arity == 1)
             || (entry.module == "atomics"
                 && matches!(
                     (entry.function, entry.arity),
@@ -1319,6 +1320,7 @@ impl BifTable {
                         ("new" | "get", 2) | ("add" | "sub" | "put", 3) | ("info", 1)
                     ))
                 || (entry.module == "prim_buffer" && entry.function == "skip" && entry.arity == 2)
+                || (entry.module == "prim_buffer" && entry.function == "unlock" && entry.arity == 1)
                 || (entry.module == "erts_internal"
                     && entry.function == "atomics_new"
                     && entry.arity == 2)

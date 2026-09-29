@@ -836,6 +836,8 @@ OTP's file layout exactly:
   Selected `try_lock/1` installs `acquired` or `busy` while holding the
   resource mutex, then marks an acquired advisory lock; a refused return
   leaves the lock available for retry.
+  Selected `unlock/1` installs `ok` before releasing that bit and raises
+  `lock_order_violation` when no advisory lock is held.
   `io_format` converts DREAM terms through the generic erly formatter with an
   explicit worklist, so deeply nested tuples, list heads and tails, maps, fun
   environments, and native-record fields do not consume native stack before
