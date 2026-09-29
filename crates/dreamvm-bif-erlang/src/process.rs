@@ -7871,64 +7871,6 @@ fn bif_start_timer_3_selected<'call>(
     outcome
 }
 
-/// `erlang:start_timer/3` -- start a one-shot timer that sends
-/// `{timeout, TimerRef, Msg}` to `Dest` after `Time` milliseconds.
-///
-/// Registers the timer in the node-wide `dreamvm-timer` wheel relative to the
-/// shared monotonic clock and returns its freshly-minted `Ref` immediately.
-/// `Time` must be a non-negative integer whose deadline (`now + Time`) does
-/// not exceed `ERTS_MONOTONIC_END` ([`TIMER_MONOTONIC_END_MS`]); otherwise
-/// the call raises `badarg`. `Dest` must be a local pid or an atom (a locally
-/// registered name resolved at fire time); a remote pid or any other term is
-/// `badarg`. The scheduler delivers `{timeout, Ref, Msg}` on expiry
-/// ([`dreamvm_timer::DeliveryKind::Wrapped`]).
-///
-/// OTP source: `erts/emulator/beam/erl_hl_timer.c` `start_timer_3` ->
-/// `parse_timeout_pos` (the `Time` range check) + `setup_bif_timer`.
-/// Signature: `start_timer(Time :: non_neg_integer(),
-///                          Dest :: pid() | atom(),
-///                          Msg :: term()) -> reference()`.
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[bif(
-    module = "erlang",
-    name = "start_timer",
-    arity = 3,
-    cost = 1,
-    wants_process = true
-)]
-fn bif_start_timer_3(
-    _caller: &Pid,
-    time: Term,
-    dest: Term,
-    msg: Term,
-    table: &mut dreamvm_process::ResidentOps<'_>,
-) -> Result<Term, Exception> {
-    // Validate Time is a non-negative integer whose deadline (`now + Time`)
-    // does not exceed `ERTS_MONOTONIC_END`; OTP raises badarg otherwise.
-    let now = dreamvm_timer::now_ms();
-    let Some(delay_ms) = relative_delay_ms(&time, now) else {
-        return Err(Exception::badarg_no_interner());
-    };
-    // Validate Dest is a *local* pid or an atom; a remote pid or any other
-    // term raises badarg at arm time (OTP `setup_bif_timer` is_not_internal_pid
-    // guard). See `validate_timer_dest`.
-    validate_timer_dest(&dest, table)?;
-    // Register the timer relative to the shared monotonic clock. The wheel
-    // stores `dest` as-is; name resolution happens at fire time (OTP-faithful).
-    // The wheel takes `OffHeapTerm`, so the detach is unskippable here: see
-    // `OffHeapTerm` -- the wheel is node-wide non-root storage that outlives this
-    // slot's GC, so a raw arena `Term` would dangle after the caller's next GC.
-    let (dest, msg) = (OffHeapTerm::detach(&dest), OffHeapTerm::detach(&msg));
-    let r = table.start_timer(
-        now,
-        delay_ms,
-        dest,
-        msg,
-        dreamvm_timer::DeliveryKind::Wrapped,
-    );
-    Ok(Term::reference(r))
-}
-
 /// `erlang:start_timer/4` -- start a timer with options
 /// (`{abs, Bool}` is the only documented option).
 ///
@@ -17543,43 +17485,11 @@ mod tests {
     }
 
     #[test]
-    fn start_timer_registers_a_live_timer_and_returns_a_ref() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let before = pt.timers_mut().len();
-        let r = bif_start_timer_3_inner(
-            &caller,
-            Term::from(10_000i64),
-            dest_pid_term(),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(
-            matches!(r.view(), ReprView::Ref(_)),
-            "must return a fresh ref"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            before + 1,
-            "start_timer must install one live timer"
-        );
-    }
-
-    #[test]
-    fn bif_timers_accept_a_delay_above_the_receive_limit() {
+    fn send_after_accepts_a_delay_above_the_receive_limit() {
         let mut pt = make_table();
         let caller = make_pid();
         let delay = Term::from(1_i64 << 32);
 
-        let start_ref = bif_start_timer_3_inner(
-            &caller,
-            delay.clone(),
-            dest_pid_term(),
-            Term::from(7_i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .expect("start_timer must use its wider monotonic-clock bound");
         let send_ref = bif_send_after_3_inner(
             &caller,
             delay,
@@ -17589,23 +17499,7 @@ mod tests {
         )
         .expect("send_after must use its wider monotonic-clock bound");
 
-        assert!(matches!(start_ref.view(), ReprView::Ref(_)));
         assert!(matches!(send_ref.view(), ReprView::Ref(_)));
-    }
-
-    #[test]
-    fn start_timer_negative_time_raises_badarg() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let err = bif_start_timer_3_inner(
-            &caller,
-            Term::from(-1i64),
-            dest_pid_term(),
-            Term::from(0i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(matches!(err.class, dreamvm_error::Class::Error));
     }
 
     /// A pid `Term` on a node OTHER than this table's local node.
@@ -17616,35 +17510,6 @@ mod tests {
     fn remote_pid_term() -> Term {
         let other_node = "peer@otherhost".parse::<Atom>().expect("valid node atom");
         Term::pid(external_pid(ErlPid::new(other_node, 99, 0, 1)))
-    }
-
-    /// `start_timer/3` to a *remote* pid raises `badarg` at arm time and
-    /// installs no timer -- matching OTP `setup_bif_timer`'s
-    /// `is_not_internal_pid` badarg guard. The BIF timer service has no
-    /// cross-node delivery path; a remote dest is rejected, never routed over
-    /// dist (which is why the local-only `expire_timers` send is correct).
-    #[test]
-    fn start_timer_remote_pid_dest_raises_badarg_and_installs_nothing() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let before = pt.timers_mut().len();
-        let err = bif_start_timer_3_inner(
-            &caller,
-            Term::from(10_000i64),
-            remote_pid_term(),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err.class, dreamvm_error::Class::Error),
-            "remote-pid dest must raise error:badarg"
-        );
-        assert_eq!(
-            pt.timers_mut().len(),
-            before,
-            "a rejected timer must not be installed in the wheel"
-        );
     }
 
     /// `send_after/3` to a remote pid raises `badarg` (same arm-time guard as
@@ -17667,31 +17532,12 @@ mod tests {
         );
     }
 
-    /// A *local* pid dest is still accepted and installs a live timer (the
-    /// guard rejects only remote pids, not local ones).
-    #[test]
-    fn start_timer_local_pid_dest_still_arms() {
-        let mut pt = make_table();
-        let caller = make_pid();
-        let before = pt.timers_mut().len();
-        let r = bif_start_timer_3_inner(
-            &caller,
-            Term::from(10_000i64),
-            dest_pid_term(),
-            Term::from(7i64),
-            &mut dreamvm_process::ResidentOps::bind(&mut pt, None),
-        )
-        .unwrap();
-        assert!(matches!(r.view(), ReprView::Ref(_)));
-        assert_eq!(pt.timers_mut().len(), before + 1);
-    }
-
     #[test]
     fn read_timer_returns_remaining_then_cancel_removes() {
         let mut pt = make_table();
         let caller = make_pid();
         // A long timer so it does not expire during the test.
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_term(),
@@ -18056,13 +17902,13 @@ mod tests {
     // internal refs already carry `erts_this_node` at mint time.
     // -----------------------------------------------------------------------
 
-    /// Before distribution, start_timer + cancel_timer round-trips through an
+    /// Before distribution, send_after + cancel_timer round-trips through an
     /// Internal ref whose canonical projection is `nonode@nohost`.
     #[test]
     fn cancel_timer_round_trips_on_sentinel_wheel() {
         let mut pt = make_table(); // uses ProcessTable::new -> nonode@nohost wheel
         let caller = make_pid();
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_term(),
@@ -18077,7 +17923,7 @@ mod tests {
                 "nonode@nohost",
                 "pre-dist timer ref must carry nonode@nohost"
             ),
-            other => panic!("start_timer must return a Ref, got {other:?}"),
+            other => panic!("send_after must return a Ref, got {other:?}"),
         }
         // cancel_timer/1 must find and remove the timer.
         let cancelled = ret(bif_cancel_timer_1_inner(
@@ -18096,7 +17942,7 @@ mod tests {
         );
     }
 
-    /// After distribution, start_timer + cancel_timer round-trips through the
+    /// After distribution, send_after + cancel_timer round-trips through the
     /// same provenance-bearing local ref contract.
     ///
     /// The current live-node projection is not used as local authority; the
@@ -18109,7 +17955,7 @@ mod tests {
         let caller = caller_erl.clone();
         let dest = Term::pid(caller_erl.clone());
 
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest,
@@ -18124,7 +17970,7 @@ mod tests {
                 "canceltest@host",
                 "live-node timer ref must carry the live node atom"
             ),
-            other => panic!("start_timer must return a Ref, got {other:?}"),
+            other => panic!("send_after must return a Ref, got {other:?}"),
         }
         // cancel_timer/1 must find and remove the timer (was broken before fix).
         let cancelled = ret(bif_cancel_timer_1_inner(
@@ -18190,7 +18036,7 @@ mod tests {
     fn cancel_timer_accepts_wire_round_tripped_ref() {
         let mut pt = make_named_table_with_creation("n1@127.0.0.1", 4);
         let caller = make_pid();
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_on("n1@127.0.0.1"),
@@ -18221,7 +18067,7 @@ mod tests {
     fn cancel_timer_accepts_an_exact_current_source_erased_ref() {
         let mut pt = make_named_table_with_creation("embedded@host", 7);
         let caller = make_pid();
-        let timer_ref = bif_start_timer_3_inner(
+        let timer_ref = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_on("embedded@host"),
@@ -18252,7 +18098,7 @@ mod tests {
     fn read_timer_accepts_wire_round_tripped_ref() {
         let mut pt = make_named_table_with_creation("n2@127.0.0.1", 5);
         let caller = make_pid();
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_on("n2@127.0.0.1"),
@@ -18290,7 +18136,7 @@ mod tests {
     fn cancel_timer_rejects_stale_incarnation_ref() {
         let mut pt = make_named_table_with_creation("n3@127.0.0.1", 6);
         let caller = make_pid();
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_on("n3@127.0.0.1"),
@@ -18331,7 +18177,7 @@ mod tests {
         let caller = make_pid();
 
         // Arm a long timer BEFORE distribution exists.
-        let r = bif_start_timer_3_inner(
+        let r = bif_send_after_3_inner(
             &caller,
             Term::from(3_600_000i64),
             dest_pid_term(),

@@ -725,7 +725,11 @@ OTP's file layout exactly:
   it validates a nonnegative signed 64-bit millisecond delay before checking
   that the destination is a local PID or atom. The lexical message remains
   rooted until the scheduler detaches it, builds the returned reference, and
-  commits a wrapped timer to the same wheel used by native timers.
+  commits a wrapped timer to the same wheel used by native timers. This lexical
+  row is the sole `start_timer/3` BIF authority; its displaced owning-Term
+  callback and callback-only tests are removed. The real process-edge and
+  receive-timeout differentials cover timer arming, cancellation, and the wider
+  delay domain against pinned OTP.
   The selected synchronous `read_timer/1` and `cancel_timer/1` rows accept
   reference arguments, return `false` for missing or external references, and
   return remaining milliseconds for live local timers. A sibling-home timer
