@@ -26,7 +26,53 @@ pub struct InetDriverPort {
     name: String,
     binary_mode: bool,
     socket: Option<socket2::Socket>,
+    opened_family: Option<u8>,
+    socket_generation: u64,
     local_options: InetDriverLocalOptions,
+}
+
+/// Source-free address and socket identity for a later admitted bind effect.
+///
+/// Parsing this request has no socket effect. A scheduler-owned settlement
+/// must validate `socket_generation` against the same live PortTable slot
+/// immediately before binding the sole socket.
+pub struct InetDriverBindRequest {
+    address: socket2::SockAddr,
+    requested_port: u16,
+    socket_generation: u64,
+}
+
+impl InetDriverBindRequest {
+    /// Owned host address to pass to the admitted socket bind.
+    #[must_use]
+    pub fn address(&self) -> &socket2::SockAddr {
+        &self.address
+    }
+
+    /// Requested network port, or zero for a local socket path.
+    #[must_use]
+    pub fn requested_port(&self) -> u16 {
+        self.requested_port
+    }
+
+    /// Socket generation that must match before the effect begins.
+    #[must_use]
+    pub fn socket_generation(&self) -> u64 {
+        self.socket_generation
+    }
+}
+
+/// Private `INET_REQ_BIND` rejection before or after admitted host work.
+#[derive(Debug)]
+pub enum InetDriverBindError {
+    /// Request data was too short or held a malformed address.
+    Invalid,
+    /// The descriptor has no socket opened by `INET_REQ_OPEN`.
+    BadPort,
+    /// The address tag is unsupported by the pinned driver or host.
+    UnsupportedFamily,
+    /// The host rejected the admitted bind or address conversion.
+    Host(std::io::Error),
 }
 
 /// Descriptor-local fields initialized by OTP's `inet_start`.
@@ -121,6 +167,8 @@ pub enum InetDriverOpenError {
     UnsupportedProtocol,
     /// The host rejected socket creation or nonblocking setup.
     Host(std::io::Error),
+    /// The nonwrapping socket generation has been exhausted.
+    ResourceLimit,
 }
 
 /// Unpublished socket owned by one borrowing driver-open transaction.
@@ -132,6 +180,8 @@ pub enum InetDriverOpenError {
 pub struct PreparedInetDriverOpen<'driver> {
     driver: &'driver mut InetDriverPort,
     socket: socket2::Socket,
+    family_tag: u8,
+    generation: u64,
 }
 
 impl PreparedInetDriverOpen<'_> {
@@ -139,6 +189,8 @@ impl PreparedInetDriverOpen<'_> {
     pub fn commit(self) {
         debug_assert!(self.driver.socket.is_none());
         self.driver.socket = Some(self.socket);
+        self.driver.opened_family = Some(self.family_tag);
+        self.driver.socket_generation = self.generation;
     }
 }
 
@@ -151,6 +203,8 @@ impl InetDriverPort {
             name,
             binary_mode,
             socket: None,
+            opened_family: None,
+            socket_generation: 0,
             local_options: InetDriverLocalOptions::default(),
         }
     }
@@ -315,6 +369,10 @@ impl InetDriverPort {
         if self.socket.is_some() {
             return Err(Error::BadSequence);
         }
+        let generation = self
+            .socket_generation
+            .checked_add(1)
+            .ok_or(Error::ResourceLimit)?;
         #[cfg(unix)]
         let protocol = if data[0] == 5 { None } else { protocol };
         let socket = socket2::Socket::new(family, socket_type, protocol).map_err(Error::Host)?;
@@ -322,6 +380,111 @@ impl InetDriverPort {
         Ok(PreparedInetDriverOpen {
             driver: self,
             socket,
+            family_tag: data[0],
+            generation,
+        })
+    }
+
+    /// Parse `INET_REQ_BIND` into an owned address without calling `bind(2)`.
+    ///
+    /// Pinned `inet_drv.c` checks the two-byte minimum before the opened
+    /// descriptor state, then lets `inet_set_faddress` choose a concrete
+    /// family from the tag. ANY and LOOPBACK use the opened socket family.
+    /// Extra bytes after one complete address are ignored by that parser.
+    pub fn prepare_bind_request(
+        &self,
+        data: &[u8],
+    ) -> Result<InetDriverBindRequest, InetDriverBindError> {
+        use InetDriverBindError as Error;
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+
+        if data.len() < 2 {
+            return Err(Error::Invalid);
+        }
+        if self.socket.is_none() {
+            return Err(Error::BadPort);
+        }
+        let (address, requested_port) = match data[0] {
+            3 | 4 => {
+                if data.len() < 3 {
+                    return Err(Error::Invalid);
+                }
+                let port = u16::from_be_bytes([data[1], data[2]]);
+                let address = match self.opened_family {
+                    Some(1) => {
+                        let ip = if data[0] == 3 {
+                            Ipv4Addr::UNSPECIFIED
+                        } else {
+                            Ipv4Addr::LOCALHOST
+                        };
+                        SocketAddr::V4(SocketAddrV4::new(ip, port))
+                    }
+                    Some(2) => {
+                        let ip = if data[0] == 3 {
+                            Ipv6Addr::UNSPECIFIED
+                        } else {
+                            Ipv6Addr::LOCALHOST
+                        };
+                        SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0))
+                    }
+                    _ => return Err(Error::Invalid),
+                };
+                (socket2::SockAddr::from(address), port)
+            }
+            1 => {
+                if data.len() < 7 {
+                    return Err(Error::Invalid);
+                }
+                let port = u16::from_be_bytes([data[1], data[2]]);
+                let ip = Ipv4Addr::new(data[3], data[4], data[5], data[6]);
+                (
+                    socket2::SockAddr::from(SocketAddr::V4(SocketAddrV4::new(ip, port))),
+                    port,
+                )
+            }
+            2 => {
+                if data.len() < 27 {
+                    return Err(Error::Invalid);
+                }
+                let port = u16::from_be_bytes([data[1], data[2]]);
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(&data[3..19]);
+                let ip = Ipv6Addr::from(octets);
+                let flowinfo = u32::from_be_bytes([data[19], data[20], data[21], data[22]]);
+                let scope_id = u32::from_be_bytes([data[23], data[24], data[25], data[26]]);
+                (
+                    socket2::SockAddr::from(SocketAddr::V6(SocketAddrV6::new(
+                        ip, port, flowinfo, scope_id,
+                    ))),
+                    port,
+                )
+            }
+            #[cfg(unix)]
+            5 => {
+                use std::os::unix::ffi::OsStrExt;
+                if data.len() < 2 {
+                    return Err(Error::Invalid);
+                }
+                let length = usize::from(data[1]);
+                if data.len() < 2 + length {
+                    return Err(Error::Invalid);
+                }
+                let path = std::ffi::OsStr::from_bytes(&data[2..2 + length]);
+                let address = socket2::SockAddr::unix(path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::InvalidInput {
+                        Error::Invalid
+                    } else {
+                        Error::Host(error)
+                    }
+                })?;
+                (address, 0)
+            }
+            _ => return Err(Error::UnsupportedFamily),
+        };
+        Ok(InetDriverBindRequest {
+            address,
+            requested_port,
+            socket_generation: self.socket_generation,
         })
     }
 }

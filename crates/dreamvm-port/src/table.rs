@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_inet::{
-    InetDriverGetoptsError, InetDriverOpenError, InetDriverPort, PreparedInetDriverOpen,
-    PreparedInetDriverSetopts,
+    InetDriverBindError, InetDriverBindRequest, InetDriverGetoptsError, InetDriverOpenError,
+    InetDriverPort, PreparedInetDriverOpen, PreparedInetDriverSetopts,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_error::Exception;
@@ -507,6 +507,9 @@ fn selected_inet_control_reply(
         Some(InetDriverOpenError::Host(error)) => {
             error.raw_os_error().and_then(crate::errno::errno_name)
         }
+        Some(InetDriverOpenError::ResourceLimit) => {
+            return Err(crate::ResidentPortControlError::SystemLimit);
+        }
     };
     let fallback = match &error {
         Some(InetDriverOpenError::Host(error)) if name.is_none() => error.raw_os_error(),
@@ -557,6 +560,46 @@ fn selected_inet_control_reply(
         reply.extend_from_slice(b"eio");
     }
     Ok(reply)
+}
+
+/// Build OTP's private bind reply after an admitted one-shot host bind.
+///
+/// This only encodes a typed result. It never calls `bind(2)` and must not
+/// cause the scheduler to repeat that effect after a destination refusal.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
+pub fn selected_inet_bind_reply(
+    result: Result<u16, InetDriverBindError>,
+) -> Result<Vec<u8>, crate::ResidentPortControlError> {
+    match result {
+        Ok(port) => {
+            let mut reply = Vec::new();
+            reply
+                .try_reserve_exact(3)
+                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+            reply.push(1);
+            reply.extend_from_slice(&port.to_be_bytes());
+            Ok(reply)
+        }
+        Err(InetDriverBindError::BadPort) => {
+            let mut reply = Vec::new();
+            reply
+                .try_reserve_exact(1 + b"exbadport".len())
+                .map_err(|_| crate::ResidentPortControlError::SystemLimit)?;
+            reply.push(0);
+            reply.extend_from_slice(b"exbadport");
+            Ok(reply)
+        }
+        Err(InetDriverBindError::Invalid) => {
+            selected_inet_control_reply(Some(InetDriverOpenError::Invalid))
+        }
+        Err(InetDriverBindError::UnsupportedFamily) => {
+            selected_inet_control_reply(Some(InetDriverOpenError::UnsupportedFamily))
+        }
+        Err(InetDriverBindError::Host(error)) => {
+            selected_inet_control_reply(Some(InetDriverOpenError::Host(error)))
+        }
+    }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -3302,6 +3345,9 @@ impl PortTable {
             Some(INET_REQ_OPEN) => {
                 let (open, error) = match driver.prepare_open(data) {
                     Ok(open) => (Some(open), None),
+                    Err(InetDriverOpenError::ResourceLimit) => {
+                        return Err(crate::ResidentPortControlError::SystemLimit);
+                    }
                     Err(error) => (None, Some(error)),
                 };
                 Ok(Some(PreparedInetPortControl {
@@ -3314,6 +3360,33 @@ impl PortTable {
             }
             _ => Err(crate::ResidentPortControlError::Badarg),
         }
+    }
+
+    /// Parse one linked inet bind request without mutating the host socket.
+    ///
+    /// `None` means a live non-inet port. The inner error is an OTP private
+    /// control reply, not a process exception; callers may encode it through
+    /// [`selected_inet_bind_reply`] without admitting a host effect.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[doc(hidden)]
+    pub fn prepare_inet_bind_request(
+        &self,
+        port: &DreamPort,
+        data: &[u8],
+    ) -> Result<
+        Option<Result<InetDriverBindRequest, InetDriverBindError>>,
+        crate::ResidentPortControlError,
+    > {
+        let port_id = self
+            .require_local_port(port)
+            .map_err(|_| crate::ResidentPortControlError::Badarg)?;
+        if !self.port_exists(port_id) {
+            return Err(crate::ResidentPortControlError::Badarg);
+        }
+        Ok(self
+            .inet_drivers
+            .get(&port_id)
+            .map(|(driver, _, _)| driver.prepare_bind_request(data)))
     }
 
     #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -6421,6 +6494,27 @@ mod tests {
         assert_eq!(invalid_getopts.reply_bytes(), b"\0einval");
         invalid_getopts.commit();
 
+        let unopened_bind = table
+            .prepare_inet_bind_request(&port, &[3, 0, 0])
+            .expect("local port")
+            .expect("inet driver");
+        assert!(matches!(
+            &unopened_bind,
+            Err(dreamvm_bif_inet::InetDriverBindError::BadPort)
+        ));
+        assert_eq!(
+            selected_inet_bind_reply(unopened_bind.map(|_| 0)).expect("private bind reply"),
+            b"\0exbadport"
+        );
+        let short_bind = table
+            .prepare_inet_bind_request(&port, &[3])
+            .expect("local port")
+            .expect("inet driver");
+        assert!(matches!(
+            short_bind,
+            Err(dreamvm_bif_inet::InetDriverBindError::Invalid)
+        ));
+
         let malformed = table
             .prepare_inet_driver_control(&port, open, &[1])
             .expect("prepare malformed reply")
@@ -6444,6 +6538,22 @@ mod tests {
         assert_eq!(prepared.reply_bytes(), &[1]);
         prepared.commit();
         assert!(table.inet_drivers[&port_id].0.has_socket());
+
+        let parsed_bind = table
+            .prepare_inet_bind_request(&port, &[3, 0, 0])
+            .expect("local port")
+            .expect("inet driver")
+            .expect("valid bind address");
+        assert_eq!(parsed_bind.requested_port(), 0);
+        assert_eq!(parsed_bind.socket_generation(), 1);
+        assert_eq!(
+            parsed_bind.address().as_socket(),
+            Some(std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+        );
+        assert_eq!(
+            selected_inet_bind_reply(Ok(1234)).expect("bound-port reply"),
+            &[1, 4, 210]
+        );
 
         let repeated = table
             .prepare_inet_driver_control(&port, open, &[1, 1, 1])

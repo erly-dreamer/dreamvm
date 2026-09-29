@@ -140,6 +140,9 @@ pub use selected::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 #[doc(hidden)]
+pub use table::selected_inet_bind_reply;
+#[cfg(feature = "term-heap-kernel-migration")]
+#[doc(hidden)]
 pub use table::{
     GuardedBusyPortSuspends, GuardedPortDeliveries, GuardedPortMonitorDowns, PortInfoSnapshot,
     PreparedInetPortControl, PreparedPortCommand, PreparedPortConnect, PreparedPortDataSet,
