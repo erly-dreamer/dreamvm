@@ -103,6 +103,17 @@ main() ->
                 MakeFun(erlang, abs, -1), MakeFun(erlang, abs, 256),
                 MakeFun(erlang, abs, 1 bsl 80),
                 MakeFun(dream_no_such_module_xyz, foo, 255)]]),
+    io:format("fun_to_list_external -> ~s~n",
+              [erlang:fun_to_list(erlang:make_fun(erlang, abs, 1))]),
+    io:format("fun_to_list_quoted -> ~s~n",
+              [erlang:fun_to_list(erlang:make_fun('a-esc', 'b-esc', 1))]),
+    io:format("fun_to_list_unicode -> ~w~n",
+              [erlang:fun_to_list(erlang:make_fun(list_to_atom([233]), f, 1))]),
+    io:format("fun_to_list_local -> ~s~n",
+              [erlang:fun_to_list(fun() -> ok end)]),
+    io:format("fun_to_list_badarg -> ~p~n",
+              [try erlang:fun_to_list(42) of _ -> accepted
+               catch error:badarg -> badarg end]),
     io:format("present    -> ~p~n", [probe("lists", "reverse")]),
     io:format("no_function-> ~p~n", [probe("lists", "__info__")]),
     io:format("no_module  -> ~p~n", [probe("dream_no_such_module_xyz", "foo")]),
@@ -226,6 +237,10 @@ fn dream_external_fun_misses_match_otp() {
     // testing something else.
     let oracle_verdicts = verdicts(&oracle.text);
     for expected in [
+        "fun_to_list_external -> fun erlang:abs/1",
+        "fun_to_list_quoted -> fun 'a-esc':'b-esc'/1",
+        "fun_to_list_unicode -> [102,117,110,32,195,169,58,102,47,49]",
+        "fun_to_list_badarg -> badarg",
         "present    -> {ok,[b,a]}",
         "no_function-> {error,undef}",
         "no_module  -> {error,undef}",
@@ -239,6 +254,10 @@ fn dream_external_fun_misses_match_otp() {
             "OTP oracle drifted: expected {expected:?}\nOTP said:\n{oracle_verdicts}"
         );
     }
+    assert!(
+        oracle_verdicts.contains("fun_to_list_local -> #Fun<dream_extfun_probe."),
+        "OTP did not print the local fun from the probe module: {oracle_verdicts}"
+    );
 
     let dream = run_bounded(erl_command(support::dream_bin(), true, &otp_root, &dir));
     assert!(

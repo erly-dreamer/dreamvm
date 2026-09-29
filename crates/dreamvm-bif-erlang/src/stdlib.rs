@@ -3721,10 +3721,10 @@ pub fn bif_make_fun_3_selected<'call>(
 // erlang:fun_to_list/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:fun_to_list/1` -- convert a fun to its string representation.
+/// `erlang:fun_to_list/1` converts a fun to its printed byte list.
 ///
-/// Returns a charlist (list of integer codepoints) matching the shell's fun
-/// display format:
+/// The result has one integer per UTF-8 output byte, as in OTP's
+/// `term2list_dsprintf` and `buf_to_intlist`. The display forms are:
 ///
 /// - Local fun:    `"#Fun<Module.OldIndex.OldUniq>"`  e.g. `"#Fun<lists.0.178820233>"`
 /// - External fun: `"fun Module:Function/Arity"`       e.g. `"fun erlang:length/1"`,
@@ -3736,39 +3736,177 @@ pub fn bif_make_fun_3_selected<'call>(
 ///   - Local:    `"#Fun<" ++ Module ++ "." ++ old_index ++ "." ++ old_uniq ++ ">"`
 ///   - External: `"fun " ++ Module ++ ":" ++ Function ++ "/" ++ Arity`
 ///
-/// Raises `error:badarg` on non-fun arguments.
+/// Raises `error:badarg` on non-fun arguments. The selected path projects only
+/// source-free fun metadata, then builds the byte list in one return terminal.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "fun_to_list", arity = 1, cost = 1)]
-pub fn bif_fun_to_list_1(fun_term: Term) -> Result<Term, Exception> {
-    use dreamvm_term::FunKind;
-    let closure = match fun_term.view() {
-        ReprView::Fun(c) => c,
-        _ => return Err(Exception::badarg_no_interner()),
+pub fn bif_fun_to_list_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let metadata =
+        match args.with_term_ref(0, |value| value.with_joined(|joined| joined.fun_metadata())) {
+            Ok(Ok(Some(metadata))) => metadata,
+            Ok(Ok(None)) => return selected_fun_to_list_exception(call, ExceptionSpec::Badarg),
+            Ok(Err(rejection)) => {
+                return selected_fun_to_list_exception(
+                    call,
+                    crate::arith::selected_projection_exception(rejection),
+                );
+            }
+            Err(rejection) => {
+                return selected_fun_to_list_exception(
+                    call,
+                    crate::arith::selected_access_exception(rejection),
+                );
+            }
+        };
+    let Some(bytes) = selected_fun_display_bytes(&metadata) else {
+        return selected_fun_to_list_exception(call, ExceptionSpec::SystemLimit);
     };
-    let s = match closure.kind {
-        FunKind::Local => {
-            format!(
-                "#Fun<{}.{}.{}>",
-                closure.module.atom().as_str(),
-                closure.old_index,
-                closure.old_uniq,
-            )
+    match call.return_built(args, &[], move |builder| {
+        let mut list = builder.nil()?;
+        for byte in bytes.into_iter().rev() {
+            let value = builder.small(i64::from(byte))?;
+            list = builder.cons(value, list)?;
         }
-        FunKind::External => {
-            // Quoted where a plain atom would be ambiguous: OTP prints this
-            // arm through `print_atom_name`, the same routine `~p` uses, so
-            // `fun 'a-esc':'b-esc'/1` keeps its quotes. The LOCAL arm above is
-            // deliberately NOT quoted -- OTP emits the raw atom bytes there
-            // (`PRINT_BUF(erts_atom_get_name(ap))`), and the asymmetry is
-            // intentional in `erl_printf_term.c`.
-            format!(
-                "fun {}:{}/{}",
-                dreamvm_term::atom_display_string(closure.module.atom().as_str()),
-                dreamvm_term::atom_display_string(closure.function.atom().as_str()),
-                closure.arity,
-            )
-        }
+        builder.select(list)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => selected_fun_to_list_exception(
+            call,
+            crate::arith::selected_install_exception(rejection),
+        ),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_to_list_exception<'call>(
+    call: &mut NativeCall<'call>,
+    exception: ExceptionSpec,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    call.raise(exception)
+        .expect("a rejected fun_to_list return leaves the exception terminal available")
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_display_bytes(metadata: &dreamvm_term::RegionSetFunMetadata) -> Option<Vec<u8>> {
+    let module = metadata.module().atom().as_str();
+    let capacity = match metadata.kind() {
+        dreamvm_term::FunKind::Local => module.len().checked_add(64)?,
+        dreamvm_term::FunKind::External => module
+            .len()
+            .checked_add(metadata.function().atom().as_str().len())?
+            .checked_mul(4)?
+            .checked_add(64)?,
     };
-    Ok(string_to_charlist(&s))
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).ok()?;
+    match metadata.kind() {
+        dreamvm_term::FunKind::Local => {
+            bytes.extend_from_slice(b"#Fun<");
+            bytes.extend_from_slice(module.as_bytes());
+            bytes.push(b'.');
+            selected_fun_append_i32(&mut bytes, metadata.old_index());
+            bytes.push(b'.');
+            // OTP's ErlFunEntry.old_uniq is a signed int, although the
+            // resident metadata retains its raw 32-bit value.
+            selected_fun_append_i32(&mut bytes, metadata.old_uniq() as i32);
+            bytes.push(b'>');
+        }
+        dreamvm_term::FunKind::External => {
+            bytes.extend_from_slice(b"fun ");
+            selected_fun_append_atom(&mut bytes, module);
+            bytes.push(b':');
+            selected_fun_append_atom(&mut bytes, metadata.function().atom().as_str());
+            bytes.push(b'/');
+            selected_fun_append_u32(&mut bytes, metadata.arity());
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_append_i32(bytes: &mut Vec<u8>, value: i32) {
+    if value < 0 {
+        bytes.push(b'-');
+    }
+    selected_fun_append_u32(bytes, value.unsigned_abs());
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_append_u32(bytes: &mut Vec<u8>, mut value: u32) {
+    let mut digits = [0_u8; 10];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    bytes.extend_from_slice(&digits[start..]);
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_append_atom(bytes: &mut Vec<u8>, atom: &str) {
+    if atom.is_empty() {
+        bytes.extend_from_slice(b"''");
+        return;
+    }
+    let mut chars = atom.chars();
+    let first = chars.next().expect("nonempty atom has a first character");
+    let quote = !selected_fun_latin1_lower(first)
+        || chars.any(|ch| {
+            !ch.is_ascii_digit()
+                && !selected_fun_latin1_lower(ch)
+                && !selected_fun_latin1_upper(ch)
+                && ch != '_'
+        });
+    if quote {
+        bytes.push(b'\'');
+    }
+    for ch in atom.chars() {
+        let escape = match ch {
+            '\'' => Some(b'\''),
+            '\\' => Some(b'\\'),
+            '\n' => Some(b'n'),
+            '\x0c' => Some(b'f'),
+            '\t' => Some(b't'),
+            '\r' => Some(b'r'),
+            '\x08' => Some(b'b'),
+            '\x0b' => Some(b'v'),
+            _ => None,
+        };
+        if let Some(escaped) = escape {
+            bytes.extend_from_slice(&[b'\\', escaped]);
+        } else if (ch as u32) < 32 || (128..=159).contains(&(ch as u32)) {
+            let codepoint = ch as u32;
+            bytes.extend_from_slice(&[
+                b'\\',
+                b'0' + ((codepoint >> 6) & 7) as u8,
+                b'0' + ((codepoint >> 3) & 7) as u8,
+                b'0' + (codepoint & 7) as u8,
+            ]);
+        } else {
+            let mut encoded = [0_u8; 4];
+            bytes.extend_from_slice(ch.encode_utf8(&mut encoded).as_bytes());
+        }
+    }
+    if quote {
+        bytes.push(b'\'');
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_latin1_lower(ch: char) -> bool {
+    matches!(ch as u32, 0x61..=0x7a | 0xdf..=0xff) && ch != '\u{f7}'
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_fun_latin1_upper(ch: char) -> bool {
+    matches!(ch as u32, 0x41..=0x5a | 0xc0..=0xde) && ch != '\u{d7}'
 }
 
 // ---------------------------------------------------------------------------

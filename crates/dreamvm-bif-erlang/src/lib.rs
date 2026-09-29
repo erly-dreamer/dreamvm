@@ -299,6 +299,7 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         stdlib::bif_split_binary_2_selected_shim as *const (),
         stdlib::bif_make_ref_0_selected_shim as *const (),
         stdlib::bif_make_fun_3_selected_shim as *const (),
+        stdlib::bif_fun_to_list_1_selected_shim as *const (),
         stdlib::bif_erlang_pre_loaded_0_selected_shim as *const (),
         stdlib::bif_dt_get_tag_0_selected_shim as *const (),
         stdlib::bif_dt_get_tag_data_0_selected_shim as *const (),
