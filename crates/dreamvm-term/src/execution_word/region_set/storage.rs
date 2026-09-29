@@ -11475,8 +11475,9 @@ impl RegionSetTermRef<'_> {
 
     /// Lend one whole-byte resident binary for this callback invocation.
     ///
-    /// A leased binary is borrowed directly from its exact retained owner. An
-    /// inline binary uses bounded call-local storage because its bytes are
+    /// A byte-aligned lease is borrowed directly from its exact retained
+    /// owner. An unaligned lease is copied into call-local aligned storage.
+    /// Inline binary bytes use bounded call-local storage because they are
     /// packed into semantic words. Bitstrings, match contexts, and every
     /// non-binary family return `Ok(None)` without invoking `read`.
     ///
@@ -11496,7 +11497,8 @@ impl RegionSetTermRef<'_> {
     ///
     /// An overflowing or out-of-range request returns `Ok(None)` without
     /// invoking `read`. A valid zero-length request invokes `read` with an
-    /// empty slice. Bitstrings, match contexts, and non-binary families also
+    /// empty slice. Unaligned backing bits are copied into call-local aligned
+    /// storage. Bitstrings, match contexts, and non-binary families also
     /// return `Ok(None)` without invocation.
     ///
     /// # Errors
@@ -11579,9 +11581,6 @@ impl RegionSetTermRef<'_> {
         }
 
         if let (Some(bit_start), Some(lease)) = (window.bit_start, window.lease) {
-            if !bit_start.is_multiple_of(8) {
-                return Ok(None);
-            }
             let one_based_slot = u32::try_from(lease.slot_index)
                 .ok()
                 .and_then(|slot| slot.checked_add(1))
@@ -11607,6 +11606,30 @@ impl RegionSetTermRef<'_> {
                 || descriptor.retained_words() != lease.retained_words
             {
                 return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+            }
+            if !bit_start.is_multiple_of(8) {
+                let requested_bit_start = u64::try_from(requested_start)
+                    .ok()
+                    .and_then(|start| start.checked_mul(8))
+                    .and_then(|start| bit_start.checked_add(start))
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let requested_bits = u64::try_from(len)
+                    .ok()
+                    .and_then(|len| len.checked_mul(8))
+                    .ok_or(RegionSetTermProjectionRejection::Allocation)?;
+                let mut aligned = Vec::new();
+                aligned
+                    .try_reserve_exact(len)
+                    .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                aligned.resize(len, 0);
+                copy_bits(
+                    &mut aligned,
+                    0,
+                    descriptor.owner.accessible_bytes(),
+                    requested_bit_start,
+                    requested_bits,
+                );
+                return Ok(Some(read(&aligned)));
             }
             let value_start = usize::try_from(bit_start / 8)
                 .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
@@ -66372,6 +66395,12 @@ mod tests {
                 let bytes = binary.copy_aligned_bitstring_bytes().unwrap().unwrap();
                 assert_eq!(bytes.len(), 65);
                 assert_eq!(&bytes[..3], &[0, 2, 4]);
+                assert_eq!(
+                    binary
+                        .with_binary_window(1, 2, |bytes| bytes.to_vec())
+                        .unwrap(),
+                    Some(vec![2, 4])
+                );
             })
             .unwrap();
 
