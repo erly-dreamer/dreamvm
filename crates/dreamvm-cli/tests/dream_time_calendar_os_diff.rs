@@ -461,6 +461,15 @@ os_deterministic() ->
     Key = "DREAMVM_DIFF_SWEEP_RT_a7e1",
     os:putenv(Key, "rt-val"),
     p("os_putenv_roundtrip",  os:getenv(Key)),
+    p("os_putenv_overwrite", {os:putenv(Key, ["a=", "b"]), os:getenv(Key)}),
+    p("os_putenv_child", os:cmd("printf %s \"$DREAMVM_DIFF_SWEEP_RT_a7e1\"")),
+    p("os_unsetenv_roundtrip", {os:unsetenv(Key), os:getenv(Key), os:unsetenv(Key)}),
+    CatchEnv = fun(F) -> try F() catch error:badarg -> badarg end end,
+    p("os_putenv_bad_key", CatchEnv(fun() -> os:putenv("A=B", "v") end)),
+    p("os_putenv_bad_value", CatchEnv(fun() -> os:putenv(Key, bad_value) end)),
+    p("os_putenv_nul_value", CatchEnv(fun() -> os:putenv(Key, [$a,0,$b]) end)),
+    p("os_unsetenv_bad_key", CatchEnv(fun() -> os:unsetenv("A=B") end)),
+    p("os_env_after_bad_mutation", os:getenv(Key)),
 
     %% os:getpid/0 -- non-empty charlist of digits
     PID = os:getpid(),

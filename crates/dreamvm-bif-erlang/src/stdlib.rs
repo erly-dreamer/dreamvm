@@ -8606,63 +8606,6 @@ fn build_native_env_charlist<'build>(
 // os:getenv/{1,2}
 // ---------------------------------------------------------------------------
 
-/// Decode an environment-variable name or value operand into the host string
-/// the env table is keyed by.
-///
-/// Accepts a proper, arbitrarily NESTED list of Unicode codepoints and nothing
-/// else. `reject_eq` additionally rejects `=`, which distinguishes a NAME from
-/// a VALUE.
-///
-/// The accepted shape is `erts_native_filename_need` /
-/// `erts_native_filename_put` (`erts/emulator/beam/erl_unicode.c`), reached
-/// through `convert_value_to_native` and `convert_key_to_native` in
-/// `erts/emulator/sys/common/erl_osenv.c`. Three consequences are easy to get
-/// wrong, and all three are pinned by differential:
-///
-/// * **A binary is NOT accepted**, at either the top level or nested inside the
-///   list. `os:getenv(<<"PATH">>)` and `os:putenv("k", <<"v">>)` are `badarg`
-///   on OTP 29.0.5. An earlier note here claimed the emulator took binaries
-///   because "release config layers pass binary names"; replaying the calls
-///   `os_SUITE:error_info` covers on both engines disproved it.
-/// * **A NUL codepoint is `badarg`** wherever it appears -- it would truncate
-///   the C string. `erl_kernel_errors` renders this as `zero_in_list`.
-/// * **An empty list is fine.** `convert_key_to_native` looks like it rejects
-///   one (`if(result == NULL || length == 0)`), but `length` there is the
-///   `Sint *` out-parameter, not `*length`, so the test never fires and
-///   `os:getenv("")` answers `false` rather than raising. See
-///   `upstream-footguns.md`.
-fn term_to_env_charlist(term: &Term, reject_eq: bool) -> Result<String, Exception> {
-    let mut buf = String::new();
-    // Nested lists flatten; `rest` holds the tails suspended by a descent.
-    let mut rest: Vec<Term> = Vec::new();
-    let mut cur = term.clone();
-    loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => match rest.pop() {
-                Some(tail) => cur = tail,
-                None => return Ok(buf),
-            },
-            ReprOwned::Cons(head, tail) => match head.view() {
-                ReprView::Int(n) => {
-                    let cp = u32::try_from(n).map_err(|_| Exception::badarg_no_interner())?;
-                    let ch = char::from_u32(cp).ok_or_else(Exception::badarg_no_interner)?;
-                    if ch == '\0' || (reject_eq && ch == '=') {
-                        return Err(Exception::badarg_no_interner());
-                    }
-                    buf.push(ch);
-                    cur = tail;
-                }
-                ReprView::Nil | ReprView::Cons(_, _) => {
-                    rest.push(tail);
-                    cur = head;
-                }
-                _ => return Err(Exception::badarg_no_interner()),
-            },
-            _ => return Err(Exception::badarg_no_interner()),
-        }
-    }
-}
-
 /// `badarg` carrying OTP's `badopt` cause for an `os` BIF.
 ///
 /// The cause selects a whole branch of `erl_kernel_errors:format_os_error/3`,
@@ -8706,26 +8649,18 @@ pub(crate) fn string_to_charlist(s: &str) -> Term {
     list
 }
 
-/// `os:getenv/1` -- look up an environment variable by name.
-///
-/// Returns the value as a charlist on hit, the atom `false` on miss. The OTP
-/// body in `lib/kernel/src/os.erl:137` is `erlang:nif_error(undef)` -- it is
-/// a NIF stub backed by `erts/emulator/beam/erl_bif_info.c::os_getenv_1`,
-/// which DREAM provides natively here. Phase 3's kernel autoload sweep
-/// drives this path during `init:get_argument` resolution and the
-/// `:logger` startup, so without it kernel never marks `running`.
-/// Selected `os:getenv/1` reads the same VM environment as the legacy BIF.
-/// OTP's native filename conversion accepts nested proper character lists,
-/// including the empty list, and rejects binary names, NUL, and `=`.
+/// Decode one nested proper character list without constructing an owning term.
+/// Names reject `=` while values permit it; both reject NUL and invalid
+/// Unicode scalars, matching OTP's native environment conversion.
 #[cfg(feature = "term-heap-kernel-migration")]
-#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
-pub fn bif_os_getenv_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let mut name = String::new();
+fn selected_env_string_arg(
+    args: BifArgs<'_>,
+    index: usize,
+    reject_eq: bool,
+) -> Result<String, ExceptionSpec> {
+    let mut text = String::new();
     let mut rejected = None;
-    let walk = args.with_term_ref(0, |root| {
+    let walk = args.with_term_ref(index, |root| {
         root.walk_selected(|event| {
             let TermRefWalkEvent::Enter { edge, value } = event else {
                 return TermRefWalkControl::Skip;
@@ -8743,15 +8678,15 @@ pub fn bif_os_getenv_1_selected<'call>(
                     rejected = Some(ExceptionSpec::Badarg);
                     return TermRefWalkControl::Stop;
                 };
-                if matches!(character, '\0' | '=') {
+                if character == '\0' || (reject_eq && character == '=') {
                     rejected = Some(ExceptionSpec::Badarg);
                     return TermRefWalkControl::Stop;
                 }
-                if name.try_reserve(character.len_utf8()).is_err() {
+                if text.try_reserve(character.len_utf8()).is_err() {
                     rejected = Some(ExceptionSpec::SystemLimit);
                     return TermRefWalkControl::Stop;
                 }
-                name.push(character);
+                text.push(character);
                 return TermRefWalkControl::Skip;
             }
             match value.class() {
@@ -8775,18 +8710,40 @@ pub fn bif_os_getenv_1_selected<'call>(
         Ok(Ok(visited)) => visited,
         Ok(Err(RegionSetTermProjectionRejection::Allocation))
         | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            return selected_os_getenv_exception(call, ExceptionSpec::SystemLimit);
+            return Err(ExceptionSpec::SystemLimit);
         }
-        Ok(Err(_)) | Err(_) => {
-            return selected_os_getenv_exception(call, ExceptionSpec::RustPanic);
-        }
+        Ok(Err(_)) | Err(_) => return Err(ExceptionSpec::RustPanic),
     };
     if let Some(exception) = rejected {
-        return selected_os_getenv_exception(call, exception);
+        return Err(exception);
     }
     if !matches!(visited, TermRefWalkVisit::Complete { .. }) {
-        return selected_os_getenv_exception(call, ExceptionSpec::Badarg);
+        return Err(ExceptionSpec::Badarg);
     }
+    Ok(text)
+}
+
+/// `os:getenv/1` -- look up an environment variable by name.
+///
+/// Returns the value as a charlist on hit, the atom `false` on miss. The OTP
+/// body in `lib/kernel/src/os.erl:137` is `erlang:nif_error(undef)` -- it is
+/// a NIF stub backed by `erts/emulator/beam/erl_bif_info.c::os_getenv_1`,
+/// which DREAM provides natively here. Phase 3's kernel autoload sweep
+/// drives this path during `init:get_argument` resolution and the
+/// `:logger` startup, so without it kernel never marks `running`.
+/// Selected `os:getenv/1` reads the VM environment.
+/// OTP's native filename conversion accepts nested proper character lists,
+/// including the empty list, and rejects binary names, NUL, and `=`.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "os", name = "getenv", arity = 1, cost = 1)]
+pub fn bif_os_getenv_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let name = match selected_env_string_arg(args, 0, true) {
+        Ok(name) => name,
+        Err(exception) => return selected_os_getenv_exception(call, exception),
+    };
 
     let Some(value) = current_environment().get(std::ffi::OsStr::new(&name)) else {
         return match call.return_atom(args, erly_symbols::Atom::known("false")) {
@@ -8857,20 +8814,6 @@ fn selected_os_getenv_exception<'call>(
 // os:putenv/2 + os:unsetenv/1 -- mutate the VM-owned env table
 // ---------------------------------------------------------------------------
 
-/// Decode an env *value* for `os:putenv/2`.
-///
-/// Same accepted shape as a name (see [`term_to_env_charlist`]) except that `=`
-/// is allowed: `convert_key_to_native` scans for `=` after running the value
-/// conversion, so only the KEY carries that restriction.
-fn term_to_env_value(value: &Term) -> Result<String, Exception> {
-    term_to_env_charlist(value, false)
-}
-
-/// Decode an env *key* for `os:putenv/2` and `os:unsetenv/1`.
-fn term_to_env_key(key: &Term) -> Result<String, Exception> {
-    term_to_env_charlist(key, true)
-}
-
 /// `os:putenv/2` -- insert or overwrite `VarName` -> `Value` in the VM env
 /// table. Returns `true`.
 ///
@@ -8880,12 +8823,27 @@ fn term_to_env_key(key: &Term) -> Result<String, Exception> {
 /// failure it raises `badarg`, otherwise returns `am_true`.  DREAM writes the
 /// VM-owned table instead of the C environ (see `bif_os_env_0` docs for why),
 /// matching the same argument validation and return value.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "putenv", arity = 2, cost = 10)]
-pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
-    let key = term_to_env_key(&var_name)?;
-    let val = term_to_env_value(&value)?;
-    current_environment().put(key, val);
-    Ok(atom_true())
+pub fn bif_os_putenv_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_env_string_arg(args, 0, true) {
+        Ok(key) => key,
+        Err(exception) => return selected_os_getenv_exception(call, exception),
+    };
+    let value = match selected_env_string_arg(args, 1, false) {
+        Ok(value) => value,
+        Err(exception) => return selected_os_getenv_exception(call, exception),
+    };
+    match call.return_atom(args, erly_symbols::Atom::known("true")) {
+        Ok(outcome) => {
+            current_environment().put(key, value);
+            outcome
+        }
+        Err(rejection) => selected_os_getenv_install_failure(call, rejection),
+    }
 }
 
 /// `os:unsetenv/1` -- remove `VarName` from the VM env table. Returns `true`
@@ -8896,11 +8854,23 @@ pub fn bif_os_putenv_2(var_name: Term, value: Term) -> Result<Term, Exception> {
 /// or not a node was removed, so `os_unsetenv` raises `badarg` only on key
 /// conversion failure and otherwise returns `am_true`.  DREAM matches: badarg
 /// on a bad key (non-string, or a key containing `=`), `true` otherwise.
+#[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "unsetenv", arity = 1, cost = 10)]
-pub fn bif_os_unsetenv_1(var_name: Term) -> Result<Term, Exception> {
-    let key = term_to_env_key(&var_name)?;
-    current_environment().unset(std::ffi::OsStr::new(&key));
-    Ok(atom_true())
+pub fn bif_os_unsetenv_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let key = match selected_env_string_arg(args, 0, true) {
+        Ok(key) => key,
+        Err(exception) => return selected_os_getenv_exception(call, exception),
+    };
+    match call.return_atom(args, erly_symbols::Atom::known("true")) {
+        Ok(outcome) => {
+            current_environment().unset(std::ffi::OsStr::new(&key));
+            outcome
+        }
+        Err(rejection) => selected_os_getenv_install_failure(call, rejection),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1411,6 +1411,13 @@ the destination and retains no resident argument or result owner.
 `os:getenv/2` uses the pinned OTP `os.erl` wrapper around that BIF, including
 its default return and `badarg_with_info` error mapping.
 
+Selected `os:putenv/2` and `os:unsetenv/1` parse nested proper character
+lists through the same lexical walker. Names reject NUL and `=`; values
+reject NUL but accept `=` and the empty list. Both validate before changing
+the VM environment, and install the `true` result before the mutation. A
+failed call leaves the store unchanged. The real BEAM differential covers
+overwrite, removal, absent removal, invalid arguments, and readback.
+
 Selected `os:env/0` snapshots the same VM store and builds its sorted list of
 `{Key, Value}` charlist pairs in the caller's destination. On Unix, invalid
 UTF-8 native keys or values become byte charlists. The pinned `os.erl`
