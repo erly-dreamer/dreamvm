@@ -14265,6 +14265,214 @@ impl OwnedSemanticNestedStoreSortComparator {
     }
 }
 
+pub(super) enum OwnedSemanticCrossBackingScheduleProgress {
+    Pending { work_charged: usize },
+    NeedOrderCapacity {
+        work_charged: usize,
+        required: OwnedSemanticNestedStoreOrderCapacity,
+    },
+    NeedScratch {
+        work_charged: usize,
+        required: usize,
+    },
+    NeedPairCapacity {
+        work_charged: usize,
+        required_tasks: usize,
+        required_seen: usize,
+    },
+    Ready { work_charged: usize },
+}
+
+enum OwnedSemanticCrossBackingStoreState {
+    Order(OwnedSemanticNestedStoreOrderBuilder),
+    Sort {
+        sorter: OwnedSemanticNestedStoreSorter,
+        comparator: OwnedSemanticNestedStoreSortComparator,
+    },
+    Ready(OwnedSemanticNestedStoreSorter),
+}
+
+/// Retains all finished Fragment schedules while building one nested Store
+/// checkpoint order. A Store key that needs a map schedule still rejects in
+/// the simple comparator; the borrowed prepared source joins that route next.
+pub(super) struct OwnedSemanticCrossBackingSchedule {
+    scalar_initial: Option<OwnedSemanticMapDiscovery>,
+    initial_identity: Option<UniqueFragmentIdentity>,
+    foreign_indices: SemanticTable<UniqueFragmentIdentity, usize>,
+    fragments: Vec<OwnedSemanticMapSorter>,
+    store: Option<OwnedSemanticCrossBackingStoreState>,
+}
+
+impl OwnedSemanticCrossBackingSchedule {
+    pub(super) fn new(
+        cohort: OwnedSemanticFragmentScheduleCohort,
+    ) -> Result<Self, PersistentMapRejection> {
+        if cohort.active.is_some()
+            || cohort.initial.is_some()
+            || !cohort.foreign.as_slice().is_empty()
+        {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Fragment cohort is incomplete",
+            });
+        }
+        Ok(Self {
+            scalar_initial: cohort.scalar_initial,
+            initial_identity: cohort.initial_identity,
+            foreign_indices: cohort.foreign_indices,
+            fragments: cohort.sorted,
+            store: Some(OwnedSemanticCrossBackingStoreState::Order(
+                OwnedSemanticNestedStoreOrderBuilder::new(cohort.nested)?,
+            )),
+        })
+    }
+
+    pub(super) fn reserve_order_capacity(
+        &mut self,
+        required: OwnedSemanticNestedStoreOrderCapacity,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticCrossBackingStoreState::Order(builder)) = self.store.as_mut() else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Store order is not active",
+            });
+        };
+        builder.reserve_capacity(required)
+    }
+
+    pub(super) fn reserve_scratch(&mut self, required: usize) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, .. }) = self.store.as_mut()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Store sort is not active",
+            });
+        };
+        sorter.reserve_scratch(required)
+    }
+
+    pub(super) fn reserve_pair_capacity(
+        &mut self,
+        required_tasks: usize,
+        required_seen: usize,
+    ) -> Result<(), PersistentMapRejection> {
+        let Some(OwnedSemanticCrossBackingStoreState::Sort { comparator, .. }) =
+            self.store.as_mut()
+        else {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic Store comparison is not active",
+            });
+        };
+        comparator.reserve_capacity(required_tasks, required_seen)
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        work_budget: usize,
+    ) -> Result<OwnedSemanticCrossBackingScheduleProgress, PersistentMapRejection> {
+        if work_budget == 0 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "owned semantic cross-backing schedule needs work budget",
+            });
+        }
+        let mut charged = 0;
+        while charged < work_budget {
+            match self.store.as_mut() {
+                Some(OwnedSemanticCrossBackingStoreState::Order(builder)) => {
+                    match builder.resume(1)? {
+                        OwnedSemanticNestedStoreOrderProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticNestedStoreOrderProgress::NeedCapacity {
+                            work_charged,
+                            required,
+                        } => {
+                            return Ok(OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
+                                work_charged: charged + work_charged,
+                                required,
+                            });
+                        }
+                        OwnedSemanticNestedStoreOrderProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            let Some(OwnedSemanticCrossBackingStoreState::Order(builder)) =
+                                self.store.take()
+                            else {
+                                unreachable!("checked Store order state");
+                            };
+                            self.store = Some(OwnedSemanticCrossBackingStoreState::Sort {
+                                sorter: OwnedSemanticNestedStoreSorter::new(builder)?,
+                                comparator: OwnedSemanticNestedStoreSortComparator::new(),
+                            });
+                        }
+                    }
+                }
+                Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, comparator }) => {
+                    match sorter.resume(1)? {
+                        OwnedSemanticNestedStoreSortProgress::Pending { work_charged } => {
+                            charged += work_charged;
+                        }
+                        OwnedSemanticNestedStoreSortProgress::NeedCapacity {
+                            work_charged,
+                            required_scratch,
+                        } => {
+                            return Ok(OwnedSemanticCrossBackingScheduleProgress::NeedScratch {
+                                work_charged: charged + work_charged,
+                                required: required_scratch,
+                            });
+                        }
+                        OwnedSemanticNestedStoreSortProgress::Compare { work_charged, .. } => {
+                            charged += work_charged;
+                            if charged >= work_budget {
+                                break;
+                            }
+                            match comparator.resume(sorter, 1)? {
+                                OwnedSemanticNestedStoreCompareProgress::Pending { work_charged } => {
+                                    charged += work_charged;
+                                }
+                                OwnedSemanticNestedStoreCompareProgress::NeedCapacity {
+                                    work_charged,
+                                    required_tasks,
+                                    required_seen,
+                                } => {
+                                    return Ok(
+                                        OwnedSemanticCrossBackingScheduleProgress::NeedPairCapacity {
+                                            work_charged: charged + work_charged,
+                                            required_tasks,
+                                            required_seen,
+                                        },
+                                    );
+                                }
+                                OwnedSemanticNestedStoreCompareProgress::Ready { work_charged } => {
+                                    charged += work_charged.max(1);
+                                }
+                            }
+                        }
+                        OwnedSemanticNestedStoreSortProgress::Ready { work_charged } => {
+                            charged += work_charged;
+                            let Some(OwnedSemanticCrossBackingStoreState::Sort { sorter, .. }) =
+                                self.store.take()
+                            else {
+                                unreachable!("checked Store sort state");
+                            };
+                            self.store = Some(OwnedSemanticCrossBackingStoreState::Ready(sorter));
+                        }
+                    }
+                }
+                Some(OwnedSemanticCrossBackingStoreState::Ready(_)) => {
+                    return Ok(OwnedSemanticCrossBackingScheduleProgress::Ready {
+                        work_charged: charged,
+                    });
+                }
+                None => {
+                    return Err(PersistentMapRejection::SemanticContract {
+                        message: "owned semantic Store schedule was consumed",
+                    });
+                }
+            }
+        }
+        Ok(OwnedSemanticCrossBackingScheduleProgress::Pending {
+            work_charged: charged,
+        })
+    }
+}
+
 fn fragment_object_field_count(
     owner: &impl FragmentSemanticOwner,
     backing: &FragmentBackingV1,
@@ -19155,7 +19363,34 @@ mod tests {
         assert_eq!(cohort.sorted.len(), 2);
         assert_eq!(cohort.sorted[0].builder.pair_indices, [0]);
         assert_eq!(cohort.sorted[1].builder.pair_indices, [0]);
-        drop(cohort);
+        let mut schedule = OwnedSemanticCrossBackingSchedule::new(cohort).unwrap();
+        loop {
+            match schedule.resume(1).unwrap() {
+                OwnedSemanticCrossBackingScheduleProgress::Pending { work_charged: 1 } => {}
+                OwnedSemanticCrossBackingScheduleProgress::NeedOrderCapacity {
+                    required, ..
+                } => schedule.reserve_order_capacity(required).unwrap(),
+                OwnedSemanticCrossBackingScheduleProgress::NeedScratch { required, .. } => {
+                    schedule.reserve_scratch(required).unwrap();
+                }
+                OwnedSemanticCrossBackingScheduleProgress::NeedPairCapacity {
+                    required_tasks,
+                    required_seen,
+                    ..
+                } => schedule
+                    .reserve_pair_capacity(required_tasks, required_seen)
+                    .unwrap(),
+                OwnedSemanticCrossBackingScheduleProgress::Ready { .. } => break,
+                _ => panic!("cross-backing schedule exceeded its one-step budget"),
+            }
+        }
+        let Some(OwnedSemanticCrossBackingStoreState::Ready(sorter)) = schedule.store.as_ref()
+        else {
+            panic!("Store schedule did not retain its sorted source");
+        };
+        assert_eq!(sorter.builder.orders.len(), 2);
+        assert_eq!(sorter.builder.order_indices.len(), 3);
+        drop(schedule);
         assert!(initial_probe.upgrade().is_none());
         assert!(foreign_probe.upgrade().is_none());
     }
