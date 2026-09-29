@@ -3144,6 +3144,36 @@ mod tests {
     }
 
     #[test]
+    fn selected_plan_session_yields_within_binary_payloads() {
+        let whole = vec![0x39; 16_385];
+        let mut partial = vec![0x39; 16_385];
+        partial[16_384] = 0xa0;
+        for op in [
+            BuildOp::Binary(whole.into_boxed_slice()),
+            BuildOp::BitBinary(partial.into_boxed_slice(), 16_384 * 8 + 3),
+        ] {
+            let recipe = SelectedEtfTermBuildRecipe {
+                ops: vec![op].into_boxed_slice(),
+                atoms: Box::new([]),
+                semantic_work: 1,
+                scalar_bytes: 16_385,
+            };
+            let mut session = recipe.start_plan_session();
+            let mut paused_inside_op = false;
+            loop {
+                let before = session.next;
+                let (plan, work) = recipe.resume_plan_session(&mut session, 257).unwrap();
+                assert!((1..=257).contains(&work));
+                paused_inside_op |= plan.is_none() && session.next == before;
+                if plan.is_some() {
+                    break;
+                }
+            }
+            assert!(paused_inside_op);
+        }
+    }
+
+    #[test]
     fn magic_reference_recipe_retains_live_payload_across_rejected_install() {
         let domain = VmIdentityDomain::new();
         let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain.clone());

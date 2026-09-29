@@ -29,9 +29,9 @@ borrow a process heap after its destination scope ends.
 - The selected decoder BIF resumes plan construction one postfix recipe
   operation per slice. Its term-owned builder session retains only opaque
   portable handles across yields. Wide tuple, list, map-pair, and native-record
-  child staging yields within an operation. Scalar byte copying,
-  canonical-map comparison, and final plan sealing still need bounded
-  term-owned cursors before unrestricted scheduler fairness holds.
+  child staging and binary payload copying yield within an operation.
+  Decoder scalar staging, canonical-map comparison, and final plan sealing
+  still need bounded cursors before unrestricted scheduler fairness holds.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.

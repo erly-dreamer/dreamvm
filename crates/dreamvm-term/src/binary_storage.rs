@@ -194,7 +194,7 @@ pub(crate) enum RetainedBinaryRoot {
         root: Arc<[u8]>,
         retained_byte_charge: usize,
     },
-    Prepared(ThinArc<(), u8>),
+    Prepared(ThinArc<Vec<u8>, u8>),
 }
 
 impl RetainedBinaryRoot {
@@ -217,7 +217,7 @@ impl RetainedBinaryRoot {
                 retained_byte_charge,
                 ..
             } => *retained_byte_charge,
-            Self::Prepared(root) => root.slice.len(),
+            Self::Prepared(root) => root.header.header.len(),
         }
     }
 
@@ -255,8 +255,8 @@ impl RetainedBinaryRoot {
                     .saturating_sub(1),
             },
             Self::Prepared(root) => BinaryRefcInfo {
-                id: root.slice.as_ptr() as usize,
-                size: root.slice.len(),
+                id: root.header.header.as_ptr() as usize,
+                size: root.header.header.len(),
                 refcount: ThinArc::strong_count(root)
                     .saturating_add(storage_refcount)
                     .saturating_sub(1),
@@ -448,7 +448,7 @@ pub(crate) enum ActiveWritableSeedCapacity {
 
 enum BinaryOwnerLeaseStorage {
     Existing(BinaryStorage),
-    Prepared(ThinArc<(), u8>),
+    Prepared(ThinArc<Vec<u8>, u8>),
     Repacked(ThinArc<RetainedBinaryRoot, u8>),
 }
 
@@ -766,20 +766,17 @@ impl BinaryOwnerLease {
         }))
     }
 
-    /// Fallibly copy one consuming host buffer into a shared leased owner.
+    /// Fallibly retain one consuming host buffer in a shared leased owner.
+    ///
+    /// The bytes move into the small owner header. Keeping the ThinArc slice
+    /// empty avoids a second, unbounded copy when a prepared term is built.
     pub(crate) fn try_from_prepared_bytes(bytes: Vec<u8>) -> Result<Self, triomphe::AllocError> {
         #[cfg(test)]
         if PREPARED_OWNER_ALLOCATION_FAULT.with(|armed| armed.replace(false)) {
             return Err(triomphe::AllocError);
         }
-        Self::try_from_prepared_iter(bytes.into_iter())
-    }
-
-    fn try_from_prepared_iter(
-        bytes: impl ExactSizeIterator<Item = u8>,
-    ) -> Result<Self, triomphe::AllocError> {
-        let owner = ThinArc::try_from_header_and_iter((), bytes)?;
-        let retained_byte_charge = owner.slice.len();
+        let owner = ThinArc::try_from_header_and_iter(bytes, std::iter::empty::<u8>())?;
+        let retained_byte_charge = owner.header.header.len();
         Ok(Self {
             storage: BinaryOwnerLeaseStorage::Prepared(owner),
             retained_byte_charge,
@@ -835,7 +832,7 @@ impl BinaryOwnerLease {
             BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage)) => {
                 storage.accessible_bytes()
             }
-            BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.slice,
+            BinaryOwnerLeaseStorage::Prepared(bytes) => &bytes.header.header,
             BinaryOwnerLeaseStorage::Repacked(bytes) => &bytes.slice,
         }
     }
@@ -850,8 +847,8 @@ impl BinaryOwnerLease {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info(),
             BinaryOwnerLeaseStorage::Prepared(bytes) => BinaryRefcInfo {
-                id: bytes.slice.as_ptr() as usize,
-                size: bytes.slice.len(),
+                id: bytes.header.header.as_ptr() as usize,
+                size: bytes.header.header.len(),
                 refcount: ThinArc::strong_count(bytes),
             },
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
@@ -870,7 +867,7 @@ impl BinaryOwnerLease {
                 storage.accessible_bit_len()
             }
             BinaryOwnerLeaseStorage::Prepared(bytes) => {
-                u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
+                u64::try_from(bytes.header.header.len()).ok()?.checked_mul(8)
             }
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 u64::try_from(bytes.slice.len()).ok()?.checked_mul(8)
@@ -897,7 +894,7 @@ impl BinaryOwnerLease {
     pub(crate) fn validate(&self) -> Result<(), BinaryOwnerLeaseRejection> {
         let retained_byte_charge = match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => Self::profile(storage)?.2,
-            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.slice.len(),
+            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.header.header.len(),
             BinaryOwnerLeaseStorage::Repacked(bytes) => {
                 let accessible_bits = u64::try_from(bytes.slice.len())
                     .ok()
@@ -967,7 +964,7 @@ impl BinaryOwnerLease {
     pub(crate) fn root_identity(&self) -> usize {
         match &self.storage {
             BinaryOwnerLeaseStorage::Existing(storage) => storage.refc_info().id,
-            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.slice.as_ptr() as usize,
+            BinaryOwnerLeaseStorage::Prepared(bytes) => bytes.header.header.as_ptr() as usize,
             BinaryOwnerLeaseStorage::Repacked(bytes) => bytes.header.header.refc_info(1).id,
         }
     }
@@ -1299,26 +1296,6 @@ impl std::fmt::Debug for BinaryStorage {
 mod tests {
     use super::*;
 
-    struct ImpossibleByteExtent;
-
-    impl Iterator for ImpossibleByteExtent {
-        type Item = u8;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            None
-        }
-
-        fn size_hint(&self) -> (usize, Option<usize>) {
-            (usize::MAX, Some(usize::MAX))
-        }
-    }
-
-    impl ExactSizeIterator for ImpossibleByteExtent {
-        fn len(&self) -> usize {
-            usize::MAX
-        }
-    }
-
     fn writable_with_bits(capacity: usize, bit_len: u64) -> BinaryStorage {
         let bytes = vec![0xa5; bit_len.div_ceil(8) as usize];
         BinaryStorage::writable(capacity)
@@ -1481,10 +1458,14 @@ mod tests {
 
     #[test]
     fn prepared_owner_allocation_fails_before_any_shared_owner_exists() {
-        assert!(BinaryOwnerLease::try_from_prepared_iter(ImpossibleByteExtent).is_err());
+        arm_prepared_owner_allocation_fault();
+        assert!(BinaryOwnerLease::try_from_prepared_bytes(vec![0x39; 65]).is_err());
 
-        let owner = BinaryOwnerLease::try_from_prepared_bytes(vec![0x39; 65]).unwrap();
+        let bytes = vec![0x39; 65];
+        let byte_identity = bytes.as_ptr() as usize;
+        let owner = BinaryOwnerLease::try_from_prepared_bytes(bytes).unwrap();
         let identity = owner.root_identity();
+        assert_eq!(identity, byte_identity);
         let relocated = owner.clone_exact();
         assert_eq!(owner.accessible_bytes(), &[0x39; 65]);
         assert_eq!(owner.retained_byte_charge(), 65);

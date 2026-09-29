@@ -15253,6 +15253,12 @@ pub struct SelectedTermBuildSession {
 }
 
 enum SelectedTermBuildPending {
+    Binary {
+        source_len: usize,
+        bit_len: Option<u64>,
+        next: usize,
+        bytes: Vec<u8>,
+    },
     Tuple {
         start: usize,
         next: usize,
@@ -15309,6 +15315,10 @@ impl SelectedTermBuildSession {
     ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
         let budget = budget.max(1);
         match step {
+            SelectedTermBuildStep::Binary(bytes) => self.resume_binary(bytes, None, budget),
+            SelectedTermBuildStep::BitBinary { bytes, bit_len } => {
+                self.resume_binary(bytes, Some(bit_len), budget)
+            }
             SelectedTermBuildStep::Tuple(count) => self.resume_tuple(count, budget),
             SelectedTermBuildStep::List(count) => self.resume_list(count, budget),
             SelectedTermBuildStep::Map {
@@ -15344,6 +15354,59 @@ impl SelectedTermBuildSession {
         self.stack.truncate(start);
         self.stack.push(value);
         Ok(())
+    }
+
+    fn resume_binary(
+        &mut self,
+        source: &[u8],
+        bit_len: Option<u64>,
+        budget: usize,
+    ) -> Result<SelectedTermBuildProgress, RegionSetTermBuildRejection> {
+        let (mut next, mut bytes) = match self.pending.take() {
+            Some(SelectedTermBuildPending::Binary {
+                source_len,
+                bit_len: pending_bit_len,
+                next,
+                bytes,
+            }) if source_len == source.len()
+                && pending_bit_len == bit_len
+                && next <= source_len
+                && bytes.len() == next =>
+            {
+                (next, bytes)
+            }
+            None => {
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(source.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                (0, bytes)
+            }
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        };
+        let end = source.len().min(next.saturating_add(budget));
+        bytes.extend_from_slice(&source[next..end]);
+        let work = end - next;
+        next = end;
+        if next < source.len() {
+            self.pending = Some(SelectedTermBuildPending::Binary {
+                source_len: source.len(),
+                bit_len,
+                next,
+                bytes,
+            });
+            return Ok(SelectedTermBuildProgress::Pending { work });
+        }
+        let value = match bit_len {
+            None => self.builder.binary(OwnedBinaryBytes::from_vec(bytes))?,
+            Some(bit_len) => {
+                let bytes = OwnedBitstringBytes::try_from_vec(bytes, bit_len)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                self.builder.bitstring(bytes)?
+            }
+        };
+        self.finish_stack_step(self.stack.len(), value)?;
+        Ok(SelectedTermBuildProgress::Complete { work: work.max(1) })
     }
 
     fn resume_tuple(
@@ -15567,14 +15630,6 @@ impl SelectedTermBuildSession {
         &mut self,
         step: SelectedTermBuildStep<'_>,
     ) -> Result<(), RegionSetTermBuildRejection> {
-        fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(bytes.len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            copy.extend_from_slice(bytes);
-            Ok(copy)
-        }
-
         let mut consumed = 0;
         let value = match step {
             SelectedTermBuildStep::Nil => self.builder.nil()?,
@@ -15584,13 +15639,8 @@ impl SelectedTermBuildSession {
             }
             SelectedTermBuildStep::Float(value) => self.builder.float(value)?,
             SelectedTermBuildStep::Atom(atom) => self.builder.atom(atom.clone())?,
-            SelectedTermBuildStep::Binary(bytes) => self
-                .builder
-                .binary(OwnedBinaryBytes::from_vec(copy_bytes(bytes)?))?,
-            SelectedTermBuildStep::BitBinary { bytes, bit_len } => {
-                let bytes = OwnedBitstringBytes::try_from_vec(copy_bytes(bytes)?, bit_len)
-                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-                self.builder.bitstring(bytes)?
+            SelectedTermBuildStep::Binary(_) | SelectedTermBuildStep::BitBinary { .. } => {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             SelectedTermBuildStep::Pid(pid) => self.builder.pid(pid.clone())?,
             SelectedTermBuildStep::Port(port) => self.builder.port(port.clone())?,
