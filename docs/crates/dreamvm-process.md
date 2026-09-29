@@ -1660,11 +1660,13 @@ owner. The tracer's resident inbox reserves its route, builds the canonical
 heap, and restores every scalar unchanged when destination publication must
 retry.
 
-The IP tracer port branch consumes the same selected call, send, and
+The local Port tracer branch consumes the same selected call, send, and
 `exception_from` recipes through `ResidentTracePortParts`. This move-only
 projection exposes canonical scalar and identity fields while retaining the
 message, authored target, or exception value as exact detached `OwnedTerm`
-roles. The process crate does not serialize or publish a port frame.
+roles. Its send recipe also exposes the tracee PID for the scheduler's
+built-in `erl_tracer` self-trace check. The process crate does not serialize or
+publish a Port frame.
 
 Ordinary selected receive tracing retains the exact inbox publication epoch,
 priority lane, typed `ERL_MESSAGE_FROM` origin, and frozen session routes in
@@ -1673,7 +1675,7 @@ read-only, retryable owned copy and all destination refusals. A scheduler batch
 marks the holder as prepared before any route publishes, so an active slot
 cannot prepare the same event again. The selected message-trace recipe builds
 `{trace, Tracee, 'receive', Message}` and its timestamped form in a process
-tracer's heap, or lends the same owned message to the IP port ETF encoder. The
+tracer's heap, or lends the same owned message to the local Port ETF encoder. The
 holder retires only after the complete route cohort commits or the receiver
 closes.
 
