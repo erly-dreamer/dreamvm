@@ -7692,7 +7692,7 @@ fn run_erl_shim_flags_scaled(
                                 sib.park_for_process_capacity(wait);
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
-                            RunResult::ResidentActionWait(_) => {
+                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                                 sib.park_for_io_public(10);
                             }
                             RunResult::Drained => {
@@ -10553,7 +10553,8 @@ where
                         break;
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    dreamvm_sched::RunResult::ResidentActionWait(_) => {
+                    dreamvm_sched::RunResult::ResidentActionWait(_)
+                    | dreamvm_sched::RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -10576,6 +10577,8 @@ enum ServeRunObservation {
     ProcessCapacityWait(dreamvm_sched::ProcessCapacityWait),
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentActionWait,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProfileDeliveryWait,
     Continue,
     Stop(u8),
 }
@@ -10592,6 +10595,8 @@ fn observe_serve_run_result(
         RunResult::ProcessCapacityWait(wait) => ServeRunObservation::ProcessCapacityWait(wait),
         #[cfg(feature = "term-heap-kernel-migration")]
         RunResult::ResidentActionWait(_) => ServeRunObservation::ResidentActionWait,
+        #[cfg(feature = "term-heap-kernel-migration")]
+        RunResult::ProfileDeliveryWait => ServeRunObservation::ProfileDeliveryWait,
         RunResult::Drained => ServeRunObservation::Drained,
         RunResult::NodeTerminated(reason) => {
             daemon_enote!("dreamvm daemon: node terminated: {reason:?}");
@@ -10640,6 +10645,11 @@ where
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     ServeRunObservation::ResidentActionWait => {
+                        scheduler.park_for_io_public(10);
+                        break;
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    ServeRunObservation::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -11113,7 +11123,7 @@ async fn drive_scheduler_until_signal(
                         break;
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    RunResult::ResidentActionWait(_) => {
+                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -11234,7 +11244,7 @@ async fn drive_scheduler_until_signal(
                                 sib.park_for_process_capacity(wait);
                             }
                             #[cfg(feature = "term-heap-kernel-migration")]
-                            RunResult::ResidentActionWait(_) => {
+                            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                                 sib.park_for_io_public(10);
                             }
                             // Drained: no runnable work. Park briefly waiting for
@@ -11564,7 +11574,7 @@ fn drain_on_signal_shutdown(scheduler: &mut Scheduler, mut shutdown_time_ms: Opt
                     scheduler.park_for_process_capacity(wait);
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                RunResult::ResidentActionWait(_) => {
+                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                     scheduler.park_for_io_public(10);
                     break;
                 }
@@ -11761,6 +11771,11 @@ async fn run_until_signal(
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
                     ServeRunObservation::ResidentActionWait => {
+                        scheduler.park_for_io_public(10);
+                        break;
+                    }
+                    #[cfg(feature = "term-heap-kernel-migration")]
+                    ServeRunObservation::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         break;
                     }
@@ -12152,7 +12167,7 @@ fn finish_on_demand_dist(
                         scheduler.park_for_process_capacity(wait);
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    RunResult::ResidentActionWait(_) => {
+                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                     }
                     RunResult::Drained => std::thread::yield_now(),
@@ -12218,7 +12233,8 @@ fn stop_on_demand_dist(
                             scheduler.park_for_process_capacity(wait);
                         }
                         #[cfg(feature = "term-heap-kernel-migration")]
-                        dreamvm_sched::RunResult::ResidentActionWait(_) => {
+                        dreamvm_sched::RunResult::ResidentActionWait(_)
+                        | dreamvm_sched::RunResult::ProfileDeliveryWait => {
                             scheduler.park_for_io_public(10);
                         }
                         dreamvm_sched::RunResult::Drained => std::thread::yield_now(),

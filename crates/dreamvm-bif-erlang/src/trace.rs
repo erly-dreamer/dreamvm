@@ -5374,7 +5374,6 @@ pub fn bif_trace_delivered_selected<'call>(
 /// Scheduler callers that run outside the dispatch slot (schedule-IN/OUT hooks)
 /// pass their explicit `&VmRegistries` so the read does not fall through to the
 /// process-wide fallback. See [`system_profile_is_active_on`].
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub fn system_profile_is_active_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     vm.system_profile_active
         .load(std::sync::atomic::Ordering::Relaxed)

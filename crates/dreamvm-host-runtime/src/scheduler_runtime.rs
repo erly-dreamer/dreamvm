@@ -1336,9 +1336,12 @@ fn park_for_process_capacity_if_needed(_result: &RunResult, _scheduler: &mut Sch
 
 #[cfg(all(feature = "beam", feature = "term-heap-kernel-migration"))]
 fn park_for_resident_action_if_needed(result: &RunResult, scheduler: &mut Scheduler) -> bool {
-    let RunResult::ResidentActionWait(_) = result else {
+    if !matches!(
+        result,
+        RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait
+    ) {
         return false;
-    };
+    }
     scheduler.park_for_io_public(10);
     true
 }

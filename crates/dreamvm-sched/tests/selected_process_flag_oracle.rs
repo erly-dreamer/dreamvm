@@ -514,7 +514,9 @@ fn drive_to_exit(scheduler: &mut Scheduler, entry: &DreamPid) -> Value {
             RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                 panic!("node terminated while driving process_flag fixture")
             }
-            RunResult::ResidentActionWait(_) | RunResult::Drained => {
+            RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::Drained => {
                 scheduler.park_for_io_public(10);
             }
             _ => {}

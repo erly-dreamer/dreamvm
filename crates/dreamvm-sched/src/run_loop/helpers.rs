@@ -529,6 +529,21 @@ pub(super) fn selected_system_monitor_mfa_at_ip(
     })
 }
 
+/// Capture the same current instruction as an OTP profile where term.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(super) fn selected_profile_mfa_at_ip(
+    module: &ActivatedExecutionModule,
+    ip: usize,
+) -> Option<dreamvm_bif_erlang::system_profile::SelectedProfileMfa> {
+    let ir = module.module();
+    let function = ir.function_at_ip(ip)?;
+    Some(dreamvm_bif_erlang::system_profile::SelectedProfileMfa {
+        module: module.atom(ir.name)?.atom().clone(),
+        function: module.atom(function.name)?.atom().clone(),
+        arity: function.arity,
+    })
+}
+
 /// Queue one selected monitor event against the monitor's exact generation.
 ///
 /// Host ingress retains the semantic source through preparation and resident

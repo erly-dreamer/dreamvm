@@ -894,6 +894,10 @@ pub enum RunResult {
     /// quiescence without treating the empty run lane as fully drained.
     #[cfg(feature = "term-heap-kernel-migration")]
     ResidentActionWait(dreamvm_term::Pid),
+    /// A retained OTP system-profile event could not be published yet.
+    /// Drive loops park briefly, then retry it before another BEAM slot.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    ProfileDeliveryWait,
     /// The given process used its full reduction budget and was re-enqueued.
     ///
     /// The scheduler returned control to the caller; the process will run
@@ -943,6 +947,50 @@ pub enum RunResult {
     /// OS `exit()`. Application teardown is left to the teardown sweep
     /// already in place for `NodeTerminated`.
     HaltRequested(i32),
+}
+
+/// One scheduler slot's uncommitted profile events in source order.
+///
+/// This has no allocator path at an activity edge. A refused front stays in
+/// place and stops the next BEAM dispatch until publication or target loss.
+#[cfg(feature = "term-heap-kernel-migration")]
+pub(crate) struct PendingSelectedSystemProfiles {
+    entries: [Option<dreamvm_bif_erlang::system_profile::SelectedProfileEvent>; 8],
+    len: usize,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl PendingSelectedSystemProfiles {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        event: dreamvm_bif_erlang::system_profile::SelectedProfileEvent,
+    ) {
+        assert!(self.len < self.entries.len(), "one slot exceeded its profile event seats");
+        self.entries[self.len] = Some(event);
+        self.len += 1;
+    }
+
+    pub(crate) fn front(
+        &self,
+    ) -> Option<&dreamvm_bif_erlang::system_profile::SelectedProfileEvent> {
+        self.entries[0].as_ref()
+    }
+
+    pub(crate) fn pop(&mut self) {
+        assert!(self.len != 0, "profile FIFO pop requires one event");
+        for index in 1..self.len {
+            self.entries[index - 1] = self.entries[index].take();
+        }
+        self.entries[self.len - 1] = None;
+        self.len -= 1;
+    }
 }
 
 /// Scalar view of one selected process-exit trace mailbox message.
@@ -1206,6 +1254,11 @@ pub struct Scheduler {
     /// attached) keeps the counter consistent across an enable/disable cycle. A
     /// plain `bool` (mutated only on this scheduler's own thread).
     sched_profile_active: bool,
+    /// Fixed, source-free profile FIFO. One process slot emits at most its
+    /// runnable-in, scheduler-busy, and runnable-out edges; the next slot
+    /// drains these before producing more, so eight inline seats suffice.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_profile_events: PendingSelectedSystemProfiles,
 
     /// Debug-only count of wedge-sentinel detections on this scheduler (a
     /// process found `Runnable` but absent from the run queue at the slot
@@ -2043,6 +2096,8 @@ impl Scheduler {
             signal_wakeups_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_profile_events: PendingSelectedSystemProfiles::new(),
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
@@ -2233,6 +2288,8 @@ impl Scheduler {
             signal_wakeups_scratch: Vec::new(),
             deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_profile_events: PendingSelectedSystemProfiles::new(),
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             #[cfg(feature = "test-observability")]
@@ -6642,7 +6699,10 @@ impl Scheduler {
             #[cfg(feature = "term-heap-kernel-migration")]
             let result = loop {
                 let result = self.run_one();
-                if matches!(result, RunResult::ResidentActionWait(_)) {
+                if matches!(
+                    result,
+                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait
+                ) {
                     self.park_for_io(10);
                     continue;
                 }
@@ -9150,7 +9210,7 @@ mod tests {
                     panic!("unexpected process-capacity wait: {wait:?}")
                 }
                 #[cfg(feature = "term-heap-kernel-migration")]
-                RunResult::ResidentActionWait(_) => {}
+                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {}
                 RunResult::Exited(pid, _, _) => exited.push(pid),
                 RunResult::Yielded(_) => {}
                 RunResult::Exception(_, err) => panic!("unexpected exception: {:?}", err),

@@ -106,6 +106,7 @@ fn drive_call(
                 resident_waits += 1;
                 scheduler.park_for_io_public(10);
             }
+            RunResult::ProfileDeliveryWait => scheduler.park_for_io_public(10),
             RunResult::Yielded(_) | RunResult::Waiting(_) | RunResult::Exited(_, _, _) => {
                 runnable_slots += 1;
                 last_progress = Instant::now();

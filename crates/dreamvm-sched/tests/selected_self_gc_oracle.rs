@@ -191,7 +191,7 @@ impl Scenario {
 fn park_unproductive(scheduler: &mut Scheduler, result: &RunResult) {
     if matches!(
         result,
-        RunResult::ResidentActionWait(_) | RunResult::Drained
+        RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait | RunResult::Drained
     ) {
         scheduler.park_for_io_public(10);
     }

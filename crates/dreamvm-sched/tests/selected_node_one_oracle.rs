@@ -468,7 +468,9 @@ impl Scenario {
                 RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
                     panic!("node terminated while driving selected node/1 fixture")
                 }
-                RunResult::ResidentActionWait(_) | RunResult::Drained => {
+                RunResult::ResidentActionWait(_)
+                | RunResult::ProfileDeliveryWait
+                | RunResult::Drained => {
                     self.scheduler.park_for_io_public(10);
                 }
                 _ => {}

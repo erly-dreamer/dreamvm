@@ -241,7 +241,9 @@ impl Scenario {
                 RunResult::ProcessCapacityWait(_) => {
                     panic!("selected observation exhausted process capacity")
                 }
-                RunResult::ResidentActionWait(_) | RunResult::Drained => {
+                RunResult::ResidentActionWait(_)
+                | RunResult::ProfileDeliveryWait
+                | RunResult::Drained => {
                     self.scheduler.park_for_io_public(10);
                 }
                 _ => {}

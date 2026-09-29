@@ -89,7 +89,9 @@ fn old_and_current_processes_use_their_exact_generation() {
             RunResult::NodeTerminated(reason) => panic!("node terminated: {reason:?}"),
             RunResult::HaltRequested(code) => panic!("node halted with status {code}"),
             #[cfg(feature = "term-heap-kernel-migration")]
-            RunResult::ResidentActionWait(_) => scheduler.park_for_io_public(10),
+            RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
+                scheduler.park_for_io_public(10)
+            }
             RunResult::Yielded(_) | RunResult::Waiting(_) | RunResult::ProcessCapacityWait(_) => {}
         }
     }

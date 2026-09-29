@@ -134,6 +134,38 @@ const PROBE_BODY: &str = r#"
     Pr("sp_unknown",
        try erlang:system_profile(self(), [bogus_opt]) catch Cp:Ep -> {Cp, Ep} end),
     Pr("sp_after_unknown", erlang:system_profile()),
+    %% A live local Port is a valid receiver, with the same prior-settings
+    %% terminal and canonical read-back as a process receiver.
+    ProfilePort = erlang:open_port({spawn_executable, "/bin/cat"}, [binary]),
+    Pr("sp_port_prior", erlang:system_profile(ProfilePort, [runnable_procs])),
+    Pr("sp_port_get",
+       case erlang:system_profile() of
+           {ProfilePort, Opts} -> {port, Opts};
+           OtherProfile -> OtherProfile
+       end),
+    erlang:system_profile(undefined, []),
+    erlang:port_close(ProfilePort),
+
+    %% The timestamp is captured at the runnable edge; compare its semantic
+    %% shape rather than the clock value or nondeterministic extra edges.
+    erlang:system_profile(self(), [runnable_procs, monotonic_timestamp]),
+    ProfileChild = spawn(fun() -> receive after 5 -> ok end end),
+    timer:sleep(30),
+    ProfileDrain = fun F(0, Acc) -> Acc;
+                       F(N, Acc) ->
+                           receive
+                               {profile, ProfileChild, Activity, _Where, Stamp} ->
+                                   F(N - 1, [{Activity, Stamp} | Acc]);
+                               _Other -> F(N - 1, Acc)
+                           after 0 -> Acc
+                           end
+                   end,
+    ProfileEvents = ProfileDrain(32, []),
+    Pr("sp_child_active",
+       lists:any(fun({Activity, Stamp}) ->
+                         Activity =:= active andalso is_integer(Stamp)
+                 end, ProfileEvents)),
+    erlang:system_profile(undefined, []),
 
     %% ===== seq_trace token round-trip =====
     %% A fresh process answers the DEFAULT prior (label 0 / flag false /
@@ -249,6 +281,14 @@ fn dream_trace_observability_matches_otp() {
     assert!(
         otp.contains("sp_after_empty=undefined\n"),
         "OTP sanity: system_profile(Pid, []) clears the profiler; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_port_get={port,[runnable_procs]}\n"),
+        "OTP sanity: a live local Port is a system-profile target; got:\n{otp}"
+    );
+    assert!(
+        otp.contains("sp_child_active=true\n"),
+        "OTP sanity: child runnable event has monotonic timestamp; got:\n{otp}"
     );
     assert!(
         otp.contains("reset_trace_ret=true\n"),

@@ -279,6 +279,7 @@ pub struct PreparedSelectedTracePortBatch {
 #[cfg(feature = "term-heap-kernel-migration")]
 enum PreparedSelectedTracePortBatchEntry {
     Skipped(DreamPort, Vec<u8>),
+    InetUnconnected(DreamPort, u64, Vec<u8>),
     Ip(DreamPort, u64, crate::ip_tracer::PreparedEncodedIpTrace),
     Ram(DreamPort, u64, Vec<u8>),
     Os(DreamPort, u64, crate::port::PreparedSelectedTraceOsWrite),
@@ -288,7 +289,9 @@ enum PreparedSelectedTracePortBatchEntry {
 impl PreparedSelectedTracePortBatchEntry {
     fn into_source(self) -> (DreamPort, Vec<u8>) {
         match self {
-            Self::Skipped(port, payload) | Self::Ram(port, _, payload) => (port, payload),
+            Self::Skipped(port, payload)
+            | Self::InetUnconnected(port, _, payload)
+            | Self::Ram(port, _, payload) => (port, payload),
             Self::Ip(port, _, frame) => (port, frame.into_payload()),
             Self::Os(port, _, write) => (port, write.into_payload()),
         }
@@ -312,6 +315,15 @@ impl PreparedSelectedTracePortBatch {
     pub fn commit_next(&mut self, table: &mut PortTable) -> Option<bool> {
         match self.entries.pop()? {
             PreparedSelectedTracePortBatchEntry::Skipped(_, _) => Some(false),
+            PreparedSelectedTracePortBatchEntry::InetUnconnected(_, id, _) => {
+                if let Some((driver, _, _)) = table.inet_drivers.get(&id) {
+                    assert!(
+                        driver.selected_profile_output_is_unconnected(),
+                        "connected inet profile output needs a prepared driver effect"
+                    );
+                }
+                Some(false)
+            }
             PreparedSelectedTracePortBatchEntry::Ip(_, id, frame) => {
                 let Some((tracer, _, _, _)) = table.ip_tracers.get_mut(&id) else {
                     return Some(false);
@@ -2572,6 +2584,16 @@ impl PortTable {
                     .map_err(|payload| (SelectedTracePortBatchError::Storage, payload))
             } else if self.ram_files.contains_key(&id) {
                 Ok(PreparedSelectedTracePortBatchEntry::Ram(
+                    port.clone(),
+                    id,
+                    payload,
+                ))
+            } else if let Some((driver, _, _)) = self.inet_drivers.get(&id) {
+                assert!(
+                    driver.selected_profile_output_is_unconnected(),
+                    "connected inet profile output needs a prepared driver effect"
+                );
+                Ok(PreparedSelectedTracePortBatchEntry::InetUnconnected(
                     port.clone(),
                     id,
                     payload,
@@ -6679,6 +6701,14 @@ mod tests {
             .expect("committed linked driver slot");
         assert_eq!(info.name.as_deref(), Some("tcp_inet extra"));
         assert!(table.is_port_open(&port).expect("local port"));
+        let mut profile = table
+            .prepare_selected_trace_port_batch(vec![(port.clone(), vec![131, 97, 1])])
+            .expect("a live linked inet Port accepts one profile ETF route");
+        assert_eq!(profile.commit_next(&mut table), Some(false));
+        assert!(
+            table.is_port_open(&port).expect("local port"),
+            "unconnected driver output does not close the live Port"
+        );
 
         let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
         let prepared = table

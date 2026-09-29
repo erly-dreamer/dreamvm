@@ -2255,7 +2255,7 @@ where
                         return true;
                     }
                     #[cfg(feature = "term-heap-kernel-migration")]
-                    RunResult::ResidentActionWait(_) => {
+                    RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait => {
                         scheduler.park_for_io_public(10);
                         return true;
                     }

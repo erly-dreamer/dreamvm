@@ -201,7 +201,9 @@ impl Scenario {
                 RunResult::ProcessCapacityWait(_) => {
                     panic!("selected yield fixture exhausted process capacity")
                 }
-                RunResult::ResidentActionWait(_) | RunResult::Drained => {
+                RunResult::ResidentActionWait(_)
+                | RunResult::ProfileDeliveryWait
+                | RunResult::Drained => {
                     self.scheduler.park_for_io_public(10);
                 }
                 _ => {}

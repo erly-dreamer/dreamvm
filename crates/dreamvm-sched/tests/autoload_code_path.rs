@@ -596,6 +596,8 @@ fn drive_observing_waits(sched: &mut Scheduler, entry: &dreamvm_term::Pid) -> Dr
                 resident_action_waits += 1;
                 sched.park_for_io_public(10);
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            RunResult::ProfileDeliveryWait => sched.park_for_io_public(10),
             RunResult::Drained => {
                 drained_waits += 1;
                 sched.park_for_io_public(10);
@@ -1354,7 +1356,9 @@ fn nested_apply_3_callable_purge_restores_all_outer_inputs() {
                 parked = true;
                 break;
             }
-            RunResult::ResidentActionWait(_) | RunResult::Drained => sched.park_for_io_public(10),
+            RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::Drained => sched.park_for_io_public(10),
             RunResult::Exception(pid, error) if pid == entry => {
                 panic!("nested apply raised before callable purge resolved: {error:?}")
             }

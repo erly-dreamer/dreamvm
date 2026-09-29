@@ -311,6 +311,19 @@ impl InetDriverPort {
         self.socket.is_some()
     }
 
+    /// OTP `erts_raw_port_command` sends profiler ETF bytes through the
+    /// driver's ordinary output callback. No selected linked descriptor can
+    /// reach TCP's `IS_CONNECTED` state yet; UDP's current OPEN/BIND state
+    /// likewise has no complete send-address command. Those callbacks produce
+    /// no output for the profiler bytes. Keep this match exhaustive so a later
+    /// connected state cannot silently inherit the no-output disposition.
+    #[must_use]
+    pub fn selected_profile_output_is_unconnected(&self) -> bool {
+        match self.state {
+            InetDriverState::Unopened | InetDriverState::Open | InetDriverState::Listening => true,
+        }
+    }
+
     /// Current descriptor-local options owned by this linked port.
     #[must_use]
     pub fn local_options(&self) -> InetDriverLocalOptions {

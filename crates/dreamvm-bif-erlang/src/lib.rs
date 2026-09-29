@@ -183,7 +183,6 @@ mod re;
 pub mod scheduler_wall_time;
 pub mod seq_trace;
 pub(crate) mod stdlib;
-#[cfg(not(feature = "term-heap-kernel-migration"))]
 pub mod system_profile;
 mod term_to_binary;
 mod termcap_ffi;

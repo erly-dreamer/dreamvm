@@ -46,6 +46,12 @@ descriptor state set by OPEN and LISTEN. Socket and event
 options, later control and command operations still
 need their selected producer and scheduler terminal before that route has
 public parity.
+System-profile ETF output to a linked inet Port follows OTP's ordinary driver
+command callback. The selected descriptor currently reaches only Unopened,
+Open, and Listening, where that output has no connected send effect. The Port
+table records this as an explicit no-output disposition. Adding a connected
+descriptor state must provide its prepared output effect before profile events
+may be committed to it.
 The descriptor can parse OTP's bind address tags into a source-free request;
 its one-shot bind method is available only after the scheduler has admitted
 the effect and will reject a stale socket generation without a host syscall.

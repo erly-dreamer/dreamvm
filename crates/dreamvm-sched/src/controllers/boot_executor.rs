@@ -1081,7 +1081,10 @@ fn drive_until_exit(
         #[cfg(feature = "term-heap-kernel-migration")]
         let result = loop {
             let result = scheduler.run_one();
-            if matches!(result, RunResult::ResidentActionWait(_)) {
+            if matches!(
+                result,
+                RunResult::ResidentActionWait(_) | RunResult::ProfileDeliveryWait
+            ) {
                 scheduler.park_for_io_public(MSCHEDULER_POLL_INTERVAL_MS);
                 continue;
             }

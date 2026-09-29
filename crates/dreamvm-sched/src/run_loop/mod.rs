@@ -64,7 +64,7 @@ use helpers::max_heap_size_do_kill;
 #[cfg(feature = "term-heap-kernel-migration")]
 use helpers::{
     SelectedSystemMonitorEvent, check_long_msgq_edges, queue_selected_system_monitor_event,
-    selected_system_monitor_mfa_at_ip,
+    selected_profile_mfa_at_ip, selected_system_monitor_mfa_at_ip,
 };
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use helpers::{
@@ -603,6 +603,8 @@ struct BeamSlotDriver<'slot> {
     signal_wakeups_scratch: &'slot mut Vec<DreamPid>,
     deleted_modules_scratch: &'slot mut Vec<AtomIndex>,
     sched_profile_active: &'slot mut bool,
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pending_profile_events: &'slot mut crate::beam::PendingSelectedSystemProfiles,
     #[cfg(feature = "test-observability")]
     gc_root_observation: &'slot mut crate::gc_root_observation::RunningProcessGcRootCounters,
     #[cfg(feature = "test-observability")]
@@ -2490,6 +2492,57 @@ impl Drop for ProcessSlotAttributionGuard<'_> {
 }
 
 impl Scheduler {
+    /// Retry the oldest queued OTP system-profile event before another BEAM
+    /// dispatch. A refusal leaves the immutable source at the FIFO front; a
+    /// committed message is removed exactly once. Receiver lookup occurs here,
+    /// matching OTP's system-message dispatcher rather than the edge producer.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    fn drain_selected_profile_events(&mut self) -> bool {
+        use dreamvm_bif_erlang::vm_registries::SelectedSystemProfileTarget;
+
+        while let Some(event) = self.pending_profile_events.front().cloned() {
+            let Some(receiver) = event.receiver(&self.env.vm_registries) else {
+                self.pending_profile_events.pop();
+                continue;
+            };
+            match receiver {
+                SelectedSystemProfileTarget::Process(pid) => {
+                    let plan = match event.destination_plan() {
+                        Ok(plan) => plan,
+                        Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => return false,
+                        Err(error) => panic!("valid profile event build failed: {error:?}"),
+                    };
+                    if self
+                        .kernel
+                        .publish_selected_message_build_plan(&pid, plan, true)
+                        .is_err()
+                    {
+                        return false;
+                    }
+                }
+                SelectedSystemProfileTarget::Port(port) => {
+                    let bytes = match event.port_etf_bytes() {
+                        Ok(bytes) => bytes,
+                        Err(_) => return false,
+                    };
+                    let mut payloads = Vec::new();
+                    if payloads.try_reserve_exact(1).is_err() {
+                        return false;
+                    }
+                    payloads.push((port, bytes));
+                    let batch = match self.io.port_table.prepare_selected_trace_port_batch(payloads)
+                    {
+                        Ok(batch) => batch,
+                        Err(_) => return false,
+                    };
+                    batch.commit(&mut self.io.port_table);
+                }
+            }
+            self.pending_profile_events.pop();
+        }
+        true
+    }
+
     /// Observe one slot's process-capacity epoch and fan out any release on
     /// every return or unwind edge.
     pub(super) fn process_capacity_release_wake_guard(&self) -> ProcessCapacityReleaseWakeGuard {
@@ -2531,6 +2584,8 @@ impl Scheduler {
             signal_wakeups_scratch,
             deleted_modules_scratch,
             sched_profile_active,
+            #[cfg(feature = "term-heap-kernel-migration")]
+            pending_profile_events,
             #[cfg(debug_assertions)]
                 wedge_detections: _,
             #[cfg(feature = "test-observability")]
@@ -2565,6 +2620,8 @@ impl Scheduler {
                 signal_wakeups_scratch,
                 deleted_modules_scratch,
                 sched_profile_active,
+                #[cfg(feature = "term-heap-kernel-migration")]
+                pending_profile_events,
                 #[cfg(feature = "test-observability")]
                 gc_root_observation,
                 #[cfg(feature = "test-observability")]
@@ -4080,6 +4137,28 @@ impl Scheduler {
             self.id.get(),
             &mut self.sched_profile_active,
         );
+        #[cfg(feature = "term-heap-kernel-migration")]
+        {
+            if self.sched_profile_active {
+                let no_scheds = self
+                    .env
+                    .active_scheduler_count
+                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_sub(1);
+                if let Some(event) = dreamvm_bif_erlang::system_profile::selected_scheduler_event(
+                    &self.env.vm_registries,
+                    self.id.get(),
+                    false,
+                    no_scheds,
+                ) {
+                    self.pending_profile_events.push(event);
+                }
+                self.sched_profile_active = false;
+            }
+            if !self.drain_selected_profile_events() {
+                return Some(RunResult::ProfileDeliveryWait);
+            }
+        }
         if self.init_args().interactive_shell
             && self.io.halt_drain.is_none()
             && self
@@ -4139,6 +4218,10 @@ impl Scheduler {
         let mut selected_trap_retry_exclusions = Vec::new();
 
         loop {
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if !self.drain_selected_profile_events() {
+                return RunResult::ProfileDeliveryWait;
+            }
             #[cfg(feature = "term-heap-kernel-migration")]
             self.io.begin_trace_delivered_ingress_pass();
 
@@ -4985,6 +5068,25 @@ impl Scheduler {
                 });
                 task.profile_runnable = true;
             }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if !task.profile_runnable {
+                let module = task
+                    .interp
+                    .current_dispatch_activated_module()
+                    .unwrap_or(task.module.as_ref());
+                let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                if let Some(event) =
+                    dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
+                        &slot.env.vm_registries,
+                        erl_pid.clone(),
+                        true,
+                        mfa,
+                    )
+                {
+                    slot.pending_profile_events.push(event);
+                }
+                task.profile_runnable = true;
+            }
             // system_profile(_, [scheduler]) busy edge: this scheduler thread is
             // dispatching a process. Emit `active` only on the idle->busy TRANSITION
             // (OTP `sched_active`, `erl_process.c:2946`) -- a scheduler running many
@@ -4992,6 +5094,23 @@ impl Scheduler {
             // The paired `inactive` fires at the Drained park above.
             #[cfg(not(feature = "term-heap-kernel-migration"))]
             slot.profile_scheduler_busy_edge(&mut active_kernel);
+            #[cfg(feature = "term-heap-kernel-migration")]
+            if !*slot.sched_profile_active {
+                let no_scheds = slot
+                    .env
+                    .active_scheduler_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if let Some(event) = dreamvm_bif_erlang::system_profile::selected_scheduler_event(
+                    &slot.env.vm_registries,
+                    slot.id.get(),
+                    true,
+                    no_scheds,
+                ) {
+                    slot.pending_profile_events.push(event);
+                }
+                *slot.sched_profile_active = true;
+            }
 
             // Install the running process's young cons Region as this scheduler
             // thread's current arena. Every Term::cons built during the slot then
@@ -7711,6 +7830,33 @@ impl Scheduler {
                             where_term,
                         );
                     });
+                }
+            }
+            #[cfg(feature = "term-heap-kernel-migration")]
+            {
+                let stays_runnable = matches!(
+                    result,
+                    Err(InterpError::Yielded { .. })
+                        | Err(InterpError::OperandMaterializationFailed(_))
+                        | Err(InterpError::SelectValMaterializationFailed(_))
+                );
+                if !stays_runnable && task.profile_runnable {
+                    task.profile_runnable = false;
+                    let module = task
+                        .interp
+                        .current_dispatch_activated_module()
+                        .unwrap_or(task.module.as_ref());
+                    let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                    if let Some(event) =
+                        dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
+                            &slot.env.vm_registries,
+                            erl_pid.clone(),
+                            false,
+                            mfa,
+                        )
+                    {
+                        slot.pending_profile_events.push(event);
+                    }
                 }
             }
             // The scheduler `inactive` edge is NOT emitted here (per process slot):
@@ -11007,6 +11153,11 @@ impl Scheduler {
                     self.park_for_io(10);
                     continue;
                 }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ProfileDeliveryWait => {
+                    self.park_for_io(10);
+                    continue;
+                }
                 // Both terminal-for-this-process states: keep driving
                 // until the resident run lanes are fully drained.
                 RunResult::Exited(_, _, _) | RunResult::Exception(_, _) => continue,
@@ -11183,6 +11334,11 @@ impl Scheduler {
                 RunResult::Waiting(_) => continue,
                 #[cfg(feature = "term-heap-kernel-migration")]
                 RunResult::ResidentActionWait(_) => {
+                    self.park_for_io(10);
+                    continue;
+                }
+                #[cfg(feature = "term-heap-kernel-migration")]
+                RunResult::ProfileDeliveryWait => {
                     self.park_for_io(10);
                     continue;
                 }
