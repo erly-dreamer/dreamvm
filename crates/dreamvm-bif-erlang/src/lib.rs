@@ -352,6 +352,8 @@ pub fn selected_stateless_bif_link_anchor() -> usize {
         trace::bif_erts_internal_trace_4_selected_shim as *const (),
         trace::bif_erts_internal_system_monitor_1_selected_shim as *const (),
         trace::bif_erts_internal_system_monitor_3_selected_shim as *const (),
+        trace::bif_system_profile_0_selected_shim as *const (),
+        trace::bif_system_profile_2_selected_shim as *const (),
         lifecycle::bif_dreamvm_internal_get_net_ticktime_selected_shim as *const (),
         lifecycle::bif_dreamvm_internal_set_net_ticktime_selected_shim as *const (),
         lifecycle::bif_dreamvm_internal_connect_node_selected_shim as *const (),

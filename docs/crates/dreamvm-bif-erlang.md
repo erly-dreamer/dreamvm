@@ -933,6 +933,11 @@ OTP's file layout exactly:
   the prior snapshot. Each terminal installs its result before publishing
   the new per-session settings. Port and module tracers reject this monitor
   form, as the pinned OTP BIF does.
+  Selected `erlang:system_profile/{0,2}` holds only a local PID or port
+  identity, activity flags, and timestamp mode in the VM registry. The setter
+  walks options through retained roots, installs the previous setting before
+  committing the new one, and rejects a dead target. Port liveness binding
+  and scheduler event delivery remain part of this cut before production use.
   `erts_debug:{get,set}_internal_state` model DREAM as a VM whose internal
   state is permanently available, which is what the
   `available_internal_state` key itself reports. OTP raises `undef` only while
@@ -1513,6 +1518,9 @@ terminal across refusal. Together these private leaves run the preloaded
 `gunzip` wrappers; their displaced raw callbacks are deleted. Other private
 leaves remain before all public streaming BEAM wrappers can execute through
 this path, so their raw callbacks still serve the inverse composition.
+Selected `inflateReset_nif/1` resets the live decoder and clears its queued
+input and progress stash before retaining the libz result for retry. The
+preloaded `inflateReset/1` wrapper replaces its raw public callback.
 
 Zlib resources retain their encoder or decoder across BIF calls. Consumption
 must be calculated from each call's `total_in` delta; cumulative counters

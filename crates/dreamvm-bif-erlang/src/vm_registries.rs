@@ -44,6 +44,46 @@ use std::sync::{Arc, RwLock};
 use dreamvm_process::SpawnDefaultsStore;
 use dreamvm_trace::registry::SessionMap;
 
+/// Local destination of OTP system-profile events.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SelectedSystemProfileTarget {
+    /// A live local BEAM process.
+    Process(dreamvm_term::Pid),
+    /// A live local port, delivered through the port trace route.
+    Port(dreamvm_term::Port),
+}
+
+/// OTP's three timestamp forms for a profile event.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectedSystemProfileTimestamp {
+    /// Wall-clock `{MegaSeconds, Seconds, Microseconds}`.
+    Now,
+    /// Monotonic native-unit integer.
+    Monotonic,
+    /// Monotonic integer and unique sequence pair.
+    StrictMonotonic,
+}
+
+/// Heap-independent, VM-wide system-profile setting.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedSystemProfileConfig {
+    /// Exact local destination identity.
+    pub target: SelectedSystemProfileTarget,
+    /// Emit runnable-process transitions.
+    pub runnable_procs: bool,
+    /// Emit runnable-port transitions.
+    pub runnable_ports: bool,
+    /// Emit exclusive port transitions.
+    pub exclusive: bool,
+    /// Emit scheduler busy and idle transitions.
+    pub scheduler: bool,
+    /// Timestamp form, which is not echoed by `system_profile/0`.
+    pub timestamp: SelectedSystemProfileTimestamp,
+}
+
 #[cfg(feature = "term-heap-kernel-migration")]
 #[derive(Default)]
 struct SelectedTraceSessionRetirements {
@@ -696,6 +736,10 @@ pub struct VmRegistries {
     system_monitor_receiver_liveness:
         OnceLock<Arc<dyn Fn(&dreamvm_term::Pid) -> bool + Send + Sync>>,
 
+    /// The sole PortTable owner's read-only live-port observation.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    system_profile_port_liveness: OnceLock<Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>>,
+
     /// The registered system profiler target: `(ProfilerPid, Options)`.
     ///
     /// Set by `erlang:system_profile/2` (via `bif_system_profile_2`) and read by
@@ -708,6 +752,11 @@ pub struct VmRegistries {
     #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub system_profile: RwLock<Option<(dreamvm_term::Pid, dreamvm_term::OffHeapTerm)>>,
 
+    /// The selected profile settings contain canonical identities and flags
+    /// only. No process-owned term or heap coordinate crosses scheduler slots.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub system_profile: RwLock<Option<SelectedSystemProfileConfig>>,
+
     /// Cheap "is any system_profile target registered" gate mirroring the
     /// `Option` in [`Self::system_profile`]. The scheduler consults
     /// `runnable_procs_active` / `emit_scheduler` on EVERY schedule event;
@@ -715,7 +764,6 @@ pub struct VmRegistries {
     /// to a single load instead of an `RwLock` read + clone. Written only under
     /// the `system_profile` write lock (rare: `erlang:system_profile/2`), so it
     /// never races the `Option` it mirrors.
-    #[cfg(not(feature = "term-heap-kernel-migration"))]
     pub system_profile_active: AtomicBool,
 
     // -----------------------------------------------------------------------
@@ -1006,6 +1054,28 @@ impl VmRegistries {
             .map(|check| check(pid))
     }
 
+    /// Bind the sole PortTable owner's exact local-port liveness view before
+    /// selected BEAM dispatch starts.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    pub fn bind_system_profile_port_liveness(
+        &self,
+        check: Arc<dyn Fn(&dreamvm_term::Port) -> bool + Send + Sync>,
+    ) {
+        assert!(
+            self.system_profile_port_liveness.set(check).is_ok(),
+            "one VM binds its system-profile port owner once"
+        );
+    }
+
+    /// Observe a local port through the bound PortTable authority.
+    #[cfg(feature = "term-heap-kernel-migration")]
+    #[must_use]
+    pub fn system_profile_port_is_alive(&self, port: &dreamvm_term::Port) -> Option<bool> {
+        self.system_profile_port_liveness
+            .get()
+            .map(|check| check(port))
+    }
+
     /// Record the construction-time test capability tags for this VM.
     /// Called once during scheduler construction with the same set that built
     /// the BIF table. Idempotent per tag.
@@ -1156,9 +1226,9 @@ impl VmRegistries {
             system_monitor_features: AtomicUsize::new(0),
             #[cfg(feature = "term-heap-kernel-migration")]
             system_monitor_receiver_liveness: OnceLock::new(),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
+            #[cfg(feature = "term-heap-kernel-migration")]
+            system_profile_port_liveness: OnceLock::new(),
             system_profile: RwLock::new(None),
-            #[cfg(not(feature = "term-heap-kernel-migration"))]
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),

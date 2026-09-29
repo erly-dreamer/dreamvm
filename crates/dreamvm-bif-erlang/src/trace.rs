@@ -20,6 +20,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "term-heap-kernel-migration")]
+use crate::vm_registries::{
+    SelectedSystemProfileConfig, SelectedSystemProfileTarget, SelectedSystemProfileTimestamp,
+};
+#[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_bif_traits::{BifArgs, ExceptionSpec, NativeCall, NativeOutcome, TermRef};
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_bif_traits::{
@@ -45,9 +49,9 @@ use dreamvm_process::{
 };
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::MagicPayload;
+use dreamvm_term::Pid as DreamPid;
 #[cfg(feature = "term-heap-kernel-migration")]
 use dreamvm_term::RegionSetTermRef;
-use dreamvm_term::Pid as DreamPid;
 #[cfg(not(feature = "term-heap-kernel-migration"))]
 use dreamvm_term::{ErasedResource, OffHeapTerm, ReprView, ResourceRef, Term};
 use dreamvm_trace::flags::{self as trace_flags, TRACE_CALLS, TRACE_SEND};
@@ -530,12 +534,14 @@ fn selected_session_argument(
     };
     let strong = match term.with_tuple_element(0, |first| {
         first.with_magic_ref(|identity, payload| {
-            payload.downcast_ref::<SelectedTraceSessionHandle>().and_then(|handle| {
-                (identity == handle.reference_identity()
-                    && handle.identity().name() == &weak.0
-                    && handle.identity().weak_id() == weak.1)
-                    .then_some(handle.identity().id())
-            })
+            payload
+                .downcast_ref::<SelectedTraceSessionHandle>()
+                .and_then(|handle| {
+                    (identity == handle.reference_identity()
+                        && handle.identity().name() == &weak.0
+                        && handle.identity().weak_id() == weak.1)
+                        .then_some(handle.identity().id())
+                })
         })
     })? {
         Some(Ok(Some(Some(id)))) => Some(id),
@@ -5549,6 +5555,352 @@ pub fn system_profile_target_on(
         .unwrap()
         .as_ref()
         .map(|(pid, opts)| (pid.clone(), opts.as_term().clone()))
+}
+
+/// Build OTP's fixed-order read-back without borrowing a process heap.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn selected_build_system_profile<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    config: Option<&SelectedSystemProfileConfig>,
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let Some(config) = config else {
+        return builder.atom(Atom::known("undefined"));
+    };
+    let mut options = builder.nil()?;
+    for (enabled, name) in [
+        (config.runnable_ports, "runnable_ports"),
+        (config.runnable_procs, "runnable_procs"),
+        (config.scheduler, "scheduler"),
+        (config.exclusive, "exclusive"),
+    ] {
+        if enabled {
+            let option = builder.atom(Atom::known(name))?;
+            options = builder.cons(option, options)?;
+        }
+    }
+    let target = match &config.target {
+        SelectedSystemProfileTarget::Process(pid) => builder.pid(pid.clone())?,
+        SelectedSystemProfileTarget::Port(port) => builder.port(port.clone())?,
+    };
+    builder.tuple(&[target, options])
+}
+
+/// Selected `erlang:system_profile/0` reads the one typed VM setting.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 0, cost = 1)]
+pub fn bif_system_profile_0_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let vm = trace_vm();
+    let config = vm
+        .system_profile
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    match call.return_built(args, &[], move |builder| {
+        let result = selected_build_system_profile(builder, config.as_ref())?;
+        builder.select(result)
+    }) {
+        Ok(outcome) => outcome,
+        Err(dreamvm_bif_traits::NativeCallInstallRejection::Allocation) => {
+            selected_monitor_raise(call, ExceptionSpec::SystemLimit)
+        }
+        Err(_) => selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSystemProfileSeed {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    target: Option<SelectedSystemProfileTarget>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for SelectedSystemProfileSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(if self.target.is_some() {
+            YieldingRootSeed::Argument(1)
+        } else {
+            YieldingRootSeed::Nil
+        })
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        map_snapshots: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [options] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !map_snapshots.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        }
+        Ok(Box::new(SelectedSystemProfileContinuation {
+            vm: self.vm,
+            target: self.target,
+            options: *options,
+            pending_head: None,
+            config: None,
+            phase: SelectedSystemProfilePhase::Options,
+        }))
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+#[derive(Clone, Copy)]
+enum SelectedSystemProfilePhase {
+    Options,
+    Settle,
+    Badarg,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct SelectedSystemProfileContinuation {
+    vm: Arc<crate::vm_registries::VmRegistries>,
+    target: Option<SelectedSystemProfileTarget>,
+    options: YieldingRootId,
+    pending_head: Option<YieldingRootId>,
+    config: Option<SelectedSystemProfileConfig>,
+    phase: SelectedSystemProfilePhase,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl SelectedSystemProfileContinuation {
+    fn settle(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        reductions: u32,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut guard = self
+            .vm
+            .system_profile
+            .write()
+            .map_err(|_| YieldingResumeFailure::BackendInvariant)?;
+        if let Some(target) = &self.target {
+            let alive = match target {
+                SelectedSystemProfileTarget::Process(pid) => {
+                    self.vm.system_monitor_receiver_is_alive(pid)
+                }
+                SelectedSystemProfileTarget::Port(port) => {
+                    self.vm.system_profile_port_is_alive(port)
+                }
+            };
+            match alive {
+                Some(true) => {}
+                Some(false) => {
+                    drop(guard);
+                    self.phase = SelectedSystemProfilePhase::Badarg;
+                    return self.resume(context);
+                }
+                None => return Err(YieldingResumeFailure::BackendInvariant),
+            }
+        }
+        let previous = guard.clone();
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(0, move |builder, roots| {
+            debug_assert!(roots.is_empty());
+            let result = selected_build_system_profile(builder, previous.as_ref())?;
+            builder.select_result(result)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                });
+            }
+            Err(_) => return Err(YieldingResumeFailure::Build),
+        };
+        match context.return_prepared_term_plan(plan) {
+            Ok(()) => {}
+            Err(
+                YieldingResumeFailure::Allocation
+                | YieldingResumeFailure::Build
+                | YieldingResumeFailure::RootInventory,
+            ) => {
+                return Ok(YieldingBifStep::Yielded {
+                    reductions: reductions.max(1),
+                });
+            }
+            Err(error) => return Err(error),
+        }
+        *guard = self.config.take();
+        self.vm
+            .system_profile_active
+            .store(guard.is_some(), Ordering::Relaxed);
+        Ok(YieldingBifStep::Complete { reductions })
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for SelectedSystemProfileContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let mut work = 0_u32;
+        loop {
+            match self.phase {
+                SelectedSystemProfilePhase::Badarg => match context.raise_badarg() {
+                    Ok(()) => return Ok(YieldingBifStep::Complete { reductions: work }),
+                    Err(
+                        YieldingResumeFailure::Allocation
+                        | YieldingResumeFailure::Build
+                        | YieldingResumeFailure::RootInventory,
+                    ) => {
+                        return Ok(YieldingBifStep::Yielded { reductions: 1 });
+                    }
+                    Err(error) => return Err(error),
+                },
+                SelectedSystemProfilePhase::Settle => return self.settle(context, work),
+                SelectedSystemProfilePhase::Options => {
+                    if work == 64 {
+                        return Ok(YieldingBifStep::Yielded { reductions: 4 });
+                    }
+                    if self.pending_head.is_none() {
+                        match context.pop_list_root(self.options) {
+                            Ok(YieldingListCell::Cons { head }) => self.pending_head = Some(head),
+                            Ok(YieldingListCell::Nil) => {
+                                context.release_root(self.options)?;
+                                self.phase = SelectedSystemProfilePhase::Settle;
+                                continue;
+                            }
+                            Ok(YieldingListCell::Improper) => {
+                                self.phase = SelectedSystemProfilePhase::Badarg;
+                                continue;
+                            }
+                            Err(
+                                YieldingResumeFailure::Allocation
+                                | YieldingResumeFailure::RootInventory,
+                            ) => {
+                                return Ok(YieldingBifStep::Yielded {
+                                    reductions: work.max(1),
+                                });
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    let head = self.pending_head.expect("one pending list head");
+                    let option = match context.atom_identity(head) {
+                        Ok(Some(atom)) => atom,
+                        Ok(None) => {
+                            context.release_root(head)?;
+                            self.pending_head = None;
+                            self.phase = SelectedSystemProfilePhase::Badarg;
+                            continue;
+                        }
+                        Err(
+                            YieldingResumeFailure::Allocation
+                            | YieldingResumeFailure::RootInventory,
+                        ) => {
+                            return Ok(YieldingBifStep::Yielded {
+                                reductions: work.max(1),
+                            });
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let name = option.as_str();
+                    if !matches!(
+                        name,
+                        "runnable_procs"
+                            | "runnable_ports"
+                            | "exclusive"
+                            | "scheduler"
+                            | "timestamp"
+                            | "monotonic_timestamp"
+                            | "strict_monotonic_timestamp"
+                    ) {
+                        context.release_root(head)?;
+                        self.pending_head = None;
+                        self.phase = SelectedSystemProfilePhase::Badarg;
+                        continue;
+                    }
+                    context.release_root(head)?;
+                    self.pending_head = None;
+                    let config = self
+                        .config
+                        .get_or_insert_with(|| SelectedSystemProfileConfig {
+                            target: self.target.clone().expect("nonclear options have a target"),
+                            runnable_procs: false,
+                            runnable_ports: false,
+                            exclusive: false,
+                            scheduler: false,
+                            timestamp: SelectedSystemProfileTimestamp::Now,
+                        });
+                    match name {
+                        "runnable_procs" => config.runnable_procs = true,
+                        "runnable_ports" => config.runnable_ports = true,
+                        "exclusive" => config.exclusive = true,
+                        "scheduler" => config.scheduler = true,
+                        "timestamp" => config.timestamp = SelectedSystemProfileTimestamp::Now,
+                        "monotonic_timestamp" => {
+                            config.timestamp = SelectedSystemProfileTimestamp::Monotonic
+                        }
+                        "strict_monotonic_timestamp" => {
+                            config.timestamp = SelectedSystemProfileTimestamp::StrictMonotonic
+                        }
+                        _ => unreachable!("validated option"),
+                    }
+                    work += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Selected `erlang:system_profile/2` validates before its continuation
+/// installs the old result and commits the new typed setting.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 2, cost = 1)]
+pub fn bif_system_profile_2_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    let undefined = match args.with_term_ref(0, |value| value.as_atom()) {
+        Ok(Ok(Some(atom))) => atom.as_str() == "undefined",
+        Ok(Ok(None)) => false,
+        Ok(Err(error)) => return selected_monitor_raise(call, selected_monitor_projection(error)),
+        Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+    };
+    let empty = if undefined {
+        true
+    } else {
+        match args.with_term_ref(1, |value| value.class()) {
+            Ok(Ok(dreamvm_term::LexicalTermClass::Nil)) => true,
+            Ok(Ok(dreamvm_term::LexicalTermClass::ListCell)) => false,
+            Ok(Ok(_)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+            Ok(Err(error)) => {
+                return selected_monitor_raise(call, selected_monitor_projection(error));
+            }
+            Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+        }
+    };
+    let target = if empty {
+        None
+    } else {
+        match args.with_term_ref(0, |value| {
+            if let Some(pid) = value.with_pid(Clone::clone)? {
+                return Ok(Some(SelectedSystemProfileTarget::Process(pid)));
+            }
+            Ok(value.as_port()?.map(SelectedSystemProfileTarget::Port))
+        }) {
+            Ok(Ok(Some(target))) => Some(target),
+            Ok(Ok(None)) => return selected_monitor_raise(call, ExceptionSpec::Badarg),
+            Ok(Err(error)) => {
+                return selected_monitor_raise(call, selected_monitor_projection(error));
+            }
+            Err(_) => return selected_monitor_raise(call, ExceptionSpec::RustPanic),
+        }
+    };
+    NativeOutcome::YieldingBifStart(YieldingBifStart::new(SelectedSystemProfileSeed {
+        vm: trace_vm(),
+        target,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -12628,5 +12980,4 @@ mod tests {
             );
         }
     }
-
 }
