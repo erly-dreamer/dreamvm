@@ -3868,10 +3868,12 @@ fn selected_clock_integer<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "monotonic_time", arity = 1, cost = 1)]
 pub fn bif_monotonic_time_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer_in_unit(call, args, monotonic_time_ns())
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
+        native_ticks: monotonic_time_ns(),
+    }))
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -3960,71 +3962,241 @@ fn convert_time(time: i64, from_hz: i64, to_hz: i64) -> i64 {
     result.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
-/// Resolve OTP's symbolic units or an exact positive integer frequency.
-///
-/// `erl_time_sup.c::time_unit_conversion` admits arbitrary positive bignums
-/// and traps them to `erlang:convert_time_unit/3`. Keep that full domain: an
-/// `i64` unit or result would truncate values that OTP returns as bignums.
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_clock_unit_hz(args: BifArgs<'_>) -> Result<num_bigint::BigInt, ExceptionSpec> {
-    let projected = args.with_term_ref(0, |unit| {
-        if let Some(atom) = unit.as_atom()? {
-            let hz = match atom.as_str() {
-                "native" | "perf_counter" | "nanosecond" | "nano_seconds" => {
-                    Some(NATIVE_TIME_UNIT)
-                }
-                "second" | "seconds" => Some(1),
-                "millisecond" | "milli_seconds" => Some(1_000),
-                "microsecond" | "micro_seconds" => Some(1_000_000),
-                _ => None,
-            };
-            return Ok(hz.map(num_bigint::BigInt::from));
+struct ClockSeed {
+    native_ticks: i64,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifSeed for ClockSeed {
+    fn root_seed_count(&self) -> usize {
+        1
+    }
+
+    fn root_seed(&self, index: usize) -> Option<YieldingRootSeed> {
+        (index == 0).then_some(YieldingRootSeed::Argument(0))
+    }
+
+    fn bind(
+        self: Box<Self>,
+        roots: &[YieldingRootId],
+        maps: &[dreamvm_error::YieldingMapSnapshotId],
+    ) -> Result<Box<dyn YieldingBifContinuation>, YieldingResumeFailure> {
+        let [unit] = roots else {
+            return Err(YieldingResumeFailure::InvalidRoot);
+        };
+        if !maps.is_empty() {
+            return Err(YieldingResumeFailure::InvalidRoot);
         }
-        match unit.as_number()? {
-            Some(TermNumber::Integer(hz)) if hz.sign() == num_bigint::Sign::Plus => Ok(Some(hz)),
-            _ => Ok(None),
-        }
-    });
-    match projected {
-        Ok(Ok(Some(hz))) => Ok(hz),
-        Ok(Ok(None)) => Err(ExceptionSpec::Badarg),
-        Ok(Err(rejection)) => Err(crate::arith::selected_projection_exception(rejection)),
-        Err(rejection) => Err(crate::arith::selected_access_exception(rejection)),
+        Ok(Box::new(ClockContinuation {
+            unit: *unit,
+            ticks: self.native_ticks,
+            phase: ClockPhase::Init,
+            small_hz: None,
+            input_len: 0,
+            cursor: 0,
+            carry: 0,
+            remainder: 0,
+            result: Vec::new(),
+        }))
     }
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
-fn selected_clock_integer_in_unit<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-    native_ticks: i64,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let hz = match selected_clock_unit_hz(args) {
-        Ok(hz) => hz,
-        Err(exception) => {
-            return call
-                .raise(exception)
-                .expect("rejected clock unit leaves the exception terminal available");
+#[derive(Clone, Copy)]
+enum ClockPhase {
+    Init,
+    Multiply,
+    Divide,
+    RoundNegative,
+    Trim,
+    Return,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+struct ClockContinuation {
+    unit: YieldingRootId,
+    ticks: i64,
+    phase: ClockPhase,
+    small_hz: Option<u64>,
+    input_len: usize,
+    cursor: usize,
+    carry: u128,
+    remainder: u128,
+    result: Vec<u64>,
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl ClockContinuation {
+    const SLICE: usize = 64;
+
+    fn yielded() -> YieldingBifStep {
+        YieldingBifStep::Yielded { reductions: 1 }
+    }
+
+    fn initialize(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let small_hz = if let Some(atom) = context.atom_identity(self.unit)? {
+            match atom.as_str() {
+                "native" | "perf_counter" | "nanosecond" | "nano_seconds" => {
+                    Some(NATIVE_TIME_UNIT as u64)
+                }
+                "second" | "seconds" => Some(1),
+                "millisecond" | "milli_seconds" => Some(1_000),
+                "microsecond" | "micro_seconds" => Some(1_000_000),
+                _ => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+            }
+        } else {
+            match context.integer_sign_magnitude(self.unit)? {
+                dreamvm_term::RegionSetIntegerSignMagnitude::Nonnegative(hz) if hz > 0 => Some(hz),
+                dreamvm_term::RegionSetIntegerSignMagnitude::PositiveOverflow => None,
+                _ => {
+                    context.raise_badarg()?;
+                    return Ok(YieldingBifStep::Complete { reductions: 1 });
+                }
+            }
+        };
+        let input_len = if small_hz.is_some() {
+            1
+        } else {
+            context
+                .copy_integer_limb_window(self.unit, 0, &mut [])?
+                .ok_or(YieldingResumeFailure::BackendInvariant)?
+        };
+        if input_len == 0 {
+            return Err(YieldingResumeFailure::BackendInvariant);
         }
-    };
-    // `erlang.erl::convert_time_unit/3` adjusts negative products before
-    // integer division so the quotient is mathematical floor. Its positive
-    // integer Unit and the sampled native time may each require a bignum.
-    let product = num_bigint::BigInt::from(native_ticks) * hz;
-    let numerator = if native_ticks < 0 {
-        product - (NATIVE_TIME_UNIT - 1)
-    } else {
-        product
-    };
-    let converted = numerator / NATIVE_TIME_UNIT;
-    match call.return_built(args, &[], move |builder| {
-        let value = builder.bigint(converted)?;
-        builder.select(value)
-    }) {
-        Ok(outcome) => outcome,
-        Err(rejection) => call
-            .raise(crate::arith::selected_install_exception(rejection))
-            .expect("a rejected clock result leaves the exception terminal available"),
+        let needed = input_len
+            .checked_add(2)
+            .ok_or(YieldingResumeFailure::Allocation)?;
+        self.result
+            .try_reserve_exact(needed)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        self.small_hz = small_hz;
+        self.input_len = input_len;
+        self.phase = ClockPhase::Multiply;
+        Ok(Self::yielded())
+    }
+
+    fn multiply(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        let width = (self.input_len - self.cursor).min(Self::SLICE);
+        let mut input = [0_u64; Self::SLICE];
+        if let Some(hz) = self.small_hz {
+            input[0] = hz;
+        } else if context.copy_integer_limb_window(
+            self.unit,
+            self.cursor,
+            &mut input[..width],
+        )? != Some(self.input_len)
+        {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        }
+        let factor = u128::from(self.ticks.unsigned_abs());
+        for limb in &input[..width] {
+            let product = u128::from(*limb) * factor + self.carry;
+            self.result.push(product as u64);
+            self.carry = product >> 64;
+        }
+        self.cursor += width;
+        if self.cursor == self.input_len {
+            self.result.push(self.carry as u64);
+            self.result.push(0);
+            self.cursor = self.input_len + 1;
+            self.carry = 0;
+            self.phase = ClockPhase::Divide;
+        }
+        Ok(Self::yielded())
+    }
+
+    fn divide(&mut self) -> YieldingBifStep {
+        for _ in 0..self.cursor.min(Self::SLICE) {
+            self.cursor -= 1;
+            let numerator = (self.remainder << 64) | u128::from(self.result[self.cursor]);
+            self.result[self.cursor] = (numerator / NATIVE_TIME_UNIT as u128) as u64;
+            self.remainder = numerator % NATIVE_TIME_UNIT as u128;
+        }
+        if self.cursor == 0 {
+            self.phase = if self.ticks < 0 && self.remainder != 0 {
+                ClockPhase::RoundNegative
+            } else {
+                ClockPhase::Trim
+            };
+        }
+        Self::yielded()
+    }
+
+    fn round_negative(&mut self) -> YieldingBifStep {
+        for _ in 0..Self::SLICE {
+            let (rounded, overflow) = self.result[self.cursor].overflowing_add(1);
+            self.result[self.cursor] = rounded;
+            self.cursor += 1;
+            if !overflow {
+                self.phase = ClockPhase::Trim;
+                break;
+            }
+        }
+        Self::yielded()
+    }
+
+    fn trim(&mut self) -> YieldingBifStep {
+        for _ in 0..Self::SLICE {
+            if self.result.last() != Some(&0) {
+                self.phase = ClockPhase::Return;
+                break;
+            }
+            self.result.pop();
+        }
+        if self.result.is_empty() {
+            self.phase = ClockPhase::Return;
+        }
+        Self::yielded()
+    }
+
+    fn resume_inner(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.phase {
+            ClockPhase::Init => self.initialize(context),
+            ClockPhase::Multiply => self.multiply(context),
+            ClockPhase::Divide => Ok(self.divide()),
+            ClockPhase::RoundNegative => Ok(self.round_negative()),
+            ClockPhase::Trim => Ok(self.trim()),
+            ClockPhase::Return => {
+                context.return_term(&[], |builder, roots| {
+                    debug_assert!(roots.is_empty());
+                    let value = builder.integer_from_magnitude(
+                        self.ticks.is_negative(),
+                        &self.result,
+                    )?;
+                    builder.select_result(value)
+                })?;
+                Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+        }
+    }
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
+impl YieldingBifContinuation for ClockContinuation {
+    fn resume(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+    ) -> Result<YieldingBifStep, YieldingResumeFailure> {
+        match self.resume_inner(context) {
+            Err(YieldingResumeFailure::Allocation)
+            | Err(YieldingResumeFailure::Build)
+            | Err(YieldingResumeFailure::RootInventory) => Ok(Self::yielded()),
+            result => result,
+        }
     }
 }
 
@@ -4077,10 +4249,12 @@ pub fn bif_system_time_0_selected<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_time", arity = 1, cost = 1)]
 pub fn bif_system_time_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer_in_unit(call, args, os_system_time_ns())
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
+        native_ticks: os_system_time_ns(),
+    }))
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -4129,10 +4303,12 @@ pub fn bif_os_system_time_0_selected<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "os", name = "system_time", arity = 1, cost = 1)]
 pub fn bif_os_system_time_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer_in_unit(call, args, os_system_time_ns())
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
+        native_ticks: os_system_time_ns(),
+    }))
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]
@@ -4476,10 +4652,12 @@ pub fn bif_time_offset_0_selected<'call>(
 #[cfg(feature = "term-heap-kernel-migration")]
 #[dreamvm_bif_macro::bif(module = "erlang", name = "time_offset", arity = 1, cost = 1)]
 pub fn bif_time_offset_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
+    _call: &mut NativeCall<'call>,
+    _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_integer_in_unit(call, args, time_epoch().offset_ns)
+    dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(ClockSeed {
+        native_ticks: time_epoch().offset_ns,
+    }))
 }
 
 #[cfg(not(feature = "term-heap-kernel-migration"))]

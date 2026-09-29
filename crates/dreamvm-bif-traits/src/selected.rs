@@ -512,21 +512,6 @@ impl<'view> TermRef<'view> {
             })
     }
 
-    /// Copy one bounded little-endian integer magnitude window.
-    ///
-    /// Returns the complete limb count or `None` for a noninteger. The exact
-    /// resident owner remains borrowed only for this call.
-    ///
-    /// # Errors
-    ///
-    /// Returns a projection rejection for malformed resident storage.
-    pub fn copy_integer_limb_window(
-        self,
-        start: usize,
-        destination: &mut [u64],
-    ) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
-        self.joined.copy_integer_limb_window(start, destination)
-    }
 
     /// Classify one `is_function/2` arity operand without retaining it.
     ///
@@ -1423,20 +1408,6 @@ impl<'build> NativeBuild<'_, 'build> {
         self.inner.bigint(value).map(|inner| NativeBuilt { inner })
     }
 
-    /// Stage an exact integer from a checked magnitude buffer.
-    ///
-    /// # Errors
-    ///
-    /// Returns a build rejection for noncanonical limbs or allocation refusal.
-    pub fn integer_from_magnitude(
-        &mut self,
-        negative: bool,
-        limbs: &[u64],
-    ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-        self.inner
-            .integer_from_magnitude(negative, limbs)
-            .map(|inner| NativeBuilt { inner })
-    }
 
     /// Stage one finite floating-point value.
     ///
