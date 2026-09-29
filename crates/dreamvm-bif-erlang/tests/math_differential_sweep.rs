@@ -12,8 +12,8 @@
 //! The discipline (per CLAUDE.md): math-domain errors raise `badarith`,
 //! never a silent non-finite return; `math:ceil`/`floor` return FLOAT
 //! while `erlang:ceil`/`floor` return INTEGER; `erlang:round/1` rounds
-//! half AWAY FROM ZERO (not banker's); `list_to_float`/`binary_to_float`
-//! require an explicit decimal point.
+//! half AWAY FROM ZERO (not banker's); `list_to_float` requires an explicit
+//! decimal point. The selected `binary_to_float` route has real BEAM coverage.
 //!
 //! OTP source authority: `erts/emulator/beam/erl_math.c` (math module),
 //! `erl_bif_guard.c` / `erl_bif_misc.c` (float/round/trunc/ceil/floor),
@@ -571,7 +571,7 @@ fn float_to_list_option_forms() {
 }
 
 // ===========================================================================
-// erlang: list_to_float / binary_to_float -- explicit decimal point required.
+// erlang:list_to_float -- explicit decimal point required.
 // ===========================================================================
 
 #[test]
@@ -598,20 +598,6 @@ fn list_to_float_requires_decimal_point() {
             "badarg",
         );
     }
-}
-
-#[test]
-fn binary_to_float_grammar() {
-    // OTP: binary_to_float(<<"1.5">>) -> 1.5; <<"1">> -> badarg.
-    assert_float_bits(
-        &call("erlang", "binary_to_float", 1, &[binary(b"1.5")]).unwrap(),
-        0x3FF8000000000000,
-    );
-    assert_reason(
-        &call("erlang", "binary_to_float", 1, &[binary(b"1")]).unwrap_err(),
-        Class::Error,
-        "badarg",
-    );
 }
 
 // ===========================================================================

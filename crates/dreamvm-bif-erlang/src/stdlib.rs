@@ -6845,56 +6845,44 @@ pub fn bif_list_to_float_1(list: Term) -> Result<Term, Exception> {
 // erlang:binary_to_float/1
 // ---------------------------------------------------------------------------
 
-/// `erlang:binary_to_float/1` -- parse a binary as a float.
+/// Parse the C string that OTP obtains after copying a whole-byte bitstring.
+/// `binary_to_float_1` appends a NUL before calling `sys_chars_to_double`, so
+/// an embedded NUL also ends the parsed prefix. The scanner accepts either
+/// comma or dot as the radix character, then `strtod` tries both radix forms.
+/// A comma needs one fallible private copy for Rust's locale-free float parser.
 ///
-/// The binary must contain a valid Erlang float representation: an optional
-/// sign, at least one digit, a mandatory decimal point, at least one
-/// fractional digit, and an optional exponent. An integer-without-decimal
-/// like `<<"3">>` is `badarg`. The result is a finite `Repr::Float(f64)`;
-/// `Inf` and `NaN` are rejected.
-///
-/// Raises `error:badarg` on:
-///   - a non-binary argument,
-///   - input that does not match the OTP float grammar,
-///   - a value that does not round-trip to a finite f64.
-///
-/// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` -- copies the
-/// binary to a NUL-terminated buffer and calls `do_charbuf_to_float`, which
-/// runs `sys_chars_to_double` (`erts/emulator/sys/unix/sys_float.c:73`).
-/// `sys_chars_to_double` requires the same grammar validated below.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_float", arity = 1, cost = 1)]
-pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
-    let bytes = match binary.view() {
-        ReprView::Binary(b) => b,
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-
-    // OTP grammar (sys_chars_to_double): [+-]? digit+ . digit+ ([eE][+-]? digit+)?
+/// OTP source: `erts/emulator/beam/bif.c::binary_to_float_1` and
+/// `erts/emulator/sys/unix/sys_float.c::sys_chars_to_double`.
+#[cfg(feature = "term-heap-kernel-migration")]
+fn parse_selected_binary_float(bytes: &[u8]) -> Result<f64, ExceptionSpec> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    let bytes = &bytes[..end];
     let mut i = 0;
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
         i += 1;
     }
     let int_start = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
     }
-    if i == int_start {
-        return Err(Exception::badarg_no_interner());
+    if i == int_start || i == bytes.len() || !matches!(bytes[i], b'.' | b',') {
+        return Err(ExceptionSpec::Badarg);
     }
-    if i >= bytes.len() || bytes[i] != b'.' {
-        return Err(Exception::badarg_no_interner());
-    }
+    let radix = i;
     i += 1;
     let frac_start = i;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
         i += 1;
     }
     if i == frac_start {
-        return Err(Exception::badarg_no_interner());
+        return Err(ExceptionSpec::Badarg);
     }
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
         i += 1;
-        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
             i += 1;
         }
         let exp_start = i;
@@ -6902,19 +6890,76 @@ pub fn bif_binary_to_float(binary: Term) -> Result<Term, Exception> {
             i += 1;
         }
         if i == exp_start {
-            return Err(Exception::badarg_no_interner());
+            return Err(ExceptionSpec::Badarg);
         }
     }
     if i != bytes.len() {
-        return Err(Exception::badarg_no_interner());
+        return Err(ExceptionSpec::Badarg);
     }
 
-    let s = std::str::from_utf8(bytes).map_err(|_| Exception::badarg_no_interner())?;
-    let f: f64 = s.parse().map_err(|_| Exception::badarg_no_interner())?;
-    if !f.is_finite() {
-        return Err(Exception::badarg_no_interner());
+    let mut comma_bytes = Vec::new();
+    let normalized = if bytes[radix] == b',' {
+        comma_bytes
+            .try_reserve_exact(bytes.len())
+            .map_err(|_| ExceptionSpec::SystemLimit)?;
+        comma_bytes.extend_from_slice(bytes);
+        comma_bytes[radix] = b'.';
+        comma_bytes.as_slice()
+    } else {
+        bytes
+    };
+    let text = std::str::from_utf8(normalized).map_err(|_| ExceptionSpec::Badarg)?;
+    let value: f64 = text.parse().map_err(|_| ExceptionSpec::Badarg)?;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(ExceptionSpec::Badarg)
+}
+
+/// Selected `erlang:binary_to_float/1` over a lexical whole-byte bitstring.
+/// A partial bitstring or non-binary argument raises `badarg`. Parsing borrows
+/// the resident bytes; only comma normalization allocates before the result
+/// terminal is installed.
+#[cfg(feature = "term-heap-kernel-migration")]
+#[dreamvm_bif_macro::bif(module = "erlang", name = "binary_to_float", arity = 1, cost = 1)]
+pub fn bif_binary_to_float_1_selected<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    let value = match args.with_term_ref(0, |value| {
+        value.with_binary_bytes(parse_selected_binary_float)
+    }) {
+        Ok(Ok(Some(Ok(value)))) => value,
+        Ok(Ok(Some(Err(exception)))) => {
+            return call
+                .raise(exception)
+                .expect("one float call installs one terminal");
+        }
+        Ok(Ok(None)) => {
+            return call
+                .raise(ExceptionSpec::Badarg)
+                .expect("one float call installs one terminal");
+        }
+        Ok(Err(rejection)) => {
+            return call
+                .raise(crate::arith::selected_projection_exception(rejection))
+                .expect("one float call installs one terminal");
+        }
+        Err(rejection) => {
+            return call
+                .raise(crate::arith::selected_access_exception(rejection))
+                .expect("one float call installs one terminal");
+        }
+    };
+    match call.return_built(args, &[], move |builder| {
+        let value = builder.float(value)?;
+        builder.select(value)
+    }) {
+        Ok(outcome) => outcome,
+        Err(rejection) => call
+            .raise(crate::arith::selected_install_exception(rejection))
+            .expect("a rejected float build leaves the exception terminal available"),
     }
-    Ok(Term::from(f))
 }
 
 // ---------------------------------------------------------------------------
@@ -8878,6 +8923,26 @@ pub fn bif_os_env_0_selected<'call>(
 }
 
 #[cfg(feature = "term-heap-kernel-migration")]
+fn build_env_charlist_bytes<'build>(
+    builder: &mut dreamvm_term::TermBuilder<'build>,
+    bytes: &[u8],
+) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+    let mut result = builder.nil()?;
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        for character in text.chars().rev() {
+            let character = builder.small(i64::from(u32::from(character)))?;
+            result = builder.cons(character, result)?;
+        }
+    } else {
+        for byte in bytes.iter().rev() {
+            let byte = builder.small(i64::from(*byte))?;
+            result = builder.cons(byte, result)?;
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "term-heap-kernel-migration")]
 fn build_native_env_charlist<'build>(
     builder: &mut dreamvm_term::TermBuilder<'build>,
     value: &std::ffi::OsStr,
@@ -8885,11 +8950,11 @@ fn build_native_env_charlist<'build>(
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        build_cmd_charlist(builder, value.as_bytes())
+        build_env_charlist_bytes(builder, value.as_bytes())
     }
     #[cfg(not(unix))]
     {
-        build_cmd_charlist(builder, value.to_string_lossy().as_bytes())
+        build_env_charlist_bytes(builder, value.to_string_lossy().as_bytes())
     }
 }
 
@@ -13050,72 +13115,6 @@ mod phase4_iter_tests {
             table.get(&pid).unwrap().flags.seq_trace_token.is_none(),
             "every process's seq_trace token must be cleared"
         );
-    }
-
-    // ---- binary_to_float/1 ----
-
-    #[test]
-    fn binary_to_float_basic_decimal() {
-        // 3.25 -- avoids clippy::approx_constant (3.14 ~= PI).
-        let r = bif_binary_to_float_inner(bin("3.25")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(f) => assert!((f - 3.25f64).abs() < 1e-10),
-            other => panic!("expected Float, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn binary_to_float_negative() {
-        let r = bif_binary_to_float_inner(bin("-2.5")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(f) => assert!((f - (-2.5f64)).abs() < 1e-10),
-            other => panic!("expected Float, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn binary_to_float_with_exponent() {
-        let r = bif_binary_to_float_inner(bin("1.0e2")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(f) => assert!((f - 100.0f64).abs() < 1e-10),
-            other => panic!("expected Float, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn binary_to_float_negative_exponent() {
-        let r = bif_binary_to_float_inner(bin("1.5E-3")).unwrap();
-        match r.into_repr_owned() {
-            ReprOwned::Float(f) => assert!((f - 0.0015f64).abs() < 1e-12),
-            other => panic!("expected Float, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn binary_to_float_integer_without_decimal_is_badarg() {
-        // OTP: binary_to_float(<<"3">>) raises badarg -- no decimal point.
-        assert!(bif_binary_to_float_inner(bin("3")).is_err());
-    }
-
-    #[test]
-    fn binary_to_float_non_binary_is_badarg() {
-        assert!(bif_binary_to_float_inner(Term::int(3)).is_err());
-    }
-
-    #[test]
-    fn binary_to_float_empty_is_badarg() {
-        assert!(bif_binary_to_float_inner(bin("")).is_err());
-    }
-
-    #[test]
-    fn binary_to_float_trailing_garbage_is_badarg() {
-        assert!(bif_binary_to_float_inner(bin("3.25xyz")).is_err());
-    }
-
-    #[test]
-    fn binary_to_float_missing_frac_digits_is_badarg() {
-        // "3." has no fractional digits -- badarg per OTP grammar.
-        assert!(bif_binary_to_float_inner(bin("3.")).is_err());
     }
 
     // -----------------------------------------------------------------------

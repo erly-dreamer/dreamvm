@@ -939,8 +939,9 @@ OTP's file layout exactly:
   Selected `erlang:system_profile/{0,2}` holds only a local PID or port
   identity, activity flags, and timestamp mode in the VM registry. The setter
   walks options through retained roots, installs the previous setting before
-  committing the new one, and rejects a dead target. Port liveness binding
-  and scheduler event delivery remain part of this cut before production use.
+  committing the new one, and rejects a dead target. The selected Port table
+  binds liveness to the sole local Port slot; scheduler, process, and Port
+  callbacks emit the runnable and exclusive events through that VM setting.
   `erts_debug:{get,set}_internal_state` model DREAM as a VM whose internal
   state is permanently available, which is what the
   `available_internal_state` key itself reports. OTP raises `undef` only while
@@ -1901,6 +1902,12 @@ and checks the significant length before validating a later digit, as in
 the continuation retains that scalar reply while preparing and publishing the
 destination term, so allocation and root-inventory refusals retry publication
 without scanning the binary again.
+
+Selected `erlang:binary_to_float/1` borrows only whole-byte bitstrings. Its
+parser accepts OTP's dot and comma radix spellings and the C-string prefix
+before an embedded NUL, then installs a finite float in the destination.
+Malformed input, empty binaries, partial bitstrings, and non-binaries raise
+`badarg`; the raw owning-Term callback has been deleted.
 
 Selected `erts_internal:term_type/1` classifies the caller's lexical term
 without copying its graph. It returns the pinned OTP type atoms for scalar,
