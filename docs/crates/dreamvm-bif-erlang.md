@@ -486,6 +486,7 @@ label aggregation. No owning `Term` value, resource handle, or second heap
 authority crosses the selected BIF boundary. The existing real-BEAM resource
 fixture covers dispatch, map shape, known and unknown names, bad arguments,
 and counts shared across VMs; this additive DREAM surface has no OTP BIF peer.
+The displaced owning-term callbacks are removed.
 
 Selected `erlang:process_flag/2` is also a lexical process-table row. It
 supports `async_dist`, `error_handler`, `priority`, `trap_exit`,

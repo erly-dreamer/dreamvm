@@ -285,27 +285,6 @@ pub fn bif_dreamvm_native_get_state_2_selected<'call>(
     ))
 }
 
-/// `dreamvm:resource_info/0` -- a map `#{ResourceName => LiveCount}` over every
-/// registered NIF resource label in this host process.
-///
-/// Keys are the atoms each type declared as its `#[resource]` name; values are
-/// the host-process-wide live-allocation counts. Independent DREAM VMs in the
-/// same process see the same snapshot. Types with zero live instances still
-/// appear (they are registered at link time), so the key set is stable across
-/// calls -- useful for a leak watch (`dreamvm:resource_info()` before/after). If
-/// linked Rust types declare the same resource name, their counts are added.
-///
-/// stability: candidate
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 0, cost = 1)]
-pub fn bif_dreamvm_resource_info_0() -> Result<Term, Exception> {
-    let pairs = resource_info_all()
-        .into_iter()
-        .map(|(name, count)| (atom(name), Term::int(count as i64)))
-        .collect();
-    Ok(Term::map_from_pairs(pairs))
-}
-
 #[cfg(feature = "term-heap-kernel-migration")]
 fn selected_resource_info_exception<'call>(
     call: &mut NativeCall<'call>,
@@ -338,7 +317,9 @@ fn selected_resource_info_install_failure<'call>(
 ///
 /// The resource registry supplies unique labels in name order. Atom ordering
 /// uses the same name order, so the lexical map builder receives exact sorted
-/// keys and counts without constructing resident or owning `Term` values.
+/// keys and counts without constructing resident or owning `Term` values. Types
+/// with zero live instances remain in the map, and independently linked types
+/// with the same resource label contribute to one count.
 ///
 /// stability: candidate
 #[cfg(feature = "term-heap-kernel-migration")]
@@ -362,27 +343,6 @@ pub fn bif_dreamvm_resource_info_0_selected<'call>(
     }) {
         Ok(outcome) => outcome,
         Err(rejection) => selected_resource_info_install_failure(call, rejection),
-    }
-}
-
-/// `dreamvm:resource_info/1` -- the host-process-wide live-instance count for a
-/// single resource label named by an atom, or the atom `undefined` if no such
-/// label is registered.
-///
-/// A non-atom argument is `badarg` (a type error on the caller's part); an
-/// atom naming an unregistered label is a legitimate query that answers
-/// `undefined` rather than raising.
-///
-/// stability: candidate
-#[cfg(not(feature = "term-heap-kernel-migration"))]
-#[dreamvm_bif_macro::bif(module = "dreamvm", name = "resource_info", arity = 1, cost = 1)]
-pub fn bif_dreamvm_resource_info_1(type_name: Term) -> Result<Term, Exception> {
-    let name = type_name
-        .as_atom()
-        .ok_or_else(Exception::badarg_no_interner)?;
-    match resource_info_one(name.atom().as_str()) {
-        Some(count) => Ok(Term::int(count as i64)),
-        None => Ok(atom("undefined")),
     }
 }
 
